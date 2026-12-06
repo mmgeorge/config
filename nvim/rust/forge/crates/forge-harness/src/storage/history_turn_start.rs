@@ -24,8 +24,13 @@ impl SqliteStore {
         exchange: &Exchange,
         start: &NativeTurnStart,
     ) -> Result<bool> {
-        if exchange.state() != ExchangeState::Running
-            || exchange.collection.is_some()
+        let indexed = self.uses_event_history();
+        let collecting = indexed && exchange.collection.is_some();
+        let continuation = indexed
+            && exchange.state() == ExchangeState::Finalizing
+            && exchange.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Complete);
+        if (exchange.state() != ExchangeState::Running && !continuation)
+            || (exchange.collection.is_some() && !collecting)
             || start.address.scope.exchange_id.as_str() != exchange.id
         {
             return Ok(false);
@@ -35,12 +40,31 @@ impl SqliteStore {
             turn.provider() == &start.address
                 && turn.state() == TurnState::Running
                 && turn.items().is_empty()
-                && !exchange.cancellation_requested
+                && (if collecting {
+                    exchange.cancellation_requested == start.previous_cancellation_requested
+                } else {
+                    !exchange.cancellation_requested
+                })
                 && !exchange.stop_unrecorded_provider_work
                 && start.address.scope.owner().session_id().as_str() == exchange.session_id
                 && start.address.scope.owner().agent_id().as_str() == exchange.agent_id,
             "native start lost its admitted state"
         );
+        if indexed {
+            self.settle_write_behind();
+            if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+                return Err(failure.into());
+            }
+            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            super::event_store::commit_native_start(&transaction, &exchange.session_id, start, turn.access_label())?;
+            Self::write_event_restart_access(&transaction, exchange, preceding.last(), turn, start.observation.started_at_ms)?;
+            // A dispatch can confirm and start after collection has already frozen its clock.
+            if !collecting {
+                Self::write_event_exchange_clock(&transaction, exchange, start.observation.started_at_ms)?;
+            }
+            transaction.commit()?;
+            return Ok(true);
+        }
         let ordinal = i64::try_from(preceding.len())?;
         let source_tail = exchange.source_node_count().checked_sub(1)
             .and_then(|position| exchange.source_node(position))
@@ -153,10 +177,45 @@ mod tests {
         let event = ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
-            event: TurnEvent::Started(TurnStarted { started_at_ms: now_ms }),
+            event: TurnEvent::Started(TurnStarted::new(now_ms)),
         };
         exchange.observe_provider_evidence(&address.scope.into(), &event, now_ms, Vec::new())?
             .turn_start.context("admitted native start")
+    }
+
+    #[test]
+    fn indexed_start_during_collection_preserves_the_frozen_clock() -> Result<()> {
+        use crate::exchange::ExchangeCollection;
+        use super::super::test::{running_exchange, seed_event_turn_request, session};
+
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open_event_history(root.path())?;
+        store.save_session(&session("session", "D:/work"))?;
+        let mut exchange = running_exchange("turn-start");
+        store.save_event_exchange_opening(&exchange)?;
+        let address = crate::turn::test_support::address(&exchange, "first");
+        seed_event_turn_request(&store, &address.scope, 10)?;
+        exchange.collection = Some(ExchangeCollection::Pending);
+        exchange.cancellation_requested = true;
+        exchange.pause(20);
+        store.save_event_exchange_clock(&exchange, 20)?;
+
+        let start = observe_start(&mut exchange, "first", 30)?;
+        exchange.cancellation_requested = start.previous_cancellation_requested;
+        assert!(store.save_native_turn_start(&exchange, &start)?);
+        let saved = store.load_exchange(&exchange.id)?.context("collecting exchange missing")?;
+        assert_eq!(saved.turn[0].started_at_ms(), 30);
+        assert_eq!(saved.collection, Some(ExchangeCollection::Pending));
+        assert!(saved.cancellation_requested);
+        assert_eq!(saved.clock, exchange.clock);
+        let clock_at: i64 = store.connection.query_row(
+            "SELECT occurred_at_ms FROM session_event WHERE exchange_id = ?1
+             AND kind = 'exchange_clock_changed' ORDER BY event_id DESC LIMIT 1",
+            [&exchange.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(clock_at, 20);
+        Ok(())
     }
 
     #[test]
@@ -166,29 +225,48 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("turn-start");
+        let indexed = store.uses_event_history();
         let clock = exchange.clock;
         exchange.cancellation_requested = true;
-        exchange.stop_unrecorded_provider_work = true;
-        store.save_exchange(&exchange)?;
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+            let address = crate::turn::test_support::address(&exchange, "first");
+            super::super::test::seed_event_turn_request(&store, &address.scope, 30)?;
+        } else {
+            exchange.stop_unrecorded_provider_work = true;
+            store.save_exchange(&exchange)?;
+        }
 
         let start = observe_start(&mut exchange, "first", 40)?;
-        store.connection.execute_batch(
+        store.connection.execute_batch(if indexed {
+            "CREATE TEMP TRIGGER reject_stop_clear BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'stop clear refused'); END;"
+        } else {
             "CREATE TEMP TRIGGER reject_stop_clear BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'stop clear refused'); END;",
-        )?;
-        assert!(store.save_native_turn_start(&exchange, &start).is_err());
+             BEGIN SELECT RAISE(ABORT,'stop clear refused'); END;"
+        })?;
+        let failure = store.save_native_turn_start(&exchange, &start).unwrap_err();
+        assert!(format!("{failure:#}").contains("stop clear refused"));
         store.connection.execute_batch("DROP TRIGGER reject_stop_clear")?;
         assert!(!store.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange_turn_address WHERE exchange_id=?1)",
+            if indexed {
+                "SELECT EXISTS(SELECT 1 FROM session_event WHERE exchange_id=?1
+                 AND kind IN ('turn_timing', 'turn_resolved'))"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM exchange_turn_address WHERE exchange_id=?1)"
+            },
             [&exchange.id],
             |row| row.get::<_, bool>(0),
         )?);
         let durable = store.load_exchange(&exchange.id)?.context("durable exchange")?;
         assert_eq!(durable.clock, clock);
         assert!(durable.turn.is_empty());
-        assert!(durable.cancellation_requested && durable.stop_unrecorded_provider_work);
+        assert!(durable.cancellation_requested);
+        assert_eq!(durable.stop_unrecorded_provider_work, !indexed);
         exchange.restore_native_turn_start(&start);
-        assert!(exchange.cancellation_requested && exchange.stop_unrecorded_provider_work);
+        assert!(exchange.cancellation_requested);
+        assert_eq!(exchange.stop_unrecorded_provider_work, !indexed);
 
         let start = observe_start(&mut exchange, "first", 40)?;
         assert!(store.save_native_turn_start(&exchange, &start)?);
@@ -207,23 +285,50 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("turn-tail");
+        let indexed = store.uses_event_history();
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+            let address = crate::turn::test_support::address(&exchange, "first");
+            super::super::test::seed_event_turn_request(&store, &address.scope, 39)?;
+        }
         let first = observe_start(&mut exchange, "first", 40)?;
-        store.save_exchange(&exchange)?;
-        exchange.observe_event(
-            &crate::turn::test_support::completed_event(
-                &first.address,
+        if indexed {
+            assert!(store.save_native_turn_start(&exchange, &first)?);
+            let result = forge_provider_api::TurnResult::new(
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                45,
-            ),
-            45,
-        )?;
+                }, 45, None, Vec::new(), Vec::new(), None,
+            )?;
+            let completed = crate::provider::test_support::completed_turn(first.address.scope.clone(), result)?;
+            let terminal = exchange.prepare_terminal_turn(&first.address, &completed, 45)?
+                .context("preceding terminal evidence")?;
+            exchange.apply_terminal_turn(&terminal);
 
-        let second = observe_start(&mut exchange, "second", 50)?;
-        assert!(!store.save_native_turn_start(&exchange, &second)?);
-        exchange.restore_native_turn_start(&second);
-        store.save_exchange(&exchange)?;
+            let second = observe_start(&mut exchange, "second", 50)?;
+            let failure = store.save_native_turn_start(&exchange, &second).unwrap_err();
+            assert!(format!("{failure:#}").contains("turn timing has no executing owner"));
+            assert!(!store.event_native_start_replay(&exchange.session_id, &second.address, 50)?);
+            exchange.restore_native_turn_start(&second);
+            store.save_terminal_turn(&exchange, &terminal)?;
+            super::super::test::seed_event_turn_request(&store, &second.address.scope, 49)?;
+        } else {
+            store.save_exchange(&exchange)?;
+            exchange.observe_event(
+                &crate::turn::test_support::completed_event(
+                    &first.address,
+                    crate::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                    45,
+                ),
+                45,
+            )?;
+
+            let second = observe_start(&mut exchange, "second", 50)?;
+            assert!(!store.save_native_turn_start(&exchange, &second)?);
+            exchange.restore_native_turn_start(&second);
+            store.save_exchange(&exchange)?;
+        }
         let second = observe_start(&mut exchange, "second", 50)?;
         assert!(store.save_native_turn_start(&exchange, &second)?);
         let durable = store.load_exchange(&exchange.id)?.context("durable exchange")?;

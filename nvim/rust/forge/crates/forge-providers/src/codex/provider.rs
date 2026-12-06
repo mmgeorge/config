@@ -450,9 +450,6 @@ impl CodexProvider {
             rpc: RpcHandle::from_shared(rpc),
             sink,
             stream: Mutex::new(Some(stream)),
-            child_observations: Mutex::new(HashMap::new()),
-            child_runners: Arc::default(),
-            callback_requests: Mutex::new(HashMap::new()),
             pending_messages: Mutex::new(Default::default()),
             normalization: Mutex::new(normalization),
             resources: Mutex::new(resources),
@@ -907,18 +904,6 @@ impl CodexProvider {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::ExecutionActive,
-            ));
-        }
-        if session
-            .child_observations
-            .lock()
-            .await
-            .values()
-            .any(|child| child.result.borrow().is_none())
-        {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ResourceConflict,
             ));
         }
         let history = session
@@ -1680,18 +1665,6 @@ impl CodexProvider {
                 ProviderFailureKind::ExecutionActive,
             ));
         }
-        if session
-            .child_observations
-            .lock()
-            .await
-            .values()
-            .any(|child| child.result.borrow().is_none())
-        {
-            return Err(failure(
-                ProviderOperation::ThreadCompact,
-                ProviderFailureKind::ResourceConflict,
-            ));
-        }
         // Transfer exclusive notification consumption from the idle reader.
         super::operations::check()?;
         stop_background_reader(&session).await?;
@@ -1968,18 +1941,20 @@ impl CodexProvider {
     ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
         validate_model_selection(&request.target.configuration.model)?;
         let security = CodexSecurity::new(&request.target.configuration.access)?;
-        let (rpc, thread_id, checkpoint, session) = match &request.source {
+        let (thread_id, checkpoint, session) = match &request.source {
             forge_provider_api::ForkSource::Binding(id) => {
                 let session = self.binding(id).await?;
-                let rpc = session.rpc.lock().await.shared();
                 let thread = session.history_id();
-                (rpc, thread, None, Some(session))
+                (thread, None, Some(session))
+            }
+            forge_provider_api::ForkSource::BindingCheckpoint { binding, provider_session_id, checkpoint } => {
+                let session = self.binding(binding).await?;
+                (provider_session_id.clone(), Some(checkpoint.clone()), Some(session))
             }
             forge_provider_api::ForkSource::Checkpoint {
                 provider_session_id,
                 checkpoint,
             } => (
-                self.catalog_connection().await?,
                 provider_session_id.clone(),
                 Some(checkpoint.clone()),
                 None,
@@ -1991,6 +1966,9 @@ impl CodexProvider {
         };
         if let Some(session) = &session {
             session.check_input_admission(ProviderOperation::ThreadFork)?;
+            if session.history_id() != thread_id {
+                return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::HistoryConflict));
+            }
             collect_settled_execution(session).await?;
             if session.active.lock().await.is_some() {
                 return Err(failure(
@@ -1998,7 +1976,16 @@ impl CodexProvider {
                     ProviderFailureKind::ExecutionActive,
                 ));
             }
+            if let Some(checkpoint) = &checkpoint
+                && !session.contains_history_checkpoint(&thread_id, checkpoint, ProviderOperation::ThreadFork).await?
+            {
+                return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected));
+            }
         }
+        let rpc = match &session {
+            Some(session) => session.rpc.lock().await.shared(),
+            None => self.catalog_connection().await?,
+        };
         let mut parameters = json!({"threadId":thread_id.as_str(),"cwd":request.target.workspace,"excludeTurns":true,"developerInstructions":request.target.system_instructions,"config":{"thread_unload_delay_secs":0}});
         super::tool_policy::apply(&mut parameters);
         if let Some(checkpoint) = checkpoint {
@@ -2611,27 +2598,6 @@ impl CodexProvider {
             errors.push(error);
         }
         let _admission = session.admission.lock().await;
-        let children = session.child_runners.lock().await.clone();
-        if !children.is_empty()
-            && let Some(start) = start_background_reader(&session).await?
-        {
-            let _ = start.send(());
-        }
-        for child in &children {
-            if child.native_result().await.is_none()
-                && let Err(error) = child.interrupt().await
-            {
-                errors.push(error);
-            }
-        }
-        for child in children {
-            if let Err(error) = child.join().await {
-                errors.push(error);
-            }
-        }
-        session.child_runners.lock().await.clear();
-        session.child_observations.lock().await.clear();
-        session.callback_requests.lock().await.clear();
         if let Err(error) = stop_background_reader(&session).await {
             errors.push(error);
         }
@@ -2947,6 +2913,24 @@ impl Provider for CodexProvider {
                 move |reason| cleanup_provider.operation_interruption(native, target, reason),
             )
             .await
+    }
+
+    async fn thread_contains_checkpoint(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+    ) -> Result<bool, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        let native = super::operations::NativeContext::new(context, OPERATION);
+        super::operations::scope(native, async {
+            let source = self.binding(binding).await?;
+            let _admission = source.admission.lock().await;
+            source.check_input_admission(OPERATION)?;
+            source.contains_history_checkpoint(history, checkpoint, OPERATION).await
+        }).await
     }
 
     async fn thread_compact(
@@ -3593,7 +3577,10 @@ impl crate::turn_runner::NativeTurnDriver for CodexTurnDriver {
         &self,
         start: forge_provider_api::NativeTurnStart,
     ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-        start.observed(self.started_at_ms).await?;
+        start.observed_with_native_id(
+            self.started_at_ms,
+            forge_provider_api::TurnId::new(self.native_address.turn_id.as_str())?,
+        ).await?;
         let instructions = self
             .session
             .normalization
@@ -3703,182 +3690,6 @@ impl crate::turn_runner::NativeTurnDriver for CodexTurnDriver {
     }
 }
 
-/// Retain the decoder's ordered terminal and callback-collection proof for one native child.
-struct ChildObservation {
-    address: forge_provider_api::TurnAddress,
-    callbacks: Arc<Mutex<Vec<Arc<crate::retained_task::RetainedTask>>>>,
-    result: watch::Sender<Option<Result<forge_provider_api::TurnResult, ProviderError>>>,
-    collected: watch::Sender<Option<Result<(), ProviderError>>>,
-}
-
-impl Drop for ChildObservation {
-    /// Fail pending child observation instead of inventing completion when its dispatcher is lost.
-    fn drop(&mut self) {
-        let error = failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport);
-        if self.result.borrow().is_none() {
-            self.result.send_replace(Some(Err(error.clone())));
-        }
-        if self.collected.borrow().is_none() {
-            self.collected.send_replace(Some(Err(error)));
-        }
-    }
-}
-
-/// Share the binding's transport while owning one child's exact native end and callback boundary.
-struct ObservedChildDriver {
-    session: Arc<CodexBinding>,
-    callbacks: Arc<Mutex<Vec<Arc<crate::retained_task::RetainedTask>>>>,
-    native_thread: String,
-    native_turn: String,
-    started_at_ms: i64,
-    started: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), ProviderError>>>>,
-    result: watch::Receiver<Option<Result<forge_provider_api::TurnResult, ProviderError>>>,
-    collected: watch::Receiver<Option<Result<(), ProviderError>>>,
-}
-
-#[async_trait]
-impl crate::turn_runner::NativeTurnDriver for ObservedChildDriver {
-    /// Publish positive child start before exposing its first metadata or item activity.
-    async fn run(
-        &self,
-        start: forge_provider_api::NativeTurnStart,
-    ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-        let started = start.observed(self.started_at_ms).await;
-        if let Some(observer) = self.started.lock().await.take() {
-            let _ = observer.send(started.clone());
-        }
-        started?;
-        let mut result = self.result.clone();
-        loop {
-            if let Some(result) = result.borrow_and_update().clone() {
-                return result;
-            }
-            result.changed().await.map_err(|_| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
-            })?;
-        }
-    }
-    /// Interrupt exactly this native child turn without redirecting the parent or a successor.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.session
-            .rpc
-            .lock()
-            .await
-            .request(
-                "turn/interrupt",
-                json!({"threadId":self.native_thread,"turnId":self.native_turn}),
-                ProviderOperation::TurnInterrupt,
-            )
-            .await
-            .map(|_| ())
-    }
-    /// Await the dispatcher's proof that every preceding child callback was fully joined.
-    async fn collect(&self) -> Result<(), ProviderError> {
-        let mut collected = self.collected.clone();
-        loop {
-            let observed = collected.borrow_and_update().clone();
-            if let Some(collected) = observed {
-                collected?;
-                for callback in self.callbacks.lock().await.clone() {
-                    callback.join().await?;
-                }
-                return Ok(());
-            }
-            collected.changed().await.map_err(|_| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Transport,
-                )
-            })?;
-        }
-    }
-}
-
-/// Install child runners only from positively trusted and independently observed native starts.
-async fn begin_child_turns(
-    session: &Arc<CodexBinding>,
-    observations: &mut HashMap<forge_provider_api::TurnId, ChildObservation>,
-    retained: &Arc<Mutex<Vec<Arc<crate::turn_runner::RetainedTurn>>>>,
-) -> Result<(), ProviderError> {
-    let starts = session.normalization.lock().await.take_observed_starts();
-    for (address, native_thread, native_turn, started_at_ms) in starts {
-        let (result, observed) = watch::channel(None);
-        let (collected, collection) = watch::channel(None);
-        let (started, start) = tokio::sync::oneshot::channel();
-        let callbacks = Arc::new(Mutex::new(Vec::new()));
-        let driver = Arc::new(ObservedChildDriver {
-            session: session.clone(),
-            callbacks: callbacks.clone(),
-            native_thread,
-            native_turn,
-            started_at_ms,
-            started: Mutex::new(Some(started)),
-            result: observed,
-            collected: collection,
-        });
-        let runner = Arc::new(crate::turn_runner::RetainedTurn::spawn_observed(
-            driver,
-            session.sink.clone(),
-            address.clone(),
-        )?);
-        observations.insert(
-            address.turn_id.clone(),
-            ChildObservation {
-                address,
-                callbacks,
-                result,
-                collected,
-            },
-        );
-        retained.lock().await.push(runner);
-        start
-            .await
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))??;
-    }
-    Ok(())
-}
-
-/// Transfer exact child terminal evidence only after ordered native callbacks and activity delivery finish.
-async fn finish_child_turns(
-    session: &CodexBinding,
-    observations: &mut HashMap<forge_provider_api::TurnId, ChildObservation>,
-) -> Result<(), ProviderError> {
-    let normalization = session.normalization.lock().await;
-    for child in observations.values_mut() {
-        if child.result.borrow().is_some() {
-            continue;
-        }
-        if let Some((outcome, completed_at_ms)) = normalization.terminal_evidence(&child.address) {
-            let result = forge_provider_api::TurnResult::new(
-                outcome,
-                completed_at_ms,
-                None,
-                Vec::new(),
-                normalization.final_usage(&child.address),
-                None,
-            )
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-            child.result.send_replace(Some(Ok(result)));
-            // The binding dispatcher awaits each native request handler before consuming the next frame.
-            let collection = if normalization.has_unresolved_sessions(&child.address) {
-                Err(ProviderFailure::new(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Runtime,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Collection,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                )
-                .into())
-            } else {
-                Ok(())
-            };
-            child.collected.send_replace(Some(collection));
-        }
-    }
-    Ok(())
-}
-
 struct ActiveExecution {
     scope: forge_provider_api::InvocationScope,
     native_turn_id: String,
@@ -3924,9 +3735,6 @@ struct CodexBinding {
     sink: ProviderEventSink,
     stream: Mutex<Option<ProviderEventStream>>,
     normalization: Mutex<CodexNormalization>,
-    child_observations: Mutex<HashMap<forge_provider_api::TurnId, ChildObservation>>,
-    child_runners: Arc<Mutex<Vec<Arc<crate::turn_runner::RetainedTurn>>>>,
-    callback_requests: Mutex<HashMap<forge_provider_api::InvocationScope, Arc<PromptRequest>>>,
     pending_messages: Mutex<std::collections::VecDeque<Value>>,
     mcp_context: Mutex<super::protocol::McpContext>,
     resources: Mutex<CodexResources>,
@@ -3975,6 +3783,28 @@ impl CodexBinding {
             .id()
             .clone()
     }
+
+    /// Verify membership without substituting a different native history or changing its contents.
+    async fn contains_history_checkpoint(
+        &self,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+        operation: ProviderOperation,
+    ) -> Result<bool, ProviderError> {
+        if &self.history_id() != history {
+            return Ok(false);
+        }
+        let reply = self.rpc.lock().await.request(
+            "thread/read",
+            json!({"threadId":history.as_str(),"includeTurns":true}),
+            operation,
+        ).await?;
+        Ok(reply.pointer("/thread/id").and_then(Value::as_str) == Some(history.as_str())
+            && reply.pointer("/thread/turns").and_then(Value::as_array).is_some_and(|turns| {
+                turns.iter().any(|turn| turn.get("id").and_then(Value::as_str) == Some(checkpoint.as_str()))
+            }))
+    }
+
     /// Preserve the exact reason new input cannot use a revoked generation.
     fn check_input_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let kind = if self.provider_closed.load(Ordering::Acquire)
@@ -5118,12 +4948,6 @@ async fn observe_execution(
     let mut retry_interrupt_on_start = false;
     let mut native_cleanup_failed = false;
     let mut cleanup_errors = Vec::new();
-    session
-        .callback_requests
-        .lock()
-        .await
-        .insert(request.scope.clone(), request.clone());
-    let mut child_observations = session.child_observations.lock().await;
     let mut descendants = super::descendants::DescendantTracker::default();
     let mut parent_terminal = None::<Value>;
     let mut root_completion = None;
@@ -5178,9 +5002,7 @@ async fn observe_execution(
                     .map_err(|_| {
                         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                     })?
-                    .ok_or_else(|| {
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                    })?;
+                    .unwrap_or_default();
                 for event in events {
                     publish_event(&session, event).await?;
                 }
@@ -5213,19 +5035,14 @@ async fn observe_execution(
                 continue;
             }
             let request_thread = params.get("threadId").and_then(Value::as_str);
-            if let Some(thread) = request_thread
-                && thread != native_address.thread_id
-                && !session.normalization.lock().await.owns_child_thread(thread)
-            {
-                return Err(lose_observation(
-                    &session,
-                    &request,
-                    &native_address,
-                    &descendants,
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                    forge_provider_api::lifecycle::ObservationFailure::Protocol,
-                )
-                .await);
+            if request_thread.is_some_and(|thread| thread != native_address.thread_id) {
+                session
+                    .rpc
+                    .lock()
+                    .await
+                    .reject_request(&message["id"])
+                    .await?;
+                continue;
             }
             let callback_id = message.get("id").cloned().unwrap_or(Value::Null);
             let handled = tokio::select! {
@@ -5240,7 +5057,7 @@ async fn observe_execution(
                     }
                     Ok(())
                 }
-                handled = dispatch_native_request(&session, &request, message, &mut child_observations) => handled,
+                handled = handle_native_request(&session, &request, message) => handled,
             };
             if let Err(error) = handled {
                 return Err(lose_observation(
@@ -5279,64 +5096,6 @@ async fn observe_execution(
             continue;
         };
         if thread_id != native_address.thread_id {
-            if !session
-                .normalization
-                .lock()
-                .await
-                .owns_child_thread(thread_id)
-            {
-                session.normalization.lock().await.defer_child(&message);
-                continue;
-            }
-            let events = session
-                .normalization
-                .lock()
-                .await
-                .normalize_retained(&message, &session.workspace)
-                .await;
-            match events {
-                Ok(Some(events)) => {
-                    let (agents, events): (Vec<_>, Vec<_>) = events
-                        .into_iter()
-                        .partition(|event| matches!(event, AdapterActivity::Agent { .. }));
-                    for event in agents {
-                        publish_event(&session, event).await?;
-                    }
-                    begin_child_turns(&session, &mut child_observations, &session.child_runners)
-                        .await?;
-                    for event in events {
-                        if let Err(error) = publish_event(&session, event).await {
-                            return Err(lose_observation(
-                                &session,
-                                &request,
-                                &native_address,
-                                &descendants,
-                                error,
-                                forge_provider_api::lifecycle::ObservationFailure::Disconnected,
-                            )
-                            .await);
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    return Err(lose_observation(
-                        &session,
-                        &request,
-                        &native_address,
-                        &descendants,
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                        forge_provider_api::lifecycle::ObservationFailure::Protocol,
-                    )
-                    .await);
-                }
-            }
-            finish_child_turns(&session, &mut child_observations).await?;
-            if active_parent_turn.is_none()
-                && let Some(terminal) = parent_terminal.take()
-            {
-                break terminal;
-            }
             continue;
         }
         match message.get("method").and_then(Value::as_str) {
@@ -5425,15 +5184,7 @@ async fn observe_execution(
             root_completion = Some(observed);
         }
         drop(normalization);
-        let (agents, events): (Vec<_>, Vec<_>) = output
-            .event
-            .into_iter()
-            .partition(|event| matches!(event, AdapterActivity::Agent { .. }));
-        for event in agents {
-            publish_event(&session, event).await?;
-        }
-        begin_child_turns(&session, &mut child_observations, &session.child_runners).await?;
-        for event in events {
+        for event in output.event {
             if let Err(error) = publish_event(&session, event).await {
                 return Err(lose_observation(
                     &session,
@@ -5446,7 +5197,6 @@ async fn observe_execution(
                 .await);
             }
         }
-        finish_child_turns(&session, &mut child_observations).await?;
         if let Some(terminal) = terminal {
             parent_terminal.get_or_insert(terminal);
         }
@@ -5462,7 +5212,6 @@ async fn observe_execution(
         .lock()
         .await
         .extend(initial_messages);
-    drop(child_observations);
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }
@@ -5637,15 +5386,9 @@ async fn start_background_reader(
     let (start, started) = tokio::sync::oneshot::channel();
     let retained = session.clone();
     let task = tokio::spawn(async move {
-        let observed = async {
         tokio::select! {
             result = started => if result.is_err() { return Ok(()); },
             signal = cancelled.recv() => if signal.is_some() { return Ok(()); },
-        }
-        {
-            let mut children = retained.child_observations.lock().await;
-            begin_child_turns(&retained, &mut children, &retained.child_runners).await?;
-            finish_child_turns(&retained, &mut children).await?;
         }
         loop {
             let pending = retained.pending_messages.lock().await.pop_front();
@@ -5683,24 +5426,12 @@ async fn start_background_reader(
             };
             retained.mcp_context.lock().await.normalize(&mut message);
             if message.get("method").is_some() && message.get("id").is_some() {
-                let original = retained
-                    .callback_requests
+                retained
+                    .rpc
                     .lock()
                     .await
-                    .values()
-                    .next()
-                    .cloned();
-                if let Some(original) = original {
-                    let mut children = retained.child_observations.lock().await;
-                    dispatch_native_request(&retained, &original, message, &mut children).await?;
-                } else {
-                    retained
-                        .rpc
-                        .lock()
-                        .await
-                        .reject_request(message.get("id").unwrap_or(&Value::Null))
-                        .await?;
-                }
+                    .reject_request(&message["id"])
+                    .await?;
                 continue;
             }
             let normalized = {
@@ -5720,14 +5451,6 @@ async fn start_background_reader(
             };
             match normalized {
                 Ok(Some(events)) => {
-                    let (agents, events): (Vec<_>, Vec<_>) = events
-                        .into_iter()
-                        .partition(|event| matches!(event, AdapterActivity::Agent { .. }));
-                    for event in agents {
-                        publish_event(&retained, event).await?;
-                    }
-                    let mut children = retained.child_observations.lock().await;
-                    begin_child_turns(&retained, &mut children, &retained.child_runners).await?;
                     for event in events {
                         if let Err(error) = publish_event(&retained, event).await {
                             return Err(invalidate_background_observer(
@@ -5738,21 +5461,8 @@ async fn start_background_reader(
                             .await);
                         }
                     }
-                    finish_child_turns(&retained, &mut children).await?;
                 }
-                Ok(None) => {
-                    if message.get("method").and_then(Value::as_str) == Some("turn/started") {
-                        return Err(invalidate_background_observer(
-                            &retained,
-                            failure(
-                                ProviderOperation::TurnStart,
-                                ProviderFailureKind::WrongInvocation,
-                            ),
-                            forge_provider_api::ObservationFailure::ownership_conflict(),
-                        )
-                        .await);
-                    }
-                }
+                Ok(None) => {}
                 Err(_error) => {
                     return Err(invalidate_background_observer(
                         &retained,
@@ -5764,11 +5474,6 @@ async fn start_background_reader(
             }
         }
         Ok(())
-        }.await;
-        if observed.is_err() {
-            retained.child_observations.lock().await.clear();
-        }
-        observed
     });
     *slot = Some(BackgroundReader {
         cancel,
@@ -5912,99 +5617,16 @@ async fn terminal_inventory(
     Ok(rows)
 }
 
-/// Resolve a live root or retained child callback to its original request authority.
-async fn callback_request(
-    session: &CodexBinding,
-    request: &Arc<PromptRequest>,
-    params: &Value,
-) -> Option<(Arc<PromptRequest>, super::normalization::NativeCallbackOwner)> {
-    let normalization = session.normalization.lock().await;
-    if let Ok(owner) = normalization.callback_owner(params, &request.scope) {
-        return Some((request.clone(), owner));
-    }
-    for original in session.callback_requests.lock().await.values() {
-        if let Ok(owner @ super::normalization::NativeCallbackOwner::ObservedChild(_)) =
-            normalization.callback_owner(params, &original.scope)
-        {
-            return Some((original.clone(), owner));
-        }
-    }
-    None
-}
-
-/// Transfer independently owned child callbacks before allowing root native-end observation to proceed.
-async fn dispatch_native_request(
-    session: &Arc<CodexBinding>,
-    request: &Arc<PromptRequest>,
-    message: Value,
-    children: &mut HashMap<forge_provider_api::TurnId, ChildObservation>,
-) -> Result<(), ProviderError> {
-    if let Some((original, super::normalization::NativeCallbackOwner::ObservedChild(address))) =
-        callback_request(session, request, &message["params"]).await
-    {
-        let Some(child) = children.get(&address.turn_id) else {
-            return session
-                .rpc
-                .lock()
-                .await
-                .reject_request(&message["id"])
-                .await;
-        };
-        let binding = session.clone();
-        let callback_id = message["id"].clone();
-        let task = tokio::spawn(async move {
-            let result = handle_native_request(&binding, &original, message).await;
-            if result.is_err() {
-                let _ = binding
-                    .rpc
-                    .lock()
-                    .await
-                    .reject_request(&callback_id)
-                    .await;
-            }
-            result
-        });
-        child
-            .callbacks
-            .lock()
-            .await
-            .push(Arc::new(crate::retained_task::RetainedTask::new(
-                ProviderOperation::TurnStart,
-                task,
-            )));
-        return Ok(());
-    }
-    handle_native_request(session, request, message).await
-}
-
 /// Name the host tool item a native callback gates.
-///
-/// Codex callbacks carry only the native item ID, which the normalizer mapped to a host
-/// `ItemId` when the item started. A callback without a native item, or one whose item was never
-/// admitted, gates no host tool item.
-/// Resolve the host turn that owns a native callback's items.
-fn callback_turn_id(
-    request: &PromptRequest,
-    owner: &super::normalization::NativeCallbackOwner,
-) -> Option<forge_provider_api::TurnId> {
-    match owner {
-        super::normalization::NativeCallbackOwner::Root => request.scope.turn_id().ok(),
-        super::normalization::NativeCallbackOwner::ObservedChild(child) => {
-            Some(child.turn_id.clone())
-        }
-    }
-}
-
 async fn callback_subject(
     session: &CodexBinding,
     request: &PromptRequest,
-    owner: &super::normalization::NativeCallbackOwner,
     native_item_id: Option<&str>,
 ) -> PermissionSubject {
     let Some(native_item_id) = native_item_id else {
         return PermissionSubject::Unattached;
     };
-    let Some(turn_id) = callback_turn_id(request, owner) else {
+    let Some(turn_id) = request.scope.turn_id().ok() else {
         return PermissionSubject::Unattached;
     };
     session
@@ -6037,13 +5659,13 @@ async fn handle_native_request(
         .and_then(Value::as_str)
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
     let params = message.get("params").unwrap_or(&Value::Null);
-    let Some((request, owner)) = callback_request(session, request, params).await else {
+    if session.normalization.lock().await.validate_callback(params, &request.scope).is_err() {
         return session.rpc.lock().await.reject_request(&id).await;
-    };
+    }
     let response = match method {
         "item/tool/call" => {
             let params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
-            let call = super::decode::dynamic_tool_call(params).map_err(|_| {
+            let mut call = super::decode::dynamic_tool_call(params).map_err(|_| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
             })?;
             let name = call.name.as_str();
@@ -6055,17 +5677,7 @@ async fn handle_native_request(
                     false,
                 )
             } else {
-                let admission = match &owner {
-                    super::normalization::NativeCallbackOwner::Root => {
-                        request.permissions.before_tool(&request.scope).await
-                    }
-                    super::normalization::NativeCallbackOwner::ObservedChild(child) => {
-                        request
-                            .permissions
-                            .before_observed_child(&request.scope, child)
-                            .await
-                    }
-                };
+                let admission = request.permissions.before_tool(&request.scope).await;
                 // A stop revokes the host callback before the native turn can report its terminal.
                 if matches!(&admission, Err(ProviderError::Cancelled)) {
                     return session.rpc.lock().await.reject_request(&id).await;
@@ -6074,47 +5686,24 @@ async fn handle_native_request(
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::registry::select("codex").expect("Codex is registered"),
-                    subject: callback_subject(session, &request, &owner, Some(call.id.as_str()))
+                    subject: callback_subject(session, request, Some(call.id.as_str()))
                         .await,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
                         name: name.to_owned(),
                     }],
                 };
-                let authorization = match &owner {
-                    super::normalization::NativeCallbackOwner::Root => {
-                        request
-                            .permissions
-                            .authorize(&request.scope, permission)
-                            .await
-                    }
-                    super::normalization::NativeCallbackOwner::ObservedChild(child) => {
-                        request
-                            .permissions
-                            .authorize_observed_child(&request.scope, child, permission)
-                            .await
-                    }
-                };
+                if let PermissionSubject::Tool(item) = &permission.subject {
+                    call.item_id = Some(item.clone());
+                }
+                let authorization = request.permissions.authorize(&request.scope, permission).await;
                 match authorization {
                     PermissionResponse::Allow => {
                         if session.is_fenced() {
                             return session.rpc.lock().await.reject_request(&id).await;
                         }
                         session.normalization.lock().await.replay_sensitive = true;
-                        let result = match &owner {
-                            super::normalization::NativeCallbackOwner::Root => {
-                                request
-                                    .provider_tools
-                                    .call_reply(&request.scope, call)
-                                    .await
-                            }
-                            super::normalization::NativeCallbackOwner::ObservedChild(child) => {
-                                request
-                                    .provider_tools
-                                    .call_observed_child_reply(&request.scope, child, call)
-                                    .await
-                            }
-                        };
+                        let result = request.provider_tools.call_reply(&request.scope, call).await;
                         match result {
                             // A refused host call reports `success: false` with its reason, so
                             // Codex and the timeline show a failed call rather than a success.
@@ -6144,27 +5733,14 @@ async fn handle_native_request(
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
             let subject =
-                callback_subject(session, &request, &owner, params["itemId"].as_str()).await;
+                callback_subject(session, request, params["itemId"].as_str()).await;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
                 .map_err(|_| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                 })?;
-            let decision = match &owner {
-                super::normalization::NativeCallbackOwner::Root => {
-                    request
-                        .permissions
-                        .authorize(&request.scope, prepared.request.clone())
-                        .await
-                }
-                super::normalization::NativeCallbackOwner::ObservedChild(child) => {
-                    request
-                        .permissions
-                        .authorize_observed_child(&request.scope, child, prepared.request.clone())
-                        .await
-                }
-            };
+            let decision = request.permissions.authorize(&request.scope, prepared.request.clone()).await;
             if session.is_fenced() {
                 return session.rpc.lock().await.reject_request(&id).await;
             }
@@ -6184,7 +5760,7 @@ async fn handle_native_request(
             };
             if let Some(refusal) = refusal
                 && let Some(native_item_id) = params["itemId"].as_str()
-                && let Some(turn_id) = callback_turn_id(&request, &owner)
+                && let Some(turn_id) = request.scope.turn_id().ok()
             {
                 session.normalization.lock().await.approval_refusal_record(
                     &turn_id,
@@ -6793,9 +6369,6 @@ mod continuation_tests {
             rpc: RpcHandle::new(NativeRpc::new(connection)),
             sink,
             stream: Mutex::new(None),
-            child_observations: Mutex::new(HashMap::new()),
-            child_runners: Arc::default(),
-            callback_requests: Mutex::new(HashMap::new()),
             pending_messages: Mutex::new(Default::default()),
             normalization: Mutex::new({
                 let mut normalization = CodexNormalization::default();
@@ -7562,6 +7135,67 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         json!({"result":{"thread":{"id":"compaction-thread","turns":turns}}})
     }
 
+    #[tokio::test]
+    async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history() -> anyhow::Result<()> {
+        use futures_util::StreamExt;
+        let (provider, session, _events, mut socket) =
+            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let history = session.history_id();
+        let checkpoint = forge_provider_api::CheckpointId::new("inherited-turn")?;
+        let foreign = forge_provider_api::ProviderSessionId::try_from("foreign-thread".to_owned())?;
+        tokio::select! {
+            found = provider.thread_contains_checkpoint(context(), &session.binding.id, &foreign, &checkpoint) => assert!(!found?),
+            request = socket.next() => panic!("foreign history was queried: {request:?}"),
+        }
+        let mut foreign_reply = thread_history(&["inherited-turn"]);
+        foreign_reply["result"]["thread"]["id"] = json!("foreign-thread");
+        for (reply, expected) in [
+            (thread_history(&["inherited-turn", "newer-turn"]), true),
+            (thread_history(&["newer-turn"]), false),
+            (foreign_reply, false),
+        ] {
+            let (found, request) = tokio::join!(
+                provider.thread_contains_checkpoint(context(), &session.binding.id, &history, &checkpoint),
+                answer_native_request(&mut socket, "thread/read", reply),
+            );
+            assert_eq!(request["params"]["threadId"], history.as_str());
+            assert_eq!(request["params"]["includeTurns"], true);
+            assert_eq!(found?, expected);
+        }
+        let request = forge_provider_api::SessionForkRequest {
+            source: forge_provider_api::ForkSource::BindingCheckpoint {
+                binding: session.binding.id.clone(),
+                provider_session_id: history.clone(),
+                checkpoint: checkpoint.clone(),
+            },
+            target: forge_provider_api::ForkTarget {
+                thread_id: forge_provider_api::testing::root_thread("inherited-fork-target"),
+                workspace: session.workspace.clone(),
+                configuration: session.configuration.lock().await.clone(),
+                system_instructions: String::new(),
+            },
+        };
+        let wire = async {
+            answer_native_request(&mut socket, "thread/read", thread_history(&[checkpoint.as_str()])).await;
+            answer_native_request(&mut socket, "model/list", json!({"result":{"data":[{
+                "model":"native-model","isDefault":true,
+                "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"
+            }]}})).await;
+            let copied = answer_native_request(&mut socket, "thread/fork",
+                json!({"result":{"thread":{"id":"inherited-fork-target"}}})).await;
+            assert_eq!(copied["params"]["threadId"], history.as_str());
+            assert_eq!(copied["params"]["lastTurnId"], checkpoint.as_str());
+            let released = answer_native_request(&mut socket, "thread/unsubscribe",
+                json!({"result":{"status":"unsubscribed"}})).await;
+            assert_eq!(released["params"]["threadId"], "inherited-fork-target");
+            answer_native_request(&mut socket, "thread/loaded/list", json!({"result":{"data":[]}})).await;
+        };
+        let (forked, ()) = tokio::join!(provider.thread_fork(context(), request), wire);
+        assert_eq!(forked?.provider_session_id.as_str(), "inherited-fork-target");
+        let _ = session.rpc.lock().await.close().await;
+        Ok(())
+    }
+
     /// `thread/revert` cuts history where the first removed turn starts, so the developer context
     /// injected before that turn, such as a goal's `<task kind="goal">`, stays in native history.
     /// A rewind that removed a turn therefore appends a developer note voiding that context once
@@ -7715,122 +7349,41 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         assert!(!retractable_turn(&turn, &request));
     }
 
-    /// Record dedicated child authority calls and fail if the root capability is substituted.
-    struct ChildCallbackAuthority {
-        parent: forge_provider_api::InvocationScope,
-        child: forge_provider_api::TurnAddress,
-        calls: std::sync::Mutex<Vec<&'static str>>,
-    }
+    /// Fail the fixture if a child callback reaches the root tool endpoint.
+    struct UnreachableChildCallbacks;
 
     #[async_trait]
-    impl ProviderPermissions for ChildCallbackAuthority {
-        async fn authorize(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-            _: PermissionRequest,
-        ) -> PermissionResponse {
-            panic!("native child callback used root authorization")
-        }
-        async fn before_tool(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-        ) -> Result<(), ProviderError> {
-            panic!("native child callback used root checkpoint barrier")
-        }
-        async fn before_observed_child(
-            &self,
-            parent: &forge_provider_api::InvocationScope,
-            child: &forge_provider_api::TurnAddress,
-        ) -> Result<(), ProviderError> {
-            assert_eq!(parent, &self.parent);
-            assert_eq!(child, &self.child);
-            self.calls.lock().unwrap().push("before");
-            Ok(())
-        }
-        async fn authorize_observed_child(
-            &self,
-            parent: &forge_provider_api::InvocationScope,
-            child: &forge_provider_api::TurnAddress,
-            _: PermissionRequest,
-        ) -> PermissionResponse {
-            assert_eq!(parent, &self.parent);
-            assert_eq!(child, &self.child);
-            self.calls.lock().unwrap().push("authorize");
-            PermissionResponse::Allow
-        }
-    }
-
-    #[async_trait]
-    impl ProviderTools for ChildCallbackAuthority {
+    impl ProviderTools for UnreachableChildCallbacks {
         async fn call(
             &self,
             _: &forge_provider_api::InvocationScope,
-            _: ToolCall,
+            _: forge_provider_api::control::ToolCall,
         ) -> Result<String, ProviderError> {
-            panic!("native child callback used root tool capability")
-        }
-        async fn call_observed_child(
-            &self,
-            parent: &forge_provider_api::InvocationScope,
-            child: &forge_provider_api::TurnAddress,
-            call: ToolCall,
-        ) -> Result<String, ProviderError> {
-            assert_eq!(parent, &self.parent);
-            assert_eq!(child, &self.child);
-            assert_eq!(call.id.as_str(), "original-child-call");
-            self.calls.lock().unwrap().push("call");
-            Ok("child effect".into())
+            panic!("native child must never reach the root callback");
         }
     }
 
-    /// Route an actual native callback to the original child and deny absent, retired, or successor scope.
+    /// Native delegation metadata cannot authorize the child's native callback.
     #[tokio::test]
-    async fn native_child_host_callback_never_borrows_root_or_successor_authority() {
+    async fn native_child_host_callback_is_rejected() {
         use futures_util::StreamExt;
-        async {
-            let (_, session, _events, mut socket) = compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
-            let mut request = request();
-            let child = {
-                let mut normalization = session.normalization.lock().await;
-                normalization.admit_turn("compaction-thread", "parent", &request.scope).unwrap();
-                for message in [
-                    json!({"method":"item/completed","params":{"threadId":"compaction-thread","turnId":"parent","item":{"type":"subAgentActivity","id":"delegation","kind":"started","agentThreadId":"native-child"}}}),
-                    json!({"method":"turn/started","params":{"threadId":"native-child","turn":{"id":"child-turn"}}}),
-                    json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"parent","status":"completed"}}}),
-                ] {
-                    normalization.normalize(&message, &mut super::super::normalization::CodexOutput::default(), None, "").await.unwrap();
-                }
-                let starts = normalization.take_observed_starts();
-                starts.into_iter().find(|(_, thread, _, _)| thread == "native-child").unwrap().0
-            };
-            let authority = Arc::new(ChildCallbackAuthority { parent: request.scope.clone(), child, calls: std::sync::Mutex::new(Vec::new()) });
-            request.permissions = authority.clone(); request.provider_tools = authority.clone();
-            request.tools.push(forge_provider_api::control::ControlToolDefinition { name:"lsp_rename", description:"fixture", input_schema:json!({}) });
-            let request = Arc::new(request);
-            let message = json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"original-child-call","tool":"lsp_rename","arguments":{}}});
-            handle_native_request(&session, &request, message.clone()).await.unwrap();
-            let response: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(response["result"]["success"], true);
-            assert_eq!(*authority.calls.lock().unwrap(), ["before","authorize","call"]);
-            let mut successor = request.as_ref().clone();
-            successor.scope = forge_provider_api::InvocationScope::new(request.scope.thread_id.clone(), "successor");
-            let successor = Arc::new(successor);
-            for (active, envelope) in [(&successor, message.clone()), (&request, json!({"id":11,"method":"item/tool/call","params":{"callId":"original-child-call","tool":"lsp_rename","arguments":{}}}))] {
-                handle_native_request(&session, active, envelope).await.unwrap();
-                let denied: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-                assert!(denied.get("error").is_some());
-            }
-            session.callback_requests.lock().await.insert(request.scope.clone(), request.clone());
-            handle_native_request(&session, &successor, message.clone()).await.unwrap();
-            let original: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(original["result"]["success"], true, "retained child must use its original request during a successor");
-            session.normalization.lock().await.normalize(&json!({"method":"turn/completed","params":{"threadId":"native-child","turn":{"id":"child-turn","status":"completed"}}}), &mut super::super::normalization::CodexOutput::default(), None, "").await.unwrap();
-            handle_native_request(&session, &request, message).await.unwrap();
-            let denied: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert!(denied.get("error").is_some());
-            assert_eq!(*authority.calls.lock().unwrap(), ["before","authorize","call","before","authorize","call"]);
-            session.rpc.lock().await.close().await.unwrap();
-        }.await;
+        let (_, session, _events, mut socket) =
+            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let mut request = request();
+        request.provider_tools = Arc::new(UnreachableChildCallbacks);
+        {
+            let mut normalization = session.normalization.lock().await;
+            normalization.admit_turn("compaction-thread", "parent", &request.scope).unwrap();
+            let message = json!({"method":"item/completed","params":{"threadId":"compaction-thread","turnId":"parent","item":{"type":"subAgentActivity","id":"delegation","kind":"started","agentThreadId":"native-child"}}});
+            let mut output = super::super::normalization::CodexOutput::default();
+            normalization.normalize(&message, &mut output, None, "").await.unwrap();
+            assert!(!output.event.iter().any(|event| matches!(event, AdapterActivity::Agent { .. })));
+        }
+        let message = json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"child-call","tool":"lsp_rename","arguments":{}}});
+        handle_native_request(&session, &Arc::new(request), message).await.unwrap();
+        let response: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(response.get("error").is_some());
+        session.rpc.lock().await.close().await.unwrap();
     }
 
     /// Refuse every approval with the reason Harness gives for a shell file write.

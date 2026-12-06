@@ -106,6 +106,51 @@ T["publication_replay"] = function()
   emit(event(3, nil, nil, "other"))
   wait_until(function() return #received == 7 end, "other session's publication 3 was not delivered")
   assert(received[7].session_id == "other", "sessions shared a publication sequence gate")
+
+  local function live(sequence, epoch, retained_sequence)
+    local message = event(retained_sequence)
+    message.payload._live_publication = { epoch = epoch, sequence = sequence }
+    emit(message)
+  end
+  local function install(epoch, sequence)
+    client.adopt_live_publication({ session = state.session, live_publication = {
+      epoch = epoch, sequence = sequence,
+    } })
+  end
+  install("owner-a", 1)
+  live(3, "owner-a", 14)
+  live(4, "owner-a", 15)
+  assert(#received == 8 and received[8].name == "state_invalidated")
+  install("owner-a", 3)
+  assert(#received == 9 and received[9].sequence == 15)
+  install("owner-b", 0)
+  live(5, "owner-a", 16)
+  live(1, "owner-b", 17)
+  assert(#received == 10 and received[10].sequence == 17, "superseded owner changed the view")
+
+  local session = require("forge.session")
+  local current_tab = vim.api.nvim_get_current_tabpage()
+  state.timeline_tab = current_tab
+  session.select_harness(state)
+  emit(event(4, "background_error", { error = "other session failure" }, "other"))
+  session.activate_harness(other)
+  emit(event(18, "background_error", { error = "viewed session failure" }))
+  session.activate_harness(state)
+  state.timeline_tab = nil
+  emit(event(19, "background_error", { error = "hidden session failure" }))
+  state.timeline_tab = current_tab
+  local retained = event(20, "background_error", { error = "retained session failure" })
+  assert(deliver(state, page(state, 3, 20, { retained })))
+  MiniTest.expect.equality(errors:messages(), { "viewed session failure" })
+  MiniTest.expect.equality(#received, 10)
+
+  local delayed = event(21, "background_error", { error = "queued session failure" })
+  delayed.payload._live_publication = { epoch = "owner-b", sequence = 3 }
+  emit(delayed)
+  install("owner-b", 2)
+  MiniTest.expect.equality(errors:messages(), { "viewed session failure" })
+  MiniTest.expect.equality(received[11].name, "state_invalidated")
+  MiniTest.expect.equality(#received, 11)
 end
 
 T["command_reconciliation"] = function()

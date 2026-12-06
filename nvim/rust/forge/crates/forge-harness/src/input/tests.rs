@@ -1,5 +1,25 @@
 use super::*;
 
+#[test]
+fn recovery_hold_accepts_only_its_own_resume_receipt() -> Result<()> {
+    let input = SessionInputQueue::default();
+    let held = input.suspend(true, Some("pending-task-input"))?;
+    assert!(!input.resumed_recovery_hold("pending-task-input")?);
+    let resumed = input.apply(InputOperation {
+        id: "resume-queue".into(),
+        control_revision: held.control_revision,
+        after_control: None,
+        action: InputAction::Resume,
+    })?;
+    assert!(resumed.error.is_none());
+    assert!(input.resumed_recovery_hold("pending-task-input")?);
+    assert!(!input.resumed_recovery_hold("later-task-input")?);
+    input.suspend(true, Some("later-task-input"))?;
+    assert!(!input.resumed_recovery_hold("pending-task-input")?);
+    assert!(!input.resumed_recovery_hold("later-task-input")?);
+    Ok(())
+}
+
 /// Check results cannot be admitted to the caller-controlled input queue.
 #[test]
 fn user_queue_rejects_check_results_without_changing_pause() -> Result<()> {

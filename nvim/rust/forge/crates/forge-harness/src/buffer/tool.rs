@@ -54,11 +54,16 @@ pub struct ToolOutputView {
 #[derive(Clone, PartialEq)]
 struct StoredOutput {
     root: PathBuf,
-    exchange: String,
-    turn: String,
-    tool: String,
+    address: StoredAddress,
+    indexed_stream_id: Option<String>,
     total: Option<u64>,
     loaded: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum StoredAddress {
+    Legacy { exchange: String, turn: String, tool: String },
+    Indexed { session_id: String, opening_event_id: i64 },
 }
 
 /// Owns the writable parsed text and row index for one output reader.
@@ -161,16 +166,67 @@ impl ToolOutputView {
         turn: &str,
         tool: &str,
     ) -> Self {
-        let mut output = Self::new(call_id, "");
-        output.database = Some(StoredOutput {
-            root: root.to_owned(),
+        Self::stored_address(call_id, root, StoredAddress::Legacy {
             exchange: exchange.into(),
             turn: turn.into(),
             tool: tool.into(),
+        })
+    }
+
+    /// Create an output view that resolves the tool's current stream on demand.
+    pub(crate) fn indexed(
+        root: &Path,
+        session_id: &str,
+        opening_event_id: i64,
+    ) -> Self {
+        Self::stored_address(
+            super::identity::DisplayId::indexed(opening_event_id),
+            root,
+            StoredAddress::Indexed { session_id: session_id.into(), opening_event_id },
+        )
+    }
+
+    fn stored_address(
+        call_id: super::identity::DisplayId,
+        root: &Path,
+        address: StoredAddress,
+    ) -> Self {
+        let mut output = Self::new(call_id, "");
+        output.database = Some(StoredOutput {
+            root: root.to_owned(),
+            address,
+            indexed_stream_id: None,
             total: None,
             loaded: 0,
         });
         output
+    }
+
+    /// Load an initial expansion, selecting a fresh stream when an indexed view reopens.
+    pub(super) fn load_opening_prefix(&mut self, limit: usize) -> Result<()> {
+        let Some(source) = self.database.as_ref().filter(|source| {
+            source.total.is_some() && matches!(source.address, StoredAddress::Indexed { .. })
+        }) else {
+            return self.load_prefix(limit);
+        };
+        let mut fresh = Self::stored_address(self.call_id, &source.root, source.address.clone());
+        fresh.load_prefix(limit)?;
+        self.database = fresh.database;
+        self.saved = fresh.saved;
+        self.parsed = fresh.parsed;
+        Ok(())
+    }
+
+    pub(super) fn release_indexed_prefix(&mut self) {
+        if let Some(source) = &mut self.database
+            && matches!(source.address, StoredAddress::Indexed { .. })
+        {
+            source.indexed_stream_id = None;
+            source.total = None;
+            source.loaded = 0;
+            self.saved = Default::default();
+            self.parsed = OnceLock::new();
+        }
     }
 
     pub(super) fn file(call_id: super::identity::DisplayId, path: PathBuf, bytes: u64) -> Self {
@@ -224,20 +280,36 @@ impl ToolOutputView {
             return self.load_check_log();
         }
         if let Some(source) = &self.database {
-            let store = crate::storage::HistoryReader::current(&source.root)?;
             let wanted = (limit as u64).saturating_sub(source.loaded);
             if wanted == 0 {
                 return Ok(());
             }
-            let (bytes, total) = store
-                .tool_output_bytes(
-                    &source.exchange,
-                    &source.turn,
-                    &source.tool,
-                    source.loaded,
-                    wanted,
-                )
-                .with_context(|| format!("read stored output for tool {}", source.tool))?;
+            let mut selected_stream = None;
+            let (bytes, total) = match &source.address {
+                StoredAddress::Legacy { exchange, turn, tool } => {
+                    let store = crate::storage::HistoryReader::current(&source.root)?;
+                    store.tool_output_bytes(exchange, turn, tool, source.loaded, wanted)?
+                }
+                StoredAddress::Indexed { session_id, opening_event_id } => {
+                    if let Some(total) = source.total {
+                        let wanted = wanted.min(total.saturating_sub(source.loaded));
+                        if wanted == 0 {
+                            return Ok(());
+                        }
+                        let stream_id = source.indexed_stream_id.as_deref()
+                            .context("indexed output extent has no stream")?;
+                        crate::storage::SqliteStore::indexed_tool_stream(
+                            &source.root, stream_id, source.loaded, wanted,
+                        )?
+                    } else {
+                        let page = crate::storage::SqliteStore::indexed_tool_output(
+                            &source.root, session_id, *opening_event_id, wanted,
+                        )?;
+                        selected_stream = page.stream_id;
+                        (page.bytes, page.total)
+                    }
+                }
+            };
             let total = source.total.unwrap_or(total);
             let bytes = &bytes[..bytes
                 .len()
@@ -256,6 +328,9 @@ impl ToolOutputView {
             self.append(std::str::from_utf8(&bytes[..length])?)?;
             // Appending leaves the storage address in place.
             let source = self.database.as_mut().expect("retained database source");
+            if let Some(stream_id) = selected_stream {
+                source.indexed_stream_id = Some(stream_id);
+            }
             source.total = Some(total);
             source.loaded = loaded;
             return Ok(());
@@ -345,12 +420,10 @@ impl ToolOutputView {
     /// Captures a deferred source for an explicitly opened output document.
     pub(crate) fn complete_snapshot(&self) -> ToolOutputSnapshot {
         if let Some(source) = &self.database {
-            return ToolOutputSnapshot::new(Self::stored(
+            return ToolOutputSnapshot::new(Self::stored_address(
                 self.call_id,
                 &source.root,
-                &source.exchange,
-                &source.turn,
-                &source.tool,
+                source.address.clone(),
             ));
         }
         let Some((path, total, _)) = &self.file else {
@@ -402,11 +475,7 @@ impl ToolOutputView {
             return false;
         }
         if let (Some(source), Some(next)) = (&self.database, &replacement.database) {
-            if source.root != next.root
-                || source.exchange != next.exchange
-                || source.turn != next.turn
-                || source.tool != next.tool
-            {
+            if source.root != next.root || source.address != next.address {
                 return false;
             }
         } else if self.database.is_some() != replacement.database.is_some() {

@@ -760,6 +760,9 @@ impl super::SqliteStore {
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
         }
+        if self.uses_event_history() {
+            return self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms);
+        }
         let transaction = self.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(owner) = super::history_turn_metadata::load_owner(&transaction, session_id, address)?
@@ -840,9 +843,8 @@ impl super::SqliteStore {
         if source_start > source_end {
             return Ok(false);
         }
-        let mut previous = source_start.checked_sub(1)
-            .and_then(|position| exchange.source_node(position))
-            .map(ExchangeNode::id);
+        let predecessor = source_start.checked_sub(1)
+            .and_then(|position| exchange.source_node(position));
         let rows = (source_start..source_end)
             .map(|position| exchange.source_node(position).expect("indexed read row"));
         if rows.clone().any(|node| !matches!(node,
@@ -851,6 +853,10 @@ impl super::SqliteStore {
         {
             return Ok(false);
         }
+        if self.uses_event_history() {
+            return self.save_event_read_rows(exchange, address, predecessor, rows);
+        }
+        let mut previous = predecessor.map(ExchangeNode::id);
 
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
@@ -977,8 +983,16 @@ impl super::SqliteStore {
         };
 
         self.settle_write_behind();
+        if self.uses_event_history() && let Some(message) = message {
+            self.event_save_message(exchange, message)?;
+            return Ok(true);
+        }
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() && let Some(tool) = tool {
+            self.event_admit_tool(exchange, &tool.call, checklist)?;
+            return Ok(true);
         }
         let transaction = self
             .connection
@@ -1134,6 +1148,10 @@ mod tests {
         use crate::provider::{EventScope, HostEvent};
         use forge_provider_api::{InstructionRead, TurnEvent};
 
+        // This regression exercises the legacy linked source and its writer.
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            return Ok(());
+        }
         for managed in [false, true] {
             let root = tempfile::tempdir()?;
             let mut store = SqliteStore::open(root.path())?;
@@ -1239,18 +1257,45 @@ mod tests {
     fn addressed_admission_restores_interleaved_order_and_rolls_back_failed_stream_creation()
     -> Result<()> {
         use super::super::{SqliteStore, test};
+        use forge_provider_api::{TurnEvent, turn::TurnStarted};
 
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         let session = test::session("session", "D:/work");
         store.save_session(&session)?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = test::running_exchange("active");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 10)?;
-        store.save_exchange(&exchange)?;
-        let rollback = store.prepare_rollback(&session, &[])?;
         let scope = address.scope.clone().into();
+        let indexed = store.uses_event_history();
+        if indexed {
+            store.lock_session(&session.id, "rollback-owner")?;
+            store.save_event_exchange_opening(&exchange)?;
+            test::seed_event_turn_request(&store, &address.scope, 9)?;
+            let event = ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(10)),
+            };
+            let start = exchange
+                .observe_provider_evidence(&scope, &event, 10, Vec::new())?
+                .turn_start
+                .context("missing addressed start")?;
+            assert!(store.save_native_turn_start(&exchange, &start)?);
+            store.connection().execute_batch(
+                "CREATE TEMP TRIGGER forbid_item_header_rewrite BEFORE UPDATE ON exchange
+                 BEGIN SELECT RAISE(ABORT,'admission rewrote exchange history'); END;",
+            )?;
+        } else {
+            store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+            exchange.start_turn(address.clone(), 10)?;
+            store.save_exchange(&exchange)?;
+            store.connection().execute_batch(
+                "CREATE TEMP TRIGGER forbid_item_header_rewrite BEFORE UPDATE ON exchange_record
+                 BEGIN SELECT RAISE(ABORT,'admission rewrote exchange history'); END;",
+            )?;
+        }
+        let owner = store.load_session(&session.id)?.context("rollback session is unavailable")?;
+        let rollback = store.prepare_rollback(&owner, &[])?;
         let apply = |exchange: &mut Exchange, item: &ItemId, event| {
             exchange.observe_provider_evidence(
                 &scope,
@@ -1273,10 +1318,6 @@ mod tests {
                 classification: MessageClassification::Known(role),
             }))
         };
-        store.connection().execute_batch(
-            "CREATE TEMP TRIGGER forbid_item_header_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'admission rewrote exchange history'); END;",
-        )?;
         let comment_open = apply(
             &mut exchange,
             &comment,
@@ -1292,11 +1333,12 @@ mod tests {
             .apply(&transaction)
             .err()
             .context("stale chronology was accepted")?;
-        assert!(
-            error
-                .to_string()
-                .contains("rollback exchange changed before commit")
-        );
+        let stale_boundary = if indexed {
+            "rollback history or provider boundary changed before commit"
+        } else {
+            "rollback exchange changed before commit"
+        };
+        assert!(format!("{error:#}").contains(stale_boundary), "{error:#}");
         transaction.rollback()?;
 
         let tool_open = apply(
@@ -1309,15 +1351,31 @@ mod tests {
                 arguments: InspectableArguments::new(Value::Null),
             })),
         )?;
-        store.connection().execute_batch(
-            "CREATE TEMP TRIGGER refuse_tool_owner BEFORE INSERT ON tool_output_owner
-             BEGIN SELECT RAISE(ABORT,'tool stream unavailable'); END;",
-        )?;
-        assert!(
-            store
-                .save_addressed_item_admission(&exchange, None, tool_open.tool_lifecycle.as_ref())
-                .is_err()
-        );
+        if indexed {
+            // Persist the opening and already-observed first output together.
+            let initial = apply(
+                &mut exchange,
+                &tool,
+                ItemEvent::Tool {
+                    event: ToolItemEvent::Output(TextUpdate::Append("initial ".into())),
+                },
+            )?;
+            assert!(initial.tool_output.is_some());
+            store.connection().execute_batch(
+                "CREATE TEMP TRIGGER refuse_tool_owner BEFORE INSERT ON content_chunk
+                 WHEN CAST(NEW.bytes AS TEXT) = 'initial '
+                 BEGIN SELECT RAISE(ABORT,'tool stream unavailable'); END;",
+            )?;
+        } else {
+            store.connection().execute_batch(
+                "CREATE TEMP TRIGGER refuse_tool_owner BEFORE INSERT ON tool_output_owner
+                 BEGIN SELECT RAISE(ABORT,'tool stream unavailable'); END;",
+            )?;
+        }
+        let error = store
+            .save_addressed_item_admission(&exchange, None, tool_open.tool_lifecycle.as_ref())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("tool stream unavailable"), "{error:#}");
         let loaded = store
             .load_exchange(&exchange.id)?
             .context("committed comment")?;
@@ -1364,10 +1422,19 @@ mod tests {
             &exchange,
             &output.tool_output.context("tool output append")?,
         )?;
+        store.settle_write_behind();
+        assert!(store.write_behind_failure("session").is_none());
 
-        let loaded = store
+        let addressed = store
             .load_provider_exchange("session", &address)?
             .context("durable owner")?;
+        assert_eq!(addressed.id, exchange.id);
+        let loaded = if indexed {
+            // Address resolution keeps history bodies out of the live metadata read.
+            store.load_exchange(&addressed.id)?.context("durable transcript")?
+        } else {
+            addressed
+        };
         let restored = loaded.turn_by_address(&address).context("durable turn")?;
         let canonical = exchange.turn_by_address(&address).context("live turn")?;
         assert_eq!(restored.items(), canonical.items());
@@ -1390,13 +1457,14 @@ mod tests {
                 .text(),
             "thinking λ"
         );
+        let expected_output = if indexed { "initial bytes" } else { "bytes" };
         assert_eq!(
             loaded
                 .tool(restored.id(), &tool)
                 .context("durable tool")?
                 .output
                 .as_ref(),
-            "bytes"
+            expected_output
         );
         assert_eq!(
             loaded.tool_history_location(restored.id(), &tool),

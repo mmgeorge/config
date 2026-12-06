@@ -214,11 +214,15 @@ impl HarnessBroker {
                     }
                 };
                 let checkpoint = checkpoint?;
-                self.store.save_checkpoint(&checkpoint)?;
-                self.task_controller.apply(
+                let checkpoint_id = self.store.checkpoint_identity(&checkpoint)?;
+                self.task_controller.apply_with_effects(
                     &mut self.store,
                     &permit,
-                    event(checkpoint.id),
+                    event(checkpoint_id),
+                    crate::storage::TaskEffects {
+                        checkpoint: vec![checkpoint],
+                        ..Default::default()
+                    },
                     self.clock.now_ms(),
                 )?;
                 admission.workspace_prepared = true;

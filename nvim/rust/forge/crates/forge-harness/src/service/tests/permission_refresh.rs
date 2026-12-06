@@ -1,6 +1,6 @@
 use super::bootstrap::{initialize, service};
 use super::owner_transition::submit_input;
-use crate::provider::test_support::{EventFixtureProvider, ProviderTestSession, native_result};
+use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, native_result};
 use anyhow::{Context, Result};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
@@ -55,13 +55,18 @@ async fn write_after_edit(during_turn: bool) -> Result<()> {
             }
         },
     );
-    let provider = ProviderTestSession::from_native_with_permissions(native, permissions)?;
-    *controller.provider.write().unwrap() = provider.provider_handle();
+    let provider = host_fixture_provider(
+        &controller.data_root,
+        permissions,
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
     controller
         .broker
         .lock()
         .await
-        .set_provider_for_test(provider.provider_handle());
+        .set_provider_for_test(provider);
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -87,7 +92,10 @@ async fn write_after_edit(during_turn: bool) -> Result<()> {
         &sink,
     )
     .await?;
-    let request = starts.recv().await.context("missing provider request")?;
+    let request = tokio::time::timeout(Duration::from_secs(2), starts.recv())
+        .await
+        .context("the admitted prompt never reached the provider")?
+        .context("provider request sender closed")?;
     if during_turn {
         edit()?;
     } else {

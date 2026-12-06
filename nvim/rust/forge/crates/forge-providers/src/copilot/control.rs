@@ -42,6 +42,7 @@ impl ToolHandler for ControlToolHandler {
             .call_native(
                 &invocation.tool_call_id,
                 ToolCall {
+                    item_id: None,
                     id,
                     name: name.clone(),
                     arguments: invocation.arguments.into(),

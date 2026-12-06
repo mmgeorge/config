@@ -132,27 +132,12 @@ impl ChangeTree {
         if patch.file.is_empty() {
             return Ok(tree);
         }
-        let PatchStats {
-            file_count: count,
-            additions: added,
-            deletions: removed,
-        } = patch.stats();
         let unit = if declaration.is_some_and(|(_, document)| document) {
             "section"
         } else {
             "file"
         };
-        let summary = format!(
-            "▸ {label} {count} {} +{added} -{removed}{suffix}",
-            if count == 1 {
-                unit.into()
-            } else {
-                format!("{unit}s")
-            }
-        );
-        let mut heading = renderer.literal(BlockId(id.into()), &summary, 2)?;
-        TranscriptRenderer::heading_marker(&mut heading, "Normal");
-        decorate_counts(&mut heading, added, removed);
+        let heading = summary_heading(renderer, BlockId(id.into()), label, unit, suffix, patch.stats())?;
         tree.push_action(
             heading,
             TranscriptAction::Diff {
@@ -328,7 +313,24 @@ impl ChangeTree {
     }
 }
 
-fn whole_block(block: &BufferBlock) -> TextRange {
+pub(super) fn summary_heading(
+    renderer: &TranscriptRenderer<'_>,
+    id: BlockId,
+    label: &str,
+    unit: &str,
+    suffix: &str,
+    stats: PatchStats,
+) -> Result<BufferBlock> {
+    let PatchStats { file_count, additions, deletions } = stats;
+    let plural = if file_count == 1 { "" } else { "s" };
+    let summary = format!("▸ {label} {file_count} {unit}{plural} +{additions} -{deletions}{suffix}");
+    let mut heading = renderer.literal(id, &summary, 2)?;
+    TranscriptRenderer::heading_marker(&mut heading, "Normal");
+    decorate_counts(&mut heading, additions, deletions);
+    Ok(heading)
+}
+
+pub(super) fn whole_block(block: &BufferBlock) -> TextRange {
     TextRange {
         start: TextPosition { row: 0, column: 0 },
         end: TextPosition {

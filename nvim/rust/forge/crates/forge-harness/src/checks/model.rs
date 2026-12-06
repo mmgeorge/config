@@ -582,6 +582,31 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     }
 }
 impl CheckRun {
+    /// Visit the checkpoint records embedded in retained check evidence.
+    pub(crate) fn visit_retained_checkpoints(
+        &self,
+        mut visit: impl FnMut(&crate::checkpoint::CheckpointRecord) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if let Some(checkpoint) = &self.cancelled_inputs {
+            visit(checkpoint)?;
+        }
+        for command in &self.commands {
+            if let Some(evidence) = &command.evidence {
+                visit(&evidence.checkpoint)?;
+            }
+            if let Some(preparation) = command.context.as_ref().and_then(|context| context.preparation.as_ref()) {
+                match preparation {
+                    PreparationSnapshot::Started { before } | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
+                    PreparationSnapshot::Captured { before, after } => {
+                        visit(before)?;
+                        visit(after)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn summarize_states(
         states: impl Iterator<Item = CheckState> + Clone,
         total: Option<usize>,

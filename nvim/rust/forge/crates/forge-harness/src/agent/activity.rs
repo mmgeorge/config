@@ -77,8 +77,12 @@ impl AgentActivity {
         awaiting_approval: bool,
     ) -> Result<Self> {
         validate_limit(limit)?;
+        let legacy_owner = exchange.session_id == agent.session_id && exchange.agent_id == agent.id;
+        let child_owner = exchange.session_id == agent.id
+            && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(&agent.id);
         ensure!(
-            exchange.agent_id == agent.id && task.agent_id == agent.id && exchange.id == task.id,
+            (legacy_owner || child_owner) && task.session_id == agent.session_id
+                && task.agent_id == agent.id && exchange.id == task.id,
             "activity exchange does not belong to the selected child run"
         );
         let mut entries = Vec::with_capacity(limit + 1);

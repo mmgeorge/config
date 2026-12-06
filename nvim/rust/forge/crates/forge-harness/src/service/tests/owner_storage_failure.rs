@@ -1,6 +1,10 @@
 use super::super::native_permission;
 use super::super::{HarnessBroker, SessionController, prompt};
 use super::bootstrap::initialize;
+use crate::storage::{
+    database::EVENT_HISTORY_ACTIVE,
+    writer::{HistoryWriter, WriteScope},
+};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use serde_json::json;
@@ -16,7 +20,13 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
     let settings = initialize(&root, "mock");
     let store = crate::storage::SqliteStore::open(&root.path().join("data"))?;
     let database = crate::storage::test::raw_connection(&root.path().join("data"))?;
-    database.execute_batch("DROP TABLE terminal_request")?;
+    let missing = if store.uses_event_history() {
+        database.execute_batch("DROP TABLE content_chunk")?;
+        "Required table content_chunk is missing"
+    } else {
+        database.execute_batch("DROP TABLE terminal_request")?;
+        "missing required tables: terminal_request"
+    };
     let service = super::bootstrap::service();
     let response = service.open_session(60, settings).await?;
     let error = response
@@ -24,9 +34,7 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
         .expect("initialization must reject incomplete schema");
     assert_eq!(error.code, "initialize_failed");
     assert!(
-        error
-            .message
-            .contains("missing required tables: terminal_request"),
+        error.message.contains(missing),
         "{}",
         error.message
     );
@@ -43,10 +51,18 @@ async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> 
     let session = broker.snapshot()?.session.id;
     let database = crate::storage::test::raw_connection(&broker.data_root)?;
     // The schema passes opening validation; corrupt recovery content exercises the later boundary.
-    database.execute(
-        "INSERT INTO terminal_request(session_id,id,intent,disposition) VALUES(?1,'broken','{}','invalid-json')",
-        [&session],
-    )?;
+    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        database.execute(
+            "INSERT INTO session_event(session_id,item_id,kind,occurred_at_ms,details)
+             VALUES(?1,'broken','task_terminal_requested',1,'invalid-json')",
+            [&session],
+        )?;
+    } else {
+        database.execute(
+            "INSERT INTO terminal_request(session_id,id,intent,disposition) VALUES(?1,'broken','{}','invalid-json')",
+            [&session],
+        )?;
+    }
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     controller.attach_input(&sink).await?;
@@ -106,7 +122,7 @@ async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> 
     Ok(())
 }
 
-/// Permanent command-result failure releases observers without dropping native cleanup ownership.
+/// Permanent owner storage failure releases observers without dropping native cleanup ownership.
 #[tokio::test]
 async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -161,9 +177,13 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         "id":"mock-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let provider_fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-    broker.set_provider_for_test(provider_fixture.provider_handle());
+    broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native,
+    ));
     let controller = SessionController::new(broker).await?;
     controller
         .trace
@@ -218,26 +238,64 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
             .execute_identified(queued_command.clone(), sink.clone()),
     );
     assert!(futures_util::poll!(queued.as_mut()).is_pending());
-    let database = crate::storage::test::raw_connection(&controller.data_root)?;
-    async {
-        loop {
-            let admitted: bool = database.query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner_command WHERE id='storage-failed-queued')",
-                [],
-                |row| row.get(0),
+    let queued_state = controller
+        .exchange_owner
+        .command_status(queued_command.id.clone())
+        .await?
+        .context("the owner did not admit the queued command")?;
+    assert!(matches!(
+        queued_state.state,
+        crate::exchange::journal::CommandState::Queued { .. }
+    ));
+    let history = HistoryWriter::for_root(&controller.data_root)?;
+    let journal = crate::exchange::journal::CommandJournal::open(
+        &controller.data_root, controller.observer.session_id(),
+    )?;
+    if EVENT_HISTORY_ACTIVE {
+        history.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_owner_write_permanently BEFORE INSERT ON session_event
+             WHEN NEW.kind='task_timeline' AND NEW.item_id='refused-owner-notice'
+             BEGIN SELECT RAISE(ABORT,'permanent fixture history failure'); END;",
+        )?;
+        let session = controller.observer.session_id().to_owned();
+        let notice = crate::timeline::SessionEventRecord {
+            id: "refused-owner-notice".into(),
+            session_id: session.clone(),
+            owner: crate::timeline::TimelineOwner::session(&session),
+            created_at_ms: 0,
+            detail: crate::timeline::SessionEventKind::TaskAdvancement {
+                message: "fixture history append".into(),
+            },
+        };
+        let details = crate::codec::to_string(&notice)?;
+        let ticket = history.enqueue(WriteScope::Session(session.clone()), move |transaction| {
+            transaction.execute(
+                "INSERT INTO session_event(session_id, item_id, kind, occurred_at_ms, details)
+                 VALUES (?1, ?2, 'task_timeline', ?3, ?4)",
+                rusqlite::params![session, notice.id, notice.created_at_ms, details],
             )?;
-            if admitted {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
+            Ok(())
+        })?;
+        let error = history
+            .wait_committed(&ticket)
+            .expect_err("indexed write should fail");
+        assert!(
+            error.to_string().contains("permanent fixture history failure"),
+            "{error:#}"
+        );
+    } else {
+        history.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_owner_write_permanently BEFORE INSERT ON owner_core_log
+             WHEN json_extract(NEW.record,'$.record')='command_finished'
+             BEGIN SELECT RAISE(ABORT,'permanent fixture completion failure'); END;",
+        )?;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
     }
-    .await?;
-    database.execute_batch("CREATE TRIGGER reject_owner_completion_permanently BEFORE UPDATE ON owner_command WHEN json_extract(NEW.state,'$.state')='finished' BEGIN SELECT RAISE(ABORT,'permanent fixture completion failure'); END;")?;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
     let results = tokio::join!(operation, duplicate, queued);
-    tokio::time::resume();
+    if !EVENT_HISTORY_ACTIVE {
+        tokio::time::resume();
+    }
     for result in [results.0, results.1, results.2] {
         assert!(
             matches!(
@@ -288,16 +346,18 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     }
     .await;
     assert!(collected.load(Ordering::Acquire));
-    let state: String = database.query_row(
-        "SELECT json_extract(state,'$.state') FROM owner_command WHERE id='owner-cleanup-timeout'",
+    assert!(
+        matches!(
+            journal.lookup(&command.id)?.map(|record| record.state),
+            Some(crate::exchange::journal::CommandState::Active { .. })
+        ),
+        "failed persistence must not manufacture a terminal result"
+    );
+    let trigger_count: u32 = history.connection()?.query_row(
+        "SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name='reject_owner_write_permanently'",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(
-        state, "active",
-        "failed persistence must not manufacture a terminal result"
-    );
-    let trigger_count: u32 = database.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='reject_owner_completion_permanently'", [], |row| row.get(0))?;
     assert_eq!(
         trigger_count, 1,
         "storage remains failed throughout the regression"

@@ -331,6 +331,7 @@ pub(crate) struct ProviderObservation {
 #[derive(Debug)]
 pub(crate) struct NativeTurnStart {
     pub(crate) address: crate::provider::TurnAddress,
+    pub(crate) observation: forge_provider_api::turn::TurnStarted,
     pub(crate) previous_cancellation_requested: bool,
     pub(crate) previous_stop_unrecorded_provider_work: bool,
 }
@@ -878,6 +879,70 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    /// Reconstruct an admitted root exchange before applying its retained lifecycle evidence.
+    pub(crate) fn retained_root(
+        id: String,
+        session_id: String,
+        ordinal: u64,
+        prompt: String,
+        opening: super::ExchangeOpening,
+        state: ExchangeState,
+        created_at_ms: i64,
+    ) -> anyhow::Result<Self> {
+        let phase = match state {
+            ExchangeState::Queued => super::ExchangePhase::Queued,
+            ExchangeState::Running => super::ExchangePhase::Running,
+            _ => anyhow::bail!("retained exchange opening must be queued or running"),
+        };
+        let mut clock = super::ExchangeClock::Paused { elapsed_ms: 0 };
+        if state == ExchangeState::Running {
+            clock.resume(created_at_ms);
+        }
+        Ok(Self {
+            id,
+            agent_id: crate::session::HarnessSession::primary_agent_id(&session_id),
+            session_id,
+            ordinal,
+            prompt,
+            opening,
+            approval_mode: None,
+            phase,
+            finalization_error: None,
+            collection: None,
+            cancellation_requested: false,
+            stop_unrecorded_provider_work: false,
+            check_owner: None,
+            output_store: None,
+            archived_output: Default::default(),
+            input_message_id: None,
+            provider_retry: None,
+            checkpoint_before: None,
+            checkpoint_after: None,
+            attributed_diff_text: None,
+            checkpoint_diff_text: None,
+            attributed_matches_checkpoint: false,
+            provider_checkpoint_id: None,
+            approval_resolution: Vec::new(),
+            tool_timeout: Vec::new(),
+            host_file_changes: Vec::new(),
+            check_setup: None,
+            created_at_ms,
+            tool_counter: Default::default(),
+            content_index: Default::default(),
+            entry: Default::default(),
+            node_list: Default::default(),
+            turn: Vec::new(),
+            turn_by_invocation: Default::default(),
+            metrics: ExchangeMetrics::default(),
+            comment: Vec::new(),
+            checklist: None,
+            closed_input_consumption: Vec::new(),
+            follow_up_anchors: Default::default(),
+            question: super::ExchangeQuestion::None,
+            clock,
+        })
+    }
+
     /// Compare the visible records of two projections, excluding runtime state.
     pub(crate) fn projected_json_eq(&self, next: &Self) -> Result<bool, serde_json::Error> {
         if self.state() != next.state()
@@ -2015,6 +2080,7 @@ impl Exchange {
             }
             let turn_start = NativeTurnStart {
                 address: address.clone(),
+                observation: start.clone(),
                 previous_cancellation_requested: self.cancellation_requested,
                 previous_stop_unrecorded_provider_work: self.stop_unrecorded_provider_work,
             };
@@ -3055,7 +3121,8 @@ impl Exchange {
         }
     }
 
-    fn retain_approval_terminal(
+    /// Retain one exact terminal approval decision, including on history reopen.
+    pub(crate) fn retain_approval_terminal(
         &mut self,
         event: &crate::provider::PermissionApprovalEvent,
     ) -> anyhow::Result<bool> {
@@ -3522,7 +3589,7 @@ impl Exchange {
             ),
             "delegation requires a current running exchange"
         );
-        let delegation_id = format!("{}:agent:{run_id}:{operation_id}", self.id);
+        let delegation_id = Delegation::reference_id(&self.id, run_id, operation_id);
         if let Some(position) = self.content_node_position(&delegation_id) {
             anyhow::ensure!(
                 matches!(&self.node_list[position], ExchangeNode::AgentReference { .. }),
@@ -3636,6 +3703,109 @@ impl Exchange {
             None,
             now_ms,
         )
+    }
+
+    /// Locate an accepted fallback prompt while recovering its original exchange.
+    pub(crate) fn prepare_recovered_dispatch(
+        &self,
+        invocation: &forge_provider_api::InvocationScope,
+        id: String,
+        submission: forge_provider_api::SubmissionId,
+        text: String,
+        now_ms: i64,
+    ) -> anyhow::Result<PreparedInput> {
+        self.prepare_input(
+            InputAppend::RecoveredPrompt(invocation.clone()), Some(id), Some(submission),
+            InputIntent::user_text(text.clone()), text, None, now_ms,
+        )
+    }
+
+    /// Restore a steer that the live invocation accepted and can still consume.
+    pub(crate) fn restore_awaiting_steering(
+        &mut self,
+        invocation: &forge_provider_api::InvocationScope,
+        id: String,
+        submission: forge_provider_api::SubmissionId,
+        text: String,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        self.record_input(
+            InputAppend::Acknowledged(invocation.clone()),
+            Some(id),
+            Some(submission),
+            InputIntent::user_text(text.clone()),
+            text,
+            None,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Recover the retained follow-up decision for this provider submission.
+    pub(crate) fn restore_steering_source_marker(
+        &mut self,
+        invocation: &forge_provider_api::InvocationScope,
+        receipt: &forge_provider_api::SubmissionId,
+        follow_up_at_ms: Option<i64>,
+    ) -> anyhow::Result<()> {
+        if let Some(handle) = self.consumption_anchor(invocation, receipt) {
+            let position = self.node_list.position(handle);
+            let id = self.node_list[handle].id();
+            if let Some(at) = follow_up_at_ms {
+                self.follow_up_anchors.insert(id.to_owned(), at);
+                self.content_index.native_follow_ups.insert(position);
+            } else {
+                self.follow_up_anchors.remove(id);
+                self.content_index.native_follow_ups.remove(&position);
+            }
+            return Ok(());
+        }
+        let position = self.content_index.input_by_submission.get(receipt)
+            .and_then(|positions| positions.first())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("native steering marker has no restored source"))?;
+        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position.handle] else {
+            unreachable!("steering receipt must point to an input node");
+        };
+        anyhow::ensure!(prompt.consumption.is_consumed(), "native steering marker has no consumed input");
+        prompt.follow_up_at_ms = follow_up_at_ms;
+        if follow_up_at_ms.is_some() {
+            self.content_index.follow_ups.insert(position);
+        } else {
+            self.content_index.follow_ups.remove(&position);
+        }
+        Ok(())
+    }
+
+    /// Restore acknowledged check evidence at the current history source boundary.
+    pub(crate) fn restore_accepted_check_input(
+        &mut self,
+        id: String,
+        submission: forge_provider_api::SubmissionId,
+        content: crate::input::UserInputContent,
+        consumption: InputConsumption,
+        occurred_at_ms: i64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(content, crate::input::UserInputContent::CheckResult { .. })
+                && !self.has_content_node(&id),
+            "accepted check input changed its source identity"
+        );
+        let (intent, text) = content.exchange_input();
+        let prompt = ExchangeInput {
+            id,
+            text,
+            created_at_ms: occurred_at_ms,
+            intent,
+            question: None,
+            adopted_attachments: None,
+            submission_id: Some(submission),
+            restarted_submission: None,
+            consumption,
+            follow_up_at_ms: None,
+        };
+        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, None, None);
+        Ok(())
     }
 
     /// Record accepted input that the provider received as the prompt of `invocation`.
@@ -4174,6 +4344,21 @@ impl Exchange {
         Ok(())
     }
 
+    /// Restore the consumed state of a carried steer at its original source position.
+    pub(crate) fn restore_restarted_steering_consumed(&mut self, id: &str) -> anyhow::Result<()> {
+        let position = self.input_handle(id)
+            .ok_or_else(|| anyhow::anyhow!("consumed steer lost its original row"))?;
+        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
+            unreachable!("position matched an input node");
+        };
+        anyhow::ensure!(
+            prompt.consumption == InputConsumption::Unconfirmed && prompt.restarted_submission.is_none(),
+            "restored steer has conflicting consumption evidence"
+        );
+        prompt.consumption = InputConsumption::Consumed;
+        Ok(())
+    }
+
     /// Decide whether a confirmed user input opens a new conversation section. A
     /// dispatched prompt uses the prefix before its turn, even if output arrived first.
     fn follows_completed_response(
@@ -4535,7 +4720,7 @@ mod test {
         let address = crate::turn::test_support::address(&exchange, "first");
         let mut event = turn_event(
             &address.clone(),
-            TurnEvent::Started(forge_provider_api::turn::TurnStarted { started_at_ms: 10 }),
+            TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10)),
         );
         assert!(exchange.observe_event(&event, 10).unwrap());
         event = crate::turn::test_support::message(
@@ -4733,9 +4918,7 @@ mod test {
         let address = crate::turn::test_support::address(exchange, name);
         let started = turn_event(
             &address,
-            forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted {
-                started_at_ms: now_ms,
-            }),
+            forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms)),
         );
         assert!(exchange.observe_event(&started, now_ms).unwrap());
         address

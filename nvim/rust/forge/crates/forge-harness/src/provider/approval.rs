@@ -55,6 +55,36 @@ struct PendingApproval {
     expiry_trigger: Arc<tokio::sync::Notify>,
 }
 
+/// Preserve the cancelled request and the exact terminal observation produced for it.
+pub(crate) struct CancelledApproval {
+    pub(crate) view: ApprovalRequestView,
+    pub(crate) scope: Option<crate::provider::EventScope>,
+    pub(crate) event: PermissionApprovalEvent,
+}
+
+impl PendingApproval {
+    fn cancellation(&self, reason: ApprovalCancellationReason) -> Result<PermissionApprovalEvent> {
+        Ok(PermissionApprovalEvent::Cancelled(PermissionApprovalCancellation {
+            request_id: self.presentation.request_id.clone(),
+            scope: self.presentation.scope.clone(),
+            reason,
+            cancelled_at_ms: now_ms()?,
+        }))
+    }
+
+    fn cancellation_receipt(
+        &self,
+        sink: Option<&HarnessEventSink>,
+        reason: ApprovalCancellationReason,
+    ) -> Result<CancelledApproval> {
+        Ok(CancelledApproval {
+            view: self.view.clone(),
+            scope: sink.map(|sink| sink.scope().clone()),
+            event: self.cancellation(reason)?,
+        })
+    }
+}
+
 /// Explain a denial inherited from the user's local tui-test toggle.
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -1541,6 +1571,7 @@ impl PermissionCoordinator {
             ApprovalCancellationReason::ThreadClosed,
         )
         .await
+        .map(|_| ())
     }
 
     /// Cancel only approvals owned by the interrupted execution.
@@ -1559,23 +1590,18 @@ impl PermissionCoordinator {
     /// A caller that publishes its own terminal events must use this list rather than an
     /// earlier `pending_list` snapshot: a request registered after the snapshot would otherwise
     /// receive no terminal event, and one resolved after it would receive a false cancellation.
-    pub async fn cancel_owner_approvals(
+    pub(crate) async fn cancel_owner_approvals(
         &self,
         owner: &crate::provider::ThreadOwner,
         event_sink: Option<&HarnessEventSink>,
-    ) -> Result<Vec<ApprovalRequestView>> {
+    ) -> Result<Vec<CancelledApproval>> {
         let pending_list = self.take_owner_approvals(owner)?;
-        let cancelled = pending_list
-            .iter()
-            .map(|pending| pending.view.clone())
-            .collect();
         Self::cancel_pending(
             pending_list,
             event_sink,
             ApprovalCancellationReason::TurnInterrupted,
         )
-        .await?;
-        Ok(cancelled)
+        .await
     }
 
     /// Publish cancellation on each request's own stream and release every waiter on failure.
@@ -1583,19 +1609,30 @@ impl PermissionCoordinator {
         pending_list: Vec<PendingApproval>,
         event_sink: Option<&HarnessEventSink>,
         reason: ApprovalCancellationReason,
-    ) -> Result<()> {
+    ) -> Result<Vec<CancelledApproval>> {
+        let mut cancelled = Vec::with_capacity(pending_list.len());
         let mut first_error = None;
         for pending in pending_list {
             let sink = pending.resolution_sink.as_ref().or(event_sink);
-            let result = Self::emit_cancelled(sink, &pending, reason.clone()).await;
+            let result = async {
+                let receipt = pending.cancellation_receipt(sink, reason.clone())?;
+                if let Some(sink) = sink {
+                    sink.send_host(HostEvent::PermissionApproval {
+                        execution_kind: pending.execution_kind,
+                        event: receipt.event.clone(),
+                    }).await?;
+                }
+                Ok(receipt)
+            }.await;
             let _ = pending.response.send(ApprovalResolution::Cancel);
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
+            match result {
+                Ok(receipt) => cancelled.push(receipt),
+                Err(error) => { first_error.get_or_insert(error); }
             }
         }
         match first_error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(cancelled),
         }
     }
 
@@ -1604,14 +1641,24 @@ impl PermissionCoordinator {
     pub(crate) fn cancel_owner_immediate(
         &self,
         owner: &crate::provider::ThreadOwner,
-    ) -> Result<Vec<ApprovalRequestView>> {
+    ) -> Result<Vec<CancelledApproval>> {
         let pending_list = self.take_owner_approvals(owner)?;
         let mut cancelled = Vec::with_capacity(pending_list.len());
+        let mut first_error = None;
         for pending in pending_list {
-            cancelled.push(pending.view.clone());
+            let receipt = pending.cancellation_receipt(
+                pending.resolution_sink.as_ref(), ApprovalCancellationReason::TurnInterrupted,
+            );
             let _ = pending.response.send(ApprovalResolution::Cancel);
+            match receipt {
+                Ok(receipt) => cancelled.push(receipt),
+                Err(error) => { first_error.get_or_insert(error); }
+            }
         }
-        Ok(cancelled)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(cancelled),
+        }
     }
 
     fn take_owner_approvals(
@@ -1799,12 +1846,7 @@ impl PermissionCoordinator {
         if let Some(sink) = event_sink {
             sink.send_host(HostEvent::PermissionApproval {
                 execution_kind: pending.execution_kind,
-                event: PermissionApprovalEvent::Cancelled(PermissionApprovalCancellation {
-                    request_id: pending.presentation.request_id.clone(),
-                    scope: pending.presentation.scope.clone(),
-                    reason,
-                    cancelled_at_ms: now_ms()?,
-                }),
+                event: pending.cancellation(reason)?,
             })
             .await?;
         }
@@ -2355,12 +2397,16 @@ mod test {
     #[tokio::test]
     async fn tui_test_gate_is_scoped_and_preserves_saved_rules() -> anyhow::Result<()> {
         use super::*;
+        use crate::session::SessionStore;
         use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
+        use crate::storage::{SqliteStore, test::session};
         use forge_shell::shell::CommandShell;
 
         let root = tempfile::tempdir()?;
         let workspace = dunce::canonicalize(root.path())?;
         let settings_root = workspace.join("settings");
+        let original = session("approval", &workspace.to_string_lossy());
+        SqliteStore::open(&settings_root)?.save_session(&original)?;
         let coordinator =
             PermissionCoordinator::load(workspace.join("permissions.json"), &workspace)?;
         coordinator.store().write().unwrap().set_rule_list(&[

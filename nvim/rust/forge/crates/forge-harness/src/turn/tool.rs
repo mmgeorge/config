@@ -385,7 +385,7 @@ impl TryFrom<ToolStoreWire> for ToolStore {
                 return Err(ToolStoreLoadError::Owner);
             }
             original_owner = Some(&native.address);
-            if tool.kind != kind_label(native.kind) {
+            if tool.kind != native.kind.label() {
                 return Err(ToolStoreLoadError::ItemType);
             }
             if tool.status != state_label(tool.state)
@@ -431,10 +431,21 @@ impl TryFrom<ToolStoreWire> for ToolStore {
 /// Preserve the immutable tool item type admitted by its start event.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ToolKind {
+pub(crate) enum ToolKind {
     CommandExecution,
     FileChange,
     ToolCall,
+}
+
+impl ToolKind {
+    /// Get the heading kind used by the transcript renderer.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CommandExecution => "command",
+            Self::FileChange => "file_change",
+            Self::ToolCall => "tool_call",
+        }
+    }
 }
 
 /// Preserve provider-confirmed work lifetime independently of turn status.
@@ -1002,7 +1013,7 @@ impl ToolStore {
                     completed_active_ms: None,
                     checklist_item_id: None,
                     id: item_id.to_string(),
-                    kind: kind_label(kind).into(),
+                    kind: kind.label().into(),
                     title: descriptor.title.clone(),
                     command_shell: command_shell(&descriptor),
                     output: Default::default(),
@@ -1301,13 +1312,6 @@ fn finish_tool(completion: &ItemCompletion) -> Option<(ToolKind, &ToolCompletion
     }
 }
 /// Project the immutable operation type at the display boundary.
-fn kind_label(kind: ToolKind) -> &'static str {
-    match kind {
-        ToolKind::CommandExecution => "command",
-        ToolKind::FileChange => "file_change",
-        ToolKind::ToolCall => "tool_call",
-    }
-}
 /// Get the adapter-normalized shell without parsing raw arguments.
 fn command_shell(descriptor: &ToolDescriptor) -> Option<String> {
     match &descriptor.semantics {

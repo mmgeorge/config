@@ -29,6 +29,9 @@ impl SqliteStore {
         session_id: &str,
         exchange_id: &str,
     ) -> Result<Option<ExchangeState>> {
+        if self.uses_event_history() {
+            return self.event_continuation_parent_state(session_id, exchange_id);
+        }
         let state: Option<String> = self.connection.query_row(
             "SELECT payload -> '$.state' FROM exchange_record WHERE id=?1 AND session_id=?2",
             params![exchange_id, session_id],
@@ -43,6 +46,9 @@ impl SqliteStore {
         session_id: &str,
         exchange_id: &str,
     ) -> Result<Vec<ContinuationTask>> {
+        if self.uses_event_history() {
+            return self.event_continuation_tasks(session_id, exchange_id);
+        }
         let mut statement = self.connection.prepare_cached(
             "SELECT id,agent_id,payload -> '$.state' FROM agent_task_record
              WHERE session_id=?1 AND json_extract(payload,'$.parent_exchange_id')=?2
@@ -65,6 +71,9 @@ impl SqliteStore {
         session_id: &str,
         task: &ContinuationTask,
     ) -> Result<Option<ContinuationExchange>> {
+        if self.uses_event_history() {
+            return self.event_managed_continuation_exchange(session_id, task);
+        }
         let owner: Option<(String, String)> = self.connection.query_row(
             "SELECT session_id,agent_id FROM exchange_record WHERE id=?1",
             [&task.id],

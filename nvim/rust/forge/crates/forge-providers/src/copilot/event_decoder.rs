@@ -53,7 +53,6 @@ struct NativeTurn {
     settled: bool,
     model: Option<String>,
     writer: AdapterActivityWriter,
-    child: Option<super::child_turn::CopilotChildTurn>,
 }
 
 struct NativeTool {
@@ -96,28 +95,11 @@ pub struct CopilotEventDecoder {
     reasoning_address: HashMap<(String, String), ItemAddress>,
     tool: HashMap<(String, String), NativeTool>,
     pending_input: HashMap<(String, String), String>,
-    compaction: HashMap<String, forge_provider_api::Compaction>,
     observed: HashMap<String, Value>,
     pending_checklist: Option<forge_provider_api::ProviderChecklistUpdate>,
     settlement: Option<TurnOutcome>,
     pending_model: HashMap<String, String>,
-    children: HashMap<String, forge_provider_api::InvocationScope>,
-    child_events: HashMap<String, forge_provider_api::InvocationScope>,
-    /// Observed agent identity of each child thread this decoder minted.
-    child_agents: HashMap<forge_provider_api::ThreadId, forge_provider_api::agent::AgentId>,
-    /// Latest description of each child, republished when its active state changes.
-    child_descriptions: HashMap<forge_provider_api::ThreadId, Arc<forge_provider_api::AgentDescription>>,
-    /// Children Copilot runs in the background, which outlive the turn that started them.
-    background_children: HashSet<InvocationScope>,
-    /// Children whose terminal lifecycle this decoder has published.
-    finished_children: HashSet<InvocationScope>,
-    /// Synchronous children the delegating turn's abort ended before Copilot reported their end.
-    ///
-    /// Copilot reports such a child's cancellation only when its session shuts down, so the
-    /// decoder ends the child itself and discards the child's later native events.
-    interrupted_children: HashSet<InvocationScope>,
     callbacks: Option<std::sync::Arc<dyn super::provider::NativeCallbackRouter>>,
-    turn_owner: Option<forge_provider_api::ProviderEventSink>,
     reported_event_types: ReportedEventTypes,
     instructions: std::sync::Arc<std::sync::Mutex<crate::instructions::InstructionTracker>>,
 }
@@ -136,20 +118,11 @@ impl CopilotEventDecoder {
             reasoning_address: HashMap::new(),
             tool: HashMap::new(),
             pending_input: HashMap::new(),
-            compaction: HashMap::new(),
             observed: HashMap::new(),
             pending_checklist: None,
             settlement: None,
             pending_model: HashMap::new(),
             callbacks: None,
-            turn_owner: None,
-            children: HashMap::new(),
-            child_events: HashMap::new(),
-            child_agents: HashMap::new(),
-            child_descriptions: HashMap::new(),
-            background_children: HashSet::new(),
-            finished_children: HashSet::new(),
-            interrupted_children: HashSet::new(),
             reported_event_types: Default::default(),
             instructions: Default::default(),
         }
@@ -188,31 +161,15 @@ impl CopilotEventDecoder {
         self
     }
 
-    /// Collect original child observations when this binding loses or closes its native reader.
-    pub(crate) async fn close_children(&self) {
-        for turn in self.turn.values() {
-            if let Some(child) = &turn.child {
-                child.close().await;
-            }
-        }
-    }
-
-    /// Retain the binding lifecycle authority for independently observed child response cycles.
-    pub(crate) fn with_turn_owner(mut self, sink: forge_provider_api::ProviderEventSink) -> Self {
-        self.turn_owner = Some(sink);
-        self
-    }
-
-    /// Get exact native tool ownership only after its item and ancestry publications succeeded.
+    /// Get exact native tool ownership after its item publication succeeds.
     pub(crate) fn callback_address(&self, event: &SessionEvent) -> Option<TurnAddress> {
         if !self.observed.contains_key(&event.id) {
             return None;
         }
         let call_id = event.data.get("toolCallId")?.as_str()?;
-        let scope = self.child_events.get(&event.id).unwrap_or(&self.scope);
         self.tool
             .iter()
-            .find(|((_, id), tool)| id == call_id && tool.address.turn.scope == *scope)
+            .find(|((_, id), tool)| id == call_id && tool.address.turn.scope == self.scope)
             .map(|(_, tool)| tool.address.turn.clone())
     }
 
@@ -221,21 +178,7 @@ impl CopilotEventDecoder {
         if self.observed.contains_key(&event.id) {
             return true;
         }
-        if event
-            .agent_id
-            .as_ref()
-            .is_some_and(|child| self.children.contains_key(child))
-        {
-            return true;
-        }
-        if event
-            .parent_id
-            .as_ref()
-            .is_some_and(|parent| self.child_events.contains_key(parent))
-        {
-            return true;
-        }
-        let Some(thread) = event.agent_id.as_ref().or(self.root_thread.as_ref()) else {
+        let Some(thread) = self.root_thread.as_ref() else {
             return false;
         };
         if let Some(id) = event
@@ -279,22 +222,7 @@ impl CopilotEventDecoder {
         )
     }
 
-    fn thread(
-        &self,
-        event: &SessionEvent,
-        output: &impl TurnProgress,
-    ) -> Result<String, ProviderError> {
-        if let Some(native_child) = &event.agent_id {
-            if let Some(scope) = self.children.get(native_child)
-                && let Some((thread, _)) = self
-                    .turn
-                    .iter()
-                    .find(|(_, turn)| &turn.address.scope == scope)
-            {
-                return Ok(thread.clone());
-            }
-            return Ok(native_child.clone());
-        }
+    fn thread(&self, output: &impl TurnProgress) -> Result<String, ProviderError> {
         output
             .session_id()
             .map(|id| id.as_str().to_owned())
@@ -427,6 +355,9 @@ impl CopilotEventDecoder {
         output: &mut impl TurnProgress,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
+        if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
+            return Ok(());
+        }
         let snapshot = serde_json::to_value(event)
             .map_err(|_| Self::protocol("native event could not be retained"))?;
         if let Some(previous) = self.observed.get(&event.id) {
@@ -440,51 +371,16 @@ impl CopilotEventDecoder {
         if event.id.trim().is_empty() {
             return Err(Self::protocol("native event identity is empty"));
         }
-        if event
-            .agent_id
-            .as_ref()
-            .and_then(|child| self.children.get(child))
-            .is_some_and(|scope| self.interrupted_children.contains(scope))
-        {
-            self.observed.insert(event.id.clone(), snapshot);
-            return Ok(());
-        }
         if event.event_type == "session.error" {
-            let error_writer = if let Some(child) = &event.agent_id {
-                let scope = self
-                    .children
-                    .get(child)
-                    .ok_or_else(|| Self::protocol("session error refers to an unknown child"))?;
-                sink.register_observed_turn(TurnAddress {
-                    scope: scope.clone(),
-                    thread_id: scope.thread_id.clone(),
-                    turn_id: scope
-                        .turn_id()
-                        .map_err(|_| Self::protocol("invalid child turn"))?,
-                })?
-            } else {
-                sink.clone()
-            };
-            error_writer
-                .send_wait(super::error::session_error(
-                    error_writer.scope().thread_id().clone(),
-                    &event.data,
-                ))
-                .await?;
+            sink.send_wait(super::error::session_error(
+                sink.scope().thread_id().clone(),
+                &event.data,
+            ))
+            .await?;
             self.observed.insert(event.id.clone(), snapshot);
             return Ok(());
         }
-        if let Some(child) = &event.agent_id
-            && !self.children.contains_key(child)
-            && let Some(scope) = event
-                .parent_id
-                .as_ref()
-                .and_then(|parent| self.child_events.get(parent))
-                .cloned()
-        {
-            self.children.insert(child.clone(), scope);
-        }
-        let thread = self.thread(event, output)?;
+        let thread = self.thread(output)?;
         if matches!(
             event.event_type.as_str(),
             "assistant.turn_start"
@@ -498,70 +394,6 @@ impl CopilotEventDecoder {
             }
             self.pending_model.insert(thread.clone(), model);
         }
-        if event.agent_id.is_some()
-            && !self.turn.contains_key(&thread)
-            && matches!(
-                event.event_type.as_str(),
-                "assistant.turn_start"
-                    | "assistant.message_start"
-                    | "assistant.message_delta"
-                    | "assistant.message"
-                    | "assistant.reasoning_delta"
-                    | "assistant.reasoning"
-                    | "assistant.usage"
-                    | "tool.execution_start"
-            )
-        {
-            let scope = self
-                .children
-                .get(&thread)
-                .ok_or_else(|| Self::protocol("child content has no observed delegation"))?
-                .clone();
-            let address = TurnAddress {
-                thread_id: scope.thread_id.clone(),
-                turn_id: scope
-                    .turn_id()
-                    .map_err(|_| Self::protocol("invalid child turn"))?,
-                scope,
-            };
-            let writer = sink.register_observed_turn(address.clone())?;
-            let resources = match &self.callbacks {
-                Some(callbacks) => callbacks.native_child_resources(&address).await?,
-                None => super::child_turn::ChildResources::new(),
-            };
-            let owner = self.turn_owner.clone().ok_or_else(|| {
-                Self::protocol("child processing has no retained lifecycle owner")
-            })?;
-            let child = super::child_turn::CopilotChildTurn::new(
-                owner,
-                address.clone(),
-                resources,
-                self.callbacks.clone(),
-            )?;
-            child.observe(observed_at_ms).await?;
-            self.publish_child_state(
-                &address.scope,
-                forge_provider_api::AgentActiveState::Running,
-                sink,
-            )
-            .await?;
-            let native_id = super::decode::string_field(&event.data, &["turnId"])
-                .unwrap_or_else(|| event.id.clone());
-            self.turn.insert(
-                thread.clone(),
-                NativeTurn {
-                    address,
-                    native_id,
-                    completed_at_ms: None,
-                    settled: false,
-                    model: None,
-                    writer,
-                    child: Some(child),
-                },
-            );
-        }
-        let child_writer = self.turn.get(&thread).map(|turn| turn.writer.clone());
-        let sink = child_writer.as_ref().unwrap_or(sink);
         match event.event_type.as_str() {
             "model.tool_execution" => {
                 if event
@@ -619,31 +451,13 @@ impl CopilotEventDecoder {
                     turn.native_id = native_id;
                     turn.completed_at_ms = None;
                 } else {
-                    let address = if event.agent_id.is_none() {
-                        self.root_thread = Some(thread.clone());
-                        TurnAddress {
-                            scope: self.scope.clone(),
-                            thread_id: self.scope.thread_id.clone(),
-                            turn_id: self.scope.turn_id().map_err(|_| {
-                                Self::protocol("Copilot host turn identity is invalid")
-                            })?,
-                        }
-                    } else {
-                        let child = self.children.get(&thread).ok_or_else(|| {
-                            Self::protocol("Copilot child content has no observed delegation")
-                        })?;
-                        TurnAddress {
-                            scope: child.clone(),
-                            thread_id: child.thread_id.clone(),
-                            turn_id: child
-                                .turn_id()
-                                .map_err(|_| Self::protocol("invalid child turn"))?,
-                        }
-                    };
-                    let writer = if event.agent_id.is_none() {
-                        sink.clone()
-                    } else {
-                        sink.register_observed_turn(address.clone())?
+                    self.root_thread = Some(thread.clone());
+                    let address = TurnAddress {
+                        scope: self.scope.clone(),
+                        thread_id: self.scope.thread_id.clone(),
+                        turn_id: self.scope.turn_id().map_err(|_| {
+                            Self::protocol("Copilot host turn identity is invalid")
+                        })?,
                     };
                     self.turn.insert(
                         thread.clone(),
@@ -653,8 +467,7 @@ impl CopilotEventDecoder {
                             completed_at_ms: None,
                             settled: false,
                             model: None,
-                            writer,
-                            child: None,
+                            writer: sink.clone(),
                         },
                     );
                 }
@@ -777,10 +590,6 @@ impl CopilotEventDecoder {
             // Native progress and root idle are consumed by the retained prompt owner.
             "assistant.streaming_delta" | "assistant.idle" => {}
             "session.idle" => {}
-            // A subagent reports its own context window under its `agentId`. Harness shows one
-            // figure, the root conversation's, and the child writer may publish only the child's
-            // thread, so a child report is dropped rather than readdressed to the root.
-            "session.usage_info" if event.agent_id.is_some() => {}
             "session.usage_info" => {
                 if let Some(usage) =
                     super::decode::unsigned_field(&event.data, &["currentTokens", "used"])
@@ -829,18 +638,7 @@ impl CopilotEventDecoder {
                 ))
                 .await?;
             }
-            "subagent.started" | "subagent.completed" | "subagent.failed" => {
-                self.agent(event, sink).await?;
-            }
-            "abort" if event.agent_id.is_none() => {
-                self.interrupt_synchronous_children(observed_at_ms, sink)
-                    .await?;
-            }
-            "session.compaction_start" | "session.compaction_complete"
-                if event.agent_id.is_some() =>
-            {
-                self.child_compaction(event, &thread, sink).await?;
-            }
+            "abort" => {}
             // The session's `CompactionMonitor` owns root-thread compaction: it is the reader
             // that correlates a manual request with its notifications. Decoding the same
             // notifications here, in a turn or a retained idle decoder, published each root
@@ -868,39 +666,8 @@ impl CopilotEventDecoder {
                 .await?;
             turn.model = Some(model);
         }
-        if let Some(scope) = event
-            .agent_id
-            .as_ref()
-            .and_then(|child| self.children.get(child))
-        {
-            self.child_events.insert(event.id.clone(), scope.clone());
-        }
         self.observed.insert(event.id.clone(), snapshot);
         if let Some(callbacks) = &self.callbacks {
-            if event.event_type == "subagent.started"
-                && let Some(scope) = self.child_events.get(&event.id)
-            {
-                let native_agents = self
-                    .children
-                    .iter()
-                    .filter(|(_, known)| *known == scope)
-                    .map(|(native_agent, _)| native_agent.clone())
-                    .collect::<Vec<_>>();
-                callbacks
-                    .observe_native_child(
-                        &self.scope,
-                        &native_agents,
-                        TurnAddress {
-                            thread_id: scope.thread_id.clone(),
-                            turn_id: scope
-                                .turn_id()
-                                .map_err(|_| Self::protocol("invalid child turn"))?,
-                            scope: scope.clone(),
-                        },
-                        false,
-                    )
-                    .await?;
-            }
             if let Some(address) = self.callback_address(event)
                 && let Some(call_id) = event.data.get("toolCallId").and_then(Value::as_str)
             {
@@ -908,356 +675,11 @@ impl CopilotEventDecoder {
                     callbacks
                         .release_owned_native_call(call_id, &address.scope)
                         .await;
-                } else if address.scope == self.scope {
-                    callbacks.bind_native_call(call_id, &self.scope).await?;
                 } else {
-                    callbacks
-                        .bind_observed_native_call(call_id, &self.scope, address)
-                        .await?;
+                    callbacks.bind_native_call(call_id, &address.scope).await?;
                 }
             }
         }
-        if matches!(
-            event.event_type.as_str(),
-            "subagent.completed" | "subagent.failed"
-        ) {
-            self.finish_child(event, observed_at_ms).await?;
-        }
-        Ok(())
-    }
-
-    /// Seal one positively processing child from its own native terminal observation.
-    async fn finish_child(
-        &mut self,
-        event: &SessionEvent,
-        completed_at_ms: i64,
-    ) -> Result<(), ProviderError> {
-        let scope = self
-            .child_events
-            .get(&event.id)
-            .cloned()
-            .ok_or_else(|| Self::protocol("child terminal has no original ownership"))?;
-        let outcome = if event.event_type == "subagent.failed" {
-            TurnOutcome::Failed {
-                error: forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    super::error::session_failure_kind(&event.data),
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
-                    forge_provider_api::FailureDisposition::Uncertain,
-                ),
-                retry: forge_provider_api::turn::RetryDecision::NotAllowed,
-            }
-        } else if event.data.get("cancelled").and_then(Value::as_bool) == Some(true) {
-            TurnOutcome::Interrupted
-        } else {
-            TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            }
-        };
-        self.settle_child(scope, outcome, completed_at_ms).await
-    }
-
-    /// End one child's turn with its outcome and release its callback authority.
-    ///
-    /// A child that never processed has no turn; its authority is released directly.
-    async fn settle_child(
-        &mut self,
-        scope: InvocationScope,
-        outcome: TurnOutcome,
-        completed_at_ms: i64,
-    ) -> Result<(), ProviderError> {
-        let thread = self
-            .turn
-            .iter()
-            .find(|(_, turn)| turn.address.scope == scope)
-            .map(|(thread, _)| thread.clone());
-        let Some(thread) = thread else {
-            if let Some(callbacks) = &self.callbacks {
-                callbacks
-                    .observe_native_child(
-                        &self.scope,
-                        &[],
-                        TurnAddress {
-                            thread_id: scope.thread_id.clone(),
-                            turn_id: scope
-                                .turn_id()
-                                .map_err(|_| Self::protocol("invalid child turn"))?,
-                            scope,
-                        },
-                        true,
-                    )
-                    .await?;
-            }
-            return Ok(());
-        };
-        let writer = self
-            .turn
-            .get(&thread)
-            .expect("original child turn remains retained")
-            .writer
-            .clone();
-        if matches!(outcome, TurnOutcome::Completed { .. }) {
-            if self.message.has_unfinished_text(Some(&thread))
-                || self.reasoning.has_unfinished_text(Some(&thread))
-                || self
-                    .tool
-                    .values()
-                    .any(|tool| !tool.finished && tool.address.turn.scope == scope)
-            {
-                return Err(Self::protocol(
-                    "native child ended before foreground item endings",
-                ));
-            }
-        } else {
-            for (key, text) in self.message.interrupt_open(Some(&thread)) {
-                let address = self
-                    .message_address
-                    .get(&key)
-                    .expect("child message has original item ownership");
-                writer
-                    .send_wait(address.completion(text, MessageOutcome::Interrupted))
-                    .await?;
-            }
-            for (key, text) in self.reasoning.interrupt_open(Some(&thread)) {
-                let address = self
-                    .reasoning_address
-                    .get(&key)
-                    .expect("child reasoning has original item ownership");
-                writer
-                    .send_wait(address.completion(text, MessageOutcome::Interrupted))
-                    .await?;
-            }
-            for tool in self
-                .tool
-                .values_mut()
-                .filter(|tool| !tool.finished && tool.address.turn.scope == scope)
-            {
-                writer
-                    .send_wait(
-                        tool.address
-                            .activity(tool_completion(tool.kind, ToolOutcome::Interrupted)),
-                    )
-                    .await?;
-                tool.finished = true;
-            }
-        }
-        let turn = self
-            .turn
-            .get_mut(&thread)
-            .expect("original child turn remains retained");
-        turn.settled = true;
-        turn.child
-            .as_ref()
-            .ok_or_else(|| Self::protocol("child terminal lacks native driver"))?
-            .complete(outcome, completed_at_ms)
-            .await
-    }
-
-    /// Republish a live child's description with its new active state.
-    async fn publish_child_state(
-        &self,
-        child: &InvocationScope,
-        state: forge_provider_api::AgentActiveState,
-        sink: &AdapterActivityWriter,
-    ) -> Result<(), ProviderError> {
-        let (Some(agent_id), Some(agent)) = (
-            self.child_agents.get(&child.thread_id),
-            self.child_descriptions.get(&child.thread_id),
-        ) else {
-            return Ok(());
-        };
-        sink.send_wait(AdapterActivity::Agent {
-            agent_id: agent_id.clone(),
-            event: forge_provider_api::AgentEvent::Lifecycle {
-                event: forge_provider_api::AgentLifecycleEvent::Updated {
-                    agent: agent.clone(),
-                    state,
-                },
-            },
-        })
-        .await?;
-        Ok(())
-    }
-
-    /// End every live synchronous child when the delegating turn is aborted.
-    ///
-    /// A synchronous child runs inside its delegating tool call, so the abort that ends the
-    /// root turn ends the child's work too. Copilot leaves the child's turn open and reports
-    /// its cancellation only at session shutdown, so the decoder publishes the child's end at
-    /// the abort and releases its callback authority, which refuses the child's later tools.
-    async fn interrupt_synchronous_children(
-        &mut self,
-        observed_at_ms: i64,
-        sink: &AdapterActivityWriter,
-    ) -> Result<(), ProviderError> {
-        let mut live = self
-            .children
-            .values()
-            .filter(|scope| {
-                !self.background_children.contains(*scope)
-                    && !self.finished_children.contains(*scope)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        live.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
-        live.dedup();
-        for scope in live {
-            let (Some(agent_id), Some(agent)) = (
-                self.child_agents.get(&scope.thread_id).cloned(),
-                self.child_descriptions.get(&scope.thread_id).cloned(),
-            ) else {
-                continue;
-            };
-            sink.send_wait(AdapterActivity::Agent {
-                agent_id,
-                event: forge_provider_api::AgentEvent::Lifecycle {
-                    event: forge_provider_api::AgentLifecycleEvent::Finished {
-                        agent,
-                        outcome: forge_provider_api::AgentOutcome::Interrupted,
-                    },
-                },
-            })
-            .await?;
-            self.finished_children.insert(scope.clone());
-            self.interrupted_children.insert(scope.clone());
-            self.settle_child(scope, TurnOutcome::Interrupted, observed_at_ms)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Register child ownership from explicit native delegation before admitting child content.
-    async fn agent(
-        &mut self,
-        event: &SessionEvent,
-        sink: &AdapterActivityWriter,
-    ) -> Result<(), ProviderError> {
-        let native_id = event
-            .agent_id
-            .clone()
-            .or_else(|| super::decode::string_field(&event.data, &["agentId", "toolCallId"]))
-            .ok_or_else(|| Self::protocol("child lifecycle omitted identity"))?;
-        let parent_native =
-            super::decode::string_field(&event.data, &["parentId", "parentAgentId"]);
-        let parent_scope = match parent_native.as_ref() {
-            Some(parent) => self
-                .children
-                .get(parent)
-                .ok_or_else(|| Self::protocol("child refers to an unknown parent"))?
-                .clone(),
-            None => self.scope.clone(),
-        };
-        if event.event_type == "subagent.started" && !self.children.contains_key(&native_id) {
-            let agent_id =
-                forge_provider_api::agent::AgentId::new(uuid::Uuid::new_v4().to_string())
-                    .map_err(|_| Self::protocol("invalid child identity"))?;
-            let owner = self
-                .scope
-                .thread_id
-                .child(&agent_id)
-                .map_err(|_| Self::protocol("invalid observed child owner"))?;
-            self.child_agents.insert(owner.clone(), agent_id);
-            self.children.insert(
-                native_id.clone(),
-                InvocationScope::new(owner, self.scope.exchange_id.clone()),
-            );
-        }
-        let child = self
-            .children
-            .get(&native_id)
-            .ok_or_else(|| Self::protocol("child end precedes observed delegation"))?
-            .clone();
-        if let Some(call_id) = super::decode::string_field(&event.data, &["toolCallId"]) {
-            if self
-                .children
-                .get(&call_id)
-                .is_some_and(|known| known != &child)
-            {
-                return Err(Self::protocol(
-                    "child delegation alias conflicts with an existing child",
-                ));
-            }
-            self.children.insert(call_id, child.clone());
-        }
-        self.child_events.insert(event.id.clone(), child.clone());
-        let agent_id = self
-            .child_agents
-            .get(&child.thread_id)
-            .cloned()
-            .ok_or_else(|| Self::protocol("invalid child identity"))?;
-        let parent_agent_id = if parent_scope == self.scope {
-            None
-        } else {
-            Some(
-                self.child_agents
-                    .get(&parent_scope.thread_id)
-                    .cloned()
-                    .ok_or_else(|| Self::protocol("invalid parent agent"))?,
-            )
-        };
-        let agent = Arc::new(forge_provider_api::AgentDescription {
-            parent_agent_id,
-            delegation: Some(forge_provider_api::AgentDelegation {
-                parent_thread_id: parent_scope.thread_id.clone(),
-                parent_turn_id: parent_scope
-                    .turn_id()
-                    .map_err(|_| Self::protocol("invalid parent turn"))?,
-                parent_item_id: None,
-            }),
-            thread_id: Some(child.thread_id.clone()),
-            definition: super::decode::string_field(&event.data, &["agentName"]),
-            nickname: super::decode::string_field(
-                &event.data,
-                &["agentDisplayName", "displayName"],
-            ),
-            task: super::decode::string_field(&event.data, &["task", "prompt", "agentDescription"]),
-        });
-        if event.event_type == "subagent.started"
-            && super::decode::string_field(&event.data, &["executionMode"]).as_deref()
-                == Some("background")
-        {
-            self.background_children.insert(child.clone());
-        }
-        if event.event_type != "subagent.started" {
-            self.finished_children.insert(child.clone());
-        }
-        self.child_descriptions
-            .insert(child.thread_id.clone(), agent.clone());
-        let lifecycle = match event.event_type.as_str() {
-            "subagent.started" => forge_provider_api::AgentLifecycleEvent::Started {
-                agent,
-                state: forge_provider_api::AgentActiveState::Starting,
-            },
-            "subagent.completed" => forge_provider_api::AgentLifecycleEvent::Finished {
-                agent,
-                outcome: if event.data.get("cancelled").and_then(Value::as_bool) == Some(true) {
-                    forge_provider_api::AgentOutcome::Interrupted
-                } else {
-                    forge_provider_api::AgentOutcome::Completed
-                },
-            },
-            "subagent.failed" => forge_provider_api::AgentLifecycleEvent::Finished {
-                agent,
-                outcome: forge_provider_api::AgentOutcome::Failed(
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        super::error::session_failure_kind(&event.data),
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
-                        forge_provider_api::FailureDisposition::Uncertain,
-                    ),
-                ),
-            },
-            _ => return Err(Self::protocol("unexpected child lifecycle")),
-        };
-        sink.send_wait(AdapterActivity::Agent {
-            agent_id,
-            event: forge_provider_api::AgentEvent::Lifecycle { event: lifecycle },
-        })
-        .await?;
         Ok(())
     }
 
@@ -1804,40 +1226,6 @@ impl CopilotEventDecoder {
         Ok(())
     }
 
-    /// Publish a native subagent's compaction on that child's observed turn.
-    async fn child_compaction(
-        &mut self,
-        event: &SessionEvent,
-        thread: &str,
-        sink: &AdapterActivityWriter,
-    ) -> Result<(), ProviderError> {
-        let scope = self
-            .children
-            .get(thread)
-            .ok_or_else(|| Self::protocol("compaction refers to an unknown child"))?;
-        let thread_id = scope.thread_id.clone();
-        let update = super::decode::decode_compaction(
-            event,
-            thread_id.as_str(),
-            self.compaction.get(thread),
-        )?;
-        let writer = sink.register_observed_turn(TurnAddress {
-            scope: scope.clone(),
-            thread_id: thread_id.clone(),
-            turn_id: scope
-                .turn_id()
-                .map_err(|_| Self::protocol("invalid child compaction owner"))?,
-        })?;
-        writer
-            .send_wait(AdapterActivity::Thread {
-                thread_id,
-                event: ThreadEvent::compaction_updated(update.clone()),
-            })
-            .await?;
-        self.compaction.insert(thread.into(), update);
-        Ok(())
-    }
-
     pub async fn publish_task_snapshot(
         &mut self,
         data: Value,
@@ -2222,7 +1610,7 @@ mod native_agent_replay_tests {
 
     const CALL: &str = "call_search";
 
-    /// Accept every callback binding, as the live router does for a registered child.
+    /// Accept native call binding without a host callback.
     struct AcceptingCallbacks;
 
     #[async_trait::async_trait]
@@ -2256,14 +1644,6 @@ mod native_agent_replay_tests {
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn bind_observed_native_call(
-            &self,
-            _: &str,
-            _: &InvocationScope,
-            _: TurnAddress,
-        ) -> Result<(), ProviderError> {
-            Ok(())
-        }
         async fn release_native_call(&self, _: &str) {}
     }
 
@@ -2294,7 +1674,7 @@ mod native_agent_replay_tests {
         let (owner, mut stream) =
             forge_provider_api::events::channel(BindingId::new("binding")?, scope.clone());
         let writer = owner.activity_writer();
-        let mut decoder = CopilotEventDecoder::new(scope, ".".into()).with_turn_owner(owner);
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into());
         let mut output = forge_provider_api::completion::ProviderCompletion {
             provider_session_id: Some("native".try_into()?),
             ..Default::default()
@@ -2377,7 +1757,7 @@ mod native_agent_replay_tests {
         let observer = Arc::new(DescriptorObserver::default());
         let owner = owner.with_observer(observer.clone());
         let writer = owner.activity_writer();
-        let mut decoder = CopilotEventDecoder::new(scope, ".".into()).with_turn_owner(owner);
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into());
         let mut output = forge_provider_api::completion::ProviderCompletion {
             provider_session_id: Some("native".try_into()?),
             ..Default::default()
@@ -2620,55 +2000,7 @@ mod native_agent_replay_tests {
         ]
     }
 
-    /// Replaying a recorded Search Subagent through the real decoder and writers keeps the
-    /// delegating turn alive: every child event is accepted under the child's own scope.
-    ///
-    /// The subagent's `session.usage_info` once went out on the child's writer addressed to the
-    /// root thread, which the writer refused as an ownership conflict, failing the whole turn.
-    #[tokio::test]
-    async fn recorded_search_subagent_completes_under_its_own_scope() -> anyhow::Result<()> {
-        let scope = InvocationScope::new(
-            forge_provider_api::testing::root_thread("session"),
-            "exchange",
-        );
-        let (owner, mut stream) =
-            forge_provider_api::events::channel(BindingId::new("binding").unwrap(), scope.clone());
-        let writer = owner.activity_writer();
-        let mut decoder = CopilotEventDecoder::new(scope.clone(), ".".into())
-            .with_callbacks(std::sync::Arc::new(AcceptingCallbacks))
-            .with_turn_owner(owner.clone());
-        let mut output = forge_provider_api::completion::ProviderCompletion {
-            provider_session_id: Some("native".try_into().unwrap()),
-            ..Default::default()
-        };
-        for event in recorded_search_subagent() {
-            decoder
-                .decode(&event, &mut output, &writer)
-                .await
-                .map_err(|error| anyhow::anyhow!("{} was refused: {error}", event.event_type))?;
-        }
-        let mut child_finished = false;
-        while let Some(envelope) = stream.try_next()? {
-            if let forge_provider_api::ProviderEvent::Agent {
-                event:
-                    forge_provider_api::AgentEvent::Lifecycle {
-                        event: forge_provider_api::AgentLifecycleEvent::Finished { .. },
-                    },
-                ..
-            } = &envelope.event
-            {
-                child_finished = true;
-            }
-        }
-        assert!(child_finished, "the subagent never finished");
-        assert!(
-            output.metrics.context_usage.is_none(),
-            "the subagent's context window replaced the root conversation's"
-        );
-        Ok(())
-    }
-
-    /// Decode the recorded events through a fresh decoder and return what it published.
+    /// Replay native envelopes through the decoder and collect published observations.
     async fn replay(
         events: impl IntoIterator<Item = SessionEvent>,
     ) -> anyhow::Result<Vec<forge_provider_api::ProviderEvent>> {
@@ -2680,8 +2012,7 @@ mod native_agent_replay_tests {
             forge_provider_api::events::channel(BindingId::new("binding").unwrap(), scope.clone());
         let writer = owner.activity_writer();
         let mut decoder = CopilotEventDecoder::new(scope, ".".into())
-            .with_callbacks(std::sync::Arc::new(AcceptingCallbacks))
-            .with_turn_owner(owner.clone());
+            .with_callbacks(std::sync::Arc::new(AcceptingCallbacks));
         let mut output = forge_provider_api::completion::ProviderCompletion {
             provider_session_id: Some("native".try_into().unwrap()),
             ..Default::default()
@@ -2699,94 +2030,22 @@ mod native_agent_replay_tests {
         Ok(published)
     }
 
-    /// Name each published subagent lifecycle by its kind and state.
-    fn lifecycle(published: &[forge_provider_api::ProviderEvent]) -> Vec<String> {
-        use forge_provider_api::AgentLifecycleEvent;
-        published
-            .iter()
-            .filter_map(|event| match event {
-                forge_provider_api::ProviderEvent::Agent {
-                    event: forge_provider_api::AgentEvent::Lifecycle { event },
-                    ..
-                } => Some(match event {
-                    AgentLifecycleEvent::Started { state, .. } => format!("started {state:?}"),
-                    AgentLifecycleEvent::Updated { state, .. } => format!("updated {state:?}"),
-                    AgentLifecycleEvent::Finished { outcome, .. } => {
-                        format!("finished {outcome:?}")
-                    }
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// A subagent reads `running` once its own turn starts, not `starting` until it ends.
     #[tokio::test]
-    async fn recorded_search_subagent_runs_once_its_turn_starts() -> anyhow::Result<()> {
+    async fn native_child_events_do_not_enter_the_root_stream() -> anyhow::Result<()> {
         let published = replay(recorded_search_subagent()).await?;
-        assert_eq!(
-            lifecycle(&published),
-            ["started Starting", "updated Running", "finished Completed"]
-        );
-        Ok(())
-    }
-
-    /// Cancelling the delegating turn ends a synchronous subagent with it.
-    ///
-    /// Copilot's abort ends the root turn while the subagent's turn stays open, and reports the
-    /// subagent's cancellation only when the session shuts down. Until then the subagent read
-    /// `starting`, its clock kept counting, and its open tool stayed running.
-    #[tokio::test]
-    async fn root_abort_interrupts_a_running_synchronous_subagent() -> anyhow::Result<()> {
-        let mut events = recorded_search_subagent()
-            .into_iter()
-            .take_while(|event| event.id != "grep-permission")
-            .collect::<Vec<_>>();
-        events.push(native(
-            "abort",
-            "grep-start",
-            "abort",
-            None,
-            json!({"reason":"user_initiated"}),
-        ));
-        let published = replay(events.clone()).await?;
-        assert_eq!(
-            lifecycle(&published),
-            [
-                "started Starting",
-                "updated Running",
-                "finished Interrupted"
-            ]
-        );
-        let grep_interrupted = published.iter().any(|event| {
-            matches!(
-                event,
-                forge_provider_api::ProviderEvent::Item {
-                    event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-                        outcome: ToolOutcome::Interrupted,
-                        ..
-                    })),
-                    ..
-                }
-            )
-        });
-        assert!(grep_interrupted, "the subagent's open tool kept running");
-        // The cancellation Copilot reports at shutdown repeats the end the abort published.
-        events.push(native(
-            "late-completed",
-            "abort",
-            "subagent.completed",
-            Some(CALL),
-            json!({"toolCallId":CALL,"agentName":"search-subagent","cancelled":true}),
-        ));
-        assert_eq!(
-            lifecycle(&replay(events).await?),
-            [
-                "started Starting",
-                "updated Running",
-                "finished Interrupted"
-            ]
-        );
+        assert!(!published.iter().any(|event| matches!(
+            event, forge_provider_api::ProviderEvent::Agent { .. }
+        )));
+        assert!(published.iter().any(|event| matches!(
+            event, forge_provider_api::ProviderEvent::Item { .. }
+        )));
+        assert!(!published.iter().any(|event| matches!(
+            event,
+            forge_provider_api::ProviderEvent::Thread {
+                event: forge_provider_api::ThreadEvent::ContextUsage(_),
+                ..
+            }
+        )));
         Ok(())
     }
 

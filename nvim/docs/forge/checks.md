@@ -1,5 +1,11 @@
 # Project checks
 
+An exchange stays open while its checks run and while the agent handles their
+results. You may see an interim reply while checks are pending. The final
+response follows the last check result. A queued prompt can start the next
+exchange once the current one finishes handling those results and closes, so
+`/undo` has one boundary between exchanges.
+
 ## Explicit checks
 
 Configure `.forge/checks.json` at the workspace root with a `checks` list. Each definition names one

@@ -1,6 +1,6 @@
 //! Script a provider that holds each turn at a named delivery boundary and logs every delivery.
 
-use crate::provider::test_support::{EventFixtureProvider, ProviderTestSession};
+use crate::provider::test_support::EventFixtureProvider;
 use anyhow::Result;
 use forge_provider_api::input::PromptInput;
 use std::collections::HashMap;
@@ -194,7 +194,7 @@ impl ScriptedProvider {
     }
 
     /// Build the native provider whose hooks this script drives.
-    pub(super) fn native(self: &Arc<Self>) -> Result<ProviderTestSession> {
+    pub(super) fn native(self: &Arc<Self>) -> Result<Arc<EventFixtureProvider>> {
         let descriptor = forge_providers::registry::descriptor(
             &forge_providers::registry::nonselectable_id().expect("registry has a test provider"),
         )?;
@@ -335,7 +335,7 @@ impl ScriptedProvider {
             "id":"fixture-model", "reasoning":["low","medium","high"],
             "context_window":[], "vision":false, "is_default":true,
         }))?]);
-        ProviderTestSession::from_native(native)
+        Ok(native)
     }
 }
 

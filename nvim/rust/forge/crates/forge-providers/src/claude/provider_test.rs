@@ -3278,6 +3278,93 @@ impl ClaudeLauncher for RecoveryLauncher {
     }
 }
 
+/// Prove that the selected binding can copy an older entry on its persisted main branch.
+#[tokio::test]
+async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()> {
+    use forge_provider_api::session::SessionForkRequest;
+    use forge_provider_api::{CheckpointId, ForkSource, ForkTarget, ProviderSessionId};
+    let root = tempfile::tempdir()?;
+    let projects = root.path().join("projects");
+    let project = projects.join("workspace");
+    std::fs::create_dir_all(&project)?;
+    let native_session = uuid::Uuid::new_v4();
+    let initial = uuid::Uuid::new_v4();
+    let inherited = uuid::Uuid::new_v4();
+    let latest = uuid::Uuid::new_v4();
+    let discarded = uuid::Uuid::new_v4();
+    let transcript = project.join(format!("{native_session}.jsonl"));
+    let entries = [
+        json!({"type":"assistant","uuid":initial}),
+        json!({"type":"assistant","uuid":inherited,"parentUuid":initial}),
+        json!({"type":"assistant","uuid":latest,"parentUuid":inherited}),
+        json!({"type":"assistant","uuid":discarded,"parentUuid":initial}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let publish_branch = |leaf| -> anyhow::Result<()> {
+        let marker = json!({"type":"last-prompt","leafUuid":leaf});
+        std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
+        Ok(())
+    };
+    publish_branch(latest)?;
+    let peer = PeerLauncher::new(noting_peer);
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(RecoveryLauncher {
+            peer: peer.clone(),
+            projects,
+        }),
+        root.path().join("runtime"),
+    );
+    let mut request = session_request(root.path());
+    let history: ProviderSessionId = native_session.to_string().try_into()?;
+    request.history = forge_provider_api::SessionHistory::Durable { resume: Some(history.clone()) };
+    let opened = provider.thread_open(operation_context(), request.clone()).await?;
+    let binding = &opened.binding.id;
+    let checkpoint = CheckpointId::new(inherited.to_string())?;
+    let discarded_checkpoint = CheckpointId::new(discarded.to_string())?;
+    let foreign_history: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
+    assert!(!provider
+        .thread_contains_checkpoint(operation_context(), binding, &foreign_history, &checkpoint)
+        .await?);
+    assert!(!provider
+        .thread_contains_checkpoint(operation_context(), binding, &history, &discarded_checkpoint)
+        .await?);
+    assert!(provider
+        .thread_contains_checkpoint(operation_context(), binding, &history, &checkpoint)
+        .await?);
+
+    let fork = SessionForkRequest {
+        source: ForkSource::BindingCheckpoint {
+            binding: binding.clone(),
+            provider_session_id: history,
+            checkpoint,
+        },
+        target: ForkTarget {
+            thread_id: forge_provider_api::testing::root_thread("claude-inherited-fork"),
+            workspace: request.workspace,
+            configuration: request.configuration,
+            system_instructions: request.system_instructions,
+        },
+    };
+    publish_branch(initial)?;
+    assert!(provider.thread_fork(operation_context(), fork.clone()).await.is_err());
+    assert_eq!(peer.record.lock().unwrap().launches.len(), 1);
+
+    publish_branch(latest)?;
+    provider.thread_fork(operation_context(), fork).await?;
+    {
+        let record = peer.record.lock().unwrap();
+        assert_eq!(record.launches.len(), 2);
+        assert!(record.launches[1].contains(&format!("--resume={native_session}")));
+        assert!(record.launches[1].contains(&format!("--resume-session-at={inherited}")));
+        assert!(record.launches[1].iter().any(|argument| argument == "--fork-session"));
+    }
+    provider.shutdown(operation_context()).await?;
+    Ok(())
+}
+
 /// Finish durable recovery before publishing the reopened binding or admitting a new prompt.
 #[tokio::test]
 async fn reopened_binding_repairs_a_pending_stop_before_admission() -> anyhow::Result<()> {

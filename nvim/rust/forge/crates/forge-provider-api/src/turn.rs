@@ -67,10 +67,20 @@ impl TurnOutcome {
 }
 
 /// Record positive native start independently of input acceptance and model resolution.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TurnStarted {
     /// Timestamp at which native work was positively observed.
     pub started_at_ms: i64,
+    /// Native turn identity when the adapter can resolve it in the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<crate::TurnId>,
+}
+
+impl TurnStarted {
+    /// Record a positive start without a known native turn identity.
+    pub fn new(started_at_ms: i64) -> Self {
+        Self { started_at_ms, native_turn_id: None }
+    }
 }
 
 #[cfg(test)]

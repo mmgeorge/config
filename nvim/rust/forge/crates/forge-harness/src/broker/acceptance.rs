@@ -1341,7 +1341,7 @@ mod tests {
         Ok(())
     }
 
-    /// An execution in its Resolve phase with one accepted revision and a settled source exchange.
+    /// An execution in its Resolve phase with one accepted revision and a source exchange.
     struct ResolvingExecution {
         broker: HarnessBroker,
         plan: PlanRecord,
@@ -1386,14 +1386,19 @@ mod tests {
                 task.entry.as_mut().unwrap().delivery = crate::task::TaskInputDelivery::Accepted;
                 Ok(())
             })?;
-        let exchange: Exchange = serde_json::from_value(json!({
+        let mut exchange: Exchange = serde_json::from_value(json!({
             "id":"review-exchange","session_id":broker.session.id,
             "agent_id":broker.session.primary_agent_id,"ordinal":1,
             "prompt":"Revise ownership","state":"complete","kind":"plan_execution",
             "plan_id":plan.id,"created_at_ms":1,"completed_at_ms":2,
             "attributed_matches_checkpoint":true,"node_list":[]
         }))?;
-        broker.store.save_exchange(&exchange)?;
+        if broker.store.uses_event_history() {
+            exchange.phase = crate::exchange::ExchangePhase::Running;
+            broker.store.save_event_exchange_opening(&exchange)?;
+        } else {
+            broker.store.save_exchange(&exchange)?;
+        }
         Ok(ResolvingExecution {
             _workspace: workspace,
             _data: data,
@@ -1401,6 +1406,67 @@ mod tests {
             plan,
             exchange,
         })
+    }
+
+    /// Record a fixture invocation through the ordinary indexed start boundary.
+    fn start_indexed_review_turn(
+        broker: &mut HarnessBroker,
+        exchange: &mut Exchange,
+        address: &crate::provider::TurnAddress,
+        now: i64,
+    ) -> Result<()> {
+        use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
+
+        crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, now)?;
+        let start = exchange.observe_provider_evidence(
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(now)),
+            },
+            now,
+            Vec::new(),
+        )?.turn_start.context("fixture native turn was not admitted")?;
+        assert!(broker.store.save_native_turn_start(exchange, &start)?);
+        Ok(())
+    }
+
+    /// Commit the normal collection for a started fixture turn before applying terminal effects.
+    fn complete_indexed_review_turn(
+        broker: &mut HarnessBroker,
+        exchange: &mut Exchange,
+        address: &crate::provider::TurnAddress,
+        now: i64,
+    ) -> Result<()> {
+        let result = forge_provider_api::TurnResult::new(
+            crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+            now,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?;
+        let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+        let terminal = exchange.prepare_terminal_turn(address, &completed, now)?
+            .context("fixture native turn was not available for collection")?;
+        broker.store.save_terminal_turn(exchange, &terminal)?;
+        exchange.apply_terminal_turn(&terminal);
+        Ok(())
+    }
+
+    /// Close the fixture source that entered review, keeping its committed amendment visible.
+    fn close_indexed_review_source(fixture: &mut ResolvingExecution) -> Result<()> {
+        if fixture.broker.store.uses_event_history() {
+            if let Some(address) = fixture.exchange.turn.last().map(|turn| turn.provider().clone()) {
+                complete_indexed_review_turn(&mut fixture.broker, &mut fixture.exchange, &address, 5)?;
+            }
+            fixture.exchange.finish(crate::exchange::ExchangeOutcome::Complete, 6)?;
+            fixture.broker.store.save_event_exchange_close(&fixture.exchange)?;
+        }
+        Ok(())
     }
 
     /// Require protected source evidence for ordinary goals and retain it through settlement.
@@ -1434,11 +1500,12 @@ mod tests {
             exchange_ordinal: 1,
             turn_ordinal: 1,
         };
+        let owner = crate::timeline::TimelineOwner::session(&broker.session.id);
         let error = broker
             .apply_goal_evidence_strict(
                 evidence(),
                 Some(task.permit()),
-                turn.clone(),
+                (turn.clone(), owner.clone()),
                 None,
                 None,
                 &mut Vec::new(),
@@ -1459,7 +1526,7 @@ mod tests {
         assert!(!broker.apply_goal_evidence_strict(
             evidence(),
             Some(task.permit()),
-            turn,
+            (turn, owner),
             None,
             Some((&snapshot, None)),
             &mut Vec::new()
@@ -1495,6 +1562,9 @@ mod tests {
         )?;
         let address = crate::turn::test_support::address(&fixture.exchange, "phase-native-turn");
         let broker = &mut fixture.broker;
+        if broker.store.uses_event_history() {
+            start_indexed_review_turn(broker, &mut fixture.exchange, &address, 3)?;
+        }
         let task = broker.task_controller.current()?.unwrap();
         let execution = broker.current_execution()?.unwrap();
         let evidence = broker
@@ -1536,16 +1606,17 @@ mod tests {
         broker
             .store
             .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
-        fixture
-            .exchange
-            .turn
-            .push(crate::turn::Turn::new("phase-turn".into(), address, 1));
-        fixture.exchange.turn.last_mut().unwrap().finish(
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            5,
-        )?;
+        if broker.store.uses_event_history() {
+            complete_indexed_review_turn(broker, &mut fixture.exchange, &address, 5)?;
+        } else {
+            fixture.exchange.turn.push(crate::turn::Turn::new("phase-turn".into(), address, 1));
+            fixture.exchange.turn.last_mut().unwrap().finish(
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                5,
+            )?;
+        }
         if changed {
             std::fs::write(
                 fixture._workspace.path().join("after-request.txt"),
@@ -1613,6 +1684,9 @@ mod tests {
             .plan_file
             .read_working_document(&broker.session.id, &plan.id)?;
         let address = crate::turn::test_support::address(exchange, "amendment-native-turn");
+        if broker.store.uses_event_history() {
+            start_indexed_review_turn(broker, exchange, &address, 4)?;
+        }
         broker
             .handle_execution_control(
                 &execution.id,
@@ -1638,7 +1712,8 @@ mod tests {
     async fn resolve_draft_recaptures_new_baselines_from_the_checkpoint() -> Result<()> {
         let checkpointed =
             "/// Help once.\nfn helper() {}\n/// Run the helper.\nfn run() {\n    helper();\n}\n";
-        let execution_fixture = resolving_execution(&[("src/extra.rs", checkpointed)]).await?;
+        let mut execution_fixture = resolving_execution(&[("src/extra.rs", checkpointed)]).await?;
+        close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution {
             broker,
             plan,
@@ -1677,6 +1752,7 @@ pub fn owner() {}
 ",
         )?;
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
+        close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         assert_eq!(submitted.state, PlanState::AwaitingReview);
         broker.dispatch_session_command(
@@ -1693,6 +1769,7 @@ pub fn owner() {}
     #[tokio::test]
     async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
         let mut execution_fixture = resolving_execution(&[]).await?;
+        close_indexed_review_source(&mut execution_fixture)?;
         execution_fixture.exchange = serde_json::from_value(json!({
             "id":"resolve-exchange","session_id":execution_fixture.broker.session.id,
             "agent_id":execution_fixture.broker.session.primary_agent_id,"ordinal":2,
@@ -1700,10 +1777,11 @@ pub fn owner() {}
             "plan_id":execution_fixture.plan.id,"created_at_ms":3,
             "attributed_matches_checkpoint":true,"node_list":[]
         }))?;
-        execution_fixture
-            .broker
-            .store
-            .save_exchange(&execution_fixture.exchange)?;
+        if execution_fixture.broker.store.uses_event_history() {
+            execution_fixture.broker.store.save_event_exchange_opening(&execution_fixture.exchange)?;
+        } else {
+            execution_fixture.broker.store.save_exchange(&execution_fixture.exchange)?;
+        }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution {
             broker,
@@ -1711,7 +1789,9 @@ pub fn owner() {}
             exchange,
             ..
         } = &mut execution_fixture;
-        broker.store.save_exchange(exchange)?;
+        if !broker.store.uses_event_history() {
+            broker.store.save_exchange(exchange)?;
+        }
         let before = broker.task_controller.current()?.unwrap();
         broker.dispatch_session_command(
             "session.plan.accept",
@@ -1783,6 +1863,7 @@ pub fn owner() {}
                 })?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
+        close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution { broker, .. } = &mut execution_fixture;
         let current = broker.task_controller.current()?;
         let selection = crate::exchange::command::PlanExecutionSelection::capture(
@@ -1811,6 +1892,7 @@ pub fn owner() {}
     async fn inline_execution_review_annotations_request_changes() -> Result<()> {
         let mut execution_fixture = resolving_execution(&[]).await?;
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
+        close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         assert_eq!(submitted.state, PlanState::AwaitingReview);
         let waiting = broker.task_controller.current()?.unwrap();

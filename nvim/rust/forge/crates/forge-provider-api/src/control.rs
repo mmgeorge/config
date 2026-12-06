@@ -69,6 +69,8 @@ impl From<ToolCallId> for String {
 pub struct ToolCall {
     /// Identity supplied by the adapter, never extracted from model arguments.
     pub id: ToolCallId,
+    /// Normalized native tool item when the adapter has positively correlated it.
+    pub item_id: Option<crate::ItemId>,
     /// Name of the advertised host tool.
     pub name: String,
     /// Arguments supplied by the model, shared with receipts and validated by the tool owner.
@@ -224,6 +226,7 @@ mod tests {
                 &parent,
                 &child,
                 ToolCall {
+                    item_id: None,
                     id: ToolCallId::new("child-call").unwrap(),
                     name: "host_tool".into(),
                     arguments: serde_json::json!({}).into(),

@@ -779,13 +779,18 @@ async fn a_stop_releases_the_steer_its_turn_deferred() -> Result<()> {
             Err(crate::provider::ProviderError::NotConsumed)
         }
     });
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-    *controller.provider.write().unwrap() = provider.provider_handle();
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &controller.data_root,
+        controller.permission.clone(),
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
     controller
         .broker
         .lock()
         .await
-        .set_provider_for_test(provider.provider_handle());
+        .set_provider_for_test(provider);
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported = errors.clone();

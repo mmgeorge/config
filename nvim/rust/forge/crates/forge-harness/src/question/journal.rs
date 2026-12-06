@@ -4,6 +4,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 
 use super::{FORMAT_VERSION, QuestionId, QuestionRecord, QuestionSnapshot, QuestionState};
+use crate::storage::event_questions;
+
+mod event;
 
 const CURRENT_QUESTIONS: &str = "
     SELECT current.question_id,current.exchange_id,version.payload
@@ -48,6 +51,9 @@ pub(super) fn load_state(connection: &Connection, session_id: &str) -> Result<Qu
         .then(|| connection.unchecked_transaction())
         .transpose()?;
     let connection = read.as_deref().unwrap_or(connection);
+    if event_questions::enabled(connection)? {
+        return event::load_state(connection, session_id);
+    }
     let head = connection
         .query_row(
             "SELECT format_version,revision,payload FROM session_question_state WHERE session_id=?1",
@@ -70,6 +76,9 @@ pub(super) fn load_state(connection: &Connection, session_id: &str) -> Result<Qu
 /// Read the full current question list without deserializing delivery or wait metadata.
 pub(super) fn snapshot(connection: &Connection, session_id: &str) -> Result<QuestionSnapshot> {
     let transaction = connection.unchecked_transaction()?;
+    if event_questions::enabled(&transaction)? {
+        return event::snapshot(&transaction, session_id);
+    }
     let head = transaction
         .query_row(
             "SELECT format_version,revision FROM session_question_state WHERE session_id=?1",
@@ -87,12 +96,30 @@ pub(super) fn snapshot(connection: &Connection, session_id: &str) -> Result<Ques
     })
 }
 
+/// Read the continuation gate and runtime facts without opening old resolved questions.
+pub(super) fn continuation_state(connection: &Connection, session_id: &str) -> Result<(bool, QuestionState)> {
+    if event_questions::enabled(connection)? {
+        let read = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
+        let connection = read.as_deref().unwrap_or(connection);
+        return Ok((
+            event_questions::required_pending(connection, session_id)?,
+            event::runtime_state(connection, session_id)?,
+        ));
+    }
+    let state = load_state(connection, session_id)?;
+    Ok((state.snapshot.required_pending(), state))
+}
+
 /// Read the live transcript records owned by one exchange in their creation order.
 pub(super) fn exchange_questions(
     connection: &Connection,
     session_id: &str,
     exchange_id: &str,
 ) -> Result<Vec<QuestionRecord>> {
+    if event_questions::enabled(connection)? {
+        let read = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
+        return event_questions::records(read.as_deref().unwrap_or(connection), session_id, Some(exchange_id), i64::MAX);
+    }
     query_questions(connection, EXCHANGE_QUESTIONS, [session_id, exchange_id])
 }
 
@@ -102,6 +129,9 @@ pub(super) fn operation(
     session_id: &str,
     operation_id: &str,
 ) -> Result<Option<OperationReceipt>> {
+    if event_questions::enabled(connection)? {
+        return event::operation(connection, session_id, operation_id);
+    }
     connection
         .query_row(
             "SELECT request,revision FROM session_question_operation WHERE session_id=?1 AND operation_id=?2",
@@ -122,6 +152,9 @@ pub(super) fn replay(
     session_id: &str,
     revision: u64,
 ) -> Result<QuestionSnapshot> {
+    if event_questions::enabled(connection)? {
+        return event::replay(connection, session_id, revision);
+    }
     Ok(QuestionSnapshot {
         revision,
         questions: query_questions(
@@ -137,6 +170,9 @@ pub(super) fn created_questions(
     exchange_id: &str,
     revision: u64,
 ) -> Result<Vec<QuestionId>> {
+    if event_questions::enabled(connection)? {
+        return event::created_questions(connection, session_id, exchange_id, revision);
+    }
     let mut statement = connection.prepare(
         "SELECT question_id FROM session_question_record
          WHERE session_id=?1 AND created_revision=?2 AND exchange_id=?3 ORDER BY ordinal",
@@ -155,6 +191,9 @@ pub(super) fn record_operation(
     request: &str,
     revision: u64,
 ) -> Result<()> {
+    if event_questions::enabled(transaction)? {
+        return event::record_operation(transaction, session_id, operation_id, request, revision);
+    }
     transaction.execute(
         "INSERT INTO session_question_operation(session_id,operation_id,request,revision) VALUES(?1,?2,?3,?4)",
         params![session_id, operation_id, request, encode_revision(revision)?],
@@ -164,10 +203,13 @@ pub(super) fn record_operation(
 
 /// Store the new controller head and the question records changed at its revision.
 pub(super) fn save(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     session_id: &str,
     state: &QuestionState,
 ) -> Result<()> {
+    if event_questions::enabled(transaction)? {
+        return event::save(transaction, session_id, state, crate::provider::retry::now_ms());
+    }
     let revision = encode_revision(state.snapshot.revision)?;
     transaction.execute(
         "INSERT INTO session_question_state(session_id,format_version,revision,payload) VALUES(?1,?2,?3,?4)
@@ -196,6 +238,12 @@ pub(super) fn save(
         write_revision.execute(params![session_id, id, revision, serde_json::to_string(question)?])?;
     }
     Ok(())
+}
+
+pub(super) fn save_event_at(
+    connection: &Connection, session_id: &str, state: &QuestionState, now_ms: i64,
+) -> Result<()> {
+    event::save(connection, session_id, state, now_ms)
 }
 
 fn query_questions(

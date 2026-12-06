@@ -3,7 +3,10 @@ use anyhow::{Context, Result};
 use forge_provider_api::catalog::{McpDefinition, McpStatus, McpToolDefinition, SkillDefinition};
 use forge_provider_api::input::MessageInput;
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::{Compaction, CompactionState, ProviderError, ProviderModel};
+use forge_provider_api::{
+    CheckpointId, Compaction, CompactionState, ProviderError, ProviderFailureKind, ProviderModel,
+    ProviderOperation,
+};
 use github_copilot_sdk::rpc::*;
 use github_copilot_sdk::session_events::ReasoningSummary;
 use github_copilot_sdk::types::ContextTier;
@@ -48,6 +51,12 @@ pub(super) enum Withdrawal {
     Removed,
     Interrupted,
     Refused,
+}
+
+/// Translate an inclusive Forge checkpoint into Copilot's exclusive fork boundary.
+pub(super) enum ForkCut {
+    Before(CheckpointId),
+    Tip,
 }
 
 impl CopilotClient {
@@ -201,9 +210,63 @@ impl CopilotClient {
             })
         })
     }
+
+    /// Find the fork cut in a persisted snapshot of the exact native conversation.
+    pub(super) async fn persisted_fork_cut(
+        &self,
+        session_id: &str,
+        checkpoint: &CheckpointId,
+    ) -> Result<Option<ForkCut>, ProviderError> {
+        resolve_fork_cut(
+            checkpoint,
+            ProviderOperation::ThreadFork,
+            |cursor| async move {
+                self.inner
+                    .rpc()
+                    .sessions()
+                    .read_persisted_events(SessionsReadPersistedEventsRequest {
+                        session_id: SessionId::new(session_id),
+                        cursor,
+                        direction: Some(EventsReadDirection::Forward),
+                        max: Some(100),
+                    })
+                    .trace_request("sessions.readPersistedEvents")
+                    .await
+                    .map_err(|error| transport_failure(ProviderOperation::ThreadFork, &error))
+            },
+        )
+        .await
+    }
 }
 
 impl CopilotSession {
+    /// Find the fork cut in the exact live binding's durable event order.
+    pub(super) async fn fork_cut(
+        &self,
+        checkpoint: &CheckpointId,
+        operation: ProviderOperation,
+    ) -> Result<Option<ForkCut>, ProviderError> {
+        resolve_fork_cut(checkpoint, operation, |cursor| async move {
+            self.inner
+                .rpc()
+                .event_log()
+                .read(EventLogReadRequest {
+                    agent_ids: None,
+                    agent_scope: Some(EventsAgentScope::All),
+                    cursor,
+                    direction: Some(EventsReadDirection::Forward),
+                    include_ephemeral: Some(false),
+                    max: Some(100),
+                    types: Some(serde_json::json!("*")),
+                    wait_ms: Some(0),
+                })
+                .trace_request("session.eventLog.read")
+                .await
+                .map_err(|error| transport_failure(operation, &error))
+        })
+        .await
+    }
+
     pub(super) fn client(&self) -> CopilotClient {
         CopilotClient {
             inner: self.inner.client().clone(),
@@ -1246,6 +1309,56 @@ fn mcp_query_failure(error: anyhow::Error) -> ProviderError {
             explanation,
         },
         None => cause,
+    }
+}
+
+async fn resolve_fork_cut<F>(
+    checkpoint: &CheckpointId,
+    operation: ProviderOperation,
+    mut read_page: impl FnMut(Option<String>) -> F,
+) -> Result<Option<ForkCut>, ProviderError>
+where
+    F: Future<Output = Result<EventsReadResult, ProviderError>> + Send,
+{
+    let mut cursor = None;
+    let mut cursors = HashSet::new();
+    let mut found = false;
+    loop {
+        let page = read_page(cursor).await?;
+        if page.cursor_status != EventsCursorStatus::Ok {
+            return Err(native_failure(
+                operation,
+                ProviderFailureKind::HistoryConflict,
+            ));
+        }
+        for event in page
+            .events
+            .into_iter()
+            .filter(|event| event.ephemeral != Some(true))
+        {
+            if found {
+                if event.id == checkpoint.as_str() {
+                    return Err(native_failure(
+                        operation,
+                        ProviderFailureKind::HistoryConflict,
+                    ));
+                }
+                let successor = CheckpointId::new(event.id)
+                    .map_err(|_| native_failure(operation, ProviderFailureKind::Protocol))?;
+                return Ok(Some(ForkCut::Before(successor)));
+            }
+            found = event.agent_id.is_none() && event.id == checkpoint.as_str();
+        }
+        if !page.has_more {
+            return Ok(found.then_some(ForkCut::Tip));
+        }
+        if !cursors.insert(page.cursor.clone()) {
+            return Err(native_failure(
+                operation,
+                ProviderFailureKind::HistoryConflict,
+            ));
+        }
+        cursor = Some(page.cursor);
     }
 }
 

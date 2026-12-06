@@ -1,6 +1,16 @@
 # Project checks
 
+## Exchange completion
+
+A provider turn can end while its checks run. The exchange stays open until Forge collects all its check results, delivers them, and settles any follow-up turns they trigger. Replies produced while check results are outstanding are interim. The final response can appear once the last result reaches the provider.
+
+A prompt that would start a new exchange waits for the current exchange to close. This keeps its provider turns contiguous for `/undo`. If A starts a check and gives an interim reply, the check result and any follow-up turn still belong to A. Exchange B starts only after A closes, so rewinding to A's boundary preserves all of A. An explicit Stop can retire pending check delivery. Results collected afterward are retained as evidence on the stopped exchange.
+
+## Result delivery
+
 Tool-started checks report completion through a Rust-owned internal inbox. `CheckOwnerRuns` retains each admitted run's original invocation receipt; `CheckResults` groups successful results for the same exchange until every outstanding run has been collected, then admits one delivery containing those typed `check_result` elements. Collected failures bypass this wait. A failed command in an unfinished run is reported once with `complete="false"`; the final result follows after collection. The delivery carries command outcomes, captured source identities when available, diagnostic locations and severities, test counts, and a reference to complete logs. Evidence from one source snapshot does not validate later edits.
+
+On the indexed history backend, the supervisor commits the check row, admission event, invocation artifact, and tool receipt before starting the worker. The check belongs to the original exchange and blocks its settlement while the run is outstanding. An explicit Stop records retirement with the exchange close, so the supervisor can finish collecting and save the exact result after Stop. The terminal transaction commits the result and log references with the finished event. Reopening restores the check and its retained logs from that history. Tool retries read committed admission receipts from the same backend.
 
 A check-result delivery asks the agent to give a self-contained answer if it plans to finish. Earlier replies can be folded inside Thought while the agent waits for check results. [Exchange content](timeline.md#exchange-content)
 
@@ -11,13 +21,15 @@ A hidden delivery checks those candidates and the enclosing layout boundary
 before publishing a transcript revision. Retained views share committed
 check evidence by reference.
 
-When a result starts a turn for an older exchange, the host checks whether a later exchange remains in the same agent's current history. If so, further results can still steer their owner, but ordinary user prompts stay in the input queue. After the resumed turn settles, the next prompt starts a new exchange instead of appearing above the conversation it follows.
+Reopening indexed history restores acknowledged check batches into their original exchange as hidden input evidence. Recovery uses only acknowledgements visible at the requested history cutoff. The saved dispatch binding places a result that starts a turn before that turn's items, even when recovery records acceptance after the original callback is lost. A result delivered during a turn takes its acknowledgement position, so response selection can distinguish messages written before and after the result.
 
 Check finalization retains a command's completed result even if later bookkeeping fails. The supervisor catches unexpected worker panics and includes their text in the execution error, so a passing test result cannot conceal the cause of a failed run. Synchronous Git commands used by checkpoint verification cross the runtime-safe command boundary described in [Git repositories](git-repositories.md#commands).
 
 Compact check status uses the retained run-level execution error when no failed command supplies a cause. This keeps post-command checkpoint or persistence failures visible even when every command exited successfully.
 
-The operation `check-result:<run-id>` and its immutable admission receipt live in the separate `check_inbox_*` tables. Admission and its receipt commit together; restart recovery retains accepted and uncertain provider-delivery evidence and retries only proven unsent work. The exchange event loop advances delivery directly, independently of the editor and user-queue suspension, edits, or ordering. Completed results require process collection even if a terminal result was saved earlier. Results can be delivered while another check runs; approvals, lifecycle transitions, and provider availability still gate dispatch. Cancelled or retired exchanges do not resume. Native steering targets only the original exchange; otherwise delivery waits for an idle provider and continues that exchange through the existing provider submission journal. Automatic completion and plan verification retain their own completion gates and do not emit a second tool-result message.
+The inbox commits each `check-result:<run-id>` batch with its admission receipt. Indexed history records the opening under the originating exchange and keeps the batch identity and typed evidence through later delivery transitions. A restarted owner gives the queue fresh revisions. An exact retry uses the committed batch identity and evidence across that revision change. Indexed Stop commits result retirement with the exchange close and preserves any provider acceptance already recorded. Legacy history retains admissions in the `check_inbox_*` tables and advances its result generation on Stop.
+
+Restart recovery preserves accepted and uncertain provider-delivery evidence and retries proven unsent work. The exchange event loop advances delivery independently of the editor and user-queue suspension, edits, or ordering. Completed results require process collection even if a terminal result was saved earlier. Results can be delivered while another check runs, subject to approval, lifecycle, and provider gates. Native steering targets the original exchange. If that exchange has no active turn, delivery waits for an idle provider to continue it. Automatic completion and plan verification use their own completion gates and result delivery.
 
 Pending result delivery remains internal, with no status section or entry in the editable user queue or user-steering section. Info-level events `check_result.collected`, `admitted`, `deferred`, `dispatched`, `accepted`, `delivery_changed`, `settled`, `recovered`, and `retired` identify the session and available exchange, run, input, and submission identities. Deferral logs occur when the input or reason changes, not on every event-loop pass. Diagnostic contents are excluded. Delivery errors have their own error-level events.
 

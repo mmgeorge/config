@@ -250,6 +250,22 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
+    /// Retire a closing session, collecting its provisional native opening if necessary.
+    pub(crate) async fn retire_for_shutdown(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
+        let primary = match self.retire(owner, OwnerCloseReason::Shutdown).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        match self.provider.collect_retired_opening(owner).await {
+            Ok(true) => self.retire(owner, OwnerCloseReason::Shutdown).await,
+            Ok(false) => Err(primary),
+            Err(cleanup) => Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary: vec![cleanup],
+            }),
+        }
+    }
+
     /// Retire one owner's binding and forget its slot, so its next controller opens fresh.
     ///
     /// Retirement closes the slot's observer and engine but keeps the slot, and a controller

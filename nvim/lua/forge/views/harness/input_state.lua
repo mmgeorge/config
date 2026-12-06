@@ -419,7 +419,9 @@ function M.perform(state, action, callback, target, restore)
   local input = state.input
   local id = command.identity()
   local draft
+  local history_settled
   if action.kind == "submit" then
+    if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
     draft = vim.deepcopy(action.message)
     draft.local_only, draft.draft_state = true, "pending"
     draft.operation_id, draft.submission_target = id, target and vim.deepcopy(target)
@@ -498,6 +500,7 @@ function M.perform(state, action, callback, target, restore)
         render(state)
       end
       if failure then notifications.error(failure, "Harness message") end
+      if history_settled then history_settled() end
       if callback then callback(failure or "Harness input changed before the host answered", detail) end
       settle_commits()
       return
@@ -518,6 +521,7 @@ function M.perform(state, action, callback, target, restore)
         entry_id = action.id, operation_id = id, session_id = input.session_id,
         code = result and result.error_code or (detail and detail.code) })
     end
+    if history_settled then history_settled() end
     if callback then callback(failure, detail) end
     settle_commits()
   end)
@@ -607,7 +611,8 @@ function M.retry(state, entry)
   -- The failed row was on screen, so the retried message keeps its row instead of hiding until claimed.
   state.input.follow_up[entry.id] = true
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
-    purpose = entry.purpose, config = entry.config, intent = entry.intent }
+    purpose = entry.purpose, config = entry.config, intent = entry.intent,
+    authored = state.prompt_recall and entry.authored or nil }
   local input = state.input
   M.perform(state, { kind = "submit", message = message }, function(failure)
     if not failure and state.input == input and input.suspended then M.resume(state) end
@@ -654,9 +659,10 @@ end
 ---`restore` puts the text back into the composer when the host rejects the submission and the
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
-function M.submit(state, text, attachments, intent, config, callback, restore, target)
+---@param authored? ForgePromptDraft Exact composer draft when indexed delivery differs from it.
+function M.submit(state, text, attachments, intent, config, callback, restore, target, authored)
   local message = { id = command.identity(), text = text, attachments = attachments,
-    purpose = { kind = "user" }, config = config, intent = intent }
+    purpose = { kind = "user" }, config = config, intent = intent, authored = state.prompt_recall and authored or nil }
   M.perform(state, { kind = "submit", message = message }, callback, target, restore)
   return message.id
 end

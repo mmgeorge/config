@@ -249,7 +249,7 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     /// Render the dispatch policy without changing the prompt's navigation marker.
-    pub(super) fn prompt_with_access(
+    pub(crate) fn prompt_with_access(
         &self,
         id: BlockId,
         source: &str,
@@ -259,7 +259,7 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     /// Show the policy of a restarted attempt beside the original prompt.
-    pub(super) fn restarted_turn(&self, id: BlockId, access_label: &str) -> Result<BufferBlock> {
+    pub(crate) fn restarted_turn(&self, id: BlockId, access_label: &str) -> Result<BufferBlock> {
         let mut block = self.input_row(
             id,
             "Turn restarted",
@@ -271,6 +271,10 @@ impl<'profile> TranscriptRenderer<'profile> {
             .marker_highlight
             .get_or_insert_with(|| "ForgeHarnessPrompt".into());
         Ok(block)
+    }
+
+    pub(crate) fn restarted_turn_id(section_id: &str, turn_id: &str) -> BlockId {
+        BlockId(format!("{section_id}:restart:{turn_id}"))
     }
 
     /// Render user input that reached the provider without a report that the model read it.

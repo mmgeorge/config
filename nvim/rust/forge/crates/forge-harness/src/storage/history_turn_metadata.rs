@@ -46,10 +46,14 @@ impl SqliteStore {
         exchange: &Exchange,
         address: &TurnAddress,
         previous: Option<&crate::provider::retry::ProviderRetry>,
+        now_ms: i64,
     ) -> Result<()> {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.save_event_provider_retry(exchange, address, previous, now_ms);
         }
         let transaction = self.connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -86,6 +90,9 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
+        if self.uses_event_history() {
+            return self.save_event_turn_metadata(exchange, edit);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -114,6 +121,9 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.save_event_settled_turn_metadata(session_id, address, event, now_ms);
         }
         let transaction = self
             .connection
@@ -160,6 +170,13 @@ impl SqliteStore {
         exchange_id: &str,
         turn_id: &str,
     ) -> Result<bool> {
+        if self.uses_event_history() {
+            return Ok(self.latest_exchange_frontier(session_id)?.is_some_and(|frontier| {
+                frontier.id == exchange_id && frontier.turn_count > 0
+                    && (frontier.last_turn.is_some_and(|address| address.scope.turn_id.as_str() == turn_id)
+                        || format!("{}:turn:{}", frontier.id, frontier.turn_count) == turn_id)
+            }));
+        }
         Ok(self.connection.query_row(
             "SELECT ?2 IS (SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?4
                            ORDER BY ordinal DESC LIMIT 1)
@@ -182,6 +199,9 @@ impl SqliteStore {
         address: &TurnAddress,
         started_at_ms: i64,
     ) -> Result<bool> {
+        if self.uses_event_history() {
+            return self.event_native_start_replay(session_id, address, started_at_ms);
+        }
         let Some(owner) = load_owner(&self.connection, session_id, address)? else {
             return Ok(false);
         };
@@ -199,6 +219,9 @@ impl SqliteStore {
         address: &TurnAddress,
         received: &forge_provider_api::CompletedTurn,
     ) -> Result<bool> {
+        if self.uses_event_history() {
+            return self.event_terminal_replay(session_id, address, received);
+        }
         self.read_snapshot(|| {
             let Some(owner) = load_owner(self.connection(), session_id, address)?
                 .filter(|owner| owner.settled)
@@ -225,6 +248,9 @@ impl SqliteStore {
         session_id: &str,
         address: &TurnAddress,
     ) -> Result<Option<String>> {
+        if self.uses_event_history() {
+            return self.event_settled_turn_owner(session_id, address);
+        }
         Ok(load_owner(self.connection(), session_id, address)?
             .filter(|owner| owner.settled)
             .map(|owner| owner.exchange_id))
@@ -384,14 +410,25 @@ mod tests {
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("turn-metadata");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 10)?;
-        store.save_exchange(&exchange)?;
+        let indexed = store.uses_event_history();
         let scope = address.scope.clone().into();
         let evidence = |event| ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
             event,
         };
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+            super::super::test::seed_event_turn_request(&store, &address.scope, 9)?;
+            let start = exchange.observe_provider_evidence(
+                &scope, &evidence(TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10))),
+                10, Vec::new(),
+            )?.turn_start.context("admitted native start")?;
+            assert!(store.save_native_turn_start(&exchange, &start)?);
+        } else {
+            exchange.start_turn(address.clone(), 10)?;
+            store.save_exchange(&exchange)?;
+        }
         let model = |id, observed_at_ms| -> Result<ResolvedModel> {
             Ok(ResolvedModel {
                 model_id: ModelId::new(id)?,
@@ -406,11 +443,16 @@ mod tests {
             Vec::new(),
         )?;
         let edit = changed.turn_metadata.context("accepted model")?;
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER fail_metadata_timing BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'timing rejected'); END;"
+        } else {
             "CREATE TEMP TRIGGER fail_metadata_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'timing rejected'); END;",
-        )?;
-        assert!(store.save_turn_metadata(&exchange, &edit).is_err());
+             BEGIN SELECT RAISE(ABORT,'timing rejected'); END;"
+        })?;
+        let error = store.save_turn_metadata(&exchange, &edit).unwrap_err();
+        assert!(format!("{error:#}").contains("timing rejected"));
         let restored = store
             .load_exchange(&exchange.id)?
             .context("metadata owner")?;
@@ -421,11 +463,16 @@ mod tests {
                 .resolved_model()
                 .is_none()
         );
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "DROP TRIGGER fail_metadata_timing;
+             CREATE TEMP TRIGGER forbid_metadata_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.kind = 'exchange_opened'
+             BEGIN SELECT RAISE(ABORT,'metadata rewrote exchange history'); END;"
+        } else {
             "DROP TRIGGER fail_metadata_timing;
              CREATE TEMP TRIGGER forbid_metadata_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'metadata rewrote exchange history'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'metadata rewrote exchange history'); END;"
+        })?;
         store.save_turn_metadata(&exchange, &edit)?;
         let restored = store
             .load_exchange(&exchange.id)?
@@ -443,16 +490,34 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER forbid_metadata_rewrite")?;
-        let completed = crate::turn::test_support::completed_event(
-            &address,
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-            18,
-        );
-        exchange.observe_event(&completed, 18)?;
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 19)?;
-        store.save_exchange(&exchange)?;
+        let outcome = crate::turn::TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal };
+        if indexed {
+            let message = exchange.observe_provider_evidence(&scope, &ProviderEvent::Item {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                item_id: forge_provider_api::ItemId::new("history-body")?,
+                event: forge_provider_api::ItemEvent::Started(forge_provider_api::ItemStart::AgentMessage(
+                    forge_provider_api::AgentMessageStart {
+                        text: "retained message".to_owned().into(),
+                        classification: forge_provider_api::MessageClassification::Unclassified,
+                    },
+                )),
+            }, 16, Vec::new())?.message.context("admitted message")?;
+            assert!(store.save_addressed_item_admission(&exchange, Some(&message), None)?);
+            let result = forge_provider_api::TurnResult::new(outcome, 18, None, Vec::new(), Vec::new(), None)?;
+            let receipt = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+            let terminal = exchange.prepare_terminal_turn(&address, &receipt, 18)?
+                .context("terminal evidence")?;
+            store.save_terminal_turn(&exchange, &terminal)?;
+            exchange.apply_terminal_turn(&terminal);
+            exchange.finish(crate::exchange::ExchangeOutcome::Complete, 19)?;
+            store.save_event_exchange_close(&exchange)?;
+        } else {
+            let completed = crate::turn::test_support::completed_event(&address, outcome, 18);
+            exchange.observe_event(&completed, 18)?;
+            exchange.finish(crate::exchange::ExchangeOutcome::Complete, 19)?;
+            store.save_exchange(&exchange)?;
+        }
         let diagnostic = TurnEvent::Error {
             error: ProviderFailure::new(
                 ProviderOperation::TurnStart,
@@ -460,7 +525,13 @@ mod tests {
             ),
         };
         store.connection().execute(
-            "DELETE FROM exchange_source_order WHERE exchange_id=?1",
+            if indexed {
+                "DELETE FROM content_chunk WHERE stream_id IN (
+                   SELECT stream_id FROM session_event WHERE exchange_id=?1 AND kind = 'message_opened'
+                 )"
+            } else {
+                "DELETE FROM exchange_source_order WHERE exchange_id=?1"
+            },
             [&exchange.id],
         )?;
         assert!(store.load_exchange(&exchange.id).is_err());

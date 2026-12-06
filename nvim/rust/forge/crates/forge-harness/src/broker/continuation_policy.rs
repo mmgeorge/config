@@ -208,11 +208,15 @@ impl ContinuationHistory<'_> {
 mod tests {
     use super::*;
     use crate::broker::test::{completed_interaction, planning_question_broker, repository};
+
     #[test]
     fn continuation_follows_unreported_managed_turns_without_loading_source_history() -> Result<()> {
         let workspace = repository();
         let data = tempfile::tempdir()?;
         let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+        if broker.store.uses_event_history() {
+            return indexed_managed_continuation(&mut broker, data.path());
+        }
         let mut parent = completed_interaction("parent", &broker.session.id, Vec::new());
         parent.phase = crate::exchange::ExchangePhase::Running;
         broker.store.save_exchange(&parent)?;
@@ -271,6 +275,88 @@ mod tests {
         Ok(())
     }
 
+    fn indexed_managed_continuation(broker: &mut HarnessBroker, data: &std::path::Path) -> Result<()> {
+        use crate::{agent::Agent, exchange::ExchangeOutcome, storage::test};
+        use anyhow::Context;
+        use forge_provider_api::turn::{TurnCompletionReason, TurnStarted};
+        use forge_provider_api::{ProviderEvent, TurnEvent, TurnResult};
+        use rusqlite::params;
+
+        let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Inspect".into(), 1);
+        let sibling = Exchange::agent_admission(&broker.session.id, 2, "Other work".into(), 2);
+        broker.store.save_event_exchange_opening(&parent)?;
+        broker.store.save_event_exchange_opening(&sibling)?;
+        let mut agent = Agent::pending(&broker.session.id, "review", "Inspect", 3);
+        agent.selection = Some(test::managed_child_selection(&broker.session, &agent.definition)?);
+        let mut task = AgentTask {
+            id: "managed-child-exchange".into(),
+            session_id: broker.session.id.clone(),
+            agent_id: agent.id.clone(),
+            operation_id: "inspect-operation".into(),
+            ordinal: 1,
+            source: AgentSource::Model,
+            parent_exchange_id: parent.id.clone(),
+            message: "Inspect".into(),
+            state: ExchangeState::Queued,
+            final_response: None,
+            error: None,
+            parent_reported: false,
+            cancelled_by: None,
+            created_at_ms: 3,
+            last_activity_at_ms: None,
+            completed_at_ms: None,
+        };
+        parent.append_agent_task(&task)?;
+        broker.store.admit_agent_task(&agent, &task, &parent, None)?;
+        broker.store.start_agent_inbox_task(&agent, &task.id, &[])?;
+        let mut child = broker.store.load_exchange(&task.id)?.context("missing indexed assignment")?;
+        let address = crate::turn::test_support::address(&child, "token-limited-turn");
+        test::seed_event_turn_request(&broker.store, &address.scope, 4)?;
+        let start = child.observe_provider_evidence(
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(5)),
+            },
+            5,
+            Vec::new(),
+        )?.turn_start.context("missing indexed native start")?;
+        assert!(broker.store.save_native_turn_start(&child, &start)?);
+        let completed = crate::provider::test_support::completed_turn(
+            address.scope.clone(),
+            TurnResult::new(
+                TurnOutcome::Completed { stop_reason: TurnCompletionReason::TokenLimit },
+                6, None, Vec::new(), Vec::new(), None,
+            )?,
+        )?;
+        let terminal = child.prepare_terminal_turn(&address, &completed, 6)?
+            .context("missing indexed native terminal evidence")?;
+        broker.store.save_terminal_turn(&child, &terminal)?;
+        child.apply_terminal_turn(&terminal);
+        child.finish(ExchangeOutcome::Complete, 7)?;
+        task.state = ExchangeState::Complete;
+        task.completed_at_ms = Some(7);
+        broker.store.complete_agent_task(&agent, &task, &child)?;
+
+        assert!(broker.store.load_exchange(&task.id)?.is_some());
+        let database = test::raw_connection(data)?;
+        let changed = database.execute(
+            "UPDATE session_event SET details = json_remove(details, '$.ordinal')
+             WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_opened'",
+            params![agent.id, task.id],
+        )?;
+        assert_eq!(changed, 1);
+        assert!(broker.store.load_exchange(&task.id).is_err());
+        assert!(broker.requires_explicit_continuation(&parent)?);
+        assert!(!broker.requires_explicit_continuation(&sibling)?);
+
+        task.parent_reported = true;
+        broker.store.save_agent_task(&task)?;
+        assert!(!broker.requires_explicit_continuation(&parent)?);
+        Ok(())
+    }
+
     #[test]
     fn continuation_reads_only_observed_turns_of_the_exact_parent_invocation() -> Result<()> {
         use crate::provider::{EventScope, ThreadOwner, events::NativeEventSource};
@@ -295,6 +381,13 @@ mod tests {
         let foreign_parent = InvocationScope::new(owner, parent.exchange_id.clone());
         let exchange = root(&parent)?;
         let foreign_exchange = root(&foreign_parent)?;
+        if broker.store.uses_event_history() {
+            // Indexed continuation has no provider-native observation authority.
+            assert!(broker.store.list_observed_agent_heads(&broker.session.id)?.is_empty());
+            assert!(!broker.requires_explicit_continuation(&exchange)?);
+            assert!(!broker.requires_explicit_continuation(&foreign_exchange)?);
+            return Ok(());
+        }
 
         let child = AgentId::new("provider-child")?;
         let invocation = InvocationScope::new(
@@ -328,7 +421,7 @@ mod tests {
             );
             apply(1, ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted { started_at_ms: 1 }),
+                event: TurnEvent::Started(TurnStarted::new(1)),
             })?;
             apply(2, ProviderEvent::Item {
                 thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),

@@ -2,7 +2,7 @@
 //! announcement fails, a fork interrupted before its task ran, and full initialization after
 //! services-only initialization.
 
-use super::super::{prepare_new_session, prepare_provider_fork, start_session_fork};
+use super::super::{prepare_new_session, start_session_fork};
 use super::bootstrap::{initialize, service};
 use super::owner_transition::finish_first_exchange;
 use super::response_for;
@@ -291,22 +291,7 @@ async fn resolving_an_interrupted_fork_records_its_failure() -> Result<()> {
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move { while let Ok(Some(_)) = output.recv().await {} });
     finish_first_exchange(&service, &registry.resolve(&source).await?, &source, &sink).await?;
-    let provider = registry.runtime.provider_handle();
-    let capability = &provider.descriptor().capability;
-    let preparation = prepare_provider_fork(
-        std::path::Path::new(&registry.initialize.data_root),
-        &registry.initialize.client_id,
-        registry.initialize.provider.kind.as_str(),
-        capability,
-        &source,
-        &json!({}),
-        crate::broker::ForkOptions {
-            target: crate::broker::ForkTarget::Conversation,
-            source_is_executing: &|| false,
-        },
-    )?;
-
-    let child = registry.resolve(&preparation.child.id).await?;
+    let (child, _) = super::fork::interrupted_fork(&registry, &source, false, json!({})).await?;
     let state = child.broker.lock().await.provider_fork_state();
     let ProviderForkState::Failed { message, .. } = state else {
         panic!("interrupted fork must fail, found {state:?}");
@@ -474,20 +459,31 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         .open_session(3, request(Some(session_id.clone())))
         .await?;
     assert!(reopened.error().is_none(), "{:?}", reopened.error());
-    let restored = SqliteStore::open(data.path())?
-        .load_exchange("host-interrupted")?
+    let store = SqliteStore::open(data.path())?;
+    let restored = store.load_exchange("host-interrupted")?
         .context("the interrupted exchange is missing")?;
     assert_eq!(
         restored.state(),
         crate::exchange::ExchangeState::Interrupted
     );
+    let comparison = if store.uses_event_history() {
+        let manifest = |id: Option<&str>| -> Result<_> {
+            store
+                .load_checkpoint(id.context("exchange has no checkpoint reference")?)?
+                .context("checkpoint manifest is missing")
+        };
+        let before = manifest(restored.checkpoint_before.as_deref())?;
+        let after = manifest(restored.checkpoint_after.as_deref())?;
+        crate::checkpoint::checkpoint_diff(
+            &store.objects, &restarted.repositories.reads, &restarted.diff, &before, &after,
+        ).await?
+    } else {
+        restored.checkpoint_diff_text.context("closing comparison is missing")?
+    };
     assert!(
-        restored
-            .checkpoint_diff_text
-            .as_deref()
-            .is_some_and(|diff| diff.contains("edited before the stop")),
+        comparison.contains("edited before the stop"),
         "session start left the exchange without its closing comparison: {:?}",
-        restored.checkpoint_diff_text
+        comparison
     );
     restarted.shutdown(Duration::from_secs(5)).await?;
     Ok(())

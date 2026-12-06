@@ -79,7 +79,7 @@ mod thought;
 pub(crate) mod tool_duration;
 
 pub use change::ProviderChangeIndex;
-pub(crate) use change::ProviderDiffBuilder;
+pub(crate) use change::{ProviderDiffBuilder, change_paths};
 pub(crate) use change_result::{CheckpointComparison, ExchangeChangeResult};
 pub use checklist::{ChecklistItem, ChecklistSnapshot, ChecklistTracker};
 pub(crate) use checklist::ChecklistAttribution;
@@ -94,6 +94,7 @@ pub use node::{
     ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
     InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
+pub(crate) use node::PlanSubmissionNodes;
 pub use opening::{ExchangeOpening, TaskStart};
 pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
 pub(crate) use record::{HostFileChangeEdit, MessagePredecessor};

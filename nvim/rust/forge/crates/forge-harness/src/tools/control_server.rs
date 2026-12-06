@@ -523,6 +523,7 @@ async fn tool_result(
         .call(
             handler,
             ToolCall {
+                item_id: None,
                 id: ToolCallId::new(format!("mcp:{identity}:{id}"))?,
                 name,
                 arguments: params

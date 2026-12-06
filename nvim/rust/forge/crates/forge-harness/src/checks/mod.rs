@@ -36,6 +36,7 @@ pub use activity::{CheckActivity, CheckCommandActivity};
 pub(crate) use applicability::ChangeInventory;
 pub use applicability::{CheckApplicability, CheckTrigger};
 pub(crate) use automatic::AutomaticChecks;
+pub(crate) use changes::read_baseline_checkpoint;
 pub(crate) use config::CHECK_CONFIG_PATH;
 #[cfg(test)]
 pub(crate) use config::configure_fixture;
@@ -59,7 +60,7 @@ pub(crate) use reservation::CheckReservation;
 pub(crate) use reservation::MutationReservation;
 pub(crate) use response::DetailRequest;
 pub use selection::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
-pub(crate) use supervisor::{CheckAdmission, CheckDeadline};
+pub(crate) use supervisor::{CheckAdmission, CheckDeadline, decode_saved_record};
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};
 pub(crate) use tools::CheckAuthority;
 pub(crate) use tools::{CheckOverrides, ConfigureChecks, UserDefinitionChange};

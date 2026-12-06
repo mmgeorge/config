@@ -56,10 +56,7 @@ impl HarnessBroker {
             label: &self.session.provider_label,
             capability: &self.capability,
             native_history: self.session.provider_session_id.is_some(),
-            newest_session_compaction_ms:
-                crate::exchange::rollback::RewindProvider::newest_session_compaction(
-                    &self.store.list_session_event(&self.session.id)?,
-                ),
+            newest_session_compaction_ms: self.store.newest_session_compaction(&self.session.id)?,
         })
     }
 
@@ -192,7 +189,7 @@ impl HarnessBroker {
         if let Some(first) = exchanges.first() {
             self.release_automatic_session_name(&first.prompt)?;
         }
-        self.rolled_back_events(&rewind.exchanges[0])
+        self.rolled_back_events(&rewind.exchanges)
     }
 
     /// Record that native history now ends at the rewind checkpoint.
@@ -211,6 +208,49 @@ impl HarnessBroker {
         session.last_compaction_turn = None;
         session.acquire_lease(&self.client_id)?;
         session.updated_at_ms = self.clock.now_ms();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{Compaction, CompactionState};
+    use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
+
+    #[test]
+    fn rewind_uses_the_latest_session_compaction_that_may_have_replaced_history() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let mut broker = crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        let session_id = broker.session.id.clone();
+        let thread_id = crate::provider::ThreadOwner::root(&session_id).thread_id().to_string();
+        let event = |id: &str, created_at_ms, started_at_ms, state| SessionEventRecord {
+            id: id.to_owned(),
+            session_id: session_id.clone(),
+            owner: TimelineOwner::session(&session_id),
+            created_at_ms,
+            detail: SessionEventKind::Compaction {
+                compaction: Box::new(Compaction {
+                    id: id.to_owned(),
+                    thread_id: thread_id.clone(),
+                    state,
+                    manual: true,
+                    started_at_ms,
+                    completed_at_ms: None,
+                    result: Default::default(),
+                }),
+            },
+        };
+
+        broker.store.save_session_event(&event("completed", 20, Some(10), CompactionState::Running))?;
+        broker.store.save_session_event(&event("completed", 20, Some(10), CompactionState::Completed))?;
+        broker.store.save_session_event(&event("uncertain", 30, None, CompactionState::Unconfirmed))?;
+        broker.store.save_session_event(&event("running", 40, Some(40), CompactionState::Running))?;
+        assert_eq!(broker.rewind_provider()?.newest_session_compaction_ms, Some(30));
+
+        broker.store.save_session_event(&event("uncertain", 30, None, CompactionState::Failed))?;
+        assert_eq!(broker.rewind_provider()?.newest_session_compaction_ms, Some(10));
         Ok(())
     }
 }

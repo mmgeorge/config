@@ -284,12 +284,9 @@ impl AdmissionRegistry {
             let runtime = store.read_runtime(&snapshot)?;
             Ok((
                 snapshot,
-                membership.map(|(id, _)| {
-                    store.connection.query_row(
-                        "SELECT coalesce(json_extract(payload,'$.awaiting_input')=1 AND json_type(payload,'$.elicitation')='object',0) FROM exchange_record WHERE session_id=?1 AND id=?2",
-                        rusqlite::params![session_id, id], |row| row.get::<_, bool>(0),
-                    ).optional()
-                }).transpose()?,
+                membership
+                    .map(|(id, _)| store.admission_exchange(session_id, id))
+                    .transpose()?,
                 refresh_membership
                     .then(|| store.admission_exchange_ids(session_id))
                     .transpose()?,
@@ -383,9 +380,16 @@ impl SqliteStore {
     }
 
     fn read_admission(&self, session_id: &str) -> Result<AdmissionSnapshot> {
-        let encoded: Option<String> = self
-            .connection
-            .query_row(
+        let active = self.load_active_task(session_id)?;
+        let mut snapshot: AdmissionSnapshot = if self.uses_event_history() {
+            AdmissionSnapshot {
+                session: AdmissionSession { id: session_id.to_owned() },
+                task_revision: active.as_ref().map(|task| task.revision.clone()),
+                task: None,
+                has_elicitation: false,
+            }
+        } else {
+            let encoded: Option<String> = self.connection.query_row(
                 "SELECT json_object(
                 'session',json_object('id',s.id),
                 'task_revision',json_extract(s.payload,'$.session.active_task.revision'),
@@ -397,10 +401,8 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?;
-        let mut snapshot: AdmissionSnapshot = serde_json::from_str(
-            &encoded.context("admission session is missing or incompatible")?,
-        )?;
-        let active = self.load_active_task(session_id)?;
+            serde_json::from_str(&encoded.context("admission session is missing or incompatible")?)?
+        };
         snapshot.task = active.as_ref().map(|task| AdmissionTask {
             id: task.revision.as_str().into(),
             status: task.status(),
@@ -416,15 +418,51 @@ impl SqliteStore {
             }
             _ => false,
         });
-        let exchange_wait: bool = self.connection.query_row(
+        let exchange_wait: bool = if self.uses_event_history() {
+            !self.event_waiting_exchanges(session_id)?.is_empty()
+        } else {
+            self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM exchange_record WHERE session_id=?1 AND agent_id=?2 AND json_extract(payload,'$.awaiting_input')=1 AND json_type(payload,'$.elicitation')='object')",
             rusqlite::params![session_id, crate::session::HarnessSession::primary_agent_id(session_id)], |row| row.get(0),
-        )?;
+            )?
+        };
         snapshot.has_elicitation = plan_wait || exchange_wait;
         Ok(snapshot)
     }
 
+    fn admission_exchange(&self, session_id: &str, id: &str) -> Result<Option<bool>> {
+        if self.uses_event_history() {
+            if self.event_waiting_exchanges(session_id)?.iter().any(|waiting| waiting == id) {
+                return Ok(Some(true));
+            }
+            let active: bool = self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2
+                    AND state IN ('queued', 'running', 'finalizing'))",
+                rusqlite::params![session_id, id],
+                |row| row.get(0),
+            )?;
+            return Ok(active.then_some(false));
+        }
+        Ok(self.connection.query_row(
+            "SELECT coalesce(json_extract(payload,'$.awaiting_input')=1 AND json_type(payload,'$.elicitation')='object',0)
+             FROM exchange_record WHERE session_id=?1 AND id=?2",
+            rusqlite::params![session_id, id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
     fn admission_exchange_ids(&self, session_id: &str) -> Result<HashMap<String, bool>> {
+        if self.uses_event_history() {
+            let mut statement = self.connection.prepare(
+                "SELECT id FROM exchange WHERE session_id = ?1 AND state IN ('queued', 'running', 'finalizing')"
+            )?;
+            let mut owned = statement.query_map([session_id], |row| Ok((row.get(0)?, false)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            for waiting in self.event_waiting_exchanges(session_id)? {
+                owned.insert(waiting, true);
+            }
+            return Ok(owned);
+        }
         let mut statement = self
             .connection
             .prepare("SELECT id,coalesce(json_extract(payload,'$.awaiting_input')=1 AND json_type(payload,'$.elicitation')='object',0) FROM exchange_record WHERE session_id=?1")?;

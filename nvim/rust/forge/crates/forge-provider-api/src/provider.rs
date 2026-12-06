@@ -120,6 +120,20 @@ pub trait Provider: Send + Sync + 'static {
         Err(UnsupportedCapability(ProviderFeature::NativeFork).into())
     }
 
+    /// Prove that a checkpoint belongs to the exact binding and native history given by the caller.
+    /// Return false when this adapter cannot establish membership. This read leaves history intact.
+    async fn thread_contains_checkpoint(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        history: &ProviderSessionId,
+        checkpoint: &CheckpointId,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(ProviderOperation::Inspect)?;
+        let _ = (binding, history, checkpoint);
+        Ok(false)
+    }
+
     /// Compact settled history and return correlated completion evidence and its event watermark.
     /// Require SessionOperation scope with the same ID as the context; reject a mismatched scope,
     /// active execution, or unsupported compaction before effects. An RPC acknowledgement alone

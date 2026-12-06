@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{BlockAnchor, BlockMetadata, BufferBlock, DeferredSection, TextPosition};
-use forge_buffer::identity::{BlockId, DocumentId, ViewId};
+use forge_buffer::identity::{BlockId, DocumentId, FoldId, ViewId};
 use forge_buffer::patch::BufferPatch;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
@@ -13,7 +13,7 @@ use super::document::{
     FoldLeafReplacement, TranscriptChange, TranscriptDocument, TranscriptEntry, TranscriptSource,
 };
 
-const PAGE_BYTES: usize = 64 * 1024;
+pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -1384,6 +1384,23 @@ impl SectionProjection {
         self.nodes.choice.get(id).copied()
     }
 
+    pub(super) fn entry_owner(&self, node: &str) -> Option<&str> {
+        self.owner.get(node).map(String::as_str)
+    }
+
+    pub(super) fn expanded_folds(&self, entry: &str) -> HashSet<FoldId> {
+        self.entry_sections.get(entry).into_iter().flatten()
+            .filter(|node| self.expansion(node) == Some(true))
+            .map(|node| FoldId(node.clone()))
+            .collect()
+    }
+
+    pub(super) fn keep_expansions(&mut self, folds: &HashSet<FoldId>) {
+        for fold in folds {
+            self.nodes.keep_expansion_on_settlement(fold.0.clone());
+        }
+    }
+
     /// Rejects retired identities before any source materialization can occur.
     pub fn admit(&self, view: &ViewId, sequence: u64, id: &str, generation: u64) -> Result<bool> {
         let last = self.view.get(view).context("node view is closed")?;
@@ -1411,6 +1428,16 @@ impl SectionProjection {
         &mut self,
         source: &mut TranscriptDocument,
         request: SectionRequest<'_>,
+    ) -> Result<()> {
+        self.set_after_source_page(source, request, false)
+    }
+
+    /// Apply the view intent after a demand source potentially advanced its byte cursor.
+    pub(super) fn set_after_source_page(
+        &mut self,
+        source: &mut TranscriptDocument,
+        request: SectionRequest<'_>,
+        source_advanced: bool,
     ) -> Result<()> {
         let SectionRequest {
             view,
@@ -1545,7 +1572,7 @@ impl SectionProjection {
                 let before = page_boundary(&loaded.block, id);
                 let after = page_boundary(&candidate.block.iter().collect::<Vec<_>>(), id);
                 ensure!(
-                    after.is_none() || after != before,
+                    source_advanced || after.is_none() || after != before,
                     "section loading made no progress for {id}: previous={before:?}, prepared={after:?}"
                 );
             }
@@ -1722,16 +1749,35 @@ fn render(
         }
         let source_block = source[cursor];
         if let Some(node) = &source_block.metadata.node
-            && !source_block.metadata.fold.is_empty()
             && (node.kind == forge_buffer::node::NodeKind::Message
+                && (node.more || !source_block.metadata.fold.is_empty())
                 || node.kind == forge_buffer::node::NodeKind::Group
-                    && source_block.metadata.fold[0].heading_start.is_some()
-                    && source_block.metadata.fold[0].end.block == source_block.id)
+                    && source_block.metadata.fold.first().is_some_and(|fold| {
+                        fold.heading_start.is_some() && fold.end.block == source_block.id
+                    }))
         {
             let id = &node.id.0;
-            let block = super::message::project(source_block, node, intent.get(id).copied())?;
+            let mut block = super::message::project(source_block, node, intent.get(id).copied())?;
+            let more = node.more
+                && block.metadata.node.as_ref().is_some_and(|node| {
+                    node.display == forge_buffer::node::NodeDisplay::Full
+                });
+            let boundary = more.then(|| deferred_body(source_block, &node.id, revision)).transpose()?;
+            if more {
+                let published = block.metadata.node.as_mut().context("message lost its node")?;
+                published.loaded_rows = block.text.row_count();
+                published.loaded_bytes = block.text.byte_count();
+                if let Some(fold) = block.metadata.fold.iter_mut().find(|fold| fold.id == node.id) {
+                    let boundary = boundary.as_ref().expect("deferred message has a visible boundary");
+                    fold.end = BlockAnchor {
+                        block: boundary.id.clone(),
+                        position: TextPosition { row: boundary.text.row_count(), column: 0 },
+                    };
+                }
+            }
             budget.consume(std::slice::from_ref(&block))?;
             output.push(block);
+            output.extend(boundary);
             cursor += 1;
             continue;
         }
@@ -1791,29 +1837,7 @@ fn render(
                     .is_some_and(|node| node.more));
             let boundary = more && !within_file;
             if boundary {
-                output.push(BufferBlock {
-                    id: BlockId(format!("{id}:deferred-body")),
-                    text: BufferText::from_rows([if boundary {
-                        "  More content available"
-                    } else {
-                        ""
-                    }])?,
-                    metadata: BlockMetadata {
-                        transcript_exchange: source_block.metadata.transcript_exchange.clone(),
-                        content_node: Some(original.id.clone()),
-                        section: if boundary {
-                            vec![DeferredSection {
-                                id: original.id.clone(),
-                                revision,
-                                open: true,
-                                more: true,
-                            }]
-                        } else {
-                            Vec::new()
-                        },
-                        ..Default::default()
-                    },
-                });
+                output.push(deferred_body(source_block, &original.id, revision)?);
             }
             let last = output[heading + 1..].last().unwrap_or(&output[heading]);
             let mut fold = original.clone();
@@ -1886,6 +1910,19 @@ fn render(
         }
     }
     Ok(false)
+}
+
+fn deferred_body(source: &BufferBlock, id: &FoldId, revision: u64) -> Result<BufferBlock> {
+    Ok(BufferBlock {
+        id: BlockId(format!("{}:deferred-body", id.0)),
+        text: BufferText::from_rows(["  More content available"])?,
+        metadata: BlockMetadata {
+            transcript_exchange: source.metadata.transcript_exchange.clone(),
+            content_node: Some(id.clone()),
+            section: vec![DeferredSection { id: id.clone(), revision, open: true, more: true }],
+            ..Default::default()
+        },
+    })
 }
 
 fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<BufferBlock> {

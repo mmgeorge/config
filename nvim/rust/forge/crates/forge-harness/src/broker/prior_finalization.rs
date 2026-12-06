@@ -149,8 +149,7 @@ impl HarnessBroker {
                     .complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
                 runtime.checkpoint.take();
                 state.exchange.finalization_error = None;
-                state.exchange.finish(outcome, self.clock.now_ms())?;
-                return self.finish_prior_finalization(state, events);
+                return self.close_prior_without_checkpoint(state, outcome, events);
             }
             if let Some(task) = runtime.checkpoint.take() {
                 return Ok(PriorFinalizationAction::Initial(PriorInitialJob { task }));
@@ -161,8 +160,7 @@ impl HarnessBroker {
             self.visit_provider_exchanges(&state.exchange, |exchange| changes.record(exchange))?;
             state.exchange.attributed_diff_text = changes.finish();
             state.exchange.attributed_matches_checkpoint = false;
-            state.exchange.finish(outcome, self.clock.now_ms())?;
-            return self.finish_prior_finalization(state, events);
+            return self.close_prior_without_checkpoint(state, outcome, events);
         }
         Ok(PriorFinalizationAction::Final(Box::new(PriorFinalJob {
             capture: self.prepare_final_checkpoint(&state.exchange, outcome)?,
@@ -208,12 +206,32 @@ impl HarnessBroker {
         }
     }
 
+    /// Commit a prior outcome that needs no closing workspace checkpoint.
+    fn close_prior_without_checkpoint(
+        &mut self,
+        state: &mut PriorFinalization,
+        outcome: crate::exchange::ExchangeOutcome,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<PriorFinalizationAction> {
+        let now_ms = self.clock.now_ms();
+        if self.store.uses_event_history() {
+            state.exchange.commit_finish(outcome, now_ms, |closed, _| {
+                self.store.save_event_exchange_close(closed)
+            })?;
+        } else {
+            state.exchange.finish(outcome, now_ms)?;
+        }
+        self.finish_prior_finalization(state, events)
+    }
+
     fn finish_prior_finalization(
         &mut self,
         state: &mut PriorFinalization,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
-        self.store.save_exchange(&state.exchange)?;
+        if !self.store.uses_event_history() {
+            self.store.save_exchange(&state.exchange)?;
+        }
         if self
             .exchange_runtime
             .as_ref()
@@ -231,6 +249,10 @@ impl HarnessBroker {
             "exchange_complete",
             json!({"id":state.exchange.id,"state":state.exchange.state()}),
         )?);
+        if self.store.uses_event_history() {
+            let exchange = self.load_committed_live_interaction(&state.exchange)?;
+            self.publish_indexed_settlement(exchange, events)?;
+        }
         Ok(PriorFinalizationAction::Ready)
     }
 

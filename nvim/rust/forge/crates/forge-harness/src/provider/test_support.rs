@@ -4,12 +4,27 @@ mod fixture;
 pub(crate) use collect::ProviderTestSession;
 pub(crate) use fixture::{EventFixtureProvider, call_tool};
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use super::{
     HarnessEventSink, InvocationScope, MessageClassification, ProviderEvent, TestMessageContent,
     TurnAddress,
 };
+
+/// Attach a fixture adapter to the bridge backed by the host's own history and permissions.
+pub(crate) fn host_fixture_provider(
+    root: &Path,
+    permissions: Arc<super::approval::PermissionCoordinator>,
+    trace: Arc<crate::trace::TraceStore>,
+    native: Arc<EventFixtureProvider>,
+) -> Arc<super::Provider> {
+    Arc::new(super::Provider::new(
+        native.registration(),
+        permissions,
+        trace,
+        root.to_owned(),
+    ))
+}
 
 /// Render one turn input as a single-channel provider sees it: its own `<forge>` block, then the
 /// user's words. Fixtures match on this text.

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod ownership;
 mod planning;
+pub(crate) use planning::{execution_event, lifecycle_event};
 mod status_agent;
 pub mod stream;
 pub use ownership::{TimelineEvent, TimelineOwner};
@@ -750,6 +751,13 @@ pub(crate) fn restore_exchange_reports(exchange: &mut Exchange, plan_file: &Plan
     });
 }
 
+/// Match a catalog run to metadata retained by that run or its independent child session.
+pub(crate) fn agent_owns_exchange(run: &Agent, exchange: &Exchange) -> bool {
+    exchange.agent_id == run.id
+        || (exchange.session_id == run.id
+            && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(&run.id))
+}
+
 fn project_agent_tree(
     result: &mut Vec<TimelineEntry>,
     agent_run_list: Vec<Agent>,
@@ -787,9 +795,14 @@ fn project_agent_tree(
         if exchange.disposition() != crate::exchange::HistoryDisposition::Current {
             continue;
         }
-        if !attached_exchange.contains(&exchange.id) {
+        if !attached_exchange.contains(&exchange.id)
+            && let Some(run) = run_by_id.get(exchange.agent_id.as_str()).or_else(|| {
+                run_by_id.get(exchange.session_id.as_str())
+                    .filter(|run| agent_owns_exchange(run, &exchange))
+            })
+        {
             unattached_by_run
-                .entry(exchange.agent_id.clone())
+                .entry(run.id.clone())
                 .or_default()
                 .push(exchange.id.clone());
         }
@@ -836,7 +849,7 @@ fn build_agent_entry(
         .filter_map(|id| {
             if exchange_by_id
                 .get(id)
-                .is_some_and(|exchange| exchange.agent_id == run.id)
+                .is_some_and(|exchange| agent_owns_exchange(run, exchange))
             {
                 exchange_by_id.remove(id)
             } else {

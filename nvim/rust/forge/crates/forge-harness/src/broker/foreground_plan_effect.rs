@@ -667,6 +667,7 @@ impl HarnessBroker {
     pub(crate) fn commit_plan_submission(
         &mut self,
         interaction: &mut Exchange,
+        scope: &crate::provider::InvocationScope,
         current: &mut PlanRecord,
         permit: &crate::task::TaskPermit,
         entry_id: Option<&crate::task::TaskInputId>,
@@ -743,54 +744,44 @@ impl HarnessBroker {
                 )?;
                 plan.retire_delivered_review(delivery, unplaced);
                 PlanStateMachine::apply(&mut plan, PlanEvent::PlanSubmitted, self.clock.now_ms())?;
-                self.task_controller.apply_with_plan_document(
-                    &mut self.store,
-                    permit,
-                    self.plan_file.guard_working_document(&document),
-                    crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
-                    Default::default(),
-                    self.clock.now_ms(),
-                )?;
-                self.record_plan_trace("plan_submitted", plan_trace_fields(&plan));
-                let node_start = interaction.node_list.len();
+                let now_ms = self.clock.now_ms();
                 let source_start = interaction.source_node_count();
-                if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
-                    let lifecycle = self
-                        .store
-                        .list_plan_lifecycle(&self.session.id)?
-                        .into_iter()
-                        .rev()
+                let resolution = if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
+                    self.store.list_plan_lifecycle(&self.session.id)?.into_iter().rev()
                         .find(|item| {
                             item.plan_id == plan.id
                                 && item.kind == PlanLifecycleKind::ChangesRequested
                                 && item.user_revision == plan.user_revision
-                        });
-                    if let Some(lifecycle) = lifecycle.filter(|item| !item.annotation.is_empty()) {
-                        interaction.append_content_node(ExchangeNode::PlanCommentResolution {
-                            resolution: crate::exchange::PlanCommentResolution {
-                                id: format!(
-                                    "{}:resolved-comments:{}",
-                                    interaction.id, plan.user_revision
-                                ),
-                                annotation: lifecycle.annotation,
-                                created_at_ms: self.clock.now_ms(),
-                            },
-                        });
-                    }
-                }
-                interaction.append_content_node(ExchangeNode::ArtifactChange {
-                    change: crate::exchange::ArtifactChange {
+                        })
+                        .filter(|item| !item.annotation.is_empty())
+                        .map(|lifecycle| crate::exchange::PlanCommentResolution {
+                            id: format!(
+                                "{}:resolved-comments:{}",
+                                interaction.id, plan.user_revision
+                            ),
+                            annotation: lifecycle.annotation,
+                            created_at_ms: now_ms,
+                        })
+                } else {
+                    None
+                };
+                let nodes = crate::exchange::PlanSubmissionNodes {
+                    resolution,
+                    artifact: crate::exchange::ArtifactChange {
                         id: format!("{}:artifact:{}", interaction.id, plan.model_revision),
                         path: plan.working_path.clone(),
                         revision_request: false,
                         diff_text,
                         declaration,
-                        created_at_ms: self.clock.now_ms(),
+                        created_at_ms: now_ms,
                     },
-                });
+                };
                 let lifecycle = PlanLifecycleRecord {
                     title: plan.title.clone(),
-                    anchor: Some(crate::plan::ExchangeAnchor::capture(interaction)),
+                    anchor: Some(crate::plan::ExchangeAnchor {
+                        exchange_id: interaction.id.clone(),
+                        node_count: source_start + usize::from(nodes.resolution.is_some()) + 1,
+                    }),
                     id: Uuid::new_v4().to_string(),
                     session_id: self.session.id.clone(),
                     plan_id: plan.id.clone(),
@@ -801,9 +792,38 @@ impl HarnessBroker {
                     annotation: Vec::new(),
                     question: None,
                     answer: None,
-                    created_at_ms: self.clock.now_ms(),
+                    created_at_ms: now_ms,
                 };
-                self.store.save_plan_lifecycle(&lifecycle)?;
+                let effects = if self.store.uses_event_history() {
+                    anyhow::ensure!(
+                        scope.exchange_id.as_str() == interaction.id,
+                        "plan submission belongs to another exchange"
+                    );
+                    crate::storage::TaskEffects {
+                        plan_submission: Some(crate::storage::PlanSubmissionHistory {
+                            turn_id: scope.turn_id.as_str(),
+                            lifecycle: &lifecycle,
+                            nodes: &nodes,
+                        }),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::storage::TaskEffects {
+                        lifecycle: vec![lifecycle.clone()],
+                        ..Default::default()
+                    }
+                };
+                self.task_controller.apply_with_plan_document(
+                    &mut self.store,
+                    permit,
+                    self.plan_file.guard_working_document(&document),
+                    crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
+                    effects,
+                    now_ms,
+                )?;
+                self.record_plan_trace("plan_submitted", plan_trace_fields(&plan));
+                let node_start = interaction.node_list.len();
+                nodes.append_to(interaction);
                 let event = self.event(if lifecycle_kind == PlanLifecycleKind::Created { "plan_created" } else { "plan_revision_created" },
                     json!({"plan":plan,"lifecycle":lifecycle,"document":document,"content":rendered.markdown,"navigation":rendered.navigation}))?;
                 guard.commit_output(HostEffectOutput {

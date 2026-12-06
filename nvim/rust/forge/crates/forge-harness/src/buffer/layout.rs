@@ -257,6 +257,22 @@ pub(super) fn materialize(block: &mut BufferBlock) -> Result<()> {
     pad_rows(block, |_| padding)
 }
 
+pub(super) fn nest_retained(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
+    for block in blocks.iter_mut().filter(|block| block.text.row_count() > 0) {
+        let layout = block.metadata.layout.get_or_insert(forge_buffer::block::ContentLayout {
+            indent: 2,
+            marker: None,
+            source_indent: 0,
+        });
+        layout.indent += indent;
+        if block.metadata.markdown {
+            layout.source_indent += indent;
+            pad_rows(block, |_| indent)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reserve transcript nesting and diff gutters as whitespace so soft wraps align with source.
 pub(super) fn materialize_diff(block: &mut BufferBlock) -> Result<()> {
     let layout = block

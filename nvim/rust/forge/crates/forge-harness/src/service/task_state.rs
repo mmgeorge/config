@@ -411,6 +411,22 @@ fn capture_continuation(
     let snapshot = controller.observer.snapshot()?;
     let current = snapshot.session.active_task.as_ref();
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let indexed_exchange = |selected: Option<&str>| -> Result<Option<crate::broker::ExchangeContinuationSource>> {
+        store.read_snapshot(|| {
+            let id = match selected {
+                Some(id) => Some(id.to_owned()),
+                None => store.latest_exchange_frontier(&snapshot.session.id)?.map(|exchange| exchange.id),
+            };
+            let Some(id) = id else { return Ok(None); };
+            if !store.is_root_exchange(&snapshot.session.id, &id)? {
+                return Ok(None);
+            }
+            store.load_exchange_metadata(&id)?
+                .as_ref()
+                .map(|exchange| crate::broker::ExchangeContinuationSource::capture(exchange, current))
+                .transpose()
+        })
+    };
     let target = if let Some(target) = &ingress.target {
         let (id, set_id, revision) = match target {
             ContinuationTargetIngress::PlanReview {
@@ -473,10 +489,13 @@ fn capture_continuation(
                 )
             }
             ContinuationTargetIngress::Interaction { .. } => {
-                let exchange = snapshot
-                    .continuation_source
-                    .iter()
-                    .find(|exchange| exchange.selection.id().as_str() == id)
+                let retained;
+                let exchange = if store.uses_event_history() {
+                    retained = indexed_exchange(Some(id))?;
+                    retained.as_ref()
+                } else {
+                    snapshot.continuation_source.iter().find(|exchange| exchange.selection.id().as_str() == id)
+                }
                     .context("selected question exchange is missing")?;
                 let questions = exchange
                     .questions
@@ -509,9 +528,13 @@ fn capture_continuation(
             Default::default(),
         )?)
     } else {
-        let exchange = snapshot
-            .continuation_source
-            .last()
+        let retained;
+        let exchange = if store.uses_event_history() {
+            retained = indexed_exchange(None)?;
+            retained.as_ref()
+        } else {
+            snapshot.continuation_source.last()
+        }
             .context("continuation source exchange is missing")?;
         let selection = exchange.selection.clone();
         ensure!(exchange.settled, "continuation source has not settled");

@@ -283,6 +283,8 @@ struct QuestionState {
     snapshot: QuestionSnapshot,
     #[serde(skip)]
     changed_questions: BTreeSet<usize>,
+    #[serde(skip)]
+    opening_tool: Option<crate::exchange::QuestionToolCall>,
     outbox: Vec<QuestionOutbox>,
     /// Exact completed tool-wait answers, keyed by their immutable ordered question identities.
     #[serde(default)]
@@ -295,7 +297,7 @@ struct QuestionState {
 }
 
 /// Retain one automatic continuation for an interrupted chat request.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum ChatContinuation {
     Waiting,
     Admitted,
@@ -411,8 +413,8 @@ impl QuestionController {
     /// Get interrupted chat requests whose required decisions are all resolved.
     pub(crate) fn ready_chat_continuations(&self) -> Result<Vec<String>> {
         let connection = self.writer.connection()?;
-        let state = journal::load_state(&connection, &self.session_id)?;
-        if state.snapshot.required_pending() || !state.outbox.is_empty() {
+        let (required_pending, state) = journal::continuation_state(&connection, &self.session_id)?;
+        if required_pending || !state.outbox.is_empty() {
             return Ok(Vec::new());
         }
         Ok(state
@@ -464,6 +466,9 @@ impl QuestionController {
         selection: &crate::exchange::command::ExchangeContinuationSelection,
     ) -> Result<bool> {
         let connection = self.writer.connection()?;
+        if crate::storage::event_questions::enabled(&connection)? {
+            return crate::storage::event_questions::continuation_current(&connection, &self.session_id, selection);
+        }
         let latest: Option<String> = connection.query_row("SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1", params![self.session_id,crate::session::HarnessSession::primary_agent_id(&self.session_id)], |row| row.get(0)).optional()?;
         if latest.as_deref() != Some(selection.id().as_str()) {
             return Ok(false);
@@ -673,6 +678,17 @@ impl QuestionController {
         origin: QuestionOrigin<'_>,
         drafts: Vec<QuestionDraft>,
     ) -> Result<Vec<QuestionId>> {
+        self.ask_with_tool(operation_id, exchange_id, origin, drafts, None)
+    }
+
+    pub(crate) fn ask_with_tool(
+        &self,
+        operation_id: &str,
+        exchange_id: &str,
+        origin: QuestionOrigin<'_>,
+        drafts: Vec<QuestionDraft>,
+        call: Option<&crate::exchange::QuestionToolCall>,
+    ) -> Result<Vec<QuestionId>> {
         ensure!(
             !operation_id.trim().is_empty() && !exchange_id.trim().is_empty(),
             "question operation and exchange identities are required"
@@ -689,8 +705,13 @@ impl QuestionController {
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(task) = task {
+            let query = if crate::storage::event_questions::enabled(&transaction)? {
+                "SELECT json_extract(task,'$.id'), json_extract(task,'$.revision') FROM session WHERE id=?1 AND task IS NOT NULL"
+            } else {
+                "SELECT json_extract(payload,'$.session.active_task.id'), json_extract(payload,'$.session.active_task.revision') FROM session_record WHERE id=?1 AND json_type(payload,'$.session.active_task')='object'"
+            };
             let current: Option<(String, String)> = transaction.query_row(
-                "SELECT json_extract(payload,'$.session.active_task.id'), json_extract(payload,'$.session.active_task.revision') FROM session_record WHERE id=?1 AND json_type(payload,'$.session.active_task')='object'",
+                query,
                 [&self.session_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
             ensure!(
                 current
@@ -718,6 +739,7 @@ impl QuestionController {
         }
 
         // Append at the session's question order and write only those new records.
+        state.opening_tool = call.filter(|call| call.item_id().is_some()).cloned();
         let mut ids = Vec::with_capacity(drafts.len());
         for (index, draft) in drafts.into_iter().enumerate() {
             let id = QuestionId::for_operation(operation_id, index);
@@ -818,6 +840,7 @@ impl QuestionController {
         task: Option<&crate::task::Task>,
         drafts: Vec<QuestionDraft>,
         authority: Option<&crate::tools::TaskAuthority>,
+        call: Option<&crate::exchange::QuestionToolCall>,
     ) -> Result<LocalQuestionWait> {
         let ids = (0..drafts.len())
             .map(|index| QuestionId::for_operation(operation_id, index))
@@ -837,11 +860,12 @@ impl QuestionController {
             }),
         };
         let publish = || {
-            self.ask(
+            self.ask_with_tool(
                 operation_id,
                 exchange_id,
                 QuestionOrigin::Tool(task),
                 drafts,
+                call,
             )
         };
         match authority {
@@ -1791,8 +1815,13 @@ fn task_attribution_is_current(
     let Some(task) = task else {
         return Ok(true);
     };
+    let sql = if crate::storage::event_questions::enabled(connection)? {
+        "SELECT json_extract(task,'$.id') FROM session WHERE id=?1 AND deleted=0"
+    } else {
+        "SELECT json_extract(payload,'$.session.active_task.id') FROM session_record WHERE id=?1"
+    };
     let current: Option<Option<String>> = connection.query_row(
-        "SELECT json_extract(payload,'$.session.active_task.id') FROM session_record WHERE id=?1",
+        sql,
         [session], |row| row.get(0),
     ).optional()?;
     Ok(current.flatten().as_deref() == Some(task))
@@ -1862,6 +1891,24 @@ pub(crate) fn retire_task(
     if state.snapshot.revision == 0 {
         return Ok(());
     }
+    retire_owned_questions(&mut state, task_id);
+    advance_revision(&mut state)?;
+    journal::save(transaction, session_id, &state)
+}
+
+/// Retire question gates and queued replies in the event transaction replacing their task.
+pub(crate) fn retire_event_task(
+    connection: &Connection, session_id: &str, task_id: &str, now_ms: i64,
+) -> Result<()> {
+    let mut state = journal::load_state(connection, session_id)?;
+    if retire_owned_questions(&mut state, task_id) {
+        advance_revision(&mut state)?;
+        journal::save_event_at(connection, session_id, &state, now_ms)?;
+    }
+    Ok(())
+}
+
+fn retire_owned_questions(state: &mut QuestionState, task_id: &str) -> bool {
     for (position, question) in state.snapshot.questions.iter_mut().enumerate() {
         if question.task_id.as_deref() == Some(task_id) && question.pending() {
             question.resolution = QuestionResolution::Retired {
@@ -1870,11 +1917,9 @@ pub(crate) fn retire_task(
             state.changed_questions.insert(position);
         }
     }
-    state
-        .outbox
-        .retain(|message| message.task_id.as_deref() != Some(task_id));
-    advance_revision(&mut state)?;
-    journal::save(transaction, session_id, &state)
+    let deliveries = state.outbox.len();
+    state.outbox.retain(|message| message.task_id.as_deref() != Some(task_id));
+    !state.changed_questions.is_empty() || state.outbox.len() != deliveries
 }
 
 /// Freeze structured user content before admission or delivery chooses its transcript position.
@@ -2199,6 +2244,18 @@ pub(crate) fn project(
 mod tests {
     use super::*;
 
+    fn question_fixture(exchange_ids: &[&str]) -> Result<tempfile::TempDir> {
+        let (root, mut store, _tasks) = crate::task::SessionTaskController::test_goal();
+        if store.uses_event_history() {
+            for id in exchange_ids {
+                let mut exchange = crate::storage::test::running_exchange(id);
+                exchange.ordinal = store.next_exchange_ordinal(&exchange.session_id)?;
+                store.save_event_exchange_opening(&exchange)?;
+            }
+        }
+        Ok(root)
+    }
+
     #[test]
     fn answering_a_question_preserves_its_source_anchor_and_exchange() -> Result<()> {
         use crate::exchange::ExchangeNode;
@@ -2206,7 +2263,7 @@ mod tests {
         use forge_provider_api::{InspectableArguments, ItemStart, ToolDescriptor};
 
         let mut exchange = crate::storage::test::running_exchange("question-source");
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&[exchange.id.as_str()])?;
         let controller = QuestionController::open(root.path(), &exchange.session_id)?;
         let question = controller
             .ask(
@@ -2311,7 +2368,7 @@ mod tests {
     /// Keep partial answers inside a waiting call and fall back to messages after cancellation.
     #[tokio::test]
     async fn waiting_tools_collect_answers_and_release_cancelled_destinations() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let mut pending = Box::pin(controller.ask_wait(
             "wait",
@@ -2371,7 +2428,7 @@ mod tests {
     /// A partial answer given to a live wait survives the owner closing before the wait ends.
     #[test]
     fn closing_owner_moves_partial_wait_answers_to_the_outbox() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
         let wait = controller.prepare_tool_wait(
             "closing",
@@ -2381,6 +2438,7 @@ mod tests {
                 draft(QuestionRequirement::Required),
                 draft(QuestionRequirement::Required),
             ],
+            None,
             None,
         )?;
         let ids = wait.question_ids().to_vec();
@@ -2414,7 +2472,7 @@ mod tests {
     /// A batch resolves every answer in one revision and leaves one durable delivery.
     #[test]
     fn batch_answers_commit_once_and_replay_without_duplicate_delivery() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange", "different-exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "create-batch",
@@ -2481,7 +2539,7 @@ mod tests {
     /// Read a live exchange without decoding any other exchange or replay records.
     #[test]
     fn current_question_rows_are_addressed_by_exchange() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["unrelated", "live"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         controller.ask(
             "first", "unrelated", QuestionOrigin::Chat,
@@ -2492,14 +2550,17 @@ mod tests {
             vec![draft(QuestionRequirement::Optional), draft(QuestionRequirement::Required)],
         )?;
         let connection = crate::storage::test::raw_connection(root.path())?;
-        connection.execute(
+        let corrupt_other_exchange = if crate::storage::event_questions::enabled(&connection)? {
+            "UPDATE session_event SET details='{}'
+             WHERE session_id=?1 AND exchange_id='unrelated' AND kind='question_opened'"
+        } else {
             "UPDATE session_question_revision SET payload='invalid'
              WHERE session_id=?1 AND question_id IN (
                  SELECT question_id FROM session_question_record
                  WHERE session_id=?1 AND exchange_id='unrelated'
-             )",
-            ["session"],
-        )?;
+             )"
+        };
+        assert_eq!(connection.execute(corrupt_other_exchange, ["session"])?, 1);
         let rows = controller.exchange_questions("live")?;
         assert!(rows.iter().map(|question| &question.id).eq(&targeted));
         assert!(controller.exchange_questions("absent")?.is_empty());
@@ -2510,7 +2571,7 @@ mod tests {
     /// A live waiting tool receives the complete commit without duplicate message delivery.
     #[tokio::test]
     async fn batch_answers_release_wait_without_message_delivery() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let mut waiting = Box::pin(controller.ask_wait(
             "wait-batch",
@@ -2540,7 +2601,7 @@ mod tests {
     /// A stale final entry must not commit the valid first answer or its outbox record.
     #[test]
     fn batch_rejection_preserves_all_questions_and_outbox() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "create-batch",
@@ -2562,15 +2623,21 @@ mod tests {
         assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
         assert!(controller.outbox()?.is_empty());
         let connection = crate::storage::test::raw_connection(root.path())?;
-        connection.execute_batch(
+        let refuse_receipt = if crate::storage::event_questions::enabled(&connection)? {
+            "CREATE TRIGGER fail_question_receipt BEFORE INSERT ON session_event
+             WHEN NEW.kind='question_operation' AND NEW.item_id='failed-receipt'
+             BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;"
+        } else {
             "CREATE TRIGGER fail_question_receipt BEFORE INSERT ON session_question_operation
              WHEN NEW.operation_id='failed-receipt'
-             BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;"
+        };
+        connection.execute_batch(refuse_receipt)?;
         let answer = command(&ids[0], "failed-receipt", QuestionAction::Answer {
             answer: QuestionAnswer::Other { text: "First".into() },
         });
-        assert!(controller.apply(answer.clone()).is_err());
+        let failure = controller.apply(answer.clone()).expect_err("receipt write must fail");
+        assert!(format!("{failure:#}").contains("test receipt write failed"));
         assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
         assert!(controller.outbox()?.is_empty());
         assert!(controller.replay_mutation(&answer)?.is_none());
@@ -2601,7 +2668,7 @@ mod tests {
 
     #[test]
     fn prompt_questions_include_only_open_decisions_at_current_revisions() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["request"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "reminder",
@@ -2637,7 +2704,7 @@ mod tests {
 
     #[test]
     fn chat_continuation_waits_for_required_answers_and_is_admitted_once() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["original-request"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "mixed",
@@ -2695,7 +2762,7 @@ mod tests {
 
     #[test]
     fn input_snapshot_retains_answered_revision_choice_and_reply_identity() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let id = controller
             .ask(
@@ -2796,7 +2863,7 @@ mod tests {
 
     #[test]
     fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomically() -> Result<()> {
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let root = question_fixture(&["exchange"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let id = controller
             .ask(

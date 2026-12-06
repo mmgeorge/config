@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,13 +17,22 @@ use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
 
 const SUBMISSION_FORMAT_VERSION: u32 = crate::storage::state::VERSION;
 
+const CURRENT_DELIVERY: &str = "
+    (COALESCE(json_extract(candidate.payload, '$.explicit_retry'), 0) = 0 OR NOT EXISTS (
+        SELECT 1 FROM submission AS successor
+        WHERE successor.runtime = candidate.runtime AND successor.provider = candidate.provider
+        AND successor.rowid > candidate.rowid
+        AND json_extract(successor.payload, '$.input_message_id') =
+            json_extract(candidate.payload, '$.input_message_id')
+    ))";
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 /// Durable delivery evidence. Only Prepared is safe to include in a later submission.
 pub enum SubmissionState {
     /// No adapter has crossed the dispatch boundary.
     Prepared,
-    /// Dispatch may have happened. Absence of an acknowledgment does not permit replay.
+    /// Dispatch may have happened. Only an explicit user prompt retry can replace an uncertain send.
     Sending { target: Option<RecoveryToken> },
     /// Provider acknowledgment or correlated native history proves acceptance.
     Accepted {
@@ -106,6 +115,9 @@ pub struct SubmissionRecord {
     steering: Option<SteeringReceiptTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<RetirementIntent>,
+    /// Permission to create a separate receipt for this prompt while preserving this attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_retry: bool,
     /// Host-generated UUID, also used for native input correlation.
     pub id: String,
     /// Original request, including typed input and durable attachment references.
@@ -122,6 +134,11 @@ impl SubmissionRecord {
     /// Get whether this journal record came from explicit user input.
     pub(crate) fn is_user_input(&self) -> bool {
         matches!(self.origin, JournalOrigin::User)
+    }
+
+    /// Get whether this exact uncertain attempt has user authorization for a fresh receipt.
+    pub(crate) fn allows_explicit_retry(&self) -> bool {
+        matches!(self.delivery, SubmissionState::Sending { .. }) && self.explicit_retry
     }
 
     /// Get the exchange invocation that received this delivery attempt.
@@ -203,6 +220,11 @@ pub(crate) struct SubmissionReconciliation {
     evidence: forge_provider_api::SubmissionEvidence,
 }
 
+enum ReconciliationPurpose {
+    Automatic,
+    ExplicitPromptRetry,
+}
+
 /// Reject incompatible journals before decoding the changed invocation payload.
 impl<'de> Deserialize<'de> for SubmissionRecord {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -219,6 +241,8 @@ impl<'de> Deserialize<'de> for SubmissionRecord {
             steering: Option<SteeringReceiptTarget>,
             #[serde(default)]
             retirement: Option<RetirementIntent>,
+            #[serde(default)]
+            explicit_retry: bool,
             id: String,
             request: serde_json::Value,
             revision: Option<u64>,
@@ -250,6 +274,7 @@ impl<'de> Deserialize<'de> for SubmissionRecord {
             task_receipt: stored.task_receipt,
             steering: stored.steering,
             retirement: stored.retirement,
+            explicit_retry: stored.explicit_retry,
             id: stored.id,
             request: serde_json::from_value(stored.request).map_err(serde::de::Error::custom)?,
             delivery,
@@ -283,6 +308,34 @@ pub(crate) struct SubmissionStore {
 }
 
 impl SubmissionStore {
+    /// Read typed requests under the caller's exclusive state lease.
+    pub(crate) fn visit_stored(
+        path: &std::path::Path,
+        mut visit: impl FnMut(SubmissionRecord) -> Result<()>,
+    ) -> Result<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "maintenance reads the existing journal under an exclusive version lease"
+        )]
+        let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            version == SUBMISSION_FORMAT_VERSION,
+            "incompatible provider submission schema {version}; expected {SUBMISSION_FORMAT_VERSION}"
+        );
+        let mut statement = connection.prepare("SELECT id, runtime, provider, payload FROM submission")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let payload: String = row.get(3)?;
+            let record: SubmissionRecord = serde_json::from_str(&payload)
+                .with_context(|| format!("decode retained submission {id}"))?;
+            ensure!(record.id == id, "retained submission identity differs from its row");
+            visit(record)?;
+        }
+        Ok(())
+    }
+
     /// Journal a newly authored recovery instruction separately from the original user input.
     pub(crate) fn prepare_continuation(
         self: &Arc<Self>,
@@ -463,6 +516,7 @@ impl SubmissionStore {
             task_receipt: None,
             steering: None,
             retirement: None,
+            explicit_retry: false,
             id: uuid::Uuid::new_v4().to_string(),
             request: request.invocation_snapshot(),
             delivery: SubmissionState::Prepared,
@@ -493,9 +547,9 @@ impl SubmissionStore {
                         forge_provider_api::ProviderFailureKind::Protocol,
                     ))
                 );
-                let same_input = serde_json::to_value(&existing.request.input)?
-                    == serde_json::to_value(&request.input)?;
-                if !same_input {
+                let fresh_retry = matches!(identity, PreparationIdentity::EditableInput)
+                    && existing.allows_explicit_retry();
+                if !fresh_retry && existing.request.input != request.input {
                     ensure!(
                         matches!(identity, PreparationIdentity::EditableInput)
                             && matches!(
@@ -513,11 +567,12 @@ impl SubmissionStore {
                         params![id, serde_json::to_string(&existing)?],
                     )?;
                     superseded = Some(existing);
-                } else {
+                } else if !fresh_retry {
                     if existing.delivery == SubmissionState::Cancelled {
                         existing.delivery = SubmissionState::Prepared;
                         existing.error = None;
                         existing.retirement = None;
+                        existing.explicit_retry = false;
                         if existing.steering.take().is_some() {
                             existing.attempt_id = record.attempt_id.clone();
                         }
@@ -659,6 +714,30 @@ impl SubmissionStore {
             .transpose()
     }
 
+    /// Read the newest exact input receipt if a Stop retired it for draft restoration.
+    pub(crate) fn stop_restoration_receipt(
+        &self,
+        owner: &super::ThreadOwner,
+        input_id: &str,
+    ) -> Result<Option<forge_provider_api::SubmissionId>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("submission journal lock poisoned"))?;
+        let payload: Option<String> = connection.query_row(
+            "SELECT payload FROM submission WHERE runtime = ?1
+             AND json_extract(payload, '$.input_message_id') = ?2 ORDER BY rowid DESC LIMIT 1",
+            params![owner.runtime_key(), input_id],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(payload) = payload else { return Ok(None) };
+        let record: SubmissionRecord = serde_json::from_str(&payload)?;
+        if record.is_user_input() && record.task_receipt.is_none() && record.restores_draft_after_stop() {
+            return Ok(Some(forge_provider_api::SubmissionId::try_from(record.id)?));
+        }
+        Ok(None)
+    }
+
     /// Find opening inputs whose newest receipt requires restoration after a Stop.
     pub(crate) fn stop_restored_inputs(
         &self,
@@ -692,7 +771,10 @@ impl SubmissionStore {
         Ok(inputs)
     }
 
-    /// Reads all unfinished inputs for the same execution owner and provider in admission order.
+    /// Read unfinished input eligible for recovery in admission order.
+    ///
+    /// A replaced attempt keeps its receipt for late evidence. Any earlier input it carried
+    /// remains bound to that uncertain send instead of being attached to the retry.
     pub fn pending(
         &self,
         request: &ProviderRequest,
@@ -703,9 +785,22 @@ impl SubmissionStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("submission journal lock poisoned"))?;
-        let mut statement = connection.prepare(
-            "SELECT payload FROM submission WHERE runtime=?1 AND provider=?2 AND json_extract(payload,'$.delivery.state') IN ('prepared','sending') AND (?3 IS NULL OR rowid < (SELECT rowid FROM submission WHERE id=?3)) ORDER BY rowid",
-        )?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT candidate.payload FROM submission AS candidate
+             WHERE candidate.runtime=?1 AND candidate.provider=?2
+             AND json_extract(candidate.payload,'$.delivery.state') IN ('prepared','sending')
+             AND (?3 IS NULL OR candidate.rowid < (SELECT rowid FROM submission WHERE id=?3))
+             AND {CURRENT_DELIVERY}
+             AND NOT EXISTS (
+                 SELECT 1 FROM submission AS uncertain, json_each(uncertain.payload, '$.included') AS included
+                 WHERE uncertain.runtime=candidate.runtime AND uncertain.provider=candidate.provider
+                 AND uncertain.rowid > candidate.rowid
+                 AND json_extract(uncertain.payload, '$.delivery.state')='sending'
+                 AND json_extract(uncertain.payload, '$.explicit_retry')=1
+                 AND included.value=candidate.id
+             )
+             ORDER BY candidate.rowid",
+        ))?;
         let rows = statement.query_map(
             params![
                 request.runtime_key()?,
@@ -1123,6 +1218,24 @@ impl Submission {
         self: &Arc<Self>,
         provider: &Provider,
     ) -> Result<SubmissionReconciliation> {
+        self.observe_reconciliation_for(provider, ReconciliationPurpose::Automatic)
+            .await
+    }
+
+    /// Look for acceptance before explicit Retry. An adapter lookup failure leaves uncertainty.
+    pub(crate) async fn observe_prompt_retry(
+        self: &Arc<Self>,
+        provider: &Provider,
+    ) -> Result<SubmissionReconciliation> {
+        self.observe_reconciliation_for(provider, ReconciliationPurpose::ExplicitPromptRetry)
+            .await
+    }
+
+    async fn observe_reconciliation_for(
+        self: &Arc<Self>,
+        provider: &Provider,
+        purpose: ReconciliationPurpose,
+    ) -> Result<SubmissionReconciliation> {
         let record = self.record()?;
         let evidence = if matches!(record.delivery, SubmissionState::Sending { .. }) {
             let request = record.request.clone();
@@ -1179,7 +1292,10 @@ impl Submission {
                     ),
                 ),
             }
-            result?
+            match (result, purpose) {
+                (Err(_), ReconciliationPurpose::ExplicitPromptRetry) => SubmissionEvidence::Unknown,
+                (result, _) => result?,
+            }
         } else {
             forge_provider_api::SubmissionEvidence::Unknown
         };
@@ -1235,6 +1351,58 @@ impl Submission {
             self.notify_accepted();
         }
         Ok(record)
+    }
+
+    /// Reconcile first, then authorize a fresh receipt if the original user prompt stays uncertain.
+    pub(crate) fn apply_prompt_retry(
+        &self,
+        observation: SubmissionReconciliation,
+        input: &crate::exchange::command::InputId,
+    ) -> Result<SubmissionRecord> {
+        let observed_attempt = observation.snapshot.attempt_id.clone();
+        let record = self.apply_reconciliation(observation)?;
+        if record.attempt_id == observed_attempt
+            && matches!(record.delivery, SubmissionState::Sending { .. })
+        {
+            return self.authorize_prompt_retry(&record, input);
+        }
+        Ok(record)
+    }
+
+    /// Authorize a later prompt send while retaining this attempt for late native evidence.
+    ///
+    /// The owner validates the current queue revision and user intent before calling this.
+    /// Acceptance that commits first wins. A changed unresolved attempt stays ineligible.
+    fn authorize_prompt_retry(
+        &self,
+        observed: &SubmissionRecord,
+        input: &crate::exchange::command::InputId,
+    ) -> Result<SubmissionRecord> {
+        use forge_provider_api::forge::TurnKind;
+        self.update(|record| {
+            if record.id == observed.id
+                && record.revision == observed.revision
+                && record.attempt_id == observed.attempt_id
+                && matches!(record.delivery, SubmissionState::Sending { .. })
+                && record.is_user_input()
+                && record.task_receipt.is_none()
+                && record.retirement.is_none()
+                && record.input_message_id.as_deref() == Some(input.as_str())
+                && matches!(
+                    record.request.input.turn().kind(),
+                    TurnKind::UserMessage { .. }
+                        | TurnKind::PlanDiscussion { .. }
+                        | TurnKind::ChecksSetup { .. }
+                        | TurnKind::PendingQuestions { .. }
+                        | TurnKind::PlanReviewQuestion { .. }
+                        | TurnKind::StatusDiff { .. }
+                )
+            {
+                record.explicit_retry = true;
+            }
+            Ok(())
+        })?;
+        self.record()
     }
 
     /// Returns the stable host identity used for correlation, never a deduplication promise.
@@ -1694,15 +1862,24 @@ impl Submission {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut record = self.record()?;
         let was_prepared = record.delivery == SubmissionState::Prepared;
+        let previous_attempt = record.attempt_id.clone();
         let output = change(&mut record)?;
+        if record.attempt_id != previous_attempt {
+            record.explicit_retry = false;
+        }
         record.revision = record
             .revision
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("submission revision exhausted"))?;
         if was_prepared && matches!(record.delivery, SubmissionState::Sending { .. }) {
-            let mut statement = transaction.prepare(
-                "SELECT other.id FROM submission AS other JOIN submission AS current ON current.id=?1 WHERE other.id<>current.id AND other.runtime=current.runtime AND other.provider=current.provider AND json_extract(other.payload,'$.delivery.state')='sending'",
-            )?;
+            let mut statement = transaction.prepare(&format!(
+                "SELECT candidate.id FROM submission AS candidate
+                 JOIN submission AS current ON current.id=?1
+                 WHERE candidate.id<>current.id AND candidate.runtime=current.runtime
+                 AND candidate.provider=current.provider
+                 AND json_extract(candidate.payload,'$.delivery.state')='sending'
+                 AND {CURRENT_DELIVERY}",
+            ))?;
             let sending = statement
                 .query_map([&self.id], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2058,6 +2235,116 @@ mod tests {
         forge_providers::registry::nonselectable_id().expect("registry supplies fixture identity")
     }
 
+    #[test]
+    fn uncertain_prompt_retry_keeps_both_native_receipts() -> Result<()> {
+        use crate::exchange::command::InputId;
+        use forge_provider_api::SubmissionEvidence;
+
+        let root = tempfile::tempdir()?;
+        let trace = Arc::new(TraceStore::open(root.path())?);
+        let store = SubmissionStore::open(root.path(), trace.clone())?;
+        let request = request("retry original prompt");
+        let id = InputId::new("original-prompt")?;
+        let earlier = store.prepare(&request, fixture_provider_id())?;
+        let first = store.prepare_input_request(
+            &request, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+        )?;
+        first.update(|record| {
+            record.included = vec![earlier.id().to_owned()];
+            Ok(())
+        })?;
+        first.sending(Some(token("first-native-turn")))?;
+        let original = first.record()?;
+        let record = first.apply_prompt_retry(
+            SubmissionReconciliation { snapshot: original.clone(), evidence: SubmissionEvidence::Unknown },
+            &id,
+        )?;
+        assert!(record.allows_explicit_retry());
+        let second = store.prepare_input_request(
+            &request, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+        )?;
+        let replacement = second.record()?;
+        assert_ne!(original.id, replacement.id);
+        assert_ne!(original.attempt_id, replacement.attempt_id);
+        assert_eq!(replacement.input_message_id.as_deref(), Some(id.as_str()));
+        assert!(store.pending(&request, fixture_provider_id(), Some(second.id()))?.is_empty());
+        second.sending(Some(token("second-native-turn")))?;
+        second.accepted(Some(token("second-acceptance")))?;
+        assert_eq!(earlier.record()?.delivery, SubmissionState::Prepared);
+        first.accepted(Some(token("late-first-acceptance")))?;
+        assert!(matches!(earlier.record()?.delivery, SubmissionState::Accepted { .. }));
+        drop(earlier);
+        drop(first);
+        drop(second);
+        drop(store);
+
+        let store = SubmissionStore::open(root.path(), trace)?;
+        for (id, target, receipt) in [
+            (original.id, "first-native-turn", "late-first-acceptance"),
+            (replacement.id, "second-native-turn", "second-acceptance"),
+        ] {
+            assert_eq!(
+                store.submission(&id)?.record()?.delivery,
+                SubmissionState::Accepted { target: Some(token(target)), receipt: Some(token(receipt)) },
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_retry_prefers_confirmed_acceptance_and_rejects_generated_input() -> Result<()> {
+        use crate::exchange::command::InputId;
+        use forge_provider_api::{SubmissionEvidence, forge::{AgentResult, TurnInput}};
+
+        let root = tempfile::tempdir()?;
+        let store = SubmissionStore::open(root.path(), Arc::new(TraceStore::open(root.path())?))?;
+        let id = InputId::new("user-prompt")?;
+        let user = request("confirm original");
+        let prompt = store.prepare_input_request(
+            &user, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+        )?;
+        prompt.sending(Some(token("user-target")))?;
+        let record = prompt.apply_prompt_retry(
+            SubmissionReconciliation {
+                snapshot: prompt.record()?,
+                evidence: SubmissionEvidence::Accepted {
+                    receipt: Some(token("history")),
+                    provider_session_id: None,
+                },
+            },
+            &id,
+        )?;
+        assert!(matches!(record.delivery, SubmissionState::Accepted { .. }));
+        let same = store.prepare_input_request(
+            &user, fixture_provider_id(), SubmissionOrigin::QueuedInput(id),
+        )?;
+        assert_eq!(same.id(), prompt.id());
+
+        let id = InputId::new("child-result")?;
+        let mut generated = request("unused");
+        generated.input = ProviderInput::new(
+            TurnInput::child_continuation(vec![AgentResult {
+                agent: "/root/child".into(),
+                task_id: "assignment".into(),
+                status: "complete".into(),
+                response: Some("finished".into()),
+                error: None,
+            }])
+            .expect("one child result supplies a continuation"),
+        );
+        let child = store.prepare_input_request(
+            &generated, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+        )?;
+        child.sending(Some(token("child-target")))?;
+        let record = child.apply_prompt_retry(
+            SubmissionReconciliation { snapshot: child.record()?, evidence: SubmissionEvidence::Unknown },
+            &id,
+        )?;
+        assert!(!record.allows_explicit_retry());
+        assert_eq!(store.pending(&generated, fixture_provider_id(), None)?.len(), 1);
+        Ok(())
+    }
+
     /// Positive rejection certifies an older attempt; unknown or accepted attempts remain barriers.
     #[test]
     fn session_nonconsumption_requires_positive_evidence_for_every_input_and_attempt() -> Result<()>
@@ -2266,34 +2553,59 @@ mod tests {
 
     #[tokio::test]
     async fn submission_restart_recovers_only_input_that_never_reached_dispatch() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        use crate::session::SessionStore;
+        use crate::storage::{SqliteStore, test};
+
+        let directory = Arc::new(tempfile::tempdir()?);
         let trace = Arc::new(TraceStore::open(directory.path())?);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
         let (native, control) = receipt_provider();
-        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-        control.fail_before_send.store(true, Ordering::SeqCst);
+        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(native, directory.clone())?;
         let earlier = request("earlier instruction\nwith exact whitespace\n");
+        let later = request("new instruction replaces earlier scope");
+        let owner = earlier.owner()?;
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let mut history = SqliteStore::open(directory.path())?;
+            history.save_session(&test::session(&earlier.harness_session_id, &earlier.workspace))?;
+            for (id, invocation) in [("earlier", &earlier), ("later", &later)] {
+                let mut exchange = test::running_exchange(id);
+                exchange.session_id.clone_from(&invocation.harness_session_id);
+                exchange.agent_id = owner.agent_id().as_str().to_owned();
+                exchange.ordinal = history.next_exchange_ordinal(&exchange.session_id)?;
+                exchange.prompt = invocation.input.text();
+                exchange.opening = crate::exchange::ExchangeOpening::user_text(exchange.prompt.clone());
+                history.save_event_exchange_opening(&exchange)?;
+            }
+        }
+        let (earlier_sink, _earlier_observations) = crate::provider::events::channel(
+            super::super::InvocationScope::new(owner.clone(), "earlier"),
+        );
+        control.fail_before_send.store(true, Ordering::SeqCst);
         assert!(
             crate::provider::test_support::retry_prompt(
                 &provider,
                 earlier.clone(),
-                None,
+                Some(earlier_sink),
                 &trace,
                 &store
             )
             .await
             .is_err()
         );
+        assert!(!control.fail_before_send.load(Ordering::SeqCst), "mock preparation never ran");
         assert_eq!(control.send_count.load(Ordering::SeqCst), 0);
         let pending = store.pending(&earlier, fixture_provider_id(), None)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].delivery, SubmissionState::Prepared);
         drop(store);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
+        let (later_sink, _later_observations) = crate::provider::events::channel(
+            super::super::InvocationScope::new(owner, "later"),
+        );
         crate::provider::test_support::retry_prompt(
             &provider,
-            request("new instruction replaces earlier scope"),
-            None,
+            later,
+            Some(later_sink),
             &trace,
             &store,
         )
@@ -2431,23 +2743,37 @@ mod tests {
 
     #[tokio::test]
     async fn submission_lost_ack_blocks_replay_and_retains_every_new_prompt() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        use crate::session::SessionStore;
+        use crate::storage::{SqliteStore, test};
+
+        let directory = Arc::new(tempfile::tempdir()?);
         let trace = Arc::new(TraceStore::open(directory.path())?);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
         let (native, control) = receipt_provider();
-        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(native, directory.clone())?;
+        let first = request("first");
+        let owner = first.owner()?;
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let mut history = SqliteStore::open(directory.path())?;
+            history.save_session(&test::session(&first.harness_session_id, &first.workspace))?;
+            for text in ["first", "second", "third", "fourth"] {
+                let mut exchange = test::running_exchange(text);
+                exchange.session_id.clone_from(&first.harness_session_id);
+                exchange.agent_id = owner.agent_id().as_str().to_owned();
+                exchange.ordinal = history.next_exchange_ordinal(&first.harness_session_id)?;
+                exchange.prompt = text.into();
+                exchange.opening = crate::exchange::ExchangeOpening::user_text(text.into());
+                history.save_event_exchange_opening(&exchange)?;
+            }
+        }
+        let retry = async |exchange: &str, request: ProviderRequest| {
+            let scope = super::super::InvocationScope::new(owner.clone(), exchange);
+            let (sink, _observations) = crate::provider::events::channel(scope);
+            crate::provider::test_support::retry_prompt(&provider, request, Some(sink), &trace, &store).await
+        };
         control.lose_ack.store(true, Ordering::SeqCst);
-        assert!(
-            crate::provider::test_support::retry_prompt(
-                &provider,
-                request("first"),
-                None,
-                &trace,
-                &store
-            )
-            .await
-            .is_err()
-        );
+        assert!(retry("first", first).await.is_err());
+        assert!(!control.lose_ack.load(Ordering::SeqCst));
         let pending = store.pending(&request(""), fixture_provider_id(), None)?;
         assert_eq!(pending.len(), 1);
         assert!(matches!(
@@ -2457,10 +2783,7 @@ mod tests {
         for text in ["second", "third"] {
             let mut input = request(text);
             input.submission = Some(store.prepare(&input, fixture_provider_id())?);
-            let error =
-                crate::provider::test_support::retry_prompt(&provider, input, None, &trace, &store)
-                    .await
-                    .unwrap_err();
+            let error = retry(text, input).await.unwrap_err();
             assert!(
                 error.chain().any(|cause| matches!(
                 cause.downcast_ref::<forge_provider_api::ProviderError>(),
@@ -2480,15 +2803,8 @@ mod tests {
             3
         );
         control.history_accepts.store(true, Ordering::SeqCst);
-        provider.recover(request("").owner()?).await?;
-        crate::provider::test_support::retry_prompt(
-            &provider,
-            request("fourth"),
-            None,
-            &trace,
-            &store,
-        )
-        .await?;
+        provider.recover(owner.clone()).await?;
+        retry("fourth", request("fourth")).await?;
         let sent = control.input.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(

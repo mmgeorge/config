@@ -26,6 +26,9 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
+        if self.uses_event_history() {
+            return self.save_event_exchange_resume(exchange, previous);
+        }
         let transaction = self.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let source_tail = exchange.source_node_count().checked_sub(1)
@@ -71,6 +74,11 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if Self::uses_event_prompts(&self.connection)? {
+            return Ok(Self::has_event_prompt_acceptance(
+                &self.connection, &exchange.session_id, &exchange.id, input_id, receipt,
+            )? || Self::has_event_generated_acceptance(&self.connection, &exchange.session_id, input_id, receipt)?);
         }
         let payload: Option<String> = self
             .connection
@@ -131,6 +139,82 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if Self::uses_event_prompts(&self.connection)? {
+            use crate::provider::ScopeOwner;
+
+            let Some(receipt) = message.submission_id() else {
+                return Ok(false);
+            };
+            let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
+            ensure!(
+                record.request.owner()? == address.scope.owner()
+                    && record
+                        .steering_target()
+                        .is_none_or(|(scope, _)| scope == &address.scope),
+                "native input echo belongs to another invocation owner"
+            );
+            let is_user_steering = record.is_user_input() && record.steering_target().is_some_and(|(_, delivery)| {
+                delivery == crate::provider::session_execution::AcceptedInputDelivery::Steering
+            });
+            // A source move already proves consumption of an acknowledged input. A native echo
+            // that merely reserves a source slot still waits for the original acceptance path.
+            let consumed = matches!(update, MessageUpdate::Completed(_))
+                || is_user_steering && matches!(&edit.source, Some(NativeInputSourceEdit::MoveConsumed { .. }));
+            let input_id = record.input_message_id.as_deref().filter(|_| consumed);
+            let now = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
+            let transaction = self
+                .connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            super::event_store::commit_message(&transaction, exchange, now, update)?;
+            if is_user_steering && let Some(source) = &edit.source {
+                let follow_up_at_ms = match source {
+                    NativeInputSourceEdit::Append { id, follows_response, .. } => {
+                        exchange.follow_up_anchors.get(id).copied().filter(|_| *follows_response)
+                    }
+                    NativeInputSourceEdit::MoveConsumed { id, .. } => {
+                        exchange.input_node(id).and_then(|prompt| prompt.follow_up_at_ms)
+                    }
+                };
+                super::event_store::retain_steering_source_slot(
+                    &transaction, &exchange.session_id, &address.scope, receipt,
+                    message.id(), now, follow_up_at_ms,
+                )?;
+            }
+            if !edit.restarted.is_empty() {
+                Self::consume_event_restarted_steering(
+                    &transaction,
+                    exchange,
+                    &address.scope,
+                    &record,
+                    &edit.restarted,
+                    now,
+                )?;
+            }
+            if let Some(input_id) = input_id {
+                if let Some(NativeInputSourceEdit::MoveConsumed { id, .. }) = &edit.source {
+                    ensure!(input_id == id, "native input moved an unrelated prompt");
+                }
+                let id = crate::exchange::command::InputId::new(input_id)?;
+                if !Self::retain_event_generated_acceptance(
+                    &transaction,
+                    &address.scope,
+                    &record,
+                    input_id,
+                    true,
+                )? {
+                    Self::retain_event_prompt_acceptance(
+                        &transaction,
+                        &address.scope,
+                        &record,
+                        &id,
+                        true,
+                        now,
+                    )?;
+                }
+            }
+            transaction.commit()?;
+            return Ok(true);
         }
         let transaction = self
             .connection
@@ -258,22 +342,10 @@ impl SqliteStore {
         edit: AcceptedInputSourceEdit<'_>,
         now_ms: i64,
     ) -> Result<()> {
-        use crate::provider::ScopeOwner;
-        let owner = scope.owner();
-        ensure!(
-            scope.exchange_id.as_str() == exchange.id
-                && owner.session_id().as_str() == exchange.session_id
-                && owner.agent_id().as_str() == exchange.agent_id,
-            "accepted input crosses original ownership"
-        );
-        ensure!(
-            prompt.submission_id.as_ref() == Some(receipt),
-            "addressed acceptance must belong to the receipt"
-        );
-        self.settle_write_behind();
-        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
-            return Err(failure.into());
+        if Self::uses_event_prompts(&self.connection)? {
+            return self.save_indexed_input_acceptance_at(exchange, scope, receipt, prompt, Some(edit), now_ms);
         }
+        self.verify_addressed_input_acceptance(exchange, scope, receipt, prompt)?;
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -309,6 +381,76 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Retain exact indexed acceptance and release its child wait in one commit.
+    pub(crate) fn save_indexed_input_acceptance(
+        &mut self,
+        exchange: &Exchange,
+        scope: &forge_provider_api::InvocationScope,
+        receipt: &forge_provider_api::SubmissionId,
+        prompt: &ExchangeInput,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.save_indexed_input_acceptance_at(exchange, scope, receipt, prompt, None, now_ms)
+    }
+
+    fn save_indexed_input_acceptance_at(
+        &mut self,
+        exchange: &Exchange,
+        scope: &forge_provider_api::InvocationScope,
+        receipt: &forge_provider_api::SubmissionId,
+        prompt: &ExchangeInput,
+        edit: Option<AcceptedInputSourceEdit<'_>>,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.verify_addressed_input_acceptance(exchange, scope, receipt, prompt)?;
+        let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
+        let id = crate::exchange::command::InputId::new(&prompt.id)?;
+        let transaction = self.connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::retain_event_generated_acceptance(
+            &transaction, scope, &record, id.as_str(), prompt.consumption.is_consumed(),
+        )? {
+            let dispatch = edit.filter(|_| record.steering_target().is_some_and(|(_, delivery)| {
+                delivery == crate::provider::session_execution::AcceptedInputDelivery::TurnPrompt
+            })).map(|edit| {
+                super::event_store::dispatch_source(&transaction, exchange, scope, edit, prompt.follow_up_at_ms)
+            }).transpose()?;
+            Self::retain_event_prompt_acceptance_at(
+                &transaction, scope, &record, &id, prompt.consumption.is_consumed(), dispatch, now_ms,
+            )?;
+        }
+        super::event_store::release_accepted_input_wait(&transaction, exchange, now_ms)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn verify_addressed_input_acceptance(
+        &self,
+        exchange: &Exchange,
+        scope: &forge_provider_api::InvocationScope,
+        receipt: &forge_provider_api::SubmissionId,
+        prompt: &ExchangeInput,
+    ) -> Result<()> {
+        use crate::provider::ScopeOwner;
+
+        let owner = scope.owner();
+        ensure!(
+            scope.exchange_id.as_str() == exchange.id
+                && owner.session_id().as_str() == exchange.session_id
+                && owner.agent_id().as_str() == exchange.agent_id,
+            "accepted input crosses original ownership"
+        );
+        ensure!(
+            prompt.submission_id.as_ref() == Some(receipt),
+            "addressed acceptance must belong to the receipt"
+        );
+        self.settle_write_behind();
+        if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+            return Err(failure.into());
+        }
+        Ok(())
+    }
+
     /// Commit a task-start row and its wait release against the original exchange.
     pub(crate) fn save_task_start_acceptance(
         &mut self,
@@ -332,6 +474,9 @@ impl SqliteStore {
         let SessionEventKind::TaskStarted { start, prompt } = &event.detail else {
             anyhow::bail!("accepted task start has different event content");
         };
+        if self.uses_event_history() {
+            return self.save_event_task_start_acceptance(exchange, scope, event, review_only);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -755,6 +900,7 @@ mod tests {
     use crate::exchange::InputIntent;
     use crate::provider::session_execution::AcceptedInputDelivery;
     use crate::session::SessionStore;
+    use crate::storage::database::legacy_fixture;
     use forge_provider_api::{
         AgentMessageRole, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageCompletion,
         MessageItemEvent, MessageOutcome, ProviderEvent, SubmissionId, UserMessageStart,
@@ -763,7 +909,7 @@ mod tests {
     #[test]
     fn early_native_follow_up_commits_marker_with_message_and_source() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = legacy_fixture::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("follow.up-\"");
@@ -901,7 +1047,7 @@ mod tests {
     #[test]
     fn dispatched_acceptance_splices_before_output_and_preserves_native_echo() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = legacy_fixture::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("dispatch");
@@ -984,7 +1130,7 @@ mod tests {
             assert!(input.consumption.is_consumed());
             exchange.observe_blocker("agent_wait".into(), false, 13);
         }
-        let reopened = SqliteStore::read_only(root.path())?;
+        let reopened = legacy_fixture::read_only(root.path())?;
         let retained = reopened
             .load_exchange(&exchange.id)?
             .context("retained dispatch source")?;
@@ -1012,20 +1158,154 @@ mod tests {
     }
 
     #[test]
-    fn addressed_task_start_commits_wait_and_event_together() -> Result<()> {
+    fn indexed_task_start_acceptance_releases_wait_and_retains_one_notice() -> Result<()> {
+        use std::collections::BTreeSet;
+
         use crate::session::SessionStore;
         use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
+        use super::super::test::{event_history, running_exchange, seed_event_turn_request, session};
+
+        let root = tempfile::tempdir()?;
+        let mut store = event_history(root.path())?;
+        store.save_session(&session("session", "."))?;
+        let mut exchange = running_exchange("accepted-task-start");
+        store.save_event_exchange_opening(&exchange)?;
+        let address = crate::turn::test_support::address(&exchange, "turn");
+        let scope = &address.scope;
+        seed_event_turn_request(&store, scope, 30)?;
+        exchange.commit_agent_wait(true, 35, |staged, previous| {
+            store.save_agent_wait(staged, previous)
+        })?;
+        exchange.commit_question_waits(&BTreeSet::from(["answer".into()]), 36,
+            |staged, clock, previous, blockers| store.save_question_waits(staged, clock, previous, blockers),
+        )?;
+        let event = |id, prompt: &str, created_at_ms| SessionEventRecord {
+            id: format!("session:task-start:{id}"),
+            session_id: exchange.session_id.clone(),
+            owner: TimelineOwner::exchange(&exchange),
+            created_at_ms,
+            detail: SessionEventKind::TaskStarted {
+                start: crate::exchange::TaskStart {
+                    kind: crate::task::TaskKind::Goal,
+                    title: "Retained work".into(),
+                },
+                prompt: prompt.into(),
+            },
+        };
+        let accepted = event("entry", "Continue the work", 40);
+        let replay = event("entry", "Continue the work", 45);
+        let conflict = event("entry", "Different task text", 45);
+        let mut review = event("review", "Internal review prompt", 55);
+        store.connection().execute_batch(
+            "CREATE TEMP TRIGGER refuse_task_start BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'task_timeline' BEGIN SELECT RAISE(ABORT,'task event refused'); END;",
+        )?;
+        assert!(store.save_task_start_acceptance(&exchange, scope, &accepted, false).is_err());
+        let rolled_back = store.load_exchange(&exchange.id)?.context("unchanged exchange")?;
+        assert!(rolled_back.metrics.waiting_for_agent());
+        assert_eq!(rolled_back.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
+        assert!(store.load_session_event("session", &accepted.id)?.is_none());
+
+        store.connection().execute_batch("DROP TRIGGER refuse_task_start")?;
+        assert!(store.save_task_start_acceptance(&exchange, scope, &accepted, false)?);
+        exchange.observe_blocker("agent_wait".into(), false, 40);
+        let retained = store.load_exchange(&exchange.id)?.context("retained exchange")?;
+        assert!(!retained.metrics.waiting_for_agent());
+        assert_eq!(retained.metrics.awaited_questions().collect::<Vec<_>>(), ["answer"]);
+        assert_eq!(retained.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
+        assert!(store.save_task_start_acceptance(&exchange, scope, &conflict, false).is_err());
+        let persisted = store.load_session_event("session", &accepted.id)?.context("task start")?;
+        assert_eq!(persisted.owner, accepted.owner);
+        assert_eq!(persisted.created_at_ms, 40);
+        let notice_count: i64 = store.connection().query_row(
+            "SELECT count(*) FROM session_event WHERE session_id = 'session' AND item_id = ?1 AND kind = 'task_timeline'",
+            [&accepted.id], |row| row.get(0),
+        )?;
+        assert_eq!(notice_count, 1);
+
+        let started = ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(46)),
+        };
+        let start = exchange.observe_provider_evidence(&scope.clone().into(), &started, 46, Vec::new())?
+            .turn_start.context("admitted native start")?;
+        assert!(store.save_native_turn_start(&exchange, &start)?);
+        let response = ProviderEvent::Item {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: ItemId::new("parent-message")?,
+            event: ItemEvent::Started(ItemStart::AgentMessage(forge_provider_api::AgentMessageStart {
+                text: "Inspecting the patch".to_owned().into(),
+                classification: forge_provider_api::MessageClassification::Known(AgentMessageRole::Commentary),
+            })),
+        };
+        let message = exchange.observe_provider_evidence(&scope.clone().into(), &response, 47, Vec::new())?
+            .message.context("admitted native message")?;
+        store.event_save_message(&exchange, &message)?;
+        let mut replay = replay;
+        replay.owner = TimelineOwner::exchange(&exchange);
+        assert!(!store.save_task_start_acceptance(&exchange, scope, &replay, false)?);
+        let other_scope = crate::turn::test_support::address(&exchange, "different-turn").scope;
+        assert!(store.save_task_start_acceptance(&exchange, &other_scope, &replay, false).is_err());
+
+        exchange.commit_agent_wait(true, 50, |staged, previous| store.save_agent_wait(staged, previous))?;
+        let outdated = store.save_task_start_acceptance(&exchange, scope, &review, true);
+        assert!(outdated.is_err());
+        review.owner = TimelineOwner::exchange(&exchange);
+        assert!(store.save_task_start_acceptance(&exchange, scope, &review, true)?);
+        assert!(!store.save_task_start_acceptance(&exchange, scope, &review, true)?);
+        assert!(store.load_session_event("session", &review.id)?.is_none());
+        let retained = store.load_exchange(&exchange.id)?.context("review exchange")?;
+        assert!(!retained.metrics.waiting_for_agent());
+        assert_eq!(retained.metrics.activity_counts(), (0, 1));
+        exchange.observe_blocker("agent_wait".into(), false, 55);
+        exchange.commit_agent_wait(true, 60, |staged, previous| store.save_agent_wait(staged, previous))?;
+        assert!(!store.save_task_start_acceptance(&exchange, scope, &review, true)?);
+        assert!(store.load_exchange(&exchange.id)?.context("new child wait exchange")?.metrics.waiting_for_agent());
+        Ok(())
+    }
+
+    #[test]
+    fn addressed_task_start_commits_wait_and_event_together() -> Result<()> {
+        use std::collections::BTreeSet;
+
+        use crate::session::SessionStore;
+        use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
+        use forge_provider_api::{TurnEvent, turn::TurnStarted};
 
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("task-start");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        exchange.observe_blocker("checking".into(), true, 32);
-        exchange.observe_blocker("agent_wait".into(), true, 35);
-        store.save_exchange(&exchange)?;
+        let indexed = store.uses_event_history();
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+            super::super::test::seed_event_turn_request(&store, &address.scope, 30)?;
+            let started = ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(30)),
+            };
+            let start = exchange
+                .observe_provider_evidence(&address.scope.clone().into(), &started, 30, Vec::new())?
+                .turn_start
+                .context("admitted native start")?;
+            assert!(store.save_native_turn_start(&exchange, &start)?);
+            exchange.commit_question_waits(
+                &BTreeSet::from(["answer".into()]),
+                32,
+                |staged, clock, previous, blockers| store.save_question_waits(staged, clock, previous, blockers),
+            )?;
+            exchange.commit_agent_wait(true, 35, |staged, previous| store.save_agent_wait(staged, previous))?;
+        } else {
+            store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+            exchange.start_turn(address.clone(), 30)?;
+            exchange.observe_blocker("checking".into(), true, 32);
+            exchange.observe_blocker("agent_wait".into(), true, 35);
+            store.save_exchange(&exchange)?;
+        }
         let event = |exchange: &Exchange, id: &str, text: &str, at| SessionEventRecord {
             id: format!("session:task-start:{id}"),
             session_id: exchange.session_id.clone(),
@@ -1040,15 +1320,21 @@ mod tests {
             },
         };
         let accepted = event(&exchange, "entry", "Continue the work", 40);
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER refuse_task_start BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'task_timeline' BEGIN SELECT RAISE(ABORT,'task event refused'); END;
+             CREATE TEMP TRIGGER forbid_turn_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.turn_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'task admission rewrote the turn'); END;"
+        } else {
             "CREATE TEMP TRIGGER refuse_task_start BEFORE INSERT ON session_event_record
              BEGIN SELECT RAISE(ABORT,'task event refused'); END;
              CREATE TEMP TRIGGER forbid_turn_rewrite BEFORE UPDATE ON exchange_turn_header
-             BEGIN SELECT RAISE(ABORT,'task admission rewrote the turn'); END;",
-        )?;
-        assert!(store.save_task_start_acceptance(
+             BEGIN SELECT RAISE(ABORT,'task admission rewrote the turn'); END;"
+        })?;
+        let error = store.save_task_start_acceptance(
             &exchange, &address.scope, &accepted, false,
-        ).is_err());
+        ).unwrap_err();
+        assert!(format!("{error:#}").contains("task event refused"));
         let rolled_back = store.load_exchange(&exchange.id)?.context("unchanged exchange")?;
         assert!(rolled_back.metrics.waiting_for_agent());
         assert_eq!(rolled_back.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
@@ -1090,7 +1376,7 @@ mod tests {
         use forge_provider_api::{InspectableArguments, ToolDescriptor, ToolItemEvent};
 
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = legacy_fixture::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         for (ordinal, id, overlapping) in [(1, "sole", false), (2, "shared", true)] {
@@ -1167,7 +1453,7 @@ mod tests {
             commit(&mut store)?;
             exchange.apply_prepared_input(prepared);
             exchange.observe_blocker("agent_wait".into(), false, 100);
-            let reopened = SqliteStore::read_only(root.path())?;
+            let reopened = legacy_fixture::read_only(root.path())?;
             let retained = reopened
                 .load_exchange(&exchange.id)?
                 .context("retained wait release")?;
@@ -1201,7 +1487,7 @@ mod tests {
     #[test]
     fn native_input_commits_body_and_steering_source_edits_atomically() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = legacy_fixture::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("steering");
@@ -1422,7 +1708,7 @@ mod tests {
                 )?
             );
         }
-        let reopened = SqliteStore::read_only(root.path())?;
+        let reopened = legacy_fixture::read_only(root.path())?;
         let loaded = reopened
             .load_exchange(&exchange.id)?
             .context("retained input rows")?;

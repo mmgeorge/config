@@ -276,7 +276,7 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
     session
         .prompt(2, "/plan Add a loyalty points field")
         .await?;
-    session.question_waits().await?;
+    let question = session.question_waits().await?;
     let session_id = session.session_id.clone();
     session.close().await?;
 
@@ -299,6 +299,16 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         ],
         "the transcript does not say in one sentence that the question was lost"
     );
+    let store = SqliteStore::read_only(&reopened.controller.data_root)?;
+    if store.uses_event_history() {
+        let notice = store
+            .load_session_event(
+                &reopened.session_id,
+                &format!("{}:question-lost:{}", reopened.session_id, question.id.as_str()),
+            )?
+            .context("lost question has no transcript notice")?;
+        assert_eq!(notice.owner.exchange_id(), Some(question.exchange_id.as_str()));
+    }
     let answer = "One point per unit of subtotal.";
     reopened.prompt(3, answer).await?;
     reopened

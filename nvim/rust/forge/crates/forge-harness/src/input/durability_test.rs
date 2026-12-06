@@ -10,7 +10,7 @@ enum DispatchCut {
     Cancelled,
 }
 
-/// Create one queue operation with content that exercises full draft persistence.
+/// Create a configured user draft in queue order.
 fn queued_operation(id: &str) -> InputOperation {
     InputOperation {
         id: format!("operation-{id}"),
@@ -21,7 +21,7 @@ fn queued_operation(id: &str) -> InputOperation {
                 id: id.into(),
                 text: format!("draft {id}"),
                 purpose: InputPurpose::User,
-                attachments: vec![serde_json::json!({"id":"attachment","name":"資料.txt"})],
+                attachments: Vec::new(),
                 config: Some(serde_json::json!({"model":"fixture","effort":"low"})),
                 intent: InputIntent::Queue,
             })),
@@ -29,9 +29,112 @@ fn queued_operation(id: &str) -> InputOperation {
     }
 }
 
+fn attached_operation(root: &std::path::Path, id: &str) -> Result<InputOperation> {
+    let source = root.join("資料.txt");
+    std::fs::write(&source, "recorded attachment")?;
+    let mut selected = crate::attachment::Attachment::import(root, &source)?.selection(1)?;
+    let mut operation = queued_operation(id);
+    let InputAction::Submit { message } = &mut operation.action else {
+        unreachable!("fixture operation submits a prompt");
+    };
+    message.text.push(' ');
+    selected.start = message.text.len();
+    message.text.push_str(&selected.label);
+    selected.end = message.text.len();
+    message.attachments = vec![serde_json::to_value(selected)?];
+    Ok(operation)
+}
+
 /// Create the real provider journal used to reconcile queue dispatch evidence.
 fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
+    fixture_session(root, "session")?;
     SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
+}
+
+fn fixture_session(root: &std::path::Path, id: &str) -> Result<crate::storage::SqliteStore> {
+    use crate::session::SessionStore;
+
+    let mut store = crate::storage::SqliteStore::open(root)?;
+    if store.load_session(id)?.is_none() {
+        store.save_session(&crate::storage::test::session(id, "."))?;
+    }
+    Ok(store)
+}
+
+fn queued_revision(queue: &SessionInputQueue, id: &str) -> Result<u64> {
+    queue.snapshot()?.messages.iter().find(|message| message.id == id)
+        .map(|message| message.revision).context("fixture prompt is not queued")
+}
+
+fn claim_queued(queue: &SessionInputQueue, id: &str) -> Result<InputMessage> {
+    Ok(queue.claim(id, queued_revision(queue, id)?, InputRoute::Turn)?
+        .context("the queue refused the fixture prompt")?.message)
+}
+
+/// Persist the turn request that the owner writes before native dispatch.
+fn request_fixture_turn(
+    root: &std::path::Path,
+    session: &str,
+    message: &InputMessage,
+    submission: &Arc<crate::provider::submission::Submission>,
+) -> Result<()> {
+    let mut store = fixture_session(root, session)?;
+    if !store.uses_event_history() {
+        return Ok(());
+    }
+    let mut exchange = crate::storage::test::running_exchange(&format!("exchange:{}", submission.id()));
+    exchange.session_id = session.into();
+    exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+    exchange.ordinal = store.next_exchange_ordinal(session)?;
+    exchange.input_message_id = Some(message.id.clone());
+    exchange.prompt = message.text.clone();
+    exchange.opening = crate::exchange::ExchangeOpening::user_text(message.text.clone());
+    store.save_event_exchange_opening(&exchange)?;
+    let scope = forge_provider_api::InvocationScope::new(
+        crate::provider::ThreadOwner::root(session),
+        exchange.id.as_str(),
+    );
+    tokio::runtime::Builder::new_current_thread().build()?.block_on(
+        crate::storage::SqliteStore::persist_provider_turn_request(
+            root, scope, Arc::clone(submission), submission.record()?.attempt_id, 40,
+        ),
+    )
+}
+
+/// Reopen a paused exchange with the durable turn and clock used by parked steering.
+fn parked_fixture_exchange(
+    store: &mut crate::storage::SqliteStore,
+    id: &str,
+    with_turn: bool,
+) -> Result<crate::exchange::Exchange> {
+    use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
+
+    let mut exchange = crate::storage::test::running_exchange(id);
+    let address = crate::turn::test_support::address(&exchange, "turn");
+    if !store.uses_event_history() {
+        if with_turn {
+            exchange.start_turn(address, 30)?;
+        }
+        exchange.pause_for_restart(31)?;
+        store.save_exchange(&exchange)?;
+        return Ok(exchange);
+    }
+
+    store.save_event_exchange_opening(&exchange)?;
+    crate::storage::test::seed_event_turn_request(store, &address.scope, 30)?;
+    let event = ProviderEvent::Turn {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        event: TurnEvent::Started(TurnStarted::new(30)),
+    };
+    let start = exchange.observe_provider_evidence(&address.scope.into(), &event, 30, Vec::new())?
+        .turn_start.context("recorded turn start")?;
+    assert!(store.save_native_turn_start(&exchange, &start)?);
+    let mut exchange = store.load_exchange(id)?.context("running fixture exchange")?;
+    let previous_clock = exchange.clock;
+    exchange.pause_for_restart(31)?;
+    store.save_event_restart_pause(&exchange, previous_clock, 31)?;
+    store.load_exchange(id)?.context("parked fixture exchange")
 }
 
 #[test]
@@ -45,20 +148,31 @@ fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
             id: format!("reserve-{id}"),
             control_revision: 0,
             after_control: None,
-            action: InputAction::Reserve { id: id.into(), revision: 1, reservation: "edit".into() },
+            action: InputAction::Reserve { id: id.into(), revision: queued_revision(&queue, id)?, reservation: "edit".into() },
         })?;
     }
     let original = serde_json::to_value(queue.snapshot()?)?;
     let database = crate::storage::test::raw_connection(root.path())?;
-    let payload = || database.query_row(
-        "SELECT payload FROM input_session WHERE session_id='session'", [], |row| row.get::<_, String>(0),
-    );
+    let indexed = fixture_session(root.path(), "session")?.uses_event_history();
+    let payload = || database.query_row(if indexed {
+        "SELECT json_group_array(json_array(id, state, ordinal, submission)) FROM (
+             SELECT id, state, ordinal, submission FROM prompt WHERE session_id='session' ORDER BY recall_order
+         )"
+    } else {
+        "SELECT payload FROM input_session WHERE session_id='session'"
+    }, [], |row| row.get::<_, String>(0));
     let original_payload = payload()?;
-    database.execute_batch(
+    database.execute_batch(if indexed {
+        "CREATE TRIGGER refuse_input_receipt BEFORE UPDATE ON prompt
+         WHEN NEW.id = 'removed' AND NEW.state = 'removed'
+         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;
+         CREATE TRIGGER refuse_input_admission BEFORE INSERT ON prompt WHEN NEW.id = 'later'
+         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;"
+    } else {
         "CREATE TRIGGER refuse_input_receipt BEFORE INSERT ON input_operation
          WHEN NEW.id IN ('edit-failed', 'operation-later')
-         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;",
-    )?;
+         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;"
+    })?;
     let edit = InputOperation {
         id: "edit-failed".into(),
         control_revision: 0,
@@ -68,14 +182,14 @@ fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
             edits: vec![
                 InputEdit {
                     id: "edited".into(),
-                    revision: 2,
+                    revision: queued_revision(&queue, "edited")?,
                     text: "replacement".into(),
                     attachments: Vec::new(),
                     config: Some(serde_json::json!({"model":"updated"})),
                 },
                 InputEdit {
                     id: "removed".into(),
-                    revision: 2,
+                    revision: queued_revision(&queue, "removed")?,
                     text: String::new(),
                     attachments: Vec::new(),
                     config: None,
@@ -92,7 +206,7 @@ fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
         assert_eq!(payload()?, original_payload);
     }
     assert!(!queue.owns("later")?);
-    database.execute_batch("DROP TRIGGER refuse_input_receipt")?;
+    database.execute_batch("DROP TRIGGER refuse_input_receipt; DROP TRIGGER IF EXISTS refuse_input_admission;")?;
     let update = queue.apply(edit)?;
     assert!(update.snapshot.is_none());
     assert_eq!(update.removed, ["removed"]);
@@ -105,19 +219,14 @@ fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
 /// Adoption preserves the retained owner and declines a stale durable predecessor before transfer.
 #[test]
 fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result<()> {
-    use crate::session::SessionStore;
     use crate::session::state_machine::SessionPhase;
     use crate::timeline::TimelineEntry;
     use crate::timeline::stream::{TimelineOperation, TimelineStream};
 
     let root = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open(root.path())?;
-    store.save_session(&crate::storage::test::session("session", "."))?;
-    let mut exchange = crate::storage::test::running_exchange("original");
-    let address = crate::turn::test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 30)?;
-    exchange.pause_for_restart(31)?;
-    store.save_exchange(&exchange)?;
+    let mut store = fixture_session(root.path(), "session")?;
+    let mut exchange = parked_fixture_exchange(&mut store, "original", true)?;
+    let scope = exchange.turn.last().context("parked fixture turn")?.provider().scope.clone();
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     let selected = ["one", "two"]
@@ -154,12 +263,22 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
     };
     let mut stale = initialize(store.load_exchange("original")?.context("parked exchange")?)?;
     let prior_revision = stale.revision();
-    exchange.append_input(
-        crate::exchange::InputIntent::user_text("committed while projection was stale".into()),
-        "committed while projection was stale".into(),
-        32,
-    )?;
-    store.save_exchange(&exchange)?;
+    if store.uses_event_history() {
+        let id = crate::exchange::command::InputId::new("stale-marker")?;
+        let mut operation = automatic_operation(id.as_str(), None);
+        if let InputAction::Submit { message } = &mut operation.action {
+            message.config = None;
+        }
+        queue.apply(operation)?;
+        queue.transfer_restart_steering("prior-interrupt", &mut exchange, &[id])?;
+    } else {
+        exchange.append_input(
+            crate::exchange::InputIntent::user_text("committed while projection was stale".into()),
+            "committed while projection was stale".into(),
+            32,
+        )?;
+        store.save_exchange(&exchange)?;
+    }
 
     let commit = |exchange: &mut crate::exchange::Exchange| -> Result<_> {
         if !store.parked_steering_predecessor_matches(exchange)? {
@@ -168,14 +287,14 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
         let update = queue.transfer_restart_steering("interrupt", exchange, &selected)?;
         Ok(Some((update, SessionPhase::Idle)))
     };
-    assert!(stale.commit_parked_steering(&address.scope, false, commit)?.is_none());
+    assert!(stale.commit_parked_steering(&scope, false, commit)?.is_none());
     assert_eq!(stale.revision(), prior_revision);
     assert_eq!(queue.snapshot()?.messages.len(), selected.len());
 
     let mut current = initialize(store.load_exchange("original")?.context("current exchange")?)?;
     let original = current.projected_exchange(0, "original").context("retained parked exchange")?;
     let retained_prompt = original.prompt.as_ptr();
-    let (update, patch) = current.commit_parked_steering(&address.scope, false, commit)?
+    let (update, patch) = current.commit_parked_steering(&scope, false, commit)?
         .context("compatible parked adoption")?;
     assert_eq!(update.removed, ["one", "two"]);
     let [TimelineOperation::Replace { index: 0, entry }] = patch.operation.as_slice() else {
@@ -193,13 +312,10 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
 /// Reopening the queue after adoption must not make the steer independently deliverable.
 #[test]
 fn restart_steering_transfer_survives_reopen() -> Result<()> {
-    use crate::session::SessionStore;
     let root = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open(root.path())?;
-    store.save_session(&crate::storage::test::session("session", "."))?;
-    let mut exchange = crate::storage::test::running_exchange("original");
-    exchange.pause_for_restart(31)?;
-    store.save_exchange(&exchange)?;
+    let mut store = fixture_session(root.path(), "session")?;
+    let indexed = store.uses_event_history();
+    let mut exchange = parked_fixture_exchange(&mut store, "original", false)?;
     let submissions = submission_store(root.path())?;
     let open =
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
@@ -221,31 +337,42 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
         crate::exchange::command::InputId::new("clarification")?,
     ];
     let database = crate::storage::test::raw_connection(root.path())?;
-    let queue_payload: String = database.query_row(
-        "SELECT payload FROM input_session WHERE session_id='session'", [],
-        |row| row.get(0),
-    )?;
-    let position = queue.snapshot()?.messages.iter().position(|message| message.id == "follow-up")
-        .context("queued follow-up")?;
-    database.execute(
-        "UPDATE input_session SET payload=json_set(payload,?1,'conflicting original') WHERE session_id='session'",
-        [format!("$.messages[{position}].text")],
-    )?;
+    let queue_payload = if indexed {
+        database.execute("UPDATE prompt SET intent='queue' WHERE id='follow-up'", [])?;
+        None
+    } else {
+        let payload: String = database.query_row(
+            "SELECT payload FROM input_session WHERE session_id='session'", [], |row| row.get(0),
+        )?;
+        let position = queue.snapshot()?.messages.iter().position(|message| message.id == "follow-up")
+            .context("queued follow-up")?;
+        database.execute(
+            "UPDATE input_session SET payload=json_set(payload,?1,'conflicting original') WHERE session_id='session'",
+            [format!("$.messages[{position}].text")],
+        )?;
+        Some(payload)
+    };
     let error = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)
         .err().context("a changed selected row should fail even at the same queue revision")?;
     assert!(format!("{error:#}").contains("steering queue changed before transfer"));
     assert_eq!(serde_json::to_value(queue.snapshot()?)?, original_queue);
     assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
-    database.execute(
-        "UPDATE input_session SET payload=?1 WHERE session_id='session'",
-        [queue_payload],
-    )?;
-    database.execute_batch(
+    if let Some(payload) = queue_payload {
+        database.execute("UPDATE input_session SET payload=?1 WHERE session_id='session'", [payload])?;
+    } else {
+        database.execute("UPDATE prompt SET intent='auto' WHERE id='follow-up'", [])?;
+    }
+    database.execute_batch(if indexed {
+        "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON session_event WHEN NEW.kind='steering_adopted'
+         BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
+         CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange
+         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
+    } else {
         "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON exchange_source_node
          BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
          CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange_record
-         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;",
-    )?;
+         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
+    })?;
     let error = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)
         .err().context("steering transfer should fail at the exchange write")?;
     assert!(format!("{error:#}").contains("steering transfer refused"));
@@ -348,9 +475,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
         config: None,
         intent: InputIntent::Auto,
     }))?;
-    let message = queue
-        .claim(id.as_str(), 1, InputRoute::Turn)?
-        .context("claim the task input")?.message;
+    let message = claim_queued(&queue, id.as_str())?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -366,6 +491,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     let update = queue.suspend_for_stop("stop", None, None)?;
     assert_eq!(update.removed, vec![id.as_str().to_owned()]);
@@ -387,9 +513,7 @@ fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<(
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     queue.apply(queued_operation("unsent"))?;
-    let message = queue
-        .claim("unsent", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?.message;
+    let message = claim_queued(&queue, "unsent")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -426,9 +550,7 @@ fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Re
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     queue.apply(queued_operation("unproven"))?;
-    let message = queue
-        .claim("unproven", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?.message;
+    let message = claim_queued(&queue, "unproven")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -444,6 +566,7 @@ fn stop_queues_a_resend_for_an_accepted_input_the_provider_never_started() -> Re
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     submission.accepted(None)?;
     // Without the unproven mark the accepted input stays in its exchange.
@@ -475,9 +598,7 @@ fn an_acknowledgment_after_stop_withdraws_the_queued_resend() -> Result<()> {
     for id in ["in-flight", "next"] {
         queue.apply(queued_operation(id))?;
     }
-    let message = queue
-        .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?.message;
+    let message = claim_queued(&queue, "in-flight")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -493,6 +614,7 @@ fn an_acknowledgment_after_stop_withdraws_the_queued_resend() -> Result<()> {
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     let stopped = queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
     let resend_id = format!("resend:{}", submission.id());
@@ -549,9 +671,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
     let queue = open()?;
     queue.apply(queued_operation("in-flight"))?;
-    let message = queue
-        .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?.message;
+    let message = claim_queued(&queue, "in-flight")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -567,6 +687,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
     let unsettled = |queue: &SessionInputQueue| -> Result<serde_json::Value> {
@@ -593,9 +714,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
     let queue =
         SessionInputQueue::open(other.path(), "session", &submissions, &Default::default())?;
     queue.apply(queued_operation("in-flight"))?;
-    let message = queue
-        .claim("in-flight", 1, InputRoute::Turn)?
-        .context("claim the queued prompt")?.message;
+    let message = claim_queued(&queue, "in-flight")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -611,6 +730,7 @@ fn an_unacknowledged_stop_settles_its_resend_copy() -> Result<()> {
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(other.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     queue.suspend_for_stop("stop-1", None, Some(submission.receipt_id()))?;
     let update = queue
@@ -635,12 +755,11 @@ fn stop_recovers_the_resend_from_a_retired_receipt() -> Result<()> {
     let open =
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
     let queue = open()?;
-    for id in ["uncertain", "next", "last"] {
+    queue.apply(attached_operation(root.path(), "uncertain")?)?;
+    for id in ["next", "last"] {
         queue.apply(queued_operation(id))?;
     }
-    let message = queue
-        .claim("uncertain", 1, InputRoute::Turn)?
-        .context("claim the uncertain draft")?.message;
+    let message = claim_queued(&queue, "uncertain")?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -656,6 +775,7 @@ fn stop_recovers_the_resend_from_a_retired_receipt() -> Result<()> {
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(None)?;
     assert!(submission.retire_for_stop()?.resends_after_stop());
     drop(queue);
@@ -699,20 +819,12 @@ fn automatic_operation(id: &str, after_control: Option<&str>) -> InputOperation 
 /// Claim the queued message `id` for a turn and journal its send as in flight, which a Stop
 /// cannot prove unsent.
 fn send_in_flight(
+    root: &std::path::Path,
     queue: &SessionInputQueue,
     submissions: &Arc<SubmissionStore>,
     id: &str,
 ) -> Result<Arc<crate::provider::submission::Submission>> {
-    let revision = queue
-        .snapshot()?
-        .messages
-        .iter()
-        .find(|message| message.id == id)
-        .context("message to send is not queued")?
-        .revision;
-    let message = queue
-        .claim(id, revision, InputRoute::Turn)?
-        .context("the queue refused the claim")?.message;
+    let message = claim_queued(queue, id)?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
@@ -728,6 +840,7 @@ fn send_in_flight(
         Some(submission.id().into()),
         None,
     )?;
+    request_fixture_turn(root, "session", &message, &submission)?;
     submission.sending(None)?;
     Ok(submission)
 }
@@ -751,14 +864,14 @@ fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
 
     queue.apply(automatic_operation("first", None))?;
-    send_in_flight(&queue, &submissions, "first")?;
+    send_in_flight(root.path(), &queue, &submissions, "first")?;
     queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("follow-up"))?;
     assert_eq!(queued_texts(&queue)?, ["draft first", "draft follow-up"]);
 
     // The next prompt resumes the paused queue and runs first, ahead of the first prompt's copy.
     queue.apply(automatic_operation("second", Some("stop-1")))?;
-    send_in_flight(&queue, &submissions, "second")?;
+    send_in_flight(root.path(), &queue, &submissions, "second")?;
     // A steer sent while it runs is still unclaimed when the user stops again.
     queue.apply(automatic_operation("steer", Some("stop-1")))?;
     assert_eq!(
@@ -796,7 +909,7 @@ fn successive_stops_keep_returned_prompts_in_submission_order() -> Result<()> {
         after_control: None,
         action: InputAction::Resume,
     })?;
-    send_in_flight(&queue, &submissions, &stopped.messages[0].id)?;
+    send_in_flight(root.path(), &queue, &submissions, &stopped.messages[0].id)?;
     queue.suspend_for_stop("stop-3", None, None)?;
     assert_eq!(
         queued_texts(&queue)?,
@@ -821,7 +934,7 @@ fn stopped_queue_entry_keeps_its_place_when_its_send_is_retracted() -> Result<()
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     queue.apply(automatic_operation("first", None))?;
-    send_in_flight(&queue, &submissions, "first")?;
+    send_in_flight(root.path(), &queue, &submissions, "first")?;
     queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("second"))?;
     queue.apply(queued_operation("third"))?;
@@ -878,20 +991,22 @@ fn recovered_stop_places_the_resend_behind_an_older_resend() -> Result<()> {
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
     let queue = open()?;
     queue.apply(automatic_operation("first", None))?;
-    send_in_flight(&queue, &submissions, "first")?;
+    send_in_flight(root.path(), &queue, &submissions, "first")?;
     queue.suspend_for_stop("stop-1", None, None)?;
     queue.apply(queued_operation("follow-up"))?;
     queue.apply(automatic_operation("second", Some("stop-1")))?;
-    let submission = send_in_flight(&queue, &submissions, "second")?;
+    let submission = send_in_flight(root.path(), &queue, &submissions, "second")?;
     assert!(submission.retire_for_stop()?.resends_after_stop());
     drop(queue);
 
-    let recovered = open()?;
-    assert!(recovered.snapshot()?.suspended);
-    assert_eq!(
-        queued_texts(&recovered)?,
-        ["draft first", "draft second", "draft follow-up"]
-    );
+    for _ in 0..2 {
+        let recovered = open()?;
+        assert!(recovered.snapshot()?.suspended);
+        assert_eq!(
+            queued_texts(&recovered)?,
+            ["draft first", "draft second", "draft follow-up"]
+        );
+    }
     Ok(())
 }
 
@@ -899,29 +1014,19 @@ fn recovered_stop_places_the_resend_behind_an_older_resend() -> Result<()> {
 #[test]
 fn stop_recovers_the_unsent_draft_before_the_retraction_commits() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let mut store = fixture_session(root.path(), "session")?;
     let submissions = submission_store(root.path())?;
     let exchanged = std::collections::HashSet::from(["opening".into()]);
     let open = || SessionInputQueue::open(root.path(), "session", &submissions, &exchanged);
     let queue = open()?;
-    queue.apply(queued_operation("opening"))?;
-    let message = queue
-        .claim("opening", 1, InputRoute::Turn)?
-        .context("claim opening")?.message;
-    let mut request = fixture_request();
-    request.input = crate::provider::ProviderInput::from_message(&message);
-    let submission = submissions.prepare_input_request(
-        &request,
-        forge_providers::registry::default_id(),
-        crate::provider::submission::SubmissionOrigin::QueuedInput(
-            crate::exchange::command::InputId::new("opening")?,
-        ),
-    )?;
-    queue.delivery(
-        "opening",
-        Some(InputDelivery::Delivering),
-        Some(submission.id().into()),
-        None,
-    )?;
+    let (message, submission) = prepare_retraction(root.path(), &queue, &submissions, "opening")?;
+    if store.uses_event_history() {
+        let mut exchange = crate::storage::test::running_exchange("opening-exchange");
+        exchange.input_message_id = Some(message.id.clone());
+        exchange.prompt = message.text.clone();
+        exchange.opening = crate::exchange::ExchangeOpening::user_text(message.text.clone());
+        store.save_event_exchange_opening(&exchange)?;
+    }
     submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
     drop(queue);
     let recovered = open()?.snapshot()?;
@@ -946,26 +1051,46 @@ fn recovered_retraction_keeps_the_queue_entry_in_place() -> Result<()> {
     let open =
         || SessionInputQueue::open(root.path(), "session", &submissions, &Default::default());
     let queue = open()?;
-    let submission = claim_with_submission(&queue, &submissions)?;
+    let (message, submission) = prepare_retraction(root.path(), &queue, &submissions, "message")?;
     queue.apply(queued_operation("later"))?;
     submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
     drop(queue);
 
     let recovered = open()?;
-    assert_eq!(queued_texts(&recovered)?, ["draft message", "draft later"]);
+    assert_eq!(queued_texts(&recovered)?, [message.text.as_str(), "draft later"]);
     let unsent = &recovered.snapshot()?.messages[0];
     assert!(unsent.id.starts_with("retracted:"));
     assert_eq!(unsent.delivery(), InputDelivery::Failed);
     Ok(())
 }
 
+/// Capture the committed preparation cut without asking a native provider to dispatch.
+fn prepare_retraction(
+    root: &std::path::Path,
+    queue: &SessionInputQueue,
+    submissions: &Arc<SubmissionStore>,
+    id: &str,
+) -> Result<(InputMessage, Arc<crate::provider::submission::Submission>)> {
+    queue.apply(attached_operation(root, id)?)?;
+    let message = claim_queued(queue, id)?;
+    let mut request = fixture_request();
+    request.input = crate::provider::ProviderInput::from_message(&message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new(id)?,
+        ),
+    )?;
+    queue.delivery(id, Some(InputDelivery::Delivering), Some(submission.id().into()), None)?;
+    Ok((message, submission))
+}
+
 /// Commit internal evidence independently of user publication and retain its receipt after delivery.
 #[test]
 fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Result<()> {
     let root = tempfile::tempdir()?;
-    use crate::session::SessionStore;
-    crate::storage::SqliteStore::open(root.path())?
-        .save_session(&crate::storage::test::session("session", "."))?;
+    let indexed = prepare_check_inbox(root.path())?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open_channel(
         root.path(),
@@ -991,22 +1116,20 @@ fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Resul
                 forge_provider_api::forge::TurnKind::CheckResult { result },
             ));
     }
-    let database = crate::storage::test::raw_connection(root.path())?;
-    database.execute_batch(
-        "CREATE TRIGGER reject_check_publication BEFORE INSERT ON owner_publication BEGIN SELECT RAISE(ABORT,'publication unavailable'); END;"
-    )?;
+    if !indexed {
+        crate::storage::test::raw_connection(root.path())?.execute_batch(
+            "CREATE TRIGGER reject_check_publication BEFORE INSERT ON owner_publication BEGIN SELECT RAISE(ABORT,'publication unavailable'); END;"
+        )?;
+    }
     assert!(queue.apply(operation.clone())?.error.is_none());
-    database.execute_batch("DROP TRIGGER reject_check_publication;")?;
     queue.apply(operation.clone())?;
     queue.apply(operation)?;
     let publications =
         crate::exchange::publication::SessionPublications::open(root.path(), "session")?;
-    assert_eq!(
-        publications
-            .after(None, std::num::NonZeroU16::new(10).unwrap())?
-            .len(),
-        0
-    );
+    let limit = std::num::NonZeroU16::new(10).unwrap();
+    assert!(publications.snapshot(None, limit)?.high_water().is_none());
+    let user = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
+    assert!(user.snapshot()?.messages.is_empty());
     assert_eq!(queue.check_result_receipts()?.len(), 1);
     let revision = queue.snapshot()?.messages[0].revision;
     let rejected = queue.apply(InputOperation {
@@ -1030,12 +1153,8 @@ fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Resul
         None,
     )?;
     assert_eq!(queue.check_result_receipts()?.len(), 1);
-    assert_eq!(
-        publications
-            .after(None, std::num::NonZeroU16::new(10).unwrap())?
-            .len(),
-        0
-    );
+    assert!(publications.snapshot(None, limit)?.high_water().is_none());
+    assert!(user.snapshot()?.messages.is_empty());
     Ok(())
 }
 
@@ -1072,6 +1191,7 @@ fn check_inbox_recovers_cancelled_preparation() -> Result<()> {
 /// Reopen ordinary production state at one explicit provider-delivery boundary.
 fn check_inbox_restart_case(boundary: DispatchCut) -> Result<()> {
     let root = tempfile::tempdir()?;
+    prepare_check_inbox(root.path())?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open_channel(
         root.path(),
@@ -1097,16 +1217,18 @@ fn check_inbox_restart_case(boundary: DispatchCut) -> Result<()> {
         intent: InputIntent::Auto,
     })
     .with_turn(turn);
-    queue.apply(InputOperation {
+    let operation = InputOperation {
         id: "result".into(),
         control_revision: 0,
         after_control: None,
         action: InputAction::Submit {
             message: Box::new(message.clone()),
         },
-    })?;
+    };
+    assert!(queue.apply(operation.clone())?.error.is_none());
+    let revision = queue.snapshot()?.messages[0].revision;
     queue
-        .claim("result", 1, InputRoute::Turn)?
+        .claim("result", revision, InputRoute::Turn)?
         .context("claim result")?;
     if !matches!(boundary, DispatchCut::NoSubmission) {
         let mut request = fixture_request();
@@ -1144,6 +1266,13 @@ fn check_inbox_restart_case(boundary: DispatchCut) -> Result<()> {
     let snapshot = recovered.snapshot()?;
     assert!(!snapshot.suspended);
     assert_eq!(recovered.check_result_receipts()?.len(), 1);
+    assert!(recovered.apply(operation.clone())?.error.is_none());
+    assert_eq!(recovered.snapshot()?.messages.len(), snapshot.messages.len());
+    let mut conflicting = operation;
+    if let InputAction::Submit { message } = &mut conflicting.action {
+        message.text.push_str(" different evidence");
+    }
+    assert!(recovered.apply(conflicting).is_err());
     match boundary {
         DispatchCut::Accepted => assert!(snapshot.messages.is_empty()),
         DispatchCut::Sending => {
@@ -1167,13 +1296,27 @@ fn check_inbox_restart_case(boundary: DispatchCut) -> Result<()> {
     Ok(())
 }
 
+/// Admit the check inbox's session and originating exchange through the active backend.
+fn prepare_check_inbox(root: &std::path::Path) -> Result<bool> {
+    use crate::session::SessionStore;
+
+    let mut store = crate::storage::SqliteStore::open(root)?;
+    store.save_session(&crate::storage::test::session("session", "."))?;
+    let indexed = store.uses_event_history();
+    if indexed {
+        store.save_event_exchange_opening(&crate::storage::test::running_exchange("exchange"))?;
+    }
+    Ok(indexed)
+}
+
 /// Preserve drafts and receipts while releasing edit locks owned by a dead editor.
 #[test]
 fn accepted_queue_reopens_suspended_with_order_and_idempotency() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    queue.apply(queued_operation("first"))?;
+    let first = attached_operation(root.path(), "first")?;
+    queue.apply(first.clone())?;
     queue.apply(queued_operation("second"))?;
     queue.apply(InputOperation {
         id: "reserve".into(),
@@ -1181,7 +1324,7 @@ fn accepted_queue_reopens_suspended_with_order_and_idempotency() -> Result<()> {
         after_control: None,
         action: InputAction::Reserve {
             id: "first".into(),
-            revision: 1,
+            revision: queued_revision(&queue, "first")?,
             reservation: "editor".into(),
         },
     })?;
@@ -1197,18 +1340,30 @@ fn accepted_queue_reopens_suspended_with_order_and_idempotency() -> Result<()> {
     );
     assert_eq!(restored.messages[0].config, before.messages[0].config);
     assert!(restored.messages[0].reservation().is_none());
-    assert_eq!(
-        restored.messages[0].revision,
-        before.messages[0].revision + 1
-    );
+    let indexed = fixture_session(root.path(), "session")?.uses_event_history();
+    if indexed {
+        assert_ne!(restored.messages[0].revision, before.messages[0].revision);
+    } else {
+        assert_eq!(restored.messages[0].revision, before.messages[0].revision + 1);
+    }
     assert_eq!(restored.messages[1].id, "second");
-    queue.apply(queued_operation("first"))?;
+    assert!(queue.apply(first.clone())?.error.is_none());
     assert_eq!(queue.snapshot()?.messages.len(), 2);
-    let mut duplicate = queued_operation("first");
+    let mut duplicate = first;
     duplicate.id = "different-operation".into();
-    assert!(queue.apply(duplicate)?.error.is_some());
+    if indexed {
+        assert!(queue.apply(duplicate.clone())?.error.is_none());
+        duplicate.id = "conflicting-operation".into();
+        if let InputAction::Submit { message } = &mut duplicate.action {
+            message.text.push_str(" conflicts with the committed prompt");
+        }
+        let error = queue.apply(duplicate).expect_err("a prompt id names one authored draft");
+        assert!(matches!(error.downcast_ref(), Some(InputRejection::AlreadySubmitted)));
+    } else {
+        assert!(queue.apply(duplicate)?.error.is_some());
+    }
     assert_eq!(queue.snapshot()?.messages.len(), 2);
-    assert!(queue.claim("second", 1, InputRoute::Turn)?.is_none());
+    assert!(queue.claim("second", queued_revision(&queue, "second")?, InputRoute::Turn)?.is_none());
     Ok(())
 }
 
@@ -1236,24 +1391,40 @@ fn fixture_request() -> crate::provider::ProviderRequest {
     }
 }
 
-/// Claim the fixture message and bind it to a fresh provider journal record.
-fn claim_with_submission(
+/// Prepare the provider receipt for this exact session and claimed input.
+fn prepare_fixture_submission(
     queue: &SessionInputQueue,
     submissions: &Arc<SubmissionStore>,
+    session: &str,
+    message: &InputMessage,
 ) -> Result<Arc<crate::provider::submission::Submission>> {
-    queue.apply(queued_operation("message"))?;
-    queue
-        .claim("message", 1, InputRoute::Turn)?
-        .context("claim failed")?;
-    let submission =
-        submissions.prepare(&fixture_request(), forge_providers::registry::default_id())?;
+    let mut request = fixture_request();
+    request.harness_session_id = session.into();
+    request.input = crate::provider::ProviderInput::from_message(message);
+    let submission = submissions.prepare_input_request(
+        &request,
+        forge_providers::registry::default_id(),
+        crate::provider::submission::SubmissionOrigin::QueuedInput(
+            crate::exchange::command::InputId::new(&message.id)?,
+        ),
+    )?;
     queue.delivery(
-        "message",
+        &message.id,
         Some(InputDelivery::Delivering),
         Some(submission.id().into()),
         None,
     )?;
     Ok(submission)
+}
+
+fn claim_with_submission(
+    queue: &SessionInputQueue,
+    submissions: &Arc<SubmissionStore>,
+) -> Result<(InputMessage, Arc<crate::provider::submission::Submission>)> {
+    queue.apply(queued_operation("message"))?;
+    let message = claim_queued(queue, "message")?;
+    let submission = prepare_fixture_submission(queue, submissions, "session", &message)?;
+    Ok((message, submission))
 }
 
 /// A prompt that failed before dispatch keeps blocking follow-ups after the host restarts.
@@ -1265,7 +1436,7 @@ fn failed_prompt_survives_restart_and_blocks_follow_ups() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    let submission = claim_with_submission(&queue, &submissions)?;
+    let (_, submission) = claim_with_submission(&queue, &submissions)?;
     submission.cancel()?;
     queue.delivery(
         "message",
@@ -1306,8 +1477,14 @@ fn interrupted_prompt_with_exchange_settles_at_restore() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    let submission = claim_with_submission(&queue, &submissions)?;
+    let (message, submission) = claim_with_submission(&queue, &submissions)?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     drop(queue);
+    let mut store = fixture_session(root.path(), "session")?;
+    if store.uses_event_history() {
+        store.lock_session("session", "recovery-fixture")?;
+        store.interrupt_detached_execution("session")?;
+    }
     let exchanged = std::collections::HashSet::from(["message".to_owned()]);
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &exchanged)?;
     let restored = queue.snapshot()?;
@@ -1320,10 +1497,9 @@ fn interrupted_prompt_with_exchange_settles_at_restore() -> Result<()> {
     Ok(())
 }
 
-/// A prompt interrupted before dispatch without an exchange stays as the failed entry the user
-/// retries explicitly, and the queue reopens paused behind it.
+/// A claim before an exchange commits leaves a paused draft that only the user can resume.
 #[test]
-fn interrupted_prompt_without_exchange_stays_failed_and_paused() -> Result<()> {
+fn interrupted_prompt_without_exchange_stays_paused() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
@@ -1332,7 +1508,12 @@ fn interrupted_prompt_without_exchange_stays_failed_and_paused() -> Result<()> {
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     let restored = queue.snapshot()?;
     assert_eq!(restored.messages.len(), 1);
-    assert_eq!(restored.messages[0].delivery(), InputDelivery::Failed);
+    let delivery = if fixture_session(root.path(), "session")?.uses_event_history() {
+        InputDelivery::Queued
+    } else {
+        InputDelivery::Failed
+    };
+    assert_eq!(restored.messages[0].delivery(), delivery);
     assert!(restored.suspended);
     Ok(())
 }
@@ -1344,7 +1525,8 @@ fn retrying_a_paused_queue_keeps_held_prompts_as_turns() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    claim_with_submission(&queue, &submissions)?;
+    let (message, submission) = claim_with_submission(&queue, &submissions)?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     drop(queue);
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     let mut held = queued_operation("held");
@@ -1388,7 +1570,8 @@ fn removing_uncertain_input_discards_its_record_without_replay() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    let submission = claim_with_submission(&queue, &submissions)?;
+    let (message, submission) = claim_with_submission(&queue, &submissions)?;
+    request_fixture_turn(root.path(), "session", &message, &submission)?;
     submission.sending(Some(forge_provider_api::RecoveryToken::new(
         b"fixture-sending".to_vec(),
     )?))?;
@@ -1468,35 +1651,15 @@ fn queue_restart_reconciles_dispatch_cuts_without_replay() -> Result<()> {
         DispatchCut::Cancelled,
     ] {
         let session = format!("session-{boundary:?}");
+        let id = format!("message-{boundary:?}");
+        let indexed = fixture_session(root.path(), &session)?.uses_event_history();
         let queue =
             SessionInputQueue::open(root.path(), &session, &submissions, &Default::default())?;
-        queue.apply(queued_operation("message"))?;
-        queue
-            .claim("message", 1, InputRoute::Turn)?
-            .context("claim failed")?;
+        queue.apply(queued_operation(&id))?;
+        let message = claim_queued(&queue, &id)?;
         if !matches!(boundary, DispatchCut::NoSubmission) {
-            let request = crate::provider::ProviderRequest {
-                dispatch: forge_provider_api::submission::DispatchTracker::default(),
-                execution_owner: None,
-                harness_session_id: session.clone(),
-                workspace: "workspace".into(),
-                input: crate::provider::ProviderInput::from_user_text("draft message"),
-                mode: crate::provider::PromptMode::Chat,
-                model: "fixture".into(),
-                effort: "low".into(),
-                context_window: None,
-                service_tier: Default::default(),
-                access: Default::default(),
-                approval_mode: crate::session::ApprovalMode::Ask,
-                provider_session_id: None,
-                submission: None,
-                acknowledged_child_reports: Vec::new(),
-                recovered_input: Default::default(),
-                control_context: None,
-                child_agent: None,
-            };
-            let submission =
-                submissions.prepare(&request, forge_providers::registry::default_id())?;
+            let submission = prepare_fixture_submission(&queue, &submissions, &session, &message)?;
+            request_fixture_turn(root.path(), &session, &message, &submission)?;
             if matches!(boundary, DispatchCut::Sending | DispatchCut::Accepted) {
                 submission.sending(Some(forge_provider_api::RecoveryToken::new(
                     b"fixture-sending".to_vec(),
@@ -1510,36 +1673,27 @@ fn queue_restart_reconciles_dispatch_cuts_without_replay() -> Result<()> {
             if matches!(boundary, DispatchCut::Cancelled) {
                 submission.cancel()?;
             }
-            queue.delivery(
-                "message",
-                Some(InputDelivery::Delivering),
-                Some(submission.id().into()),
-                None,
-            )?;
         }
         drop(queue);
         let queue =
             SessionInputQueue::open(root.path(), &session, &submissions, &Default::default())?;
         let restored = queue.snapshot()?;
-        assert_eq!(
-            restored.suspended,
-            !matches!(boundary, DispatchCut::Accepted | DispatchCut::Cancelled)
-        );
-        if matches!(boundary, DispatchCut::Accepted | DispatchCut::Cancelled) {
+        let settled = matches!(boundary, DispatchCut::Accepted)
+            || !indexed && matches!(boundary, DispatchCut::Cancelled);
+        assert_eq!(restored.suspended, !settled, "{boundary:?}");
+        if settled {
             assert!(restored.messages.is_empty());
         } else {
             let expected = match boundary {
                 DispatchCut::NoSubmission => InputDelivery::Queued,
                 DispatchCut::Sending => InputDelivery::Unknown,
-                DispatchCut::Prepared => InputDelivery::Failed,
-                DispatchCut::Accepted | DispatchCut::Cancelled => {
-                    unreachable!("settled input was removed")
-                }
+                DispatchCut::Prepared | DispatchCut::Cancelled => InputDelivery::Failed,
+                DispatchCut::Accepted => unreachable!("settled input was removed"),
             };
             assert_eq!(restored.messages[0].delivery(), expected, "{boundary:?}");
             assert!(
                 queue
-                    .claim("message", restored.messages[0].revision, InputRoute::Turn)?
+                    .claim(&id, restored.messages[0].revision, InputRoute::Turn)?
                     .is_none()
             );
         }
@@ -1553,7 +1707,7 @@ fn shutdown_retirement_restores_the_unsent_draft() -> Result<()> {
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
-    let submission = claim_with_submission(&queue, &submissions)?;
+    let (_, submission) = claim_with_submission(&queue, &submissions)?;
     submission.retire_prepared_for_queue()?;
     drop(queue);
 

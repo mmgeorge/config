@@ -956,6 +956,10 @@ impl Exchange {
         self.content_node_handle(id).is_some()
     }
 
+    pub(crate) fn content_node(&self, id: &str) -> Option<&ExchangeNode> {
+        self.content_node_handle(id).map(|handle| &self.node_list[handle])
+    }
+
     pub(super) fn content_node_position(&self, id: &str) -> Option<usize> {
         self.content_node_handle(id).map(|handle| self.node_list.rank(handle))
     }

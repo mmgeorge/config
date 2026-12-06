@@ -8,12 +8,62 @@ use forge_diff::{
 };
 use std::{path::Path, sync::Arc};
 
+type CheckpointPair = (CheckpointRecord, CheckpointRecord, ObjectStore);
+
 pub(crate) fn capture(
     data_root: &Path,
     checkpoint: Option<&SavedCheckpoint>,
     text: impl Into<Arc<String>>,
 ) -> SavedDiffSource {
-    let text = text.into();
+    capture_sources(text.into(), || checkpoint.map(|checkpoint| load_checkpoint_pair(data_root, checkpoint)))
+}
+
+/// Rebuild an indexed comparison from the original retained workspace boundaries on demand.
+pub(crate) async fn capture_indexed(
+    data_root: &Path,
+    source: crate::storage::IndexedCheckpointDiff,
+    reads: &forge_git::read_pool::BlockingReadPool,
+    diff: &Arc<forge_diff::engine::DiffEngine>,
+) -> Result<SavedDiffSource> {
+    let root = data_root.to_owned();
+    let (before, after, objects) = reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| source.load(&root))
+        .await?.finish().await?;
+    let text = crate::checkpoint::checkpoint_diff(&objects, reads, diff, &before, &after).await?;
+    reads.submit_wait(text.len(), move |_| {
+        Ok(capture_sources(Arc::new(text), || Some(Ok((before, after, objects)))))
+    }).await?.finish().await
+}
+
+/// Read the structured operations at the selected tool's saved history boundary.
+pub(crate) async fn capture_reported(
+    data_root: &Path,
+    source: crate::storage::IndexedFileChanges,
+    reads: &forge_git::read_pool::BlockingReadPool,
+) -> Result<SavedDiffSource> {
+    let root = data_root.to_owned();
+    reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
+        let text = source.load(&root)?;
+        Ok(capture(&root, None, text))
+    }).await?.finish().await
+}
+
+/// Open the exact patch stream used by a saved plan result.
+pub(crate) async fn capture_plan_patch(
+    data_root: &Path,
+    source: crate::storage::IndexedPlanPatch,
+    reads: &forge_git::read_pool::BlockingReadPool,
+) -> Result<SavedDiffSource> {
+    let root = data_root.to_owned();
+    reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
+        let text = source.load(&root)?;
+        Ok(capture(&root, None, text))
+    }).await?.finish().await
+}
+
+fn capture_sources(
+    text: Arc<String>,
+    captured: impl FnOnce() -> Option<Result<CheckpointPair>>,
+) -> SavedDiffSource {
     let parsed = match UnifiedPatch::parse(&text) {
         Ok(parsed) => parsed,
         Err(failure) => {
@@ -24,7 +74,7 @@ pub(crate) fn capture(
             };
         }
     };
-    let captured = checkpoint.map(|checkpoint| load_checkpoint_pair(data_root, checkpoint));
+    let captured = captured();
     let file = parsed
         .file
         .iter()
@@ -59,7 +109,7 @@ pub(crate) fn capture(
 fn load_checkpoint_pair(
     data_root: &Path,
     checkpoint: &SavedCheckpoint,
-) -> Result<(CheckpointRecord, CheckpointRecord, ObjectStore)> {
+) -> Result<CheckpointPair> {
     let store = crate::storage::HistoryReader::current(data_root)?;
     let before = store
         .load_checkpoint(&checkpoint.before)?
@@ -99,7 +149,7 @@ fn read_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::CheckpointFile;
+    use crate::{checkpoint::CheckpointFile, session::SessionStore};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -109,14 +159,13 @@ mod tests {
         forge_git::test_support::init_repository(workspace.path());
         let data = tempfile::tempdir()?;
         let mut store = crate::storage::SqliteStore::open(data.path())?;
-        let connection = crate::storage::test::raw_connection(data.path())?;
-        connection.execute("INSERT INTO session_record(id, workspace, updated_at_ms, payload) VALUES('captured-session', ?1, 0, '{}')", [workspace.path().to_string_lossy().as_ref()])?;
+        store.save_session(&crate::storage::test::session("captured-session", &workspace.path().to_string_lossy()))?;
         let before_text = b"pub fn saved() { previous(); }\n";
         let after_text = b"pub fn saved() { updated(); }\n";
         let before = record("before", workspace.path(), store.objects.put(before_text)?);
         let after = record("after", workspace.path(), store.objects.put(after_text)?);
-        store.save_checkpoint(&before)?;
-        store.save_checkpoint(&after)?;
+        let before_id = store.save_checkpoint(&before)?;
+        let after_id = store.save_checkpoint(&after)?;
         std::fs::write(
             workspace.path().join("source.rs"),
             "current worktree bytes are unrelated\n",
@@ -124,8 +173,8 @@ mod tests {
         let patch = "--- a/source.rs\n+++ b/source.rs\n@@ -1 +1 @@\n-pub fn saved() { previous(); }\n+pub fn saved() { updated(); }\n";
         let checkpoint = SavedCheckpoint {
             session_id: "captured-session".into(),
-            before: before.id.clone(),
-            after: after.id.clone(),
+            before: before_id,
+            after: after_id,
         };
         let source = capture(data.path(), Some(&checkpoint), patch.to_owned());
         let source = source.file[0].source.as_ref().unwrap();

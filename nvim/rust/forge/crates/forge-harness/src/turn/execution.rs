@@ -302,6 +302,14 @@ impl Turn {
         self.access_label = label.map(str::to_owned);
     }
 
+    /// Show a changed access policy when a positively started attempt follows an interruption.
+    pub(crate) fn restarted_access_after(&self, previous: &Self) -> Option<&str> {
+        self.access_label().filter(|label| {
+            matches!(previous.state(), TurnState::Finished { outcome: TurnOutcome::Interrupted })
+                && previous.access_label() != Some(*label)
+        })
+    }
+
     /// Return when the turn ended, or `None` while it runs.
     pub fn completed_at_ms(&self) -> Option<i64> {
         self.completed_at_ms
@@ -492,6 +500,12 @@ impl Turn {
     /// Get failures natively attributed to this turn without changing its outcome.
     pub fn errors(&self) -> &[forge_provider_api::ProviderFailure] {
         &self.errors
+    }
+
+    /// Project the latest resolved model and ordered diagnostics from a committed history read.
+    pub(crate) fn restore_metadata_history(&mut self, model: Option<forge_provider_api::ResolvedModel>, errors: Vec<forge_provider_api::ProviderFailure>) {
+        self.resolved_model = model;
+        self.errors = errors;
     }
 
     /// Block automatic follow-up when a native terminal reason requires explicit user action.
@@ -889,6 +903,28 @@ impl Turn {
         if self.state == TurnState::Running {
             self.settle(outcome, now_ms);
         }
+        Ok(())
+    }
+
+    /// Restore committed terminal evidence and the provider's reported duration.
+    pub(crate) fn restore_retained_finish(
+        &mut self,
+        outcome: TurnOutcome,
+        completed_at_ms: i64,
+        reported_duration_ms: Option<u64>,
+        collection: Option<forge_provider_api::CompletedTurn>,
+    ) -> Result<()> {
+        if let Some(collection) = &collection {
+            ensure!(collection.result().outcome() == outcome,
+                "retained collection disagrees with the terminal event");
+            if let Some(completion) = self.prepare_completion(collection)? {
+                self.apply_completion(&completion);
+            }
+        } else {
+            self.finish(outcome, completed_at_ms)?;
+        }
+        self.completed_at_ms = Some(completed_at_ms);
+        self.reported_duration_ms = reported_duration_ms.or(self.reported_duration_ms);
         Ok(())
     }
 

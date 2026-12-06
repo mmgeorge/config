@@ -375,7 +375,7 @@ async fn permissions_fixture(
     root: &tempfile::TempDir,
 ) -> Result<(
     std::sync::Arc<super::super::SessionController>,
-    crate::provider::test_support::ProviderTestSession,
+    std::sync::Arc<crate::provider::Provider>,
     forge_protocol::outbound::MessageSender,
     tokio::task::JoinHandle<Result<()>>,
 )> {
@@ -459,12 +459,13 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
         &json!({"effort":"xhigh"}),
     )?;
     let mut broker = crate::broker::HarnessBroker::initialize(request)?;
-    let provider =
-        crate::provider::test_support::ProviderTestSession::from_native_with_permissions(
-            native,
-            broker.permission_coordinator(),
-        )?;
-    broker.set_provider_for_test(provider.provider_handle());
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native,
+    );
+    broker.set_provider_for_test(provider.clone());
     let controller = super::super::SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {

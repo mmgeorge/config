@@ -66,13 +66,18 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
             Err(crate::provider::ProviderError::NotConsumed)
         }
     });
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-    *controller.provider.write().unwrap() = provider.provider_handle();
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &controller.data_root,
+        controller.permission.clone(),
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
     controller
         .broker
         .lock()
         .await
-        .set_provider_for_test(provider.provider_handle());
+        .set_provider_for_test(provider);
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -194,9 +199,14 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
             Ok(())
         }
     });
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-    broker.set_provider_for_test(provider.provider_handle());
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native,
+    );
+    broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     *owner.lock().unwrap() = Arc::downgrade(&controller);
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -250,7 +260,7 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
     controller.coordinator.submissions.changed.notify_one();
     let shutdown = tokio::time::timeout(Duration::from_secs(2), async {
         controller.finish_exchange_owner().await?;
-        provider.provider_handle().shutdown().await?;
+        provider.shutdown().await?;
         controller.finish_session_events().await
     })
     .await;
@@ -596,8 +606,14 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             .unwrap()
             .iter()
             .filter(|frame| frame["event"] == "document_changed")
-            .filter_map(|frame| frame["payload"]["revision"].as_u64())
-            .max()
+            .filter_map(|frame| {
+                let payload = &frame["payload"];
+                payload["revision"]
+                    .as_u64()
+                    .map(|revision| (revision, payload["_live_owner_epoch"].as_str()))
+            })
+            .max_by_key(|(revision, _)| *revision)
+            .map(|(revision, epoch)| (revision, epoch.map(str::to_owned)))
     };
     let scenario = async {
         let hold = script
@@ -640,19 +656,31 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         let captured = response["timeline_revision"]
             .as_u64()
             .context("reconnect snapshot carries no transcript revision")?;
-        let sent = newest_wake().context("the running turn sent no document wake")?;
+        let (sent, wake_epoch) = newest_wake().context("the running turn sent no document wake")?;
         assert!(
             captured >= sent,
             "reconnect captured revision {captured} behind sent wake {sent}"
         );
-        assert!(
-            response["owner_publication"]["events"]
-                .as_array()
-                .context("publication page missing")?
-                .iter()
-                .all(|record| record["event"]["event"] != "document_changed"),
-            "a document wake entered the retained outbox"
-        );
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let wake_epoch = wake_epoch
+                .as_deref()
+                .context("document wake has no owner epoch")?;
+            assert_eq!(
+                response["live_publication"]["epoch"].as_str(),
+                Some(wake_epoch)
+            );
+            assert!(response["live_publication"]["sequence"].is_u64());
+            assert!(response.get("owner_publication").is_none());
+        } else {
+            assert!(
+                response["owner_publication"]["events"]
+                    .as_array()
+                    .context("publication page missing")?
+                    .iter()
+                    .all(|record| record["event"]["event"] != "document_changed"),
+                "a document wake entered the retained outbox"
+            );
+        }
         controller
             .exchange_owner
             .confirm_reconnect_to(confirmation, Some(sink.clone()))

@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::broker::{Clock, SystemClock};
+use crate::storage::configuration::event_settings;
+
 const SETTINGS_FORMAT_VERSION: u32 = 5;
 
 enum SettingLayerChange<'setting> {
@@ -14,6 +17,8 @@ enum SettingLayerChange<'setting> {
     },
     Patch(&'setting PortableSettings),
 }
+
+type SessionLayerWriter = fn(&rusqlite::Transaction<'_>, &str, &PortableSettings) -> Result<()>;
 
 #[derive(Deserialize, Serialize)]
 struct SettingsRecord<Payload> {
@@ -126,7 +131,8 @@ impl PortableSettings {
         false
     }
 
-    fn inherit(&mut self, overriding: Self) {
+    /// Merge explicit choices and named resource selections, preserving inherited values.
+    pub(crate) fn inherit(&mut self, overriding: Self) {
         if overriding.approval_mode.is_some() {
             self.approval_mode = overriding.approval_mode;
         }
@@ -183,6 +189,26 @@ impl PortableSettings {
         }
         self.skill.extend(overriding.skill);
         self.mcp.extend(overriding.mcp);
+    }
+
+    /// Validate settings before persisting a layer or replaying its mutation.
+    pub(crate) fn validate_layer(&self) -> Result<()> {
+        if let Some(policy) = &self.auto_compaction {
+            policy.validate(None)?;
+        }
+        if let Some(timeout) = self.approval_timeout {
+            timeout.validate()?;
+        }
+        if let Some(timeout) = self.tool_timeout {
+            timeout.require_expiry()?;
+        }
+        if let Some(access) = &self.access {
+            access.clone().validate()?;
+        }
+        if let Some(shell) = self.shell {
+            shell.executable()?;
+        }
+        Ok(())
     }
 
     /// Apply validated portable choices while preserving provider-local model identity.
@@ -316,6 +342,46 @@ pub struct SettingsApplication {
     pub effective: Option<PortableSettings>,
 }
 
+impl SettingsApplication {
+    /// Report the application state of a session with no saved evidence.
+    pub(crate) fn unverified() -> Self {
+        Self {
+            state: "unverified".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Record an accepted operation while retaining the last confirmed settings.
+    pub(crate) fn begin(&mut self, operation: &str, revision: u64) {
+        self.operation_id = Some(operation.into());
+        self.desired_revision = revision;
+        self.state = "accepted".into();
+    }
+
+    /// Confirm a matching operation and revision, advancing its applied generation.
+    pub(crate) fn confirm(
+        &mut self,
+        operation: &str,
+        revision: u64,
+        effective: PortableSettings,
+    ) -> Result<()> {
+        ensure!(
+            self.operation_id.as_deref() == Some(operation),
+            "configuration operation was superseded"
+        );
+        ensure!(
+            self.desired_revision == revision,
+            "configuration revision was superseded"
+        );
+        let generation = self.generation.checked_add(1).context("configuration generation exhausted")?;
+        self.applied_revision = Some(revision);
+        self.generation = generation;
+        self.effective = Some(effective);
+        self.state = "applied".into();
+        Ok(())
+    }
+}
+
 /// Keeps catalog bindings and enablement intent in the same committed database snapshot.
 pub(crate) struct CatalogSnapshot {
     /// Contains the preference revision governing this catalog.
@@ -378,8 +444,18 @@ impl SettingsStore {
         )
     }
 
-    /// Present persistent and session layers as one table for reads and writes.
-    fn with_layer_view(connection: crate::storage::database::HistoryConnection) -> Result<Self> {
+    /// Initialize the settings connection for its validated history schema.
+    pub(crate) fn with_layer_view(connection: crate::storage::database::HistoryConnection) -> Result<Self> {
+        if connection.uses_event_history() {
+            connection.execute_batch(
+                "CREATE TEMP VIEW setting_layer AS SELECT * FROM preferences.persistent_setting_layer;
+                 CREATE TEMP TRIGGER setting_layer_insert INSTEAD OF INSERT ON setting_layer BEGIN
+                    INSERT INTO persistent_setting_layer VALUES (NEW.scope, NEW.identity, NEW.payload)
+                    ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload;
+                 END;",
+            )?;
+            return Ok(Self { connection });
+        }
         connection.execute_batch("CREATE TEMP VIEW setting_layer AS SELECT * FROM preferences.persistent_setting_layer UNION ALL SELECT * FROM main.session_setting_layer;
             CREATE TEMP TRIGGER setting_layer_insert INSTEAD OF INSERT ON setting_layer BEGIN
             INSERT INTO persistent_setting_layer SELECT NEW.scope,NEW.identity,NEW.payload WHERE NEW.scope <> 'session'
@@ -528,13 +604,20 @@ impl SettingsStore {
     /// Resolve current portable layers and provider-local tuning without implicit imports.
     /// Reject unsupported or malformed saved settings without replacing user choices.
     pub fn get(&self, workspace: &str, session: &str, provider: &str) -> Result<SettingsSnapshot> {
-        let (revision, global, workspace, session, provider) = self.connection.query_row(
+        let uses_event_history = self.connection.uses_event_history();
+        let session_layer = if uses_event_history {
+            "SELECT json_extract(settings, '$.overrides') FROM session WHERE id=?2 AND deleted=0"
+        } else {
+            "SELECT payload FROM setting_layer WHERE scope='session' AND identity=?2"
+        };
+        let (revision, global, workspace, session, provider) = self.connection.prepare_cached(&format!(
             "SELECT revision,
                 (SELECT payload FROM setting_layer WHERE scope='global' AND identity=''),
                 (SELECT payload FROM setting_layer WHERE scope='workspace' AND identity=?1),
-                (SELECT payload FROM setting_layer WHERE scope='session' AND identity=?2),
+                ({session_layer}),
                 (SELECT payload FROM setting_layer WHERE scope='provider' AND identity=?3)
-             FROM setting_revision WHERE id=1",
+             FROM setting_revision WHERE id=1"
+        ))?.query_row(
             params![workspace, session, provider],
             |row| {
                 Ok((
@@ -547,8 +630,18 @@ impl SettingsStore {
             },
         )?;
         let mut desired = PortableSettings::default();
-        for payload in [global, workspace, session].into_iter().flatten() {
+        for payload in [global, workspace].into_iter().flatten() {
             if let Some(settings) = SettingsRecord::decode(&payload)? {
+                desired.inherit(settings);
+            }
+        }
+        if let Some(payload) = session {
+            let settings = if uses_event_history {
+                Some(serde_json::from_str(&payload).context("decode session settings overrides")?)
+            } else {
+                SettingsRecord::decode(&payload)?
+            };
+            if let Some(settings) = settings {
                 desired.inherit(settings);
             }
         }
@@ -648,6 +741,7 @@ impl SettingsStore {
                 self.recover_configuration(intent)
             })?;
         } else {
+            let session_layer = self.configuration_session_writer();
             let transaction = self
                 .connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -663,7 +757,7 @@ impl SettingsStore {
                 portable,
                 provider,
                 None,
-                || Ok(()),
+                session_layer,
             )?;
             transaction.commit()?;
         }
@@ -682,9 +776,24 @@ impl SettingsStore {
         &mut self,
         intent: &crate::storage::configuration::ConfigurationIntent,
     ) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let session_layer = self.configuration_session_writer();
+        Self::recover_configuration_with_session_layer(&mut self.connection, intent, session_layer)
+    }
+
+    fn configuration_session_writer(&self) -> Option<SessionLayerWriter> {
+        self.connection.uses_event_history().then_some(event_settings::patch_overrides)
+    }
+
+    /// Replay the persistent effect with the supplied history schema's session layer writer.
+    ///
+    /// The attached connection acquires history before settings. The callback shares that
+    /// transaction, and a repeated operation skips both writes.
+    pub(crate) fn recover_configuration_with_session_layer(
+        connection: &mut rusqlite::Connection,
+        intent: &crate::storage::configuration::ConfigurationIntent,
+        session_layer: Option<SessionLayerWriter>,
+    ) -> Result<()> {
+        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let recorded: Option<String> = transaction
             .query_row(
                 "SELECT session_id FROM setting_operation WHERE id=?1",
@@ -718,61 +827,29 @@ impl SettingsStore {
                 .as_ref()
                 .map(|value| (intent.provider.as_str(), value)),
             Some(intent),
-            || Ok(()),
+            session_layer,
         )?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Merge one configuration's explicit fields at `revision` inside an open write transaction.
-    fn write_configuration<T>(
+    fn write_configuration(
         transaction: &rusqlite::Transaction<'_>,
         revision: u64,
         target: SettingTarget<'_>,
         portable: Option<&PortableSettings>,
         provider: Option<(&str, &Value)>,
         intent: Option<&crate::storage::configuration::ConfigurationIntent>,
-        apply: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
+        session_layer: Option<SessionLayerWriter>,
+    ) -> Result<()> {
         let mut next = revision;
         if let Some(patch) = portable {
-            let (scope, identity) = match target.scope {
-                SettingScope::Global => ("global", ""),
-                SettingScope::Workspace => ("workspace", target.workspace),
-                SettingScope::Session => ("session", target.session),
-            };
-            let payload = transaction
-                .query_row(
-                    "SELECT payload FROM setting_layer WHERE scope=?1 AND identity=?2",
-                    params![scope, identity],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let mut setting = payload
-                .map(|payload| SettingsRecord::<PortableSettings>::decode(&payload))
-                .transpose()?
-                .flatten()
-                .unwrap_or_default();
-            setting.inherit(patch.clone());
-            if let Some(policy) = &setting.auto_compaction {
-                policy.validate(None)?;
+            if let (SettingScope::Session, Some(write_session)) = (target.scope, session_layer) {
+                write_session(transaction, target.session, patch)?;
+            } else {
+                Self::patch_portable_layer(transaction, target, patch)?;
             }
-            if let Some(timeout) = setting.approval_timeout {
-                timeout.validate()?;
-            }
-            if let Some(timeout) = setting.tool_timeout {
-                timeout.require_expiry()?;
-            }
-            if let Some(access) = &setting.access {
-                access.clone().validate()?;
-            }
-            if let Some(shell) = setting.shell {
-                shell.executable()?;
-            }
-            transaction.execute(
-                "INSERT INTO setting_layer VALUES (?1,?2,?3)",
-                params![scope, identity, SettingsRecord::encode(&setting)?],
-            )?;
             next = next.checked_add(1).context("settings revision exhausted")?;
         }
         if let Some((provider, value)) = provider {
@@ -781,7 +858,7 @@ impl SettingsStore {
                 .context("provider preferences must be an object")?;
             let payload = transaction
                 .query_row(
-                    "SELECT payload FROM setting_layer WHERE scope='provider' AND identity=?1",
+                    "SELECT payload FROM preferences.persistent_setting_layer WHERE scope='provider' AND identity=?1",
                     [provider],
                     |row| row.get::<_, String>(0),
                 )
@@ -801,7 +878,8 @@ impl SettingsStore {
                 }
             }
             transaction.execute(
-                "INSERT INTO setting_layer VALUES ('provider',?1,?2)",
+                "INSERT INTO preferences.persistent_setting_layer VALUES ('provider',?1,?2)
+                 ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload",
                 params![provider, serde_json::to_string(&preference)?],
             )?;
             next = next.checked_add(1).context("settings revision exhausted")?;
@@ -812,7 +890,6 @@ impl SettingsStore {
                 [i64::try_from(next)?],
             )?;
         }
-        let value = apply()?;
         if let Some(intent) = intent {
             let receipt = SettingsReceipt {
                 request: serde_json::to_value(intent)?,
@@ -826,7 +903,37 @@ impl SettingsStore {
                 params![intent.id, intent.session, SettingsRecord::encode(&receipt)?],
             )?;
         }
-        Ok(value)
+        Ok(())
+    }
+
+    fn patch_portable_layer(
+        transaction: &rusqlite::Transaction<'_>,
+        target: SettingTarget<'_>,
+        patch: &PortableSettings,
+    ) -> Result<()> {
+        let (table, scope, identity) = match target.scope {
+            SettingScope::Global => ("preferences.persistent_setting_layer", "global", ""),
+            SettingScope::Workspace => ("preferences.persistent_setting_layer", "workspace", target.workspace),
+            SettingScope::Session => ("main.session_setting_layer", "session", target.session),
+        };
+        let payload = transaction.query_row(
+            &format!("SELECT payload FROM {table} WHERE scope=?1 AND identity=?2"),
+            params![scope, identity],
+            |row| row.get::<_, String>(0),
+        ).optional()?;
+        let mut setting = payload
+            .map(|payload| SettingsRecord::<PortableSettings>::decode(&payload))
+            .transpose()?
+            .flatten()
+            .unwrap_or_default();
+        setting.inherit(patch.clone());
+        setting.validate_layer()?;
+        transaction.execute(
+            &format!("INSERT INTO {table} VALUES (?1,?2,?3)
+                      ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload"),
+            params![scope, identity, SettingsRecord::encode(&setting)?],
+        )?;
+        Ok(())
     }
 
     /// Merge explicit directory grants into global settings without replacing concurrent preferences.
@@ -1015,12 +1122,7 @@ impl SettingsStore {
                 "settings revision conflict: expected {expected_revision}, current {revision}"
             );
         }
-        let previous = self
-            .layer(scope, identity)?
-            .map(|payload| SettingsRecord::<PortableSettings>::decode(&payload))
-            .transpose()?
-            .flatten()
-            .unwrap_or_default();
+        let previous = self.portable_layer(scope, identity)?;
         let setting = match change {
             SettingLayerChange::Replace { setting, .. } => setting.clone(),
             SettingLayerChange::Patch(patch) => {
@@ -1029,21 +1131,7 @@ impl SettingsStore {
                 setting
             }
         };
-        if let Some(policy) = &setting.auto_compaction {
-            policy.validate(None)?;
-        }
-        if let Some(timeout) = setting.approval_timeout {
-            timeout.validate()?;
-        }
-        if let Some(timeout) = setting.tool_timeout {
-            timeout.require_expiry()?;
-        }
-        if let Some(access) = &setting.access {
-            access.clone().validate()?;
-        }
-        if let Some(shell) = setting.shell {
-            shell.executable()?;
-        }
+        setting.validate_layer()?;
         let previous = serde_json::to_value(previous)?;
         let current = serde_json::to_value(&setting)?;
         let mut field: Vec<String> = current
@@ -1069,10 +1157,14 @@ impl SettingsStore {
                 field.push(definition_field);
             }
         }
-        transaction.execute(
-            "INSERT INTO setting_layer VALUES (?1,?2,?3)",
-            params![scope, identity, SettingsRecord::encode(&setting)?],
-        )?;
+        if scope == "session" && self.connection.uses_event_history() {
+            event_settings::set_settings_overrides(&transaction, identity, &setting)?;
+        } else {
+            transaction.execute(
+                "INSERT INTO setting_layer VALUES (?1,?2,?3)",
+                params![scope, identity, SettingsRecord::encode(&setting)?],
+            )?;
+        }
         let next = revision
             .checked_add(1)
             .context("settings revision exhausted")?;
@@ -1124,6 +1216,10 @@ impl SettingsStore {
             source != target && !target.is_empty(),
             "settings fork requires a distinct target session"
         );
+        // Event-backed fork admission copies overrides when it inserts the child session.
+        if self.connection.uses_event_history() {
+            return Ok(());
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1241,6 +1337,13 @@ impl SettingsStore {
             SettingScope::Workspace => ("workspace", workspace),
             SettingScope::Session => ("session", session),
         };
+        self.portable_layer(scope, identity)
+    }
+
+    fn portable_layer(&self, scope: &str, identity: &str) -> Result<PortableSettings> {
+        if scope == "session" && self.connection.uses_event_history() {
+            return Ok(event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default());
+        }
         Ok(self
             .layer(scope, identity)?
             .map(|payload| SettingsRecord::decode(&payload))
@@ -1251,6 +1354,9 @@ impl SettingsStore {
 
     /// Read confirmed configuration without treating newly saved preferences as applied.
     pub fn application(&self, session: &str) -> Result<SettingsApplication> {
+        if self.connection.uses_event_history() {
+            return event_settings::application(&self.connection, session);
+        }
         let payload = self
             .connection
             .query_row(
@@ -1263,10 +1369,7 @@ impl SettingsStore {
             .map(|payload| SettingsRecord::decode(&payload))
             .transpose()?
             .flatten()
-            .unwrap_or_else(|| SettingsApplication {
-                state: "unverified".into(),
-                ..Default::default()
-            }))
+            .unwrap_or_else(SettingsApplication::unverified))
     }
 
     /// Record an operation phase without clearing the previously confirmed configuration.
@@ -1275,11 +1378,13 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let mut application = self.application(session)?;
-        application.operation_id = Some(operation.into());
-        application.desired_revision = revision;
-        application.state = "accepted".into();
-        self.save_application(session, &application)?;
+        if self.connection.uses_event_history() {
+            event_settings::begin_application(&transaction, session, operation, revision, SystemClock.now_ms())?;
+        } else {
+            let mut application = self.application(session)?;
+            application.begin(operation, revision);
+            self.save_application(session, &application)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -1296,23 +1401,13 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let mut application = self.application(session)?;
-        ensure!(
-            application.operation_id.as_deref() == Some(operation),
-            "configuration operation was superseded"
-        );
-        ensure!(
-            application.desired_revision == revision,
-            "configuration revision was superseded"
-        );
-        application.applied_revision = Some(revision);
-        application.generation = application
-            .generation
-            .checked_add(1)
-            .context("configuration generation exhausted")?;
-        application.effective = Some(effective);
-        application.state = "applied".into();
-        self.save_application(session, &application)?;
+        if self.connection.uses_event_history() {
+            event_settings::confirm_application(&transaction, session, operation, revision, effective, SystemClock.now_ms())?;
+        } else {
+            let mut application = self.application(session)?;
+            application.confirm(operation, revision, effective)?;
+            self.save_application(session, &application)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -1360,7 +1455,13 @@ mod test {
     /// another session advanced the settings revision, and replaying it changes nothing.
     #[test]
     fn configuration_recovery_applies_at_the_current_revision_once() -> Result<()> {
+        use crate::session::SessionStore;
+        use crate::storage::{SqliteStore, test::session};
+
         let fixture = tempfile::tempdir()?;
+        let mut original = session("session", "workspace");
+        original.provider = "mock".into();
+        SqliteStore::open(fixture.path())?.save_session(&original)?;
         let mut store = SettingsStore::open(fixture.path())?;
         let captured = store.get("workspace", "session", "mock")?.revision;
         let intent = crate::storage::configuration::ConfigurationIntent {

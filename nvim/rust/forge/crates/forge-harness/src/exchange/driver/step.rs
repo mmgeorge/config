@@ -715,7 +715,8 @@ impl ExchangeDriver {
                 && (active
                     || provider_work
                     || task_has_work
-                    || !services.check_inbox.snapshot()?.messages.is_empty());
+                    || !services.check_inbox.snapshot()?.messages.is_empty()
+                    || broker.exchange_waits_for_check_results()?);
             if stops_work {
                 // The trace store keeps only allowlisted scalar fields, so the choice between
                 // interrupt and termination goes into `route`, the send's progress into
@@ -753,8 +754,10 @@ impl ExchangeDriver {
                         broker.owner_stop_children()?;
                     }
                 }
-                state.check_runs.retire_results()?;
-                services.check_inbox.retire_stopped_check_inputs(None)?;
+                if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+                    state.check_runs.retire_results()?;
+                    services.check_inbox.retire_stopped_check_inputs(None)?;
+                }
                 checks?;
             }
             let task = task?;
@@ -873,6 +876,22 @@ impl ExchangeDriver {
                     Vec::new(),
                 )
             };
+            if crate::storage::database::EVENT_HISTORY_ACTIVE
+                && let CancellationOutcome::Cancelled { exchange } | CancellationOutcome::Retracted { exchange } = &outcome
+            {
+                let cleanup = (|| -> anyhow::Result<()> {
+                    let runs = services.check_inbox.snapshot()?.messages.into_iter()
+                        .filter_map(|message| match message.purpose {
+                            crate::input::InputPurpose::CheckResult { exchange_id, run_id }
+                                if exchange_id == exchange.as_str() => Some(run_id),
+                            _ => None,
+                        }).collect();
+                    services.check_inbox.retire_stopped_check_inputs(Some(&runs))
+                })();
+                if let Err(error) = cleanup {
+                    tracing::error!(session_id, %exchange, %error, "could not clear committed check retirement from the live inbox");
+                }
+            }
             let outcome = if let Some(pause) = pause {
                 let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
                 CommandOutcome::Task(broker.owner_commit_task_pause(

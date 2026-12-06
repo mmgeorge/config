@@ -416,6 +416,7 @@ async fn progress_scan_after_a_phase_request_keeps_the_request() -> Result<()> {
 
 /// Drive one planning-to-execution case, optionally advancing the scan timer across the handoff.
 async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
     };
@@ -433,11 +434,18 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
     // The editor draws what the presentation publishes, so completion is read from an open
     // transcript rather than from a fresh snapshot of durable state.
     let transcript = forge_buffer::identity::DocumentId("transcript:plan-acceptance".into());
-    let published = controller.presentation.lock().unwrap().open(
-        transcript.clone(),
-        forge_buffer::identity::ViewId("view:plan-acceptance".into()),
-        forge_buffer::width::WidthProfile::default(),
-    )?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let published = service.document(
+        Some(session_id.clone()),
+        PresentationRequest::Open {
+            document: transcript.clone(),
+            view: forge_buffer::identity::ViewId("view:plan-acceptance".into()),
+            width: forge_buffer::width::WidthProfile::default(),
+        },
+        &sink,
+    ).await?;
+    let status_document: forge_buffer::identity::DocumentId =
+        serde_json::from_value(published["status"]["document"].clone())?;
     let files = crate::plan::PlanFileStore::new(&controller.data_root, root.path())?;
     let mut document = crate::plan::test_fixture("acceptance-fixture", "Retain planning ownership");
     let mut design = crate::plan::DeclarationDesign::open(root.path())?;
@@ -502,7 +510,6 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             },
         )
         .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
@@ -867,7 +874,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 if rows
                     .iter()
                     .any(|row| row.contains("◇ Plan complete: Structured plan"))
-                    && published_rows(&published.status.document)?.is_empty()
+                    && published_rows(&status_document)?.is_empty()
                 {
                     break Ok::<_, anyhow::Error>(rows);
                 }
@@ -880,14 +887,69 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             Err(_) => anyhow::bail!(
                 "the passing check run published no completion; transcript: {:#?}; status: {:#?}",
                 published_rows(&transcript)?,
-                published_rows(&published.status.document)?
+                published_rows(&status_document)?
             ),
         };
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("◇ Plan complete: Structured plan")).count(),
+            1,
+            "the completed plan should have one transcript notice",
+        );
+        let execution = store.list_plan_execution(&session_id)?.into_iter()
+            .find(|execution| execution.state == crate::plan::PlanExecutionState::Complete)
+            .context("the completed task has no saved execution")?;
+        let reference = execution.implementation_report.as_ref()
+            .context("the completed execution has no saved report reference")?;
+        let report = crate::plan::implementation_report::ImplementationReport::load(&store.objects, reference)
+            .context("the saved implementation report cannot be reopened")?;
+        assert_eq!(report.accepted_revision, execution.revision);
+        assert_eq!(report.file.len(), reference.files);
+        let summary = reference.summary();
         assert!(
-            rows.iter()
-                .any(|row| row.contains("Implementation differences")),
+            rows.iter().any(|row| row.contains(&summary)),
             "the completed task published no implementation report row: {rows:#?}"
         );
+        if store.uses_event_history() {
+            let mut reopened = crate::buffer::session::SessionPresentation::new(session_id.clone());
+            let document = forge_buffer::identity::DocumentId("transcript:reopened-implementation-report".into());
+            let view = forge_buffer::identity::ViewId("view:reopened-implementation-report".into());
+            let width = forge_buffer::width::WidthProfile::default();
+            let indexed = reopened.open_with_history(
+                &store,
+                document.clone(),
+                view.clone(),
+                width.clone(),
+            )?;
+            let heading = indexed.transcript.block.iter()
+                .find(|block| block.text.rows().any(|row| row.contains(&summary)))
+                .context("the saved implementation report is absent from reopened indexed history")?;
+            let node = heading.metadata.node.as_ref().context("the reopened report has no expansion node")?;
+            let revision_provenance = format!(
+                "Original revision {} · accepted revision {}",
+                report.original_revision, report.accepted_revision,
+            );
+            assert!(!indexed.transcript.block.iter().flat_map(|block| block.text.rows())
+                .any(|row| row.contains(&revision_provenance)), "the unopened report should keep its body deferred");
+            reopened.dispatch(
+                serde_json::from_value(json!({
+                    "operation": "node",
+                    "document": document,
+                    "view": view,
+                    "sequence": 1,
+                    "node": node.id,
+                    "generation": node.generation,
+                    "action": "set_expansion",
+                    "expanded": true,
+                    "rows": 64,
+                    "width": width,
+                }))?,
+                &Default::default(),
+            )?;
+            let details = reopened.snapshot(&document)?.block.iter()
+                .flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n");
+            assert!(details.contains(&revision_provenance),
+                "reopened implementation report lost its revision provenance: {details}");
+        }
         assert!(controller.task_controller.current()?.is_none());
         assert!(
             store
@@ -1612,6 +1674,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
     transport: &str,
     action: &str,
 ) -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
@@ -1643,6 +1706,18 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
+    let transcript = forge_buffer::identity::DocumentId("active-task-clear".into());
+    if action == "clear" {
+        service.document(
+            Some(session_id.clone()),
+            PresentationRequest::Open {
+                document: transcript.clone(),
+                view: forge_buffer::identity::ViewId("active-task-clear-view".into()),
+                width: forge_buffer::width::WidthProfile::default(),
+            },
+            &sink,
+        ).await?;
+    }
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
@@ -1723,14 +1798,13 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             crate::exchange::ExchangeState::Cancelled,
             "the cleared task's exchange did not settle before the command answered"
         );
-        let timeline = serde_json::to_value(&controller.observer.snapshot()?.timeline)?;
-        assert!(
-            timeline.as_array().into_iter().flatten().any(|entry| {
-                entry["event"]["kind"]["kind"] == "task_finished"
-                    || entry["event"]["kind"] == "task_finished"
-            }),
-            "the cleared row was missing when the command answered: {timeline}"
-        );
+        let snapshot = controller.presentation.lock().unwrap().snapshot(&transcript)?;
+        let owners = snapshot.block.iter()
+            .filter(|block| block.text.rows().any(|row| row.contains("Goal cleared: Collect selected task work")))
+            .map(|block| block.metadata.transcript_exchange.as_deref())
+            .collect::<Vec<_>>();
+        let expected_owner = store.uses_event_history().then_some(original.as_str());
+        assert_eq!(owners, [expected_owner], "the open transcript was missing its clear notice when the command answered");
     }
     service
         .dispatch(Some(session_id.clone()), request, &sink)
@@ -1877,12 +1951,25 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
             controller.task_controller.current()?.unwrap().revision,
             before.revision
         );
-        assert_eq!(
-            SqliteStore::read_only(&controller.data_root)?
-                .list_exchange(&session_id)?
-                .len(),
-            2
-        );
+        let store = SqliteStore::read_only(&controller.data_root)?;
+        let exchanges = store.list_exchange(&session_id)?;
+        assert_eq!(exchanges.len(), 2);
+        assert!(matches!(
+            exchanges[0].turn[0].state(),
+            crate::turn::TurnState::Finished {
+                outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
+            }
+        ));
+        if store.uses_event_history() {
+            let replaced = store.list_session_event(&session_id)?.into_iter()
+                .find(|event| matches!(
+                    &event.detail,
+                    crate::timeline::SessionEventKind::TaskFinished { outcome }
+                        if outcome.summary == "Task replaced"
+                ))
+                .context("replacing the running task should archive its outcome")?;
+            assert_eq!(replaced.owner.exchange_id(), Some(exchanges[0].id.as_str()));
+        }
         controller
             .exchange_owner
             .execute_command(Command::CancelExchange(Default::default()))
@@ -2068,6 +2155,7 @@ async fn task_pause_completes_at_local_commit_and_replay_preserves_fifo() -> Res
                 id: InputId::new("after-task-pause")?,
                 text: "Accept after the local pause commits".into(),
                 attachments: Vec::new(),
+                authored: None,
                 config: None,
                 intent: crate::input::InputIntent::Queue,
                 turn: None,
@@ -2269,7 +2357,7 @@ async fn a_turn_that_runs_while_its_task_is_paused_reads_as_working() -> Result<
 /// provider is still opening its conversation. Every later prompt is accepted and then held until
 /// it is interrupted.
 struct StoppedGoalFixture {
-    provider: crate::provider::test_support::ProviderTestSession,
+    provider: Arc<crate::provider::Provider>,
     controller: Arc<SessionController>,
     /// Keeps the session output channel open for the owner.
     _sink: forge_protocol::outbound::MessageSender,
@@ -2343,9 +2431,14 @@ impl StoppedGoalFixture {
             "id":"fixture-model", "reasoning":["low","medium","high"],
             "context_window":[], "vision":false, "is_default":true,
         }))?]);
-        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
         let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-        broker.set_provider_for_test(provider.provider_handle());
+        let provider = crate::provider::test_support::host_fixture_provider(
+            &broker.data_root,
+            broker.permission_coordinator(),
+            broker.trace.clone(),
+            native,
+        );
+        broker.set_provider_for_test(provider.clone());
         let controller = SessionController::new(broker).await?;
         controller
             .trace
@@ -2445,7 +2538,7 @@ impl StoppedGoalFixture {
         let failed = scenario.is_err();
         let teardown = async {
             self.controller.finish_exchange_owner().await?;
-            self.provider.provider_handle().shutdown().await?;
+            self.provider.shutdown().await?;
             self.controller.finish_session_events().await
         };
         // A failed scenario can leave an owner that never stops, so its teardown is bounded.
@@ -2485,12 +2578,17 @@ async fn goal_resumes_after_a_stop_that_followed_an_unsent_attempt() -> Result<(
     };
     let mut fixture = StoppedGoalFixture::start().await?;
     let scenario = async {
-        let unsent = fixture.resume()?;
-        fixture
-            .unsent
-            .recv()
-            .await
-            .context("the first resume never reached the provider")?;
+        let mut unsent = fixture.resume()?;
+        tokio::select! {
+            biased;
+            held = fixture.unsent.recv() => {
+                held.context("the first resume never reached the provider")?;
+            }
+            result = &mut unsent => {
+                anyhow::bail!("the first resume settled before dispatch was held: {:?}",
+                    result?.map(|result| result.outcome));
+            }
+        }
         fixture.stop().await?;
         anyhow::ensure!(
             matches!(
@@ -2504,13 +2602,12 @@ async fn goal_resumes_after_a_stop_that_followed_an_unsent_attempt() -> Result<(
             ),
             "Stop did not retire the pending input of the first resume"
         );
-        let running = fixture.resume()?;
+        let running = fixture.resume()?.await??;
         fixture
             .accepted
             .recv()
             .await
             .context("the second resume never ran a turn")?;
-        let running = running.await??;
         anyhow::ensure!(
             matches!(
                 running.outcome,

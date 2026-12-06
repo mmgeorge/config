@@ -105,6 +105,9 @@ impl super::SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
+        if self.uses_event_history() {
+            return self.save_event_checklist_update(exchange, address, snapshot);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -139,6 +142,9 @@ impl super::SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.save_event_retained_checklist(session_id, address, update, now_ms);
         }
         let transaction = self
             .connection
@@ -200,6 +206,34 @@ mod tests {
     use super::*;
     use crate::session::SessionStore;
 
+    fn save_running_checklist_exchange(
+        store: &mut crate::storage::SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+    ) -> Result<()> {
+        if store.uses_event_history() {
+            use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
+
+            store.save_event_exchange_opening(exchange)?;
+            crate::storage::test::seed_event_turn_request(store, &address.scope, 29)?;
+            let start = exchange.observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(30)),
+                },
+                30,
+                Vec::new(),
+            )?.turn_start.context("checklist fixture has no native start")?;
+            assert!(store.save_native_turn_start(exchange, &start)?);
+        } else {
+            exchange.start_turn(address.clone(), 30)?;
+            store.save_exchange(exchange)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn addressed_checklist_commits_original_turn_revision_and_elapsed_atomically() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -208,8 +242,7 @@ mod tests {
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("checklist");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        store.save_exchange(&exchange)?;
+        save_running_checklist_exchange(&mut store, &mut exchange, &address)?;
         let prior_elapsed = exchange.metrics.observed_elapsed_ms;
         exchange.metrics.observe_elapsed(25);
         let snapshot = ChecklistSnapshot {
@@ -217,10 +250,15 @@ mod tests {
             scope_id: "native".to_owned(),
             ..Default::default()
         };
-        store.connection().execute_batch(
+        let reject_timing = if store.uses_event_history() {
+            "CREATE TEMP TRIGGER reject_checklist_timing BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;"
+        } else {
             "CREATE TEMP TRIGGER reject_checklist_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;"
+        };
+        store.connection().execute_batch(reject_timing)?;
         let error = store
             .save_checklist_update(&exchange, &address, &snapshot)
             .unwrap_err();
@@ -231,11 +269,16 @@ mod tests {
         assert!(rejected.checklist.is_none());
         assert_eq!(rejected.metrics.observed_elapsed_ms, prior_elapsed);
 
-        store.connection().execute_batch(
-            "DROP TRIGGER reject_checklist_timing;
-             CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON exchange_turn_header
-             BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;",
-        )?;
+        store.connection().execute_batch("DROP TRIGGER reject_checklist_timing")?;
+        let reject_turn_rewrite = if store.uses_event_history() {
+            "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.kind IN ('turn_requested', 'turn_resolved', 'turn_timing')
+             BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;"
+        } else {
+            "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON exchange_turn_header
+             BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;"
+        };
+        store.connection().execute_batch(reject_turn_rewrite)?;
         store.save_checklist_update(&exchange, &address, &snapshot)?;
         let error = store
             .save_checklist_update(&exchange, &address, &snapshot)
@@ -271,7 +314,7 @@ mod tests {
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("tool-checklist");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
+        save_running_checklist_exchange(&mut store, &mut exchange, &address)?;
         let mut tracker = ChecklistTracker::default();
         tracker.replace(&ProviderChecklistUpdate {
             scope_id: "plan".into(),
@@ -290,8 +333,8 @@ mod tests {
             .attribution_target()
             .context("active checklist step")?
             .to_owned();
+        store.save_checklist_update(&exchange, &address, tracker.snapshot())?;
         exchange.checklist = Some(tracker.snapshot().clone());
-        store.save_exchange(&exchange)?;
         tracker.mark_attributed(&target);
         let attributed = tracker.snapshot().clone();
         let tool_start = || {
@@ -323,9 +366,14 @@ mod tests {
             target: target.clone(),
             snapshot: attributed.clone(),
         };
-        let reject_checklist =
+        let reject_checklist = if store.uses_event_history() {
+            "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'tool_checklist_attributed'
+             BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;"
+        } else {
             "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE UPDATE ON exchange_record
-                 BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;";
+             BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;"
+        };
         store.connection().execute_batch(reject_checklist)?;
         let error = store
             .save_checklist_tool_admission(&exchange, &admission, &attribution)

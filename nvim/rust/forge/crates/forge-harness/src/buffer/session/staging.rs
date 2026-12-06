@@ -24,6 +24,7 @@ pub(super) struct Staging {
     input_owner_count: HashMap<String, usize>,
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
     retired: HashSet<String>,
+    indexed_visibility_changed: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -77,10 +78,11 @@ impl Staging {
         &mut self,
         timeline: &TimelineStream,
         operations: &[TimelineOperation],
+        settled: &HashSet<String>,
     ) -> bool {
         let mut affected = HashMap::new();
         let mut previous_visibility = HashMap::new();
-        let mut dirty = false;
+        let mut dirty = std::mem::take(&mut self.indexed_visibility_changed);
         for operation in operations {
             match operation {
                 TimelineOperation::Replace {
@@ -141,15 +143,39 @@ impl Staging {
                 Some(TimelineEntry::Exchange { exchange, .. }) => Some(exchange.as_ref()),
                 _ => None,
             };
-            self.refresh_inputs(owner, exchange, &mut previous_visibility);
+            if !settled.contains(owner) {
+                let inputs = exchange.into_iter().flat_map(history_inputs).collect::<HashSet<_>>();
+                self.replace_inputs(owner, inputs, &mut previous_visibility);
+            }
             dirty |= self.refresh_waiting(owner, exchange);
             dirty |= moved && self.waiting_by_exchange.contains_key(owner);
         }
-        if !previous_visibility.is_empty()
+        dirty | self.finish_visibility_change(previous_visibility)
+    }
+
+    /// Keep the input ownership of an exchange now represented by a saved summary.
+    pub(super) fn retain_summary_inputs(&mut self, owner: &str, blocks: &[BufferBlock]) {
+        let mut inputs = self.inputs_by_exchange.get(owner).cloned().unwrap_or_default();
+        inputs.extend(blocks.iter().filter_map(|block| block.metadata.prompt_input_id.clone()));
+        let mut previous = HashMap::new();
+        self.replace_inputs(owner, inputs.iter().map(String::as_str).collect(), &mut previous);
+        self.indexed_visibility_changed |= self.finish_visibility_change(previous);
+    }
+
+    /// Clear ownership only when the saved transcript entry itself is removed.
+    pub(super) fn retire_summary_inputs(&mut self, owner: &str) {
+        let mut previous = HashMap::new();
+        self.replace_inputs(owner, HashSet::new(), &mut previous);
+        self.indexed_visibility_changed |= self.finish_visibility_change(previous);
+    }
+
+    fn finish_visibility_change(&mut self, previous: HashMap<String, bool>) -> bool {
+        let mut dirty = false;
+        if !previous.is_empty()
             && let Some(editor) = &self.editor
         {
             for id in editor.input_ids() {
-                if let Some(&before) = previous_visibility.get(id) {
+                if let Some(&before) = previous.get(id) {
                     let after = self.input_owner_count.contains_key(id);
                     if before && !after {
                         // A queue snapshot sent before Stop must not bring the removed prompt back.
@@ -214,16 +240,12 @@ impl Staging {
         status.set_staging(self.render(self.editor.as_ref(), timeline, width)?)
     }
 
-    fn refresh_inputs(
+    fn replace_inputs(
         &mut self,
         owner: &str,
-        exchange: Option<&Exchange>,
+        next: HashSet<&str>,
         previous: &mut HashMap<String, bool>,
     ) {
-        let next = exchange
-            .into_iter()
-            .flat_map(history_inputs)
-            .collect::<HashSet<_>>();
         let mut before = self.inputs_by_exchange.remove(owner).unwrap_or_default();
         before.retain(|id| {
             if next.contains(id.as_str()) {

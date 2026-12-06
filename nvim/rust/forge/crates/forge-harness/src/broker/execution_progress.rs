@@ -71,9 +71,6 @@ impl PlanProgressJob {
             .transpose()?
             .is_some_and(|paths| !paths.is_empty());
         let mut execution = before.clone();
-        if let Some(checkpoint) = &checkpoint {
-            execution.observed_checkpoint = Some(checkpoint.id.clone());
-        }
         changed |= execution.observed_source != progress.source_digest;
         execution.observed_source = progress.source_digest.clone();
         execution.observed_document_version = document.version;
@@ -133,7 +130,7 @@ impl HarnessBroker {
             session_id,
             workspace,
             before,
-            execution,
+            mut execution,
             permit,
             document,
             checkpoint,
@@ -159,6 +156,9 @@ impl HarnessBroker {
             && record.observed_source == before.observed_source)
         {
             return Err(crate::task::StaleTask.into());
+        }
+        if let Some(checkpoint) = &checkpoint {
+            execution.observed_checkpoint = Some(self.store.checkpoint_identity(checkpoint)?);
         }
         let effects = crate::storage::TaskEffects {
             checkpoint: checkpoint.into_iter().collect(),

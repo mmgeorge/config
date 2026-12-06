@@ -1,5 +1,4 @@
 mod attachments;
-mod child_turn;
 mod connection;
 mod kind;
 mod resources;
@@ -14,7 +13,6 @@ pub mod runtime;
 
 pub mod submission;
 
-pub mod children;
 pub mod permission;
 pub mod session;
 
@@ -31,3 +29,13 @@ mod wire_fixture_test;
 
 mod tool_semantics;
 mod transcript;
+
+fn timestamp() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}

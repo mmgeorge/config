@@ -6,6 +6,105 @@ use crate::checks::adapter::{
 };
 use crate::checks::{CheckCategory, CheckRun, CheckState, CommandCheck};
 
+/// Keep the command and case results needed by a collapsed Checks heading.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct CheckRunFacts {
+    pub(crate) started_at_ms: i64,
+    duration_ms: u64,
+    running_since_ms: Vec<i64>,
+    state: CheckState,
+    commands: CheckCounts,
+    unresolved: Option<String>,
+    skipped: Option<String>,
+    finding: Option<String>,
+    selected_skip: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+struct CheckCounts {
+    count: usize,
+    definitions: BTreeMap<String, CheckState>,
+    cases: BTreeMap<String, BTreeMap<String, bool>>,
+}
+
+impl CheckRunFacts {
+    /// Capture only the facts used by the Checks heading.
+    pub(crate) fn capture(run: &CheckRun) -> Self {
+        let unresolved = run.planned_tests.as_ref()
+            .and_then(|planned| planned.resolution_findings().into_iter().next());
+        let selected = || run.commands.iter()
+            .filter(|command| command.selected && command.state == CheckState::Skipped);
+        let commands = CheckCounts::capture(run.commands.iter());
+        let skipped = selected().find_map(|command| command.error.clone());
+        let finding = (commands.count == 0 && unresolved.is_none() && skipped.is_none()
+            && matches!(run.state, CheckState::Failed | CheckState::Blocked))
+            .then(|| run.findings().into_iter().next()).flatten();
+        let duration_ms = run.commands.iter()
+            .filter(|command| command.completed_at_ms.is_some())
+            .filter_map(|command| command.elapsed_ms(0))
+            .fold(0, u64::saturating_add);
+        let running_since_ms = run.commands.iter()
+            .filter(|command| command.state == CheckState::Running && command.completed_at_ms.is_none())
+            .filter_map(|command| command.started_at_ms)
+            .collect();
+        Self {
+            started_at_ms: run.started_at_ms,
+            duration_ms,
+            running_since_ms,
+            state: run.state,
+            commands,
+            unresolved,
+            skipped,
+            finding,
+            selected_skip: selected().next().is_some(),
+        }
+    }
+
+    /// Apply the durable end of a recovered check to its last saved progress facts.
+    pub(crate) fn interrupt(&mut self, completed_at_ms: i64) {
+        self.state = CheckState::Interrupted;
+        for started in self.running_since_ms.drain(..) {
+            let elapsed = u64::try_from(completed_at_ms.saturating_sub(started)).unwrap_or_default();
+            self.duration_ms = self.duration_ms.saturating_add(elapsed);
+        }
+    }
+
+    /// Format the same heading as a live Checks group from its saved runs in source order.
+    pub(crate) fn group(runs: &[Self]) -> Option<(String, bool)> {
+        let latest = runs.last()?;
+        let mut commands = CheckCounts::default();
+        for run in runs {
+            commands.merge(&run.commands);
+        }
+        let duration = runs.iter().map(|run| run.duration_ms).fold(0, u64::saturating_add);
+        let details = commands.count != 0 || latest.selected_skip;
+        let heading = format!(
+            "Checks · {} · {}",
+            duration_label(duration),
+            latest.summary(&commands),
+        );
+        Some((heading, details))
+    }
+
+    fn summary(&self, commands: &CheckCounts) -> String {
+        if let Some(summary) = commands.label(SummaryLabels::Latest) {
+            return match &self.unresolved {
+                Some(cause) if self.state == CheckState::Failed => {
+                    format!("failed · {cause} · {summary}")
+                }
+                _ => summary,
+            };
+        }
+        let state = match self.state {
+            CheckState::Failed => "failed",
+            CheckState::Blocked => "blocked",
+            _ => return NO_AUTOMATIC_CHECKS.into(),
+        };
+        let cause = self.unresolved.as_ref().or(self.skipped.as_ref()).or(self.finding.as_ref());
+        cause.map_or_else(|| state.to_owned(), |cause| format!("{state} · {cause}"))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LeafResult<'run> {
     Command,
@@ -175,36 +274,8 @@ fn category_label(category: CheckCategory) -> &'static str {
 
 /// Summarize executed checks, or name why a failed run started none of them.
 pub(super) fn check_summary(run: &CheckRun) -> String {
-    // A planned entry's own finding names what failed, such as an unknown target or a missing
-    // test. Present planned tests are excluded: their outcomes belong to the test rows.
-    let unresolved = run
-        .planned_tests
-        .as_ref()
-        .and_then(|planned| planned.resolution_findings().into_iter().next());
-    if let Some(summary) = summarize_checks(run.commands.iter(), SummaryLabels::Latest) {
-        // The gate failure leads, so a run whose commands all passed never opens with "N/N passed".
-        return match unresolved {
-            Some(cause) if run.state == CheckState::Failed => {
-                format!("failed · {cause} · {summary}")
-            }
-            _ => summary,
-        };
-    }
-    let state = match run.state {
-        CheckState::Failed => "failed",
-        CheckState::Blocked => "blocked",
-        _ => return NO_AUTOMATIC_CHECKS.into(),
-    };
-    let cause = if let Some(cause) = unresolved {
-        Some(cause)
-    } else {
-        run.commands
-            .iter()
-            .filter(|command| command.selected && command.state == CheckState::Skipped)
-            .find_map(|command| command.error.clone())
-            .or_else(|| run.findings().into_iter().next())
-    };
-    cause.map_or_else(|| state.to_owned(), |cause| format!("{state} · {cause}"))
+    let facts = CheckRunFacts::capture(run);
+    facts.summary(&facts.commands)
 }
 
 /// Reads better than a vacuous `0/0 passed` for a run that executed no command.
@@ -222,54 +293,72 @@ fn summarize_checks<'check>(
     commands: impl Iterator<Item = &'check CommandCheck>,
     labels: SummaryLabels,
 ) -> Option<String> {
-    let mut latest = BTreeMap::new();
-    let mut tests = BTreeMap::new();
-    let mut runs = 0;
-    for command in commands {
-        if matches!(command.state, CheckState::Pending | CheckState::Skipped) {
-            continue;
-        }
-        let definition = command
-            .context
-            .as_ref()
-            .map_or(command.command.as_str(), |context| {
-                context.definition_id.as_str()
-            });
-        latest.insert(definition, command.state);
-        runs += 1;
-        if let Some(result) = command
-            .result
-            .as_ref()
-            .and_then(crate::checks::adapter::AdapterResult::tests)
-        {
-            for case in &result.cases {
-                if let Some(status) = case.status {
-                    tests.insert((definition, case.id.as_str()), status == CaseStatus::Passed);
+    CheckCounts::capture(commands).label(labels)
+}
+
+impl CheckCounts {
+    fn capture<'check>(commands: impl Iterator<Item = &'check CommandCheck>) -> Self {
+        let mut counts = Self::default();
+        for command in commands {
+            if matches!(command.state, CheckState::Pending | CheckState::Skipped) {
+                continue;
+            }
+            let definition = command
+                .context
+                .as_ref()
+                .map_or(command.command.as_str(), |context| {
+                    context.definition_id.as_str()
+                });
+            counts.definitions.insert(definition.to_owned(), command.state);
+            counts.count += 1;
+            if let Some(result) = command
+                .result
+                .as_ref()
+                .and_then(crate::checks::adapter::AdapterResult::tests)
+            {
+                for case in &result.cases {
+                    if let Some(status) = case.status {
+                        counts.cases.entry(definition.to_owned()).or_default()
+                            .insert(case.id.as_str().to_owned(), status == CaseStatus::Passed);
+                    }
                 }
             }
         }
+        counts
     }
-    // Pending and skipped commands never executed a check.
-    if latest.is_empty() {
-        return None;
+
+    fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.definitions.extend(other.definitions.clone());
+        for (definition, cases) in &other.cases {
+            self.cases.entry(definition.clone()).or_default().extend(cases.clone());
+        }
     }
-    let passed = latest
-        .values()
-        .filter(|state| **state == CheckState::Passed)
-        .count();
-    let qualifier = match labels {
-        SummaryLabels::Compact => "passed",
-        SummaryLabels::Latest => "checks passed",
-    };
-    let mut summary = format!("{passed}/{} {qualifier}", latest.len());
-    if !tests.is_empty() {
-        let passed = tests.values().filter(|passed| **passed).count();
-        summary.push_str(&format!(" · {passed}/{} cases passed", tests.len()));
+
+    fn label(&self, labels: SummaryLabels) -> Option<String> {
+        if self.definitions.is_empty() {
+            return None;
+        }
+        let passed = self.definitions.values()
+            .filter(|state| **state == CheckState::Passed)
+            .count();
+        let qualifier = match labels {
+            SummaryLabels::Compact => "passed",
+            SummaryLabels::Latest => "checks passed",
+        };
+        let mut summary = format!("{passed}/{} {qualifier}", self.definitions.len());
+        let case_count: usize = self.cases.values().map(BTreeMap::len).sum();
+        if case_count != 0 {
+            let passed = self.cases.values().flat_map(BTreeMap::values)
+                .filter(|passed| **passed).count();
+            summary.push_str(&format!(" · {passed}/{case_count} cases passed"));
+        }
+        let runs = self.count;
+        Some(format!(
+            "{runs} {} · {summary}",
+            if runs == 1 { "run" } else { "runs" }
+        ))
     }
-    Some(format!(
-        "{runs} {} · {summary}",
-        if runs == 1 { "run" } else { "runs" }
-    ))
 }
 
 impl TimelineRenderer<'_> {

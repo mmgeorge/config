@@ -738,15 +738,19 @@ popup, the popup returns once that picker closes.
 Rust code fences in the Harness transcript display four-space indentation levels
 as two spaces. Copying the code preserves its source indentation.
 
+Reopening a saved session shows all of its local exchanges in order, with their
+detail folds closed. Scroll to any exchange and open the fold you want to read.
+Expanding a Tools group shows all of its calls. Expand an individual call to
+read its output.
+
 Long prompts and responses fold to a preview of up to three display lines.
 Each exchange shows one answer. Earlier answers within that exchange appear as
 commentary, and an empty reply leaves the latest answer visible.
 When the agent replies while waiting for checks it requested, Forge shows that
-reply inside Thought. You can steer the work while the checks run. Once the
-agent has the complete results, its next answer can appear below Thought.
-If a late check result resumes an exchange after a newer conversation has
-finished, your next prompt waits and starts a new exchange after that
-conversation. It does not steer the older exchange.
+reply inside Thought. You can steer while the provider is still in a turn.
+Once the agent has the complete results, its next answer can appear below
+Thought. Check results and the turns they trigger stay in the same exchange.
+A queued prompt starts its own exchange after that work finishes.
 Response previews omit trailing blank lines and keep blank lines between text.
 Prompts fold when sent, and the two latest prior responses stay open during the
 current exchange. Submitting another prompt folds the third-to-last response.
@@ -848,32 +852,28 @@ files containing NUL in their first 8 KiB are excluded from comparison and file
 restoration. The binary check runs during the existing read, without a separate
 file scan.
 
-`/fork [name]` opens a child timeline with a snapshot of the source's visible history
-above its fork marker. New child messages append below that marker. Source updates do
-not change the copied history, and pending questions, tasks, and agents do not resume
-in the child. Inherited question and plan controls are inactive. `/fork` and `/btw`
-require native fork support, which Antigravity lacks.
+`/fork [name]` opens a child timeline with a **Forked from …** row linking to the
+source. The child's own exchanges appear below that row. The provider continues
+from the source conversation through the selected checkpoint. The child starts
+with its own task, question, and agent state. `/fork` and `/btw` require native
+fork support, which Antigravity lacks.
 
-`/fork` works while the source is running a turn. The child then stops at the source's
-last finished exchange, and its fork marker reads "Forked before the unfinished
-exchange of" the source. A source still running its first turn has nothing finished to copy, so its
-child starts empty. Two cases are refused with a message and create no session: the
-source has child agents running, or the source is itself a fork that has not finished
-its first turn. The fork's tab opens only once Harness has created the child, so a refused
-`/fork` opens no tab: the message appears in the tab where you typed `/fork`, and the command
-stays in the composer in the mode it had. A fork opens in the foreground when you are still
-in that tab, and behind the tab you moved to otherwise. Until the provider has copied the
-source conversation, the child's status reads **Preparing fork · copying the source
-conversation**, and a message sent meanwhile waits under it as `[submitting]` and runs once the
-copy finishes. If the provider fork fails, the child keeps its tab, and sending or
-retrying a message in it attempts the fork again, showing the same status while it does.
+`/fork` works while the source is running a turn. The source keeps running and
+the child prepares its provider conversation when the selected turn finishes and
+saves a usable checkpoint. The child opens only after Forge accepts the request.
+If the source has running child agents, the refusal appears in the tab where you
+typed `/fork` and the command remains in the composer. An accepted fork opens in
+the foreground while you are still in the issuing tab, or in the background if
+you moved elsewhere. Messages sent to a preparing child wait until it is ready.
+If native fork preparation fails, the child keeps its tab. Sending or retrying
+a message there attempts preparation again.
 
 `/fork-at` opens the exchange picker used by `/undo`. It starts on the newest
 available exchange and shows each exchange's time, edit counts, and prompt or task
 notice. Moving the selection scrolls and highlights that exchange in the transcript.
-Press Enter to open a child whose conversation includes the selected exchange and
-nothing after it. There is no restore prompt, and neither the source conversation
-nor the workspace files change. Inherited history is not selectable. Exchanges
+Press Enter to open a child whose provider conversation continues from the end
+of the selected exchange. The source conversation and workspace files stay intact.
+The picker lists this session's own exchanges. Exchanges
 without a usable provider checkpoint show why they are unavailable. Codex, GitHub
 Copilot, and Claude Code support this command. Claude cannot fork through a
 checkpoint made unreachable by compaction. Antigravity does not support native forks.
@@ -917,7 +917,8 @@ and reports that Harness is still initializing. A creation the host refuses clos
 tab and reports the refusal in the tab where you typed the command.
 
 `/rename` or `/r` generates a short name for the current session. Add a name after
-either command to set it directly, as in `/r Release notes`.
+either command to set it directly, as in `/r Release notes`. The new name appears
+in the session title and picker.
 
 `ForgeHarnessLog` requires an open Harness session. Check-worker and tool-export
 cleanup diagnostics follow the same `/log` setting instead of printing to process

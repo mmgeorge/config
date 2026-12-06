@@ -2,24 +2,31 @@ use super::decode_current_session;
 use crate::{exchange::{ConversationSection, Exchange}, session::HarnessSession};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Reads committed history without initializing schemas, hydrating output, or acquiring ownership.
 pub(crate) struct SessionReader {
     connection: super::database::HistoryConnection,
+    root: PathBuf,
 }
 
 impl SessionReader {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let connection = super::database::HistoryConnection::read_only(root)?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        Ok(Self { connection })
+        Ok(Self { connection, root: root.to_path_buf() })
     }
 
     pub(crate) fn sessions(
         &self,
         mut visit: impl FnMut(HarnessSession) -> Result<()>,
     ) -> Result<()> {
+        if self.connection.uses_event_history() {
+            for session in super::event_store::session::list_unowned(&self.connection)? {
+                visit(session)?;
+            }
+            return Ok(());
+        }
         let mut statement = self
             .connection
             .prepare("SELECT payload FROM session_record ORDER BY updated_at_ms DESC,id")?;
@@ -32,6 +39,10 @@ impl SessionReader {
     }
 
     pub(crate) fn session(&self, id: &str) -> Result<HarnessSession> {
+        if self.connection.uses_event_history() {
+            return super::event_store::session::load_projection(&self.connection, id, None)?
+                .context("session does not exist");
+        }
         let payload: String = self
             .connection
             .query_row(
@@ -50,6 +61,14 @@ impl SessionReader {
         session: &HarnessSession,
         mut visit: impl FnMut(ConversationSection<'_>) -> Result<()>,
     ) -> Result<()> {
+        if self.connection.uses_event_history() {
+            return super::event_store::inspection::exchanges(
+                &self.connection,
+                &self.root,
+                &session.id,
+                |exchange| visit_sections(exchange, &mut visit),
+            );
+        }
         let mut statement = self.connection.prepare(
             "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal,id",
         )?;
@@ -57,28 +76,13 @@ impl SessionReader {
             row.get::<_, String>(0)
         })? {
             let exchange = super::history_message::decode(&self.connection, &row?)?;
-            if let Some(sections) = exchange.conversation_sections() {
-                for section in sections {
-                    visit(section)?;
-                }
-            } else {
-                visit(ConversationSection::whole(&exchange))?;
-            }
+            visit_sections(&exchange, &mut visit)?;
         }
         Ok(())
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {
-        let payload: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
-                params![session, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(payload) = payload {
-            let exchange = super::history_message::decode(&self.connection, &payload)?;
+        if let Some(exchange) = self.exchange_history(session, id)? {
             if let Some(section) = exchange
                 .conversation_sections()
                 .and_then(|mut sections| sections.next())
@@ -87,27 +91,37 @@ impl SessionReader {
             }
             return Ok(exchange);
         }
-        if let Some((owner, input_id)) = id.split_once(":follow-up:") {
-            let payload: Option<String> = self
-                .connection
-                .query_row(
-                    "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
-                    params![session, owner],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(payload) = payload {
-                let exchange = super::history_message::decode(&self.connection, &payload)?;
-                return exchange
-                    .conversation_sections()
-                    .and_then(|mut sections| {
-                        sections.find(|section| section.starts_with_input(input_id))
-                    })
-                    .map(|section| section.snapshot())
-                    .context("follow-up does not belong to the selected exchange");
-            }
+        if let Some((owner, input_id)) = id.split_once(":follow-up:")
+            && let Some(exchange) = self.exchange_history(session, owner)?
+        {
+            return exchange
+                .conversation_sections()
+                .and_then(|mut sections| {
+                    sections.find(|section| section.starts_with_input(input_id))
+                })
+                .map(|section| section.snapshot())
+                .context("follow-up does not belong to the selected exchange");
         }
         anyhow::bail!("exchange does not belong to the selected session")
+    }
+
+    fn exchange_history(&self, session: &str, id: &str) -> Result<Option<Exchange>> {
+        if self.connection.uses_event_history() {
+            return super::event_store::inspection::exchange(
+                &self.connection, &self.root, session, id,
+            );
+        }
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
+                params![session, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| super::history_message::decode(&self.connection, &payload))
+            .transpose()
     }
 
     pub(crate) fn task(&self, session: &HarnessSession) -> Result<serde_json::Value> {
@@ -121,11 +135,17 @@ impl SessionReader {
 
     pub(crate) fn output(
         &self,
+        session: &str,
         exchange: &str,
         turn: &str,
         tool: &str,
         mut visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
+        if self.connection.uses_event_history() {
+            return super::event_store::inspection::output(
+                &self.connection, session, exchange, turn, tool, visit,
+            );
+        }
         let mut statement = self.connection.prepare(
             "SELECT byte_offset,length(cast(output AS BLOB)) FROM tool_output_chunk
              WHERE exchange_id=?1 AND turn_id=?2 AND tool_id=?3 ORDER BY byte_offset",
@@ -162,4 +182,17 @@ impl SessionReader {
         }
         Ok(())
     }
+}
+
+fn visit_sections(
+    exchange: &Exchange,
+    visit: &mut impl FnMut(ConversationSection<'_>) -> Result<()>,
+) -> Result<()> {
+    if let Some(sections) = exchange.conversation_sections() {
+        for section in sections {
+            visit(section)?;
+        }
+        return Ok(());
+    }
+    visit(ConversationSection::whole(exchange))
 }

@@ -18,6 +18,9 @@ impl super::SqliteStore {
                 == crate::session::HarnessSession::primary_agent_id(session_id.as_str()),
             "only the original root owner can acknowledge child reports"
         );
+        if self.uses_event_history() {
+            return self.event_acknowledge_child_reports(parent_scope, captured);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -287,23 +290,45 @@ mod tests {
     #[test]
     fn accepted_parent_report_acknowledgement_is_atomic_and_preserves_child_failure() -> Result<()>
     {
+        use crate::exchange::{Exchange, ExchangeOutcome, ExchangeState};
+        use crate::storage::{SqliteStore, test};
+
         let temporary = tempfile::tempdir()?;
-        let mut store = super::super::SqliteStore::open(temporary.path())?;
-        store.save_session(&super::super::test::session("session", "workspace"))?;
+        let mut store = SqliteStore::open(temporary.path())?;
+        let root = test::session("session", "workspace");
+        store.save_session(&root)?;
         store.save_agent_run(&Agent::primary("session", 0))?;
         let (_, mut agent, mut task) = fixture()?;
-        let stopped = agent.continuation.clone();
+        agent.selection = Some(test::managed_child_selection(&root, &agent.definition)?);
         agent.continuation = AgentContinuationPolicy::Ready;
-        let mut parent =
-            crate::exchange::Exchange::agent_admission("session", 1, "review".into(), 1);
+        let mut parent = Exchange::agent_admission("session", 1, "review".into(), 1);
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(&parent)?;
+        }
+
+        let stop = |store: &mut SqliteStore, parent: &mut Exchange,
+                    agent: &mut Agent, completed: &AgentTask| -> Result<()> {
+            let queued = AgentTask {
+                state: ExchangeState::Queued,
+                completed_at_ms: None,
+                last_activity_at_ms: None,
+                error: None,
+                ..completed.clone()
+            };
+            parent.append_agent_task(&queued)?;
+            store.admit_agent_task(agent, &queued, parent, None)?;
+            store.start_agent_inbox_task(agent, &queued.id, &[])?;
+            let mut child = store.load_exchange(&queued.id)?.context("child admitted")?;
+            let completed_at_ms = completed.completed_at_ms.context("fixture outcome is terminal")?;
+            child.finish(ExchangeOutcome::Failed, completed_at_ms)?;
+            agent.continuation = AgentContinuationPolicy::RequiresAuthorization {
+                task_id: ExchangeId::from(completed.id.as_str()),
+            };
+            store.complete_agent_task(agent, completed, &child)
+        };
         task.source = AgentSource::Model;
         task.parent_exchange_id = parent.id.clone();
-        parent.append_agent_task(&task)?;
-        store.admit_agent_task(&agent, &task, &parent, None)?;
-        let mut child = store.load_exchange(&task.id)?.context("child admitted")?;
-        child.finish(crate::exchange::ExchangeOutcome::Failed, 3)?;
-        agent.continuation = stopped;
-        store.complete_agent_task(&agent, &task, &child)?;
+        stop(&mut store, &mut parent, &mut agent, &task)?;
         let scope = crate::provider::InvocationScope {
             thread_id: forge_provider_api::ThreadId::from(crate::provider::ThreadOwner::root(
                 "session",
@@ -311,9 +336,13 @@ mod tests {
             exchange_id: ExchangeId::from(parent.id.as_str()),
             turn_id: forge_provider_api::TurnId::new("accepted-parent-input").unwrap(),
         };
+        if store.uses_event_history() {
+            test::seed_event_turn_request(&store, &scope, 4)?;
+        }
         let mut stale = task.clone();
-        stale.state = crate::exchange::ExchangeState::Complete;
-        assert!(store.acknowledge_child_reports(&scope, &[stale]).is_err());
+        stale.state = ExchangeState::Complete;
+        assert!(store.acknowledge_child_reports(&scope, std::slice::from_ref(&stale)).is_err());
+        assert!(store.acknowledge_child_reports(&scope, &[task.clone(), stale]).is_err());
         assert!(matches!(
             store
                 .list_agent_run("session")?
@@ -333,7 +362,7 @@ mod tests {
         assert!(acknowledged[0].1.parent_reported);
         assert_eq!(
             acknowledged[0].1.state,
-            crate::exchange::ExchangeState::Failed
+            ExchangeState::Failed
         );
         assert_eq!(acknowledged[0].1.error, task.error);
         assert!(
@@ -345,15 +374,15 @@ mod tests {
         newer.id = "newer-stopped-task".into();
         newer.operation_id = "newer-operation".into();
         newer.ordinal = 2;
-        parent.append_agent_task(&newer)?;
-        store.save_exchange(&parent)?;
-        store.save_agent_task(&newer)?;
+        newer.created_at_ms = 5;
+        newer.last_activity_at_ms = Some(6);
+        newer.completed_at_ms = Some(7);
         let mut updated = acknowledged[0].0.clone();
-        updated.continuation = AgentContinuationPolicy::RequiresAuthorization {
-            task_id: ExchangeId::from(newer.id.as_str()),
-        };
-        store.save_agent_run(&updated)?;
+        stop(&mut store, &mut parent, &mut updated, &newer)?;
         assert!(store.acknowledge_child_reports(&scope, &[task]).is_err());
+        let retained = store.list_agent_run("session")?.into_iter()
+            .find(|run| run.id == agent.id).context("missing stopped child")?;
+        assert_eq!(retained.continuation, updated.continuation);
         Ok(())
     }
 }

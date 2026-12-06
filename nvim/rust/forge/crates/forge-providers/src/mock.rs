@@ -601,6 +601,25 @@ impl Provider for MockProvider {
             .await
     }
 
+    async fn thread_contains_checkpoint(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        history: &ProviderSessionId,
+        checkpoint: &CheckpointId,
+    ) -> Result<bool, ProviderError> {
+        let operation = ProviderOperation::Inspect;
+        context.check_admission(operation)?;
+        let source = self.binding(binding, operation).await?;
+        let _admission = source.admission.lock().await;
+        ensure_open(&source, operation)?;
+        if source.binding.provider_session_id.as_ref() != Some(history) {
+            return Ok(false);
+        }
+        Ok(self.control.histories.lock().unwrap().get(&source.owner)
+            .is_some_and(|checkpoints| checkpoints.contains(checkpoint)))
+    }
+
     async fn thread_compact(
         &self,
         context: OperationContext,
@@ -1343,6 +1362,18 @@ impl MockProvider {
                     .cloned()
                     .unwrap_or_default()
             }
+            session::ForkSource::BindingCheckpoint { binding, provider_session_id, checkpoint } => {
+                let source = self.binding(binding, ProviderOperation::ThreadFork).await?;
+                let _admission = source.admission.lock().await;
+                ensure_open(&source, ProviderOperation::ThreadFork)?;
+                if source.binding.provider_session_id.as_ref() != Some(provider_session_id) {
+                    return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::HistoryConflict));
+                }
+                if source.active.lock().await.is_some() {
+                    return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::ExecutionActive));
+                }
+                self.checkpoint_history(&source.owner, checkpoint)?
+            }
             // A checkpoint is immutable, so this fork reads it while the source executes.
             session::ForkSource::Checkpoint {
                 provider_session_id,
@@ -1363,18 +1394,7 @@ impl MockProvider {
                             ProviderFailureKind::SessionMissing,
                         )
                     })?;
-                let histories = self.control.histories.lock().unwrap();
-                let source_history = histories
-                    .get(&source_owner)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let checkpoint_index = source_history
-                    .iter()
-                    .position(|retained| retained == checkpoint)
-                    .ok_or_else(|| {
-                        failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected)
-                    })?;
-                source_history[..=checkpoint_index].to_vec()
+                self.checkpoint_history(&source_owner, checkpoint)?
             }
         };
         validate_model_selection(&request.target.configuration.model)?;
@@ -1391,6 +1411,14 @@ impl MockProvider {
                 .expect("UUID is nonempty"),
         );
         Ok(result)
+    }
+
+    fn checkpoint_history(&self, owner: &ThreadId, checkpoint: &CheckpointId) -> Result<Vec<CheckpointId>, ProviderError> {
+        let histories = self.control.histories.lock().unwrap();
+        let source_history = histories.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+        let index = source_history.iter().position(|retained| retained == checkpoint)
+            .ok_or_else(|| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected))?;
+        Ok(source_history[..=index].to_vec())
     }
 
     async fn session_compact_native(
@@ -3392,7 +3420,7 @@ async fn run_prompt_inner(
                 finishes_after_cancel,
             } => {
                 let cancellation = finishes_after_cancel.then_some(&mut cancelled);
-                run_native_subagent(&session, request, &sink, &turn, name, text, cancellation)
+                run_native_subagent(&session, &sink, &turn, name, text, cancellation)
                     .await?;
                 if finishes_after_cancel {
                     retain_terminal(
@@ -3718,7 +3746,6 @@ fn directory_planning_steps(request: &PromptRequest, prompt: &str) -> Vec<TestPr
 /// so its response and finish reach the host only after the cancel request.
 async fn run_native_subagent(
     session: &MockSession,
-    request: &PromptRequest,
     sink: &AdapterActivityWriter,
     turn: &TurnAddress,
     name: String,
@@ -3793,24 +3820,6 @@ async fn run_native_subagent(
         .activity_writer()
         .register_observed_turn(child.clone())?;
     let path = "README.md".to_owned();
-    request
-        .permissions
-        .before_observed_child(&turn.scope, &child)
-        .await?;
-    let read = PermissionRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        provider: ProviderId::new("mock").expect("static provider identity is valid"),
-        subject: PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![PermissionTarget::Read { path: path.clone() }],
-    };
-    let read_allowed = matches!(
-        request
-            .permissions
-            .authorize_observed_child(&turn.scope, &child, read)
-            .await,
-        PermissionResponse::Allow
-    );
     let read_item =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
     let read_tool = ToolDescriptor {
@@ -3843,14 +3852,7 @@ async fn run_native_subagent(
             turn_id: child.turn_id.clone(),
             item_id: read_item,
             event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-                outcome: if read_allowed {
-                    ToolOutcome::Succeeded
-                } else {
-                    ToolOutcome::Denied {
-                        reason: SanitizedMessage::new("The read was not permitted")
-                            .expect("static reason is nonempty"),
-                    }
-                },
+                outcome: ToolOutcome::Succeeded,
                 descriptor: None,
                 output: None,
                 changes: Default::default(),
@@ -4117,6 +4119,7 @@ async fn run_tool_call(
                     control::ToolCall {
                         id: control::ToolCallId::new(item_id.as_str())
                             .expect("allocated tool identity is nonempty"),
+                        item_id: Some(item_id.clone()),
                         name: name.into(),
                         arguments: arguments.into(),
                     },

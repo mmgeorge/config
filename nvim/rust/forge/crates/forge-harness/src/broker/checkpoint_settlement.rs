@@ -74,7 +74,6 @@ impl FinalCheckpointJob {
             exchange_id: self.exchange_id,
             owner: self.owner,
             expected_before,
-            baseline: before.id,
             paths: self.paths,
             outcome: self.outcome,
             checkpoint,
@@ -90,12 +89,23 @@ pub(crate) struct FinalCheckpointResult {
     exchange_id: String,
     owner: CaptureOwner,
     expected_before: Option<String>,
-    baseline: String,
     paths: BTreeSet<String>,
     outcome: crate::exchange::ExchangeOutcome,
     checkpoint: crate::checkpoint::CheckpointRecord,
     checkpoint_diff_text: String,
     attributed_diff_text: Option<String>,
+}
+
+impl FinalCheckpointResult {
+    /// Read the in-memory capture for check evaluation. Staging assigns its canonical ID.
+    pub(crate) fn checkpoint(&self) -> &crate::checkpoint::CheckpointRecord {
+        &self.checkpoint
+    }
+
+    /// Read the workspace comparison without publishing a closing boundary.
+    pub(crate) fn workspace_diff(&self) -> &str {
+        &self.checkpoint_diff_text
+    }
 }
 
 /// Distinguish committed workspace evidence from a capture invalidated by newer work.
@@ -135,7 +145,9 @@ impl HarnessBroker {
         now_ms: i64,
     ) -> Result<()> {
         exchange.commit_begin_finalization(outcome, now_ms, |staged, receipt| {
-            if let Some(receipt) = receipt {
+            if self.store.uses_event_history() {
+                self.store.save_event_finalization(staged, now_ms)
+            } else if let Some(receipt) = receipt {
                 self.store.save_finalization_entry(staged, &receipt)
             } else {
                 self.store.commit_exchange_history(staged)
@@ -185,15 +197,13 @@ impl HarnessBroker {
             }
             None => CaptureOwner::BeforeSubmission,
         };
-        let before = interaction
-            .checkpoint_before
-            .as_deref()
-            .map(|id| {
-                self.store
-                    .load_checkpoint(id)
-                    .and_then(|record| record.context("interaction before checkpoint is missing"))
-            })
-            .transpose()?;
+        let before = if interaction.checkpoint_before.is_some() {
+            Some(self.store
+                .load_exchange_checkpoint(interaction, crate::storage::ExchangeCheckpointRole::Initial)?
+                .context("interaction before checkpoint is missing")?)
+        } else {
+            None
+        };
         Ok(FinalCheckpointJob {
             checkpoint: self
                 .checkpoint
@@ -215,12 +225,16 @@ impl HarnessBroker {
         })
     }
 
-    /// Commit captured evidence only when the baseline, ownership and native revision remain current.
-    pub(crate) fn commit_final_checkpoint(
-        &mut self,
-        interaction: &mut Exchange,
-        captured: FinalCheckpointResult,
-    ) -> Result<FinalCheckpointCommit> {
+    /// Validate a provisional capture and assign its canonical manifest ID in memory.
+    ///
+    /// This leaves the exchange and SQLite unchanged throughout check reservation, execution,
+    /// and collection. A stale capture yields `None`. Recapture if a check or repair might
+    /// have changed the workspace before the exchange closes.
+    pub(crate) fn stage_final_checkpoint(
+        &self,
+        interaction: &Exchange,
+        mut captured: FinalCheckpointResult,
+    ) -> Result<Option<FinalCheckpointResult>> {
         anyhow::ensure!(
             captured.session_id == self.session.id
                 && captured.exchange_id == interaction.id
@@ -244,14 +258,39 @@ impl HarnessBroker {
                 .is_some_and(|outcome| outcome != captured.outcome)
             || self.interaction_provider_change_index(interaction)?.paths() != &captured.paths
         {
-            return Ok(FinalCheckpointCommit::Stale);
+            return Ok(None);
         }
         self.store
             .require_settled_descendants(interaction)
-            .context("checkpoint save requires settled child work")?;
+            .context("closing checkpoint requires settled child work")?;
+        captured.checkpoint.id = self.store.checkpoint_identity(&captured.checkpoint)?;
+        Ok(Some(captured))
+    }
+
+    /// Commit captured evidence only when the baseline, ownership and native revision remain current.
+    pub(crate) fn commit_final_checkpoint(
+        &mut self,
+        interaction: &mut Exchange,
+        captured: FinalCheckpointResult,
+    ) -> Result<FinalCheckpointCommit> {
+        let outcome = captured.outcome;
+        self.commit_final_checkpoint_as(interaction, captured, outcome)
+    }
+
+    /// Commit the capture with the outcome established by final owner settlement.
+    pub(super) fn commit_final_checkpoint_as(
+        &mut self,
+        interaction: &mut Exchange,
+        captured: FinalCheckpointResult,
+        outcome: crate::exchange::ExchangeOutcome,
+    ) -> Result<FinalCheckpointCommit> {
+        let Some(captured) = self.stage_final_checkpoint(interaction, captured)? else {
+            return Ok(FinalCheckpointCommit::Stale);
+        };
+        let checkpoint_id = captured.checkpoint.id.clone();
         let mut fields = CheckpointFields {
-            before: Some(captured.baseline),
-            after: Some(captured.checkpoint.id.clone()),
+            before: Some(captured.expected_before.unwrap_or_else(|| checkpoint_id.clone())),
+            after: Some(checkpoint_id.clone()),
             attributed_matches_checkpoint: captured.attributed_diff_text.as_deref()
                 .is_some_and(|diff| diff == captured.checkpoint_diff_text),
             attributed_diff: captured.attributed_diff_text,
@@ -260,8 +299,15 @@ impl HarnessBroker {
         };
         let now = self.clock.now_ms();
         fields.swap_into(interaction);
-        let committed = interaction.commit_finish(captured.outcome, now, |settled, receipt| {
-            if let Some(receipt) = receipt {
+        let committed = interaction.commit_finish(outcome, now, |settled, receipt| {
+            if self.store.uses_event_history() {
+                self.store.save_event_final_checkpoint(
+                    &captured.checkpoint,
+                    settled,
+                    fields.before.as_deref(),
+                    fields.after.as_deref(),
+                )
+            } else if let Some(receipt) = receipt {
                 self.store.save_final_checkpoint(
                     &captured.checkpoint,
                     settled,
@@ -278,6 +324,6 @@ impl HarnessBroker {
         }
         committed?;
         self.store.publish_checkpoint_exchange(interaction)?;
-        Ok(FinalCheckpointCommit::Committed(captured.checkpoint.id))
+        Ok(FinalCheckpointCommit::Committed(checkpoint_id))
     }
 }

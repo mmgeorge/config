@@ -34,6 +34,22 @@ with the block in its new location. An explicit scope replacement reads the
 source order by reference and resolves retained positions through the loaded
 entry index.
 
+The initial indexed document projects every local exchange summary with its folds closed.
+Opening a fold loads its addressed content under the existing block identity. Its direct
+children are complete and ordered, and nested folds load on their own expansion. Resizing
+reflows the visible projection while keeping its open folds and cursor anchor.
+
+Indexed transcript expansion seeks confirmed native steering by its provider-reported source
+slot. An accepted fallback dispatched as a new turn prompt can precede its first native item
+at the same source position. The before-item ordering and the introduction identity
+distinguish those rows. When the steer opens a follow-up, its own section boundary restores
+the same prompt and activity identities used live.
+
+An indexed response with check dependencies uses the response marker only when each complete
+result was delivered before it in the same section. A result that follows earlier text leaves
+that text in activity. The collapsed summary resolves this from check run identities and
+delivery positions before the result bodies are loaded.
+
 For a tool lifecycle update in an existing conversation section, the transcript
 finds the tool's source node between the indexed follow-up boundaries. When
 the retained group and its fold still belong to that section, it updates the
@@ -132,6 +148,13 @@ composer. Up uses native cursor movement while editing an unsent draft.
 While browsing, `prompt_history` tracks typed keys and ends the selection on the
 first key outside the configured history bindings. Leaving the composer or changing
 its text independently also ends the selection, with the current draft intact.
+
+With indexed history, Up reads one cross-session draft at a time from the host,
+using the last returned cursor to ask for an older entry. Down revisits the drafts
+already read and returns to the original composer. Pending admissions and explicit
+draft saves settle before a new recall starts. Replies apply only while the same
+session owner, composer buffer, and browsing action still hold their authority.
+Each submitted prompt retains its original text and attachment placements for recall.
 
 `forge/editable.lua` owns region anchors and locally pending text. Native `on_bytes` validates the change, shifts later anchors, records the field, and suspends generated text synchronously, but it never sends an edit request.
 

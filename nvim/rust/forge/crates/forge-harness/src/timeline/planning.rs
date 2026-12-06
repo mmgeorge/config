@@ -82,7 +82,7 @@ pub(super) fn attach(
 }
 
 /// Materialize an anchored execution lifecycle with its durable row identity.
-pub(super) fn execution_event(
+pub(crate) fn execution_event(
     execution_id: &str,
     record: crate::plan::execution::PlanExecutionLifecycleRecord,
 ) -> Option<(String, ExchangePlanEvent)> {
@@ -99,7 +99,7 @@ pub(super) fn execution_event(
 }
 
 /// Convert a durable lifecycle record to the exchange-owned row shared by both projections.
-pub(super) fn lifecycle_event(
+pub(crate) fn lifecycle_event(
     record: PlanLifecycleRecord,
     plan_title: &str,
 ) -> Option<(String, ExchangePlanEvent)> {

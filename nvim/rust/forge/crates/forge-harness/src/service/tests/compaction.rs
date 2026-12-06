@@ -49,16 +49,18 @@ async fn compaction_during_a_turn_is_recorded_inside_the_turn_it_restarted() -> 
             "the replayed turn's output precedes its compaction: {:?}",
             exchange.node_list
         );
-        assert!(
-            !store
-                .list_session_event(&fixture.session)?
-                .iter()
-                .any(|event| matches!(
-                    event.detail,
-                    crate::timeline::SessionEventKind::Compaction { .. }
-                )),
-            "the compaction was also recorded as a session row"
-        );
+        let has_session_row = if store.uses_event_history() {
+            crate::storage::test::raw_connection(&fixture.controller.data_root)?.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id IS NULL
+                    AND kind IN ('compaction_started', 'compaction_finished'))",
+                [&fixture.session], |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            store.list_session_event(&fixture.session)?.iter().any(|event| matches!(
+                event.detail, crate::timeline::SessionEventKind::Compaction { .. }
+            ))
+        };
+        assert!(!has_session_row, "the compaction was also recorded as a session row");
         let text = expanded_text(&exchange)?;
         assert_eq!(text.matches("Context compacted").count(), 1, "{text}");
         assert!(text.contains("turn ran again"), "{text}");
@@ -244,13 +246,14 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
                 .await
                 .map_err(|error| anyhow::anyhow!("compaction failed: {error}"))
         });
-        let database = crate::storage::test::raw_connection(&controller.data_root)?;
+        let journal = crate::exchange::journal::CommandJournal::open_metadata(
+            &controller.data_root, controller.observer.session_id(),
+        )?;
+        let operation = crate::exchange::command::CommandId::new("waiting-compaction")?;
         loop {
-            let active: bool = database.query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner_command WHERE json_extract(request,'$.command.command')='compact_context' AND json_extract(state,'$.state')='active')",
-                [],
-                |row| row.get(0),
-            )?;
+            let active = journal.lookup(&operation)?.is_some_and(|record| {
+                matches!(record.state, crate::exchange::journal::CommandState::Active { .. })
+            });
             if active {
                 break;
             }

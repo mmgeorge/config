@@ -435,6 +435,17 @@ impl ExchangeDriver {
                     })();
                 match selected {
                     Ok(Some(message)) => {
+                        if matches!(message.purpose, crate::input::InputPurpose::User) {
+                            let gate = broker.lock().await.exchange_waits_for_check_results();
+                            match gate {
+                                Ok(false) => {}
+                                other => {
+                                    let outcome = other.map(|_| false).map_err(InputOfferError::Queue);
+                                    notify_input_offer(reply, outcome, trace, session, &input, step);
+                                    return;
+                                }
+                            }
+                        }
                         if message.intent == crate::input::InputIntent::Queue {
                             let view = broker.lock().await.owner_control_view();
                             match view {

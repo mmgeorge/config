@@ -12,6 +12,8 @@ pub struct ControlToolInvocation {
     /// Authenticated adapter identity; untrusted argument decoding cannot populate it.
     #[serde(skip)]
     pub(crate) call_id: Option<forge_provider_api::control::ToolCallId>,
+    #[serde(skip)]
+    pub(crate) item_id: Option<forge_provider_api::ItemId>,
     pub name: String,
     /// Share the admitted payload with the original callback receipt.
     pub arguments: Arc<Value>,

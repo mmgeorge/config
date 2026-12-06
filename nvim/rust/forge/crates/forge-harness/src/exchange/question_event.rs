@@ -14,6 +14,7 @@ use crate::tools::TaskAuthority;
 pub(crate) struct QuestionToolCall {
     scope: crate::provider::InvocationScope,
     call_id: forge_provider_api::control::ToolCallId,
+    item_id: Option<forge_provider_api::ItemId>,
 }
 
 impl QuestionToolCall {
@@ -21,16 +22,21 @@ impl QuestionToolCall {
     pub(crate) fn new(
         scope: crate::provider::InvocationScope,
         call_id: forge_provider_api::control::ToolCallId,
+        item_id: Option<forge_provider_api::ItemId>,
     ) -> Self {
-        Self { scope, call_id }
+        Self { scope, call_id, item_id }
     }
     /// Get the invocation whose current admission gate must authorize new effects.
-    pub(super) fn scope(&self) -> &crate::provider::InvocationScope {
+    pub(crate) fn scope(&self) -> &crate::provider::InvocationScope {
         &self.scope
     }
     /// Get the original tool-call identity for correlation and duplicate detection.
     pub(super) fn call_id(&self) -> &forge_provider_api::control::ToolCallId {
         &self.call_id
+    }
+    /// Identify the published tool independently of the callback receipt.
+    pub(crate) fn item_id(&self) -> Option<&forge_provider_api::ItemId> {
+        self.item_id.as_ref()
     }
     /// Derive one durable operation identity across replay without trusting provider payload fields.
     pub(crate) fn operation_id(&self) -> QuestionOperationId {
@@ -381,7 +387,7 @@ impl QuestionCreation {
         self.validate_scope(services)?;
         self.authority
             .commit(|| {
-                Ok(controller.ask(
+                Ok(controller.ask_with_tool(
                     self.operation.as_str(),
                     self.exchange.as_str(),
                     match self.origin {
@@ -394,6 +400,7 @@ impl QuestionCreation {
                         }
                     },
                     self.drafts,
+                    self.call.as_ref(),
                 ))
             })
             .map_err(QuestionEventError::Authority)?
@@ -433,6 +440,7 @@ impl QuestionCreation {
                 self.task.as_ref(),
                 self.drafts,
                 Some(&self.authority),
+                self.call.as_ref(),
             )
             .map_err(QuestionEventError::State)
     }

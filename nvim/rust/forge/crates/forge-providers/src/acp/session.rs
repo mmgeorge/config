@@ -35,8 +35,6 @@ pub struct AcpSessionState {
     active: RwLock<Option<ActiveTurn>>,
     retained: RwLock<Option<ActiveTurn>>,
     callback_work: Arc<RwLock<()>>,
-    child_permissions: Mutex<HashMap<String, ChildPermissionAuthority>>,
-    child_turns: Mutex<HashMap<TurnAddress, Arc<super::child_turn::AcpChildTurn>>>,
     operation: RwLock<Option<ActiveOperation>>,
     output: Mutex<forge_provider_api::completion::ProviderCompletion>,
     catalog: RwLock<Value>,
@@ -55,7 +53,7 @@ pub struct AcpSessionState {
     admitted_tool: Mutex<HashMap<(String, String), AcpToolItem>>,
     started_tool: Mutex<HashSet<(String, String)>>,
     compaction: Mutex<HashMap<String, Compaction>>,
-    children: Mutex<super::children::AcpChildren>,
+    root_turn: RwLock<Option<RootTurn>>,
     message: Mutex<HashMap<TurnAddress, Vec<AcpMessage>>>,
     usage_owner: Mutex<HashMap<UsageReportId, TurnAddress>>,
     unsupported_updates: Mutex<HashSet<String>>,
@@ -92,14 +90,10 @@ struct ActiveTurn {
     native_start: Option<NativeTurnStart>,
 }
 
-/// Retain independently observed child permission work after parent foreground collection.
-#[derive(Clone)]
-struct ChildPermissionAuthority {
-    generation: Arc<()>,
-    parent_scope: InvocationScope,
-    permissions: Arc<dyn forge_provider_api::permissions::ProviderPermissions>,
-    revocation: tokio_util::sync::CancellationToken,
-    callback_work: Arc<RwLock<()>>,
+/// Retain the last admitted root invocation for native updates after its prompt reply.
+struct RootTurn {
+    session_id: String,
+    address: TurnAddress,
 }
 
 struct ActiveOperation {
@@ -186,8 +180,6 @@ impl AcpSessionState {
             active: RwLock::new(None),
             retained: RwLock::new(None),
             callback_work: Arc::new(RwLock::new(())),
-            child_permissions: Mutex::new(HashMap::new()),
-            child_turns: Mutex::new(HashMap::new()),
             operation: RwLock::new(None),
             output: Mutex::new(forge_provider_api::completion::ProviderCompletion::default()),
             catalog: RwLock::new(json!({})),
@@ -199,7 +191,7 @@ impl AcpSessionState {
             admitted_tool: Mutex::new(HashMap::new()),
             started_tool: Mutex::new(HashSet::new()),
             compaction: Mutex::new(HashMap::new()),
-            children: Mutex::new(super::children::AcpChildren::default()),
+            root_turn: RwLock::new(None),
             message: Mutex::new(HashMap::new()),
             usage_owner: Mutex::new(HashMap::new()),
             unsupported_updates: Mutex::new(HashSet::new()),
@@ -237,7 +229,16 @@ impl AcpSessionState {
             .lock()
             .await
             .retain(|(session, _)| session != session_id);
-        self.children.lock().await.begin(session_id.into(), scope);
+        *self.root_turn.write().await = Some(RootTurn {
+            session_id: session_id.to_owned(),
+            address: TurnAddress {
+                thread_id: scope.thread_id.clone(),
+                turn_id: scope
+                    .turn_id()
+                    .expect("an admitted invocation has a nonempty identity"),
+                scope,
+            },
+        });
         let mut active = self.active.write().await;
         self.ensure_admission(ProviderOperation::TurnStart)?;
         self.prompt_delivery
@@ -318,7 +319,7 @@ impl AcpSessionState {
     /// ACP reports no per-turn model, so the session's current model selection is the model
     /// that runs the turn. Without this confirmation Harness keeps the model "unconfirmed".
     async fn publish_resolved_model(&self, observed_at_ms: i64) -> Result<(), ProviderError> {
-        let Some(root) = self.children.lock().await.root_address() else {
+        let Some(root) = self.root_address().await else {
             return Ok(());
         };
         let catalog = self.catalog().await;
@@ -341,7 +342,7 @@ impl AcpSessionState {
 
     /// Publish activity through the callback's original invocation ownership.
     pub async fn emit(&self, event: AdapterActivity) -> Result<(), ProviderError> {
-        let root = self.children.lock().await.root_address();
+        let root = self.root_address().await;
         let starts_root = match &event {
             AdapterActivity::Item {
                 thread_id, turn_id, ..
@@ -363,29 +364,7 @@ impl AcpSessionState {
             | AdapterActivity::Warning(_) => false,
         };
         if starts_root {
-            self.observe_native_start(super::children::timestamp())
-                .await?;
-        }
-        if let AdapterActivity::Item {
-            thread_id, turn_id, ..
-        }
-        | AdapterActivity::Turn {
-            thread_id,
-            turn_id,
-            event: TurnMetadataEvent::Usage(_) | TurnMetadataEvent::ChecklistUpdated(_),
-            ..
-        } = &event
-        {
-            let child = self
-                .child_turns
-                .lock()
-                .await
-                .iter()
-                .find(|(address, _)| &address.thread_id == thread_id && &address.turn_id == turn_id)
-                .map(|(_, child)| child.clone());
-            if let Some(child) = child {
-                child.observe(super::children::timestamp()).await?;
-            }
+            self.observe_native_start(super::timestamp()).await?;
         }
         let sink = self
             .publication_sink()
@@ -402,20 +381,7 @@ impl AcpSessionState {
                 .await
                 .get(report.report_id())
                 .cloned(),
-            AdapterActivity::Item {
-                thread_id, turn_id, ..
-            }
-            | AdapterActivity::Turn {
-                thread_id, turn_id, ..
-            } => self
-                .children
-                .lock()
-                .await
-                .observed_address(thread_id, turn_id),
-            AdapterActivity::Thread { thread_id, .. } => {
-                self.children.lock().await.thread_address(thread_id)
-            }
-            AdapterActivity::Agent { .. } | AdapterActivity::Warning(_) => None,
+            _ => None,
         };
         let writer = match address {
             Some(address) => writer.register_observed_turn(address)?,
@@ -516,30 +482,7 @@ impl AcpSessionState {
     /// Revoke invocation callback authority before a fenced process is collected.
     pub async fn revoke_callbacks(&self) {
         self.revoke_authority().await;
-        let children = self
-            .child_permissions
-            .lock()
-            .await
-            .drain()
-            .map(|(_, child)| child)
-            .collect::<Vec<_>>();
-        for child in &children {
-            child.revocation.cancel();
-        }
         let _collected = self.callback_work.write().await;
-        for child in children {
-            let _collected = child.callback_work.write().await;
-        }
-        let turns = self
-            .child_turns
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for child in turns {
-            child.close().await;
-        }
     }
 
     /// Revoke only the named invocation when cancellation races with a successor.
@@ -600,14 +543,7 @@ impl AcpSessionState {
     }
 
     pub async fn has_active_work(&self) -> bool {
-        self.active.read().await.is_some()
-            || self.operation.read().await.is_some()
-            || self
-                .child_turns
-                .lock()
-                .await
-                .values()
-                .any(|child| !child.is_finished())
+        self.active.read().await.is_some() || self.operation.read().await.is_some()
     }
 
     async fn event_scope(&self) -> Result<EventScope> {
@@ -626,11 +562,28 @@ impl AcpSessionState {
         if let Some((root, _, _)) = self.capabilities.read().await.as_ref() {
             return root == session_id;
         }
-        self.children.lock().await.is_root(session_id)
+        self.root_turn
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|root| root.session_id == session_id)
     }
 
     pub async fn address(&self, session_id: &str) -> Option<TurnAddress> {
-        self.children.lock().await.address(session_id, false)
+        self.root_turn
+            .read()
+            .await
+            .as_ref()
+            .filter(|root| root.session_id == session_id)
+            .map(|root| root.address.clone())
+    }
+
+    async fn root_address(&self) -> Option<TurnAddress> {
+        self.root_turn
+            .read()
+            .await
+            .as_ref()
+            .map(|root| root.address.clone())
     }
 
     /// Append text to the identified native stream without inventing empty items.
@@ -741,7 +694,7 @@ impl AcpSessionState {
         Ok(())
     }
 
-    /// Close observed children and release callback state even when delivery fails.
+    /// Release callback state even when delivery fails.
     pub async fn finish(
         &self,
         outcome: forge_provider_api::turn::TurnOutcome,
@@ -760,7 +713,7 @@ impl AcpSessionState {
             return Ok(());
         }
         let result: Result<(), ProviderError> = async {
-            let root = self.children.lock().await.root_address();
+            let root = self.root_address().await;
             if let Some(address) = root {
                 let replies = match transcript {
                     Some(cursor) if self.is_admitting() => tokio::select! {
@@ -945,42 +898,22 @@ impl AcpSessionState {
             return Ok(json!({"outcome":{"outcome":"cancelled"}}));
         };
         let tool_key = (session_id.to_owned(), item_id.to_owned());
-        let child_authority = self.child_permissions.lock().await.get(session_id).cloned();
-        if !self.is_root(session_id).await
-            && (child_authority.is_none()
-                || self
-                    .children
-                    .lock()
-                    .await
-                    .child_address(session_id, false)
-                    .is_none())
-        {
+        if !self.is_root(session_id).await {
             return Ok(json!({"outcome":{"outcome":"cancelled"}}));
         }
-        let child = child_authority.is_some();
-        let (parent_scope, permissions, revocation, callback_work, generation) =
-            if let Some(child) = child_authority {
-                (
-                    child.parent_scope,
-                    Some(child.permissions),
-                    child.revocation,
-                    child.callback_work,
-                    child.generation,
-                )
-            } else {
-                let active = self.active.read().await;
-                let active = active
-                    .as_ref()
-                    .context("ACP permission request has no active root turn")?;
-                (
-                    active.sink.invocation_scope()?.clone(),
-                    active.permissions.clone(),
-                    active.revocation.clone(),
-                    self.callback_work.clone(),
-                    active.generation.clone(),
-                )
-            };
-        let _callback = callback_work.read().await;
+        let (parent_scope, permissions, revocation, generation) = {
+            let active = self.active.read().await;
+            let active = active
+                .as_ref()
+                .context("ACP permission request has no active root turn")?;
+            (
+                active.sink.invocation_scope()?.clone(),
+                active.permissions.clone(),
+                active.revocation.clone(),
+                active.generation.clone(),
+            )
+        };
+        let _callback = self.callback_work.read().await;
         let authorizing = async {
             let address = self.tool_owner.lock().await.get(&tool_key).cloned();
             if address.is_none()
@@ -1008,33 +941,13 @@ impl AcpSessionState {
                     .await
                     .context("ACP permission request has no active session owner")?,
             };
-            if !child {
-                self.observe_native_start(super::children::timestamp())
-                    .await?;
-            } else {
-                let turn = self
-                    .child_turns
-                    .lock()
-                    .await
-                    .get(&address)
-                    .cloned()
-                    .context("ACP child permission has no retained native turn owner")?;
-                turn.observe(super::children::timestamp()).await?;
-            }
+            self.observe_native_start(super::timestamp()).await?;
             ensure!(
-                child || parent_scope == address.scope,
+                parent_scope == address.scope,
                 "ACP permission request changed its original root owner"
             );
             if let Some(permissions) = &permissions {
-                if child {
-                    permissions
-                        .before_observed_child(&parent_scope, &address)
-                        .await?;
-                } else {
-                    permissions.before_tool(&address.scope).await?;
-                }
-            } else if child {
-                return Ok(json!({"outcome":{"outcome":"cancelled"}}));
+                permissions.before_tool(&address.scope).await?;
             }
             // Combine the sparse request with the original tool observation before consulting policy.
             let observed_tool = self.tool.lock().await.get(&tool_key).cloned();
@@ -1077,13 +990,7 @@ impl AcpSessionState {
                 // of its schemas. The endpoint authorizes the actual operation at HTTP dispatch.
                 PermissionResponse::Allow
             } else if let Some(permissions) = &permissions {
-                if child {
-                    permissions
-                        .authorize_observed_child(&parent_scope, &address, request)
-                        .await
-                } else {
-                    permissions.authorize(&address.scope, request).await
-                }
+                permissions.authorize(&address.scope, request).await
             } else if let Some(permission) = &self.permission {
                 permission.authorize(address, request).await?
             } else {
@@ -1095,21 +1002,9 @@ impl AcpSessionState {
                     .into(),
                 );
             };
-            let current = if child {
-                self.child_permissions
-                    .lock()
-                    .await
-                    .get(session_id)
-                    .is_some_and(|current| {
-                        Arc::ptr_eq(&current.generation, &generation)
-                            && !current.revocation.is_cancelled()
-                    })
-            } else {
-                self.active.read().await.as_ref().is_some_and(|current| {
-                    Arc::ptr_eq(&current.generation, &generation)
-                        && !current.revocation.is_cancelled()
-                })
-            };
+            let current = self.active.read().await.as_ref().is_some_and(|current| {
+                Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
+            });
             if !current || !self.is_admitting() {
                 return Ok(json!({"outcome":{"outcome":"cancelled"}}));
             }
@@ -1130,24 +1025,12 @@ impl AcpSessionState {
             };
             Ok(json!({"outcome":{"outcome":"selected","optionId":option_id}}))
         };
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = self.admission_revocation.cancelled() => Ok(json!({"outcome":{"outcome":"cancelled"}})),
             _ = revocation.cancelled() => Ok(json!({"outcome":{"outcome":"cancelled"}})),
             result = authorizing => result,
-        };
-        // The child can finish while this request waits for its original callback authority.
-        if child
-            && self
-                .children
-                .lock()
-                .await
-                .child_address(session_id, false)
-                .is_none()
-        {
-            return Ok(json!({"outcome":{"outcome":"cancelled"}}));
         }
-        result
     }
 }
 
@@ -1171,165 +1054,26 @@ impl AcpSessionState {
         {
             return Ok(());
         }
-        let root = self.is_root(session_id).await;
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
-        // A retired child can still report the state of a descendant it registered while active.
-        if !root
-            && self
-                .children
-                .lock()
-                .await
-                .child_address(session_id, kind == "subagent_state_update")
-                .is_none()
+        if !self.is_root(session_id).await
+            || matches!(kind, "subagent_spawned" | "subagent_state_update")
         {
             return Ok(());
         }
-        let starts_unowned_work = root
-            && self.active.read().await.is_none()
-            && matches!(
-                kind,
-                "agent_message_chunk" | "agent_thought_chunk" | "plan" | "subagent_spawned"
-            );
+        let starts_unowned_work = self.active.read().await.is_none()
+            && matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "plan");
         if starts_unowned_work {
             return Err(ProviderError::Observation(
                 forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
             )
             .into());
         }
-        let lifecycle = self.children.lock().await.lifecycle(session_id, update)?;
-        if let Some(observation) = lifecycle {
-            let completed_at_ms = super::children::timestamp();
-            let child_id = update["subagentSessionId"]
-                .as_str()
-                .context("ACP child has no native identity")?;
-            let sink = self
-                .publication_sink()
-                .await
-                .context("ACP child has no observation owner")?;
-            let child_turn = {
-                let mut turns = self.child_turns.lock().await;
-                match turns.entry(observation.address.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let child = Arc::new(super::child_turn::AcpChildTurn::new(
-                            sink.clone(),
-                            observation.address.clone(),
-                            super::child_turn::ChildResources::new(),
-                        )?);
-                        entry.insert(child.clone());
-                        child
-                    }
-                }
-            };
-            let resources = child_turn.resources();
-            if observation.outcome.is_none()
-                && !self.child_permissions.lock().await.contains_key(child_id)
-            {
-                let parent_scope = self
-                    .children
-                    .lock()
-                    .await
-                    .address(session_id, true)
-                    .context("ACP child has no original delegating turn")?
-                    .scope;
-                let permissions = if self.is_root(session_id).await {
-                    self.active
-                        .read()
-                        .await
-                        .as_ref()
-                        .and_then(|active| active.permissions.clone())
-                } else {
-                    self.child_permissions
-                        .lock()
-                        .await
-                        .get(session_id)
-                        .map(|parent| parent.permissions.clone())
-                };
-                if let Some(permissions) = permissions {
-                    self.child_permissions.lock().await.insert(
-                        child_id.into(),
-                        ChildPermissionAuthority {
-                            generation: Arc::new(()),
-                            parent_scope,
-                            permissions,
-                            revocation: resources.revocation(),
-                            callback_work: resources.callbacks(),
-                        },
-                    );
-                }
-            }
-            let delegation = if let AdapterActivity::Agent {
-                event: AgentEvent::Lifecycle { event },
-                ..
-            } = &observation.activity
-            {
-                let agent = match event {
-                    AgentLifecycleEvent::Started { agent, .. }
-                    | AgentLifecycleEvent::Updated { agent, .. }
-                    | AgentLifecycleEvent::Finished { agent, .. } => agent,
-                };
-                agent.delegation.as_ref()
-            } else {
-                None
-            };
-            let original_root = self
-                .children
-                .lock()
-                .await
-                .root_address()
-                .is_some_and(|root| {
-                    delegation.is_some_and(|delegation| {
-                        delegation.parent_thread_id == root.thread_id
-                            && delegation.parent_turn_id == root.turn_id
-                    })
-                });
-            if self.active.read().await.is_some() && self.is_root(session_id).await && original_root
-            {
-                self.observe_native_start(super::children::timestamp())
-                    .await?;
-            }
-            let writer = sink
-                .activity_writer()
-                .register_observed_turn(observation.address.clone())?;
-            if let Some(outcome) = observation.outcome {
-                if !matches!(outcome, turn::TurnOutcome::Interrupted) {
-                    child_turn.observe(completed_at_ms).await?;
-                }
-                self.child_permissions.lock().await.remove(child_id);
-                self.finish_messages(&observation.address, outcome, None)
-                    .await?;
-                self.finish_tools(&observation.address).await?;
-            }
-            let starts_child = matches!(
-                &observation.activity,
-                AdapterActivity::Agent {
-                    event: AgentEvent::Lifecycle {
-                        event: AgentLifecycleEvent::Started { .. }
-                    },
-                    ..
-                }
-            );
-            writer.send_wait(observation.activity).await?;
-            if starts_child {
-                child_turn.relationship_published();
-            }
-            if let Some(outcome) = observation.outcome {
-                child_turn.complete(outcome, completed_at_ms).await?;
-            }
-            return Ok(());
-        }
         match kind {
             "available_commands_update" => {
-                if !self.is_root(session_id).await {
-                    return Ok(());
-                }
                 self.update_catalog(json!({"availableCommands": update["availableCommands"]}))
                     .await;
             }
             "config_option_update" => {
-                if !self.is_root(session_id).await {
-                    return Ok(());
-                }
                 self.update_catalog(json!({"configOptions": update["configOptions"]}))
                     .await;
             }
@@ -1407,9 +1151,6 @@ impl AcpSessionState {
                 self.observe_tool(session_id, update).await?;
             }
             "compaction_update" => {
-                if !self.is_root(session_id).await {
-                    return Ok(());
-                }
                 let thread_id = self.event_scope().await?.thread_id().clone();
                 if let Some(mut compaction) = normalize_compaction(update, thread_id.as_str()) {
                     compaction.manual |= self.operation.read().await.is_some();
@@ -1441,9 +1182,6 @@ impl AcpSessionState {
                 }
             }
             "compaction_summary_chunk" => {
-                if !self.is_root(session_id).await {
-                    return Ok(());
-                }
                 if let (Some(id), Some(text)) = (
                     update["compactionId"].as_str(),
                     update.pointer("/content/text").and_then(Value::as_str),
@@ -1466,17 +1204,7 @@ impl AcpSessionState {
                 }
             }
             "usage_update" => {
-                let root = self.is_root(session_id).await;
-                let thread_id = if root {
-                    self.event_scope().await?.thread_id().clone()
-                } else {
-                    self.children
-                        .lock()
-                        .await
-                        .address(session_id, true)
-                        .context("ACP context usage has no known child thread")?
-                        .thread_id
-                };
+                let thread_id = self.event_scope().await?.thread_id().clone();
                 if let Some(context) = update["used"]
                     .as_u64()
                     .zip(update["size"].as_u64())
@@ -1484,9 +1212,7 @@ impl AcpSessionState {
                         forge_provider_api::context::ContextUsage::reported(used, size)
                     })
                 {
-                    if root {
-                        self.output.lock().await.metrics.context_usage = Some(context.clone());
-                    }
+                    self.output.lock().await.metrics.context_usage = Some(context.clone());
                     self.emit(AdapterActivity::Thread {
                         thread_id,
                         event: ThreadEvent::ContextUsage(context),
@@ -1497,35 +1223,17 @@ impl AcpSessionState {
             // Mode and session-title metadata have no normalized event. Outside history replay,
             // Harness already retains the accepted user input, so an echoed user chunk must not
             // create a second native user item.
-            "current_mode_update"
-            | "session_info_update"
-            | "user_message_chunk"
-            | "subagent_spawned"
-            | "subagent_state_update" => {}
+            "current_mode_update" | "session_info_update" | "user_message_chunk" => {}
             // Advertising `session.notices` makes agents send status such as MCP startup
             // failures as notices instead of bold text inside the assistant's answer.
-            "notice" => self.notice(session_id, update).await?,
-            other => self.unsupported_update(session_id, other).await?,
+            "notice" => self.notice(update).await?,
+            other => self.unsupported_update(other).await?,
         }
         Ok(())
     }
 
-    /// Resolve the thread that owns a warning from one native session, defaulting to the root.
-    async fn warning_thread(&self, session_id: &str) -> Result<ThreadId> {
-        let root_thread = self.event_scope().await?.thread_id().clone();
-        Ok(if self.is_root(session_id).await {
-            root_thread
-        } else {
-            self.children
-                .lock()
-                .await
-                .address(session_id, true)
-                .map_or(root_thread, |address| address.thread_id)
-        })
-    }
-
     /// Surface an agent notice as a nonfatal warning at its originating thread.
-    async fn notice(&self, session_id: &str, update: &Value) -> Result<()> {
+    async fn notice(&self, update: &Value) -> Result<()> {
         let title = update["title"].as_str().unwrap_or_default().trim();
         let description = update["description"].as_str().unwrap_or_default().trim();
         let text = match (title.is_empty(), description.is_empty()) {
@@ -1538,7 +1246,7 @@ impl AcpSessionState {
         if !self.reported_notices.lock().await.insert(text.clone()) {
             return Ok(());
         }
-        let thread_id = self.warning_thread(session_id).await?;
+        let thread_id = self.event_scope().await?.thread_id().clone();
         self.emit(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
             kind: ProviderWarningKind::NativeNotice {
@@ -1551,7 +1259,7 @@ impl AcpSessionState {
     }
 
     /// Warn once per binding about a v1 session update kind this adapter does not apply.
-    async fn unsupported_update(&self, session_id: &str, update_kind: &str) -> Result<()> {
+    async fn unsupported_update(&self, update_kind: &str) -> Result<()> {
         let update_kind = if update_kind.trim().is_empty() {
             "(missing sessionUpdate)"
         } else {
@@ -1565,7 +1273,7 @@ impl AcpSessionState {
         {
             return Ok(());
         }
-        let thread_id = self.warning_thread(session_id).await?;
+        let thread_id = self.event_scope().await?.thread_id().clone();
         self.emit(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
             kind: ProviderWarningKind::UnsupportedNativeEvent,
@@ -1784,7 +1492,8 @@ impl AcpSessionState {
         if let Some(item) = items.get(key) {
             return Ok((item.item_id.clone(), item.kind, false));
         }
-        let initial_kind = initial_kind.ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
+        let initial_kind =
+            initial_kind.ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
         let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
             .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
         items.insert(
@@ -1913,7 +1622,7 @@ fn normalize_compaction(update: &Value, thread_id: &str) -> Option<Compaction> {
         )
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
     });
-    let now = super::children::timestamp();
+    let now = super::timestamp();
     Some(Compaction {
         id: id.into(),
         thread_id: thread_id.into(),

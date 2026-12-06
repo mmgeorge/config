@@ -152,7 +152,7 @@ function HarnessSnapshot.apply(state, result)
       if state.presentation and state.presentation.select_agent then state.presentation.select_agent(nil) end
     end
   end
-  if result.prompt_history then prompt_history.replace(result.prompt_history) end
+  prompt_history.apply_snapshot(state, result.prompt_recall == true, result.prompt_history, session_changed or runtime_changed)
   if result.input and state.input and state.input.session_id == state.session.id
     and state.input.runtime_epoch == state.runtime_epoch
     and state.input.host_generation == require("forge.client").host_get_generation() then

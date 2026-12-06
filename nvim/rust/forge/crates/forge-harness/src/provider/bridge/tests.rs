@@ -614,16 +614,62 @@ async fn bridge(
     ))
 }
 
-/// Quarantine a reused generation and retain both streams until provider-wide collection succeeds.
+/// Admit exchanges under the same indexed history owner that the bridge uses before dispatch.
+fn seed_turn_start_history(
+    root: &std::path::Path,
+    owner: &ThreadOwner,
+    exchanges: &[&str],
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+    use crate::storage::{SqliteStore, test};
+
+    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+        return Ok(());
+    }
+    let mut store = SqliteStore::open(root)?;
+    let session = owner.session_id().as_str();
+    store.save_session(&test::session(session, &root.to_string_lossy()))?;
+    for id in exchanges {
+        let mut exchange = test::running_exchange(id);
+        exchange.session_id = session.to_owned();
+        exchange.agent_id = owner.agent_id().as_str().to_owned();
+        exchange.ordinal = store.next_exchange_ordinal(session)?;
+        store.save_event_exchange_opening(&exchange)?;
+    }
+    Ok(())
+}
+
+/// Preserve both the legacy completion-write failure and the duplicate binding conflict.
 #[tokio::test]
 async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
 -> anyhow::Result<()> {
+    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+        duplicate_binding_quarantine(true).await?;
+    }
+    Ok(())
+}
+
+/// Keep both indexed streams until provider-wide collection resolves the ownership conflict.
+#[tokio::test]
+async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
+-> anyhow::Result<()> {
+    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        duplicate_binding_quarantine(false).await?;
+    }
+    Ok(())
+}
+
+async fn duplicate_binding_quarantine(legacy_completion_failure: bool) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+
     let stage = std::sync::Mutex::new("open original");
     async {
         let root = tempfile::tempdir()?;
-        drop(crate::storage::SqliteStore::open(root.path())?);
-        let database = crate::storage::test::raw_connection(root.path())?;
-        database.execute("INSERT INTO session_record(id,workspace,updated_at_ms,payload) VALUES('bridge-test-session','workspace',1,'{}'),('second-bridge-owner','workspace',1,'{}')", [])?;
+        let mut store = crate::storage::SqliteStore::open(root.path())?;
+        for id in ["bridge-test-session", "second-bridge-owner"] {
+            store.save_session(&crate::storage::test::session(id, &root.path().to_string_lossy()))?;
+        }
+        drop(store);
         let native = BridgeFixtureProvider::new(false);
         let provider = Arc::new(bridge(root.path(), native.clone()).await?);
         let binding = BindingId::new("duplicate-generation").unwrap();
@@ -694,8 +740,18 @@ async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
         let mut second = provider_request(root.path());
         second.harness_session_id = "second-bridge-owner".into();
         let second_owner = second.owner()?;
-        database.execute_batch("CREATE TRIGGER reject_duplicate_open_completion BEFORE INSERT ON owner_core_log WHEN json_extract(NEW.record,'$.record')='operation_completed' AND json_extract(NEW.record,'$.operation.kind')='thread_open' BEGIN SELECT RAISE(ABORT,'duplicate completion evidence failure'); END;")?;
-        assert!(matches!(provider.thread_open(second).await, Err(ProviderError::Combined { .. })));
+        if legacy_completion_failure {
+            crate::storage::test::raw_connection(root.path())?.execute_batch(
+                "CREATE TRIGGER reject_duplicate_open_completion BEFORE INSERT ON owner_core_log
+                 WHEN json_extract(NEW.record,'$.record')='operation_completed'
+                  AND json_extract(NEW.record,'$.operation.kind')='thread_open'
+                 BEGIN SELECT RAISE(ABORT,'duplicate completion evidence failure'); END;",
+            )?;
+            assert!(matches!(provider.thread_open(second).await, Err(ProviderError::Combined { .. })));
+        } else {
+            assert!(matches!(provider.thread_open(second).await,
+                Err(ProviderError::Observation(forge_provider_api::ObservationFailure::OwnershipConflict))));
+        }
         assert!(Arc::ptr_eq(
             &original,
             provider.ownership.lock().unwrap().get(&binding).unwrap()
@@ -707,9 +763,7 @@ async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
         let started = ProviderEvent::Turn {
             thread_id: first_owner.thread_id(),
             turn_id: original_scope.turn_id()?,
-            event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted {
-                started_at_ms: 1,
-            }),
+            event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(1)),
         };
         assert_eq!(
             original.lock().unwrap().resolve(&binding, &started)?,
@@ -796,6 +850,7 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
     )?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
+    seed_turn_start_history(root.path(), &owner, &["native-rejection"])?;
     request.submission = Some(store.prepare(
         &request,
         forge_providers::registry::nonselectable_id().unwrap(),
@@ -906,6 +961,7 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
         Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let owner = provider_request(root.path()).owner()?;
+    seed_turn_start_history(root.path(), &owner, &["first", "unchanged", "rejected", "retried", "after-compaction"])?;
     let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
         let mut request = provider_request(root.path());
         request.approval_mode = approval;
@@ -961,6 +1017,8 @@ async fn antigravity_primary_prompts_always_carry_standing_context() -> anyhow::
         root.path(),
         Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
+    let owner = provider_request(root.path()).owner()?;
+    seed_turn_start_history(root.path(), &owner, &["first", "unchanged"])?;
     for exchange in ["first", "unchanged"] {
         let mut request = provider_request(root.path());
         request.submission = Some(store.prepare(&request, bridge.descriptor.kind.clone())?);
@@ -1044,13 +1102,6 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
         context,
         &crate::tools::ControlToolRegistry.definition_list(),
         crate::provider::host_invocation::HostInvocationResources {
-            observed_authority: Arc::new(ObservedPermissionAuthority::new(
-                bound.binding.id.clone(),
-                scope.clone(),
-                Arc::downgrade(&permissions),
-                Arc::downgrade(&host),
-                crate::provider::events::channel(scope.clone()).0,
-            )),
             provider_closed: bridge.closed.clone(),
             provider_id: bridge.descriptor.kind.clone(),
             permissions: permissions.clone(),
@@ -1066,6 +1117,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     let refused = crate::tools::control_session::ControlEndpoint::call(
         endpoint.as_ref(),
         forge_provider_api::control::ToolCall {
+            item_id: None,
             id: forge_provider_api::control::ToolCallId::new("mcp-denied")?,
             name: "harness_config".into(),
             arguments: serde_json::json!({}).into(),
@@ -1083,6 +1135,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     );
     assert!(bridge.permissions.pending_list()?.is_empty());
     let call = forge_provider_api::control::ToolCall {
+        item_id: None,
         id: forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
         name: "goal_complete".into(),
         arguments: serde_json::json!({"summary":"completed goal"}).into(),

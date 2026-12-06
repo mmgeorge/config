@@ -556,6 +556,100 @@ T["tabclose_hides_harness_and_keeps_the_draft"] = function()
   diagnostics:assert_none()
 end
 
+local function indexed_history_fixture()
+  local session = require("forge.session")
+  local state = session.new_harness_state()
+  state.composer_buf = buffer.scratch({ "" })
+  state.composer_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, state.composer_buf, { force = true }) end)
+  session.select_harness(state)
+  require("forge.infra.config").setup({})
+  require("forge.views.harness.attachment").attach(state.composer_buf, "recall-session")
+  local history = require("forge.views.harness.prompt_history")
+  history.attach(state.composer_buf)
+  local response = { session = { id = "recall-session" }, runtime_epoch = "recall-owner", prompt_recall = true }
+  require("forge.views.harness.snapshot").apply(state, response)
+  return state, history, response
+end
+
+T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = function()
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record({ copy_params = true })
+  local state, history, response = indexed_history_fixture()
+  local attachment = require("forge.views.harness.attachment")
+  local draft = "Inspect Report"
+  local newer = { id = "current", label = "Report", name = "report.txt", media_type = "text/plain", start = 8, ["end"] = 14 }
+  local older = vim.tbl_extend("force", newer, { id = "earlier" })
+  local newest_cursor = "9007199254740995"
+  local next_cursor = "9007199254740994"
+  eq(#requests, 0)
+  history.record({ text = draft, attachments = { newer } })
+  eq(requests[1].spec, { session_id = "recall-session", method = "session.prompt.history.record",
+    params = { text = draft, attachments = { newer } } })
+  history.previous()
+  history.previous()
+  eq(#requests, 1)
+  eq(buffer.text(state.composer_buf), "")
+  requests[1].callback({ recorded = true })
+  eq(requests[2].spec, { session_id = "recall-session", method = "session.prompt.history.recall", params = {} })
+  requests[2].callback({ entry = { cursor = newest_cursor, draft = { text = draft, attachments = { newer } } } })
+  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { newer } })
+  eq(requests[3].spec.params, { before = newest_cursor })
+  requests[3].callback({ entry = { cursor = next_cursor, draft = { text = draft, attachments = { older } } } })
+  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { older } })
+  eq(vim.api.nvim_win_get_cursor(state.composer_win), { 1, #draft - 1 })
+  history.previous()
+  eq(requests[4].spec.params, { before = next_cursor })
+  requests[4].callback({ entry = vim.NIL })
+  response.snapshot_revision = 1
+  require("forge.views.harness.snapshot").apply(state, response)
+  history.previous()
+  eq(#requests, 4)
+  history.next()
+  eq(attachment.capture(state.composer_buf), { text = draft, attachments = { newer } })
+  history.next()
+  eq(attachment.capture(state.composer_buf), { text = "", attachments = {} })
+  history.previous()
+  eq(requests[5].spec.params, {})
+  eq(state.prompt_history, {})
+  requests[5].callback({ entry = vim.NIL })
+end
+
+T["indexed_prompt_recall_ignores_responses_after_edits_navigation_or_owner_change"] = function()
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local state, history, response = indexed_history_fixture()
+  local recalled = { entry = { cursor = "300", draft = { text = "Recalled", attachments = {} } } }
+  history.previous()
+  buffer.set(state.composer_buf, "Edited while the host was reading")
+  requests[1].callback(recalled)
+  eq(buffer.text(state.composer_buf), "Edited while the host was reading")
+  buffer.set(state.composer_buf, "")
+  history.previous()
+  history.next()
+  history.previous()
+  requests[2].callback(recalled)
+  eq(buffer.text(state.composer_buf), "")
+  requests[3].callback(recalled)
+  eq(buffer.text(state.composer_buf), "Recalled")
+  history.previous()
+  response.runtime_epoch = "replacement-owner"
+  require("forge.views.harness.snapshot").apply(state, response)
+  requests[4].callback({ entry = { cursor = "299", draft = { text = "Earlier", attachments = {} } } })
+  eq(buffer.text(state.composer_buf), "Recalled")
+  eq(state.prompt_history_index, 0)
+  buffer.set(state.composer_buf, "")
+  history.previous()
+  local session = require("forge.session")
+  session.select_harness(session.new_harness_state())
+  session.select_harness(state)
+  requests[5].callback(recalled)
+  eq(buffer.text(state.composer_buf), "")
+  history.previous()
+  vim.api.nvim_win_set_buf(state.composer_win, buffer.scratch({ "" }))
+  requests[6].callback(recalled)
+  eq(buffer.text(state.composer_buf), "")
+end
+
 -- requires-forge-host
 T["composer_arrows_prioritize_completion"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -576,7 +670,15 @@ T["composer_arrows_prioritize_completion"] = function()
     select_prev = function() selection[#selection + 1] = "previous" end,
     select_next = function() selection[#selection + 1] = "next" end,
   })
-  require("forge.views.harness.prompt_history").replace({ "Earlier prompt", "Oldest prompt" })
+  local history = require("forge.views.harness.prompt_history")
+  if state.prompt_recall then
+    history.record("Oldest prompt")
+    wait_until(function() return not state.prompt_recall_writes end, "oldest prompt was not recorded")
+    history.record("Earlier prompt")
+    wait_until(function() return not state.prompt_recall_writes end, "earlier prompt was not recorded")
+  else
+    history.replace({ "Earlier prompt", "Oldest prompt" })
+  end
   buffer.set(state.composer_buf, { "/" })
   local mapping = { mode = "i", window = state.composer_win }
   keymap.invoke("<Up>", mapping)
@@ -592,24 +694,28 @@ T["composer_arrows_prioritize_completion"] = function()
 
   buffer.set(state.composer_buf, { "" })
   keymap.invoke("<Up>", mapping)
-  eq(buffer.text(state.composer_buf), "Earlier prompt")
+  wait_until(function() return buffer.text(state.composer_buf) == "Earlier prompt" end, "Up did not recall the newest prompt")
   keymap.invoke("<Up>", mapping)
-  eq(buffer.text(state.composer_buf), "Oldest prompt")
+  wait_until(function() return buffer.text(state.composer_buf) == "Oldest prompt" end, "Up did not recall the previous prompt")
   keymap.invoke("<Down>", mapping)
   eq(buffer.text(state.composer_buf), "Earlier prompt")
   keymap.invoke("<Down>", mapping)
   eq(buffer.text(state.composer_buf), "")
   eq(selection, { "previous", "next" })
 
-  keymap.feed("<Esc><Up><Up><Down><Left><Up>")
+  keymap.feed("<Esc><Up><Up>")
+  wait_until(function() return buffer.text(state.composer_buf) == "Oldest prompt" end, "rapid Up keys skipped a recall")
+  keymap.feed("<Down><Left><Up>")
   eq(buffer.text(state.composer_buf), "Earlier prompt")
   eq(state.prompt_history_index, 0)
   keymap.feed("<Down>")
   eq(buffer.text(state.composer_buf), "Earlier prompt")
 
   buffer.set(state.composer_buf, { "" })
+  keymap.feed("<Up>")
+  wait_until(function() return buffer.text(state.composer_buf) == "Earlier prompt" end, "Up did not restart history")
   -- Queue the exit so headless Neovim never reads stdin while in Insert mode.
-  keymap.feed("i<Up>!<Up><Esc>")
+  keymap.feed("A!<Up><Esc>")
   eq(buffer.text(state.composer_buf), "Earlier prompt!")
   eq(state.prompt_history_index, 0)
 end
@@ -703,18 +809,24 @@ end
 
 -- requires-forge-host
 T["check_completion_with_gitlink"] = function()
-  local repository = git_repository.create({ files = {
-    [".forge.json"] = { vim.json.encode({ checks = { fixture = {
-      trigger = { auto = false },
-      action = { category = "custom", command = { "nu", "--no-config-file", "-c", "null" } },
+  local original_directory = vim.fn.getcwd()
+  local evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-gitlink")
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  local repository = git_repository.create({ path = evidence.path .. "/workspace", files = {
+    [".forge/checks.json"] = { vim.json.encode({ checks = { {
+      name = "fixture",
+      command = {
+        type = "custom",
+        run = { select = { { type = "all", argv = { "nu", "--no-config-file", "-c", "null" } } } },
+      },
     } } }) },
   } })
   vim.fn.mkdir(repository.path .. "/submodule", "p")
   repository.run({ "update-index", "--add", "--cacheinfo",
     "160000,1725b6e1be1f349e0250000824d92d3dc2193e64,submodule" })
   repository.run({ "commit", "--quiet", "-m", "Record submodule pointer" })
-  local client = host.start({ config = true }).client
-  require("forge").setup({ harness = { provider = "mock" } })
+  local client = host.start({ data = evidence.path .. "/data", config = true }).client
+  require("forge").setup({ harness_logging = true, harness = { provider = "mock" } })
   dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.harness.provider_preference"), "load", function() return "mock" end)
   vim.fn.chdir(repository.path)
   require("forge.views.harness").open()
@@ -726,12 +838,15 @@ T["check_completion_with_gitlink"] = function()
     client.request({ session_id = state.session.id, method = method, params = params }, function(value, error)
       result, failure, done = value, error, true
     end)
-    wait_until(function() return done end, method .. " did not finish")
+    local boundary = table.concat({ method, params.operation or "", params.id or "" }, " ")
+    wait_until(function() return done end, vim.trim(boundary) .. " did not finish", {
+      context = function() return "Retained host and repository evidence " .. evidence.path end,
+    })
     eq(failure, nil)
     return result
   end
   request("session.provider.mock_response", { operation = "script", script = { steps = {
-    { kind = "tool_call", name = "check_run", arguments = { check = "fixture", all = true } },
+    { kind = "tool_call", name = "check_run", arguments = { check = "fixture", operation = "run", select = { type = "all" } } },
     { kind = "barrier", id = "check-requested" },
     { kind = "message", content = "response", text = "Check requested" },
   }, terminal = "completed" } })
@@ -762,6 +877,9 @@ T["check_completion_with_gitlink"] = function()
       and message_marker("The repository check passed") == "ForgeHarnessResponse"
   end, "check result continuation did not settle with its answer")
   eq(host.stop(), true)
+  vim.fn.chdir(original_directory)
+  local release_failure = evidence.release(true)
+  assert(not release_failure, release_failure)
 end
 
 -- requires-forge-host
@@ -4199,7 +4317,7 @@ errors:assert_none()
 end
 -- requires-forge-host
 T["provider_checklist"] = function()
--- Exercise provider checklists and deferred native creation through a real host and mock provider.
+-- Exercise provider checklists and startup binding reuse through a real host and mock provider.
 local original_directory = vim.fn.getcwd()
 local fixture_evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-provider-checklist")
 local evidence = fixture_evidence.path
@@ -4291,10 +4409,12 @@ local success, failure = xpcall(function()
   require("forge.views.harness").open()
   wait_until(function() return state.ready and state.session ~= nil end, "startup timeout", { timeout_ms = 4000 })
 
-  -- Startup keeps the new chat local: no native conversation exists before the first input.
-  local opened = request("session.state.get")
-  assert(opened.session.provider_session_id == nil or opened.session.provider_session_id == vim.NIL,
-    "startup allocated a native conversation: " .. vim.inspect(opened.session.provider_session_id))
+  local native_identity
+  wait_until(function()
+    native_identity = request("session.state.get").session.provider_session_id
+    return type(native_identity) == "string" and native_identity ~= ""
+  end, "startup did not open the native conversation", { timeout_ms = 4000 })
+  eq(request("session.exchange.list"), {}, { fail_reason = "startup admitted work before the first input" })
 
   -- Each provider replacement updates the canonical checklist rather than appending stale rows.
   prompt({
@@ -4305,8 +4425,8 @@ local success, failure = xpcall(function()
       { content = "Document it", status = "pending" } }),
   }, "Report the checklist.")
   local first = request("session.state.get")
-  assert(type(first.session.provider_session_id) == "string" and first.session.provider_session_id ~= "",
-    "the first input did not open a native conversation")
+  eq(first.session.provider_session_id, native_identity,
+    { fail_reason = "the first input replaced the startup conversation" })
   local heading = "Provider-reported checklist · 1/3 completed · Fixture plan"
   wait_until(function() return count(heading) > 0 end, "checklist heading did not render", { timeout_ms = 4000 })
   open_section(heading)
@@ -4343,8 +4463,7 @@ assert(not release_failure, release_failure)
 end
 -- requires-forge-host
 T["aside_fork"] = function()
--- `/btw` through a real host and mock provider: the aside forks a running origin at its last
--- finished exchange, receives the question in its own tab, and leaves the origin's turn running.
+-- `/btw` opens its own provider conversation and keeps the origin's running turn alive.
 local original_directory = vim.fn.getcwd()
 local fixture_evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-aside-fork")
 local evidence = fixture_evidence.path
@@ -4386,19 +4505,21 @@ local success, failure = xpcall(function()
     controller.submit()
   end
 
-  -- One finished exchange gives the fork a boundary; the held second turn keeps the origin running.
+  local held_prompt = "Keep working on the task"
+  local aside_prompt = "What is the origin doing?"
   submit_from_origin("Describe the fixture")
   wait_until(function()
     return transcript_text(origin_state):find("Mock response", 1, true) ~= nil and not activity.busy(origin_state)
   end, "the origin's first exchange did not settle", wait_options)
+  local origin_native_id = assert(origin_state.session.provider_session_id)
   local origin_hold = mock_provider.hold(origin_id, "chat")
-  submit_from_origin("Keep working on the task")
-  eq(origin_hold:wait().prompt, "Keep working on the task")
+  submit_from_origin(held_prompt)
+  eq(origin_hold:wait().prompt, held_prompt)
 
   -- The aside's ID does not exist yet, so its hold matches the next prompt of any session.
   local aside_hold = mock_provider.hold(origin_id, "chat", true)
   local tab_count_before_aside = #vim.api.nvim_list_tabpages()
-  submit_from_origin("/btw What is the origin doing?")
+  submit_from_origin("/btw " .. aside_prompt)
   wait_until(function()
     aside_state = session.harness
     return aside_state ~= origin_state and aside_state.session ~= nil and aside_state.session.aside ~= nil
@@ -4411,28 +4532,52 @@ local success, failure = xpcall(function()
   eq(vim.api.nvim_get_current_tabpage(), aside_state.timeline_tab)
   assert(origin_state.timeline_tab ~= aside_state.timeline_tab, "the aside replaced its origin's tab")
 
+  local fork_state = aside_state.session.provider_fork_state
+  local waits_for_origin = fork_state.state == "waiting_for_turn"
+  if waits_for_origin then
+    eq(fork_state.source_session_id, origin_id)
+    assert(type(fork_state.turn_id) == "string" and fork_state.turn_id ~= "", "the aside did not pin an origin turn")
+    eq(aside_state.session.provider_session_id, nil)
+    assert(not (transcript_text(aside_state) or ""):find(held_prompt, 1, true),
+      "the aside displayed the pinned turn before it finished")
+    -- Releasing a cancelled hold fails, so release proves the fork left the origin running.
+    origin_hold:release()
+  end
+
   -- The question runs in the aside's own provider conversation.
   local aside_pending = aside_hold:wait()
-  eq(aside_pending.prompt, "What is the origin doing?")
+  eq(aside_pending.prompt, aside_prompt)
   -- The hold reports its owner's runtime key, which embeds the session ID.
   assert(aside_pending.session_id:find(aside_id, 1, true) and not aside_pending.session_id:find(origin_id, 1, true),
     "the question ran outside the aside: " .. aside_pending.session_id)
 
+  local origin_name = assert(origin_state.session).name
+  local origin_label = origin_name and origin_name ~= "" and origin_name or origin_id
+  local fork_marker = waits_for_origin and ("Forked from " .. origin_label) or "Forked before the unfinished exchange"
   wait_until(function()
-    return transcript_text(aside_state):find("Forked before the unfinished exchange", 1, true) ~= nil
-  end, "the aside's fork marker did not report the omitted exchange", wait_options)
-  local aside_transcript = transcript_text(aside_state)
-  assert(aside_transcript:find("Describe the fixture", 1, true), "the aside lost its origin's finished exchange")
-  assert(not aside_transcript:find("Keep working on the task", 1, true),
-    "the aside copied its origin's unfinished exchange")
-
-  -- Releasing a cancelled hold fails, so the origin's release proves the fork left its turn alive.
-  origin_hold:release()
+    local transcript = transcript_text(aside_state) or ""
+    return transcript:find(fork_marker, 1, true) and transcript:find(aside_prompt, 1, true)
+  end, "the aside did not render its fork marker and question", wait_options)
+  local aside_transcript = assert(transcript_text(aside_state))
+  assert(not aside_transcript:find(held_prompt, 1, true), "the aside copied its origin's pinned exchange")
+  if waits_for_origin then
+    local first_line_end = assert(aside_transcript:find("\n", 1, true))
+    eq(aside_transcript:sub(1, first_line_end - 1), "◇ " .. fork_marker)
+    local local_transcript = aside_transcript:sub(first_line_end + 1)
+    assert(local_transcript:find(aside_prompt, 1, true), "the aside's prompt did not follow the fork marker")
+    assert(not local_transcript:find("Describe the fixture", 1, true),
+      "the aside copied its origin's earlier exchange")
+  else
+    assert(aside_transcript:find("Describe the fixture", 1, true), "the aside lost its origin's finished exchange")
+    origin_hold:release()
+  end
   aside_hold:release()
   wait_until(function() return not activity.busy(origin_state) and not activity.busy(aside_state) end,
     "the origin and its aside did not settle", wait_options)
-  assert(not transcript_text(origin_state):find("What is the origin doing?", 1, true),
-    "the aside's question entered its origin")
+  eq(origin_state.session.provider_session_id, origin_native_id)
+  local aside_native_id = assert(aside_state.session.provider_session_id)
+  assert(aside_native_id ~= origin_native_id, "the aside reused its origin's native conversation")
+  assert(not transcript_text(origin_state):find(aside_prompt, 1, true), "the aside's question entered its origin")
   diagnostics:assert_none()
 end, debug.traceback)
 if not success then
@@ -4692,10 +4837,9 @@ do
   settled()
   assert(not state.queue_edit and #state.queue == 1 and text() == selected,
     "unqueue lost the complete message or removed another entry")
-  assert(state.prompt_history[1] and state.prompt_history[1].text == saved_draft, "unqueue discarded the saved draft")
   compose("")
   require("forge.views.harness.prompt_history").previous()
-  assert(text() == saved_draft, "Up did not recall the saved draft")
+  wait_until(function() return text() == saved_draft end, "Up did not recall the saved draft", wait_options)
   require("forge.views.harness.prompt_history").next()
   assert(text() == "", "Down did not return to the empty composer")
 end
@@ -5787,6 +5931,29 @@ T["steering_waits_for_consumption"] = function()
   wait_until(function()
     return not activity.busy(session.harness) and transcript_text():find("Short answer", 1, true) ~= nil
   end, "the steered turn did not settle with its response rendered", wait_options)
+  -- A settled exchange can fold the consumed steer with the activity that preceded its answer.
+  wait_until(function()
+    local presentation = session.harness.presentation
+    if presentation.syncing or presentation.pending or presentation.applying then return false end
+    local sequence = presentation.transcript.sequence
+    for index = 0, sequence:count() - 1 do
+      local node = sequence:at(index).entry.metadata.node
+      if node and node ~= vim.NIL and node.display == "heading"
+        and (node.kind == "exchange" or node.kind == "thought") then
+        presentation.set_section(node.id, true, false)
+        return false
+      end
+    end
+    return true
+  end, "the steered exchange's activity did not expand", wait_options)
+  local steering_rows = {}
+  local answer_row
+  for row, line in ipairs(buffer.lines(session.harness.transcript_buf)) do
+    if line:find(steer_text, 1, true) then steering_rows[#steering_rows + 1] = row end
+    if not answer_row and line:find("Short answer", 1, true) then answer_row = row end
+  end
+  eq(#steering_rows, 1)
+  eq(steering_rows[1] < assert(answer_row), true)
   assert(not status_text():find("Steering active turn", 1, true),
     "consumed steering returned to the status section:\n" .. status_text())
   diagnostics:assert_none()
@@ -6079,6 +6246,15 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
   local function opening()
     return buffer.line(state.transcript_buf, view().lnum)
   end
+  -- Session idle can arrive before the transcript publishes its completion and reveals the tail.
+  wait_until(function()
+    local presentation = state.presentation
+    if presentation.pending or presentation.syncing or presentation.applying then return false end
+    for index = document.sequence:count() - 1, 0, -1 do
+      local node = document.sequence:at(index).entry.metadata.node
+      if node and node ~= vim.NIL and node.kind == "exchange" then return node.lifecycle == "settled" end
+    end
+  end, "latest exchange did not settle in the transcript")
   vim.api.nvim_win_set_cursor(transcript, { 1, 0 })
   vim.api.nvim_set_current_win(state.composer_win)
   local origin = view()

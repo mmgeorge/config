@@ -189,9 +189,14 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
         "id":"fixture-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-    broker.set_provider_for_test(provider.provider_handle());
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        Arc::new(crate::trace::TraceStore::open(&broker.data_root)?),
+        native,
+    );
+    broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     let session = controller.observer.session_id().to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -290,7 +295,7 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
         controller.input_stopping.store(true, Ordering::Release);
         controller.coordinator.submissions.changed.notify_one();
         controller.finish_exchange_owner().await?;
-        provider.provider_handle().shutdown().await?;
+        provider.shutdown().await?;
         controller.finish_session_events().await
     };
     let teardown = tokio::time::timeout(Duration::from_secs(120), teardown)

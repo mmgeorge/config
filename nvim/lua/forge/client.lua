@@ -41,6 +41,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field data_root string
 
 ---@class ForgePendingRequest
+---@field runtime_epoch? string Session owner observed when the request entered transport.
 ---@field method string
 ---@field callback ForgeCallback
 ---@field progress? fun(payload: table)
@@ -92,6 +93,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field snapshot_by_id table<string, table>
 ---@field snapshot table?
 ---@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
+---@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
 
 ---@type ForgeClient?
 M._client = nil
@@ -126,6 +128,7 @@ local function host_state()
     snapshot = nil,
     snapshot_by_id = {},
     publication_by_session = {},
+    live_publication_by_session = {},
     harness_ready = false,
     harness_starting = false,
     harness_initialize_callback = {},
@@ -592,7 +595,8 @@ local function accept_publication(client, message)
 end
 
 ---@param message table
-local function host_dispatch_message(message, timing)
+---@param replayed? boolean
+local function host_dispatch_message(message, timing, replayed)
   local client = host_state()
   if message.event == "event.part" or message.event == "event.complete" then
     local assembled, failure = host_receive_transfer(client, message)
@@ -690,13 +694,38 @@ local function host_dispatch_message(message, timing)
       return
     end
   end
+  local payload = message.event and type(message.payload) == "table" and message.payload
+  local live = payload and payload._live_publication
+  local boundary = payload and client.live_publication_by_session[message.session_id]
+  if boundary and payload._live_owner_epoch and payload._live_owner_epoch ~= boundary.epoch then return end
+  if type(live) == "table" and boundary then
+    if boundary.retired[live.epoch] then return end
+    local sequence = live.sequence
+    assert(type(live.epoch) == "string" and type(sequence) == "number" and sequence >= 1
+      and sequence == math.floor(sequence), "Invalid Forge live publication identity")
+    if live.epoch ~= boundary.epoch or boundary.waiting or sequence > boundary.sequence + 1 then
+      if live.epoch == boundary.epoch and sequence > boundary.sequence then boundary.pending[sequence] = message end
+      if not boundary.waiting then
+        boundary.waiting = true
+        host_dispatch_message({ event = "state_invalidated", session_id = message.session_id, payload = {} })
+      end
+      return
+    end
+    if sequence <= boundary.sequence then return end
+    boundary.sequence = sequence
+  end
   if message.event and not accept_publication(client, message) then return end
   if message.event == "lsp.request" or message.event == "lsp.cancel" or message.event == "lsp.mutation" then
     require("forge.lsp.bridge").handle(message.event, message.payload, message.session_id, client.generation)
     return
   end
   if message.event == "background_error" then
-    notifications.error(message.payload and message.payload.error or "Background operation failed", "Forge Background")
+    local selected = session.selected_harness()
+    if not replayed and selected.session and selected.session.id == message.session_id
+      and selected.timeline_tab == vim.api.nvim_get_current_tabpage()
+    then
+      notifications.error(message.payload and message.payload.error or "Background operation failed", "Forge Background")
+    end
     return
   end
   if message.event then
@@ -745,14 +774,26 @@ local function host_dispatch_message(message, timing)
   else
     if pending.method == "session.prompt.history.record" then
       local snapshot = pending.session_id and client.snapshot_by_id[pending.session_id]
-      if snapshot then snapshot.prompt_history = vim.deepcopy(message.result or {}) end
+      if snapshot and not snapshot.prompt_recall and (message.result == nil or vim.islist(message.result)) then
+        snapshot.prompt_history = vim.deepcopy(message.result or {})
+      end
     end
     local result_session_id = message.result and message.result.session and message.result.session.id
     if result_session_id then
-      -- Outbound admission already acknowledges the page. Deliver its events even when the
-      -- consumer rejects the associated snapshot as stale.
-      M.replay_publication(message.result)
-      client.snapshot_by_id[result_session_id] = message.result
+      local cached = client.snapshot_by_id[result_session_id]
+      local active = session.harness_by_id[result_session_id]
+      local current_epoch = active and active.runtime_epoch or cached and cached.runtime_epoch
+      local result_epoch = message.result.runtime_epoch
+      local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
+        and pending.runtime_epoch ~= current_epoch and result_epoch ~= current_epoch
+      if not owner_replaced then
+        -- The current owner may have admitted this page even when the consumer rejects its state revision.
+        M.replay_publication(message.result)
+        if not cached or cached.runtime_epoch ~= result_epoch
+          or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
+          client.snapshot_by_id[result_session_id] = message.result
+        end
+      end
     end
     pending.callback(message.result, nil)
   end
@@ -776,7 +817,35 @@ function M.replay_publication(snapshot)
   for _, entry in ipairs(page.events or {}) do
     assert(entry.event.session_id == session_id and entry.event.payload._publication.sequence == entry.sequence,
       "Forge publication page belongs to a different event")
-    host_dispatch_message(entry.event)
+    host_dispatch_message(entry.event, nil, true)
+  end
+end
+
+---Resume live notifications after the view has installed its reconnect snapshot.
+---@param snapshot table
+function M.adopt_live_publication(snapshot)
+  local incoming = snapshot.live_publication
+  if type(incoming) ~= "table" then return end
+  local client = host_state()
+  local session_id = snapshot.session.id
+  local previous = client.live_publication_by_session[session_id]
+  local same_owner = previous and previous.epoch == incoming.epoch
+  local retired = previous and previous.retired or {}
+  if retired[incoming.epoch] then return end
+  if previous and not same_owner then retired[previous.epoch] = true end
+  local boundary = {
+    epoch = incoming.epoch,
+    sequence = same_owner and math.max(previous.sequence, incoming.sequence) or incoming.sequence,
+    waiting = false,
+    pending = {},
+    retired = retired,
+  }
+  client.live_publication_by_session[session_id] = boundary
+  if not same_owner then return end
+  local pending = vim.tbl_keys(previous.pending)
+  table.sort(pending)
+  for _, sequence in ipairs(pending) do
+    if sequence > boundary.sequence then host_dispatch_message(previous.pending[sequence], nil, true) end
   end
 end
 
@@ -1341,6 +1410,8 @@ send_request = function(session_id, method, params, callback, sending, progress)
         if M._client ~= client or client.generation ~= generation or not client.pending[id] then return end
         if sending then sending(generation) end
         if not client.pending[id] then return end
+        local cached = session_id and client.snapshot_by_id[session_id]
+        client.pending[id].runtime_epoch = owner and owner.runtime_epoch or cached and cached.runtime_epoch
         client.pending[id].dispatched = true
         host_write_request(id, method, params, session_id)
       end)
@@ -1556,6 +1627,7 @@ function M.history_clear(callback)
     if current_cleared then
       local client = host_state()
       client.snapshot, client.snapshot_by_id, client.publication_by_session = nil, {}, {}
+      client.live_publication_by_session = {}
       local cleaned, cleanup_error = pcall(function()
         require("forge.views.harness.session_navigation").history_clear()
       end)

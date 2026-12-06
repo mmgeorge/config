@@ -501,7 +501,7 @@ impl CheckToolScope {
         if matches!(name, "check_run" | "check_status" | "check_list")
             && let Some(reply) = result.as_object_mut()
         {
-            let retired = super::owner::retired_runs(&self.runner.root)?;
+            let retired = self.runner.retired_runs()?;
             if !retired.is_empty() {
                 reply.insert(
                     "stopped_runs".into(),

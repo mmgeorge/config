@@ -8,6 +8,8 @@ Undoing an agent's work is only safe if Forge knows exactly what the files conta
 
 Every Git interaction captures a baseline before its first provider turn and a terminal checkpoint when it completes, fails, or cancels. An exchange interrupted because its host stopped has no owner left to capture one, so recovery leaves it finalizing and the next session start captures its terminal checkpoint before publishing the session; that comparison includes changes made while no host ran. The first baseline includes pre-existing staged and unstaged content. `CheckpointRecord` stores a Git tree ID, complete content overrides, deletions, modes, sampled checkout conversion rules, and Git LFS exclusions. Status refreshes a private index copy through `GIT_INDEX_FILE`. LFS paths are never opened, filtered, or restored.
 
+When the host loses ownership, recovery freezes the exchange clock at its last observed elapsed time before entering finalization. The closing checkpoint still captures the workspace as it exists when the next owner resumes it.
+
 The initial status inventory defines the candidate set, so a clean file edited afterward belongs to the next checkpoint. This is per-file capture, not an atomic filesystem snapshot. Each checkpoint references a Git tree and records deletions and overrides relative to that tree. For a staged-only regular file, Forge uses the stage-zero blob ID from Git status and checks that the file's metadata still matches the observation. Forge does not read the working file or decode the blob to compare their contents. The saved source uses Git's line endings, which can differ from the working file. Forge still captures the actual bytes for unstaged edits, untracked files, conflict markers, and paths with non-EOL conversions such as external filters, working-tree encodings, or `ident` expansion.
 
 Forge remembers the content source and file stamp per worktree path across exchanges and restarts. An unchanged stamp reuses the previous Git or raw reference without hashing or reading the file's contents. The stamp includes size, modification time, file identity, and filesystem change time. Staging and unstaging alone do not invalidate it. Each new inventory drops stale overrides for paths that became clean or disappeared. File Undo never writes the Git index.
@@ -25,17 +27,36 @@ and tools retain their existing allocations.
 
 An edit made before the baseline exists cannot be undone, so tools wait for capture. The broker commits the baseline and check owner on the existing exchange with the initial checkpoint, then releases the tool barrier. Codex waits on a temporary PreToolUse command that runs `forge checkpoint-wait`, Copilot uses its pre-tool hook, and providers without a hook wait before the model request. A resumed Codex thread with background terminals also waits before inference, because terminal stdin bypasses its hook.
 
+The first workspace observation for Goal or the implementation baseline commits with the owning task update after capture. Session deletion keeps checkpoints named by surviving current tasks, retained task observations, and execution history visible through the surviving lineage.
+
 Acquisition failure or the 25-second barrier deadline denies tool execution. If the deadline expires in the pre-send barrier, Harness reports that the prompt was not sent and that Forge made no edits. It treats this as a preparation failure, not uncertain delivery. If initial acquisition fails, finalization can retry, and because the closed barrier prevented edits, recovery records the current workspace as both boundaries. Capture runs on the shared read pool during provider reasoning, but it waits for intersecting mutation scopes first.
 
 ## Change attribution
 
 At terminal capture, `ProviderChangeIndex` collects paths from successful structured file changes in the main timeline and every child-agent turn. The comparer produces a diff restricted to those paths and a full checkpoint diff, both from the same baseline-to-terminal comparison, so repeated edits and reversions collapse into one patch. The full comparison supplies the exchange's **Edits** summary, which can include command, formatter, child, and external edits. Provider attribution stays internal and never claims exclusive authorship. Non-Git exchanges keep provider-reported edits without any checkpoint or rollback. Capture and commit both require every delegated child exchange to be terminal through `SqliteStore::require_settled_descendants`, and the non-Git finalization path enforces the same guard, so a checkpoint never freezes a workspace that a child may still change; commit repeats the check against stale observations.
 
+Indexed history shows **Changed** for a successful provider file-change tool
+with a saved patch. The transcript reads its summary from the tool's change
+event. Expansion reads the original reported operations from that event's
+content stream. A fork that inherits the tool can read its later change
+revisions. **Edits** continues to compare the saved workspace checkpoints.
+
+Indexed history records host file callbacks under their original invocation.
+Native correlation adds evidence to that callback's original position. The
+callback commit releases the mutation reservation and leaves native terminal
+checkpoint and tool timing evidence under their existing owners.
+
 ## Comparison
 
 Undo reads each exchange's saved comparison and uses the same display patch
 statistics as the timeline's **Edits** heading. A completed empty patch provides
 a confirmed zero, while a pending, failed, or unreadable comparison supplies no count.
+
+Indexed transcript history reads the **Edits** summary from the closing
+checkpoint event. The writer counts the displayed files and lines before it
+commits the close. The reader loads the original exchange's initial and closing
+snapshots when the user expands **Edits** or opens its diff. A fork sees the
+summary only if its inherited cutoff covers the closing checkpoint.
 
 Checkpoint comparisons run on the runtime `DiffEngine`. `forge-diff::raw` uses histogram comparison with `imara-diff`, and its hunk identities include both source hashes, representations, and exact byte ranges. `SourceVersion` keeps complete bytes with a lazy SHA-256 identity. Saved patch presentation compares LF and CRLF lines by text and reports line-ending conversions separately, while the raw patch and restore keep the original bytes.
 
@@ -57,11 +78,15 @@ Both writes release occupancy for any active background tool while retaining
 that tool's execution and output. Synthetic execution settlement still uses
 the full exchange write. Admission publication follows the durable commit.
 
-An in-progress finalization may change its intended outcome to Failed when capture or cleanup fails. Other outcome changes remain rejected, and a finished exchange cannot re-enter finalization. This lets failure handling retry capture or retain the original capture error instead of repeatedly failing on an outcome conflict.
+An in-progress finalization may change its intended outcome to Failed when capture or cleanup fails. Each close fixes the outcome and closing checkpoint for its execution cycle. An addressed review decision or required answer can start a new cycle in the latest completed exchange, with its own subsequent close. Comparisons opened through the original close still use its checkpoint. The current cycle uses the original baseline and records a new closing checkpoint when it settles.
 
 ## Object store
 
 `ObjectStore` owns the content-addressed checkpoint directory independently of SQLite. Publication writes and syncs a same-directory temporary file without replacing an existing identity, and reads verify content hashes. `ObjectStore::get` has no content-size threshold, so file size alone never yields `Diff unavailable`.
+
+Indexed history can reclaim unreferenced SHA-256 files while the version is idle. Session deletion prunes history under the affected session leases and saves a reclamation request before it commits. A detached editor shutdown attempts the pending work after the host releases its own state handles. The collector acquires the version's exclusive lease under the state admission lock, then releases admission before reading roots. An owner already using that version defers collection. When a new opener holds admission while it waits for the version, the collector drops its lease at the next admission check. A completed pass retires the pending request before it releases the version lease.
+
+The collector marks registered artifacts and checkpoint manifest dependencies, then follows check baselines and run evidence, implementation reports, composer attachment metadata, provider submission inputs, restore previews, and the checkpoint verification cache. Check evidence can preserve a checkpoint or a reused log independently of the exchange that first stored it. The collector keeps the marks in a temporary SQLite database. Once all roots validate, it checks each unmarked file's content identity before deletion. Each retry rebuilds the mark set, so a process exit between two deletions leaves the remaining work discoverable. The deletion scope is the indexed version's SHA-256 directory. Native Git packs and other state versions have independent ownership.
 
 ## Restoration
 

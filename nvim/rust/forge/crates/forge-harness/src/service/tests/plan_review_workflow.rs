@@ -977,20 +977,53 @@ async fn shutdown_keeps_a_plan_in_review_waiting() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let store = fixture.store()?;
+    let exchange = store.latest_exchange(&fixture.session_id)?
+        .context("the submitting exchange is missing")?;
+    assert!(exchange.node_list.iter().any(|node| matches!(
+        node,
+        crate::exchange::ExchangeNode::ArtifactChange { change }
+            if change.path == plan.working_path && !change.revision_request
+    )), "reopened exchange omitted the submitted artifact");
+    fixture.dispatch(20, "session.preview", json!({"session_id": fixture.session_id})).await?;
+    let response = fixture.response(20).await?;
+    let lines = response["result"]["lines"].as_array()
+        .with_context(|| format!("preview failed: {response}"))?;
+    assert_eq!(lines.iter().filter_map(Value::as_str).filter(|line|
+        line.contains("Plan submitted") && line.contains("revision 1")
+    ).count(), 1, "saved preview must show the submitted revision once: {lines:?}");
+    fixture.finish().await
+}
+
 /// A plan waiting for review after an abrupt close stays waiting once the next owner recovers
 /// the session, as it does after a clean shutdown: recovery pauses only work that was running.
 #[tokio::test]
 async fn abrupt_close_keeps_a_plan_in_review_waiting() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     fixture.plan_in_review().await?;
-    let mut store = fixture.store()?;
-    let session_id = fixture.session_id.clone();
-    // Startup recovery of the next owner, run against the state the abandoned owner left.
-    store.interrupt_detached_execution(&session_id)?;
-    let task = store
-        .load_active_task(&session_id)?
-        .context("planning task disappeared")?;
-    assert_eq!(task.status(), crate::task::TaskStatus::Waiting);
+    let owner = fixture.controller.exchange_task.lock().await.take()
+        .context("planning session has no exchange owner")?;
+    owner.abort();
+    assert!(owner.await.is_err_and(|error| error.is_cancelled()));
+    fixture.controller.input_stopping.store(true, std::sync::atomic::Ordering::Release);
+    fixture.controller.coordinator.submissions.changed.notify_one();
+    fixture.controller.stop_session_tasks("before replacement recovery").await?;
+    fixture.controller.broker.lock().await.release_lease()?;
+
+    {
+        let mut store = fixture.store()?;
+        let session_id = &fixture.session_id;
+        store.lock_session(session_id, "replacement-review-owner")?;
+        store.interrupt_detached_execution(session_id)?;
+        let task = store
+            .load_active_task(session_id)?
+            .context("planning task disappeared")?;
+        assert_eq!(task.status(), crate::task::TaskStatus::Waiting);
+    }
     fixture.finish().await
 }
 
@@ -1525,7 +1558,17 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
     assert!(!deleted_proposal.exists());
     assert!(!design.proposed_source.contains_key("settings.toml"));
     assert!(!design.baseline.contains_key("obsolete.rs"));
-    let transcript = serde_json::to_string(&fixture.store()?.list_exchange(&fixture.session_id)?)?;
+    let store = fixture.store()?;
+    let revision = store
+        .latest_exchange(&fixture.session_id)?
+        .context("missing revision exchange")?;
+    let revision = store
+        .load_exchange(&revision.id)?
+        .context("missing revision tool output")?;
+    let replies = revision
+        .tools()
+        .map(|(_, tool)| tool.output.as_ref())
+        .collect::<Vec<_>>();
     for message in [
         "Draft not submitted",
         "No changes to captured declarations",
@@ -1535,7 +1578,7 @@ async fn submission_refreshes_changed_sources_before_resubmission() -> Result<()
         "resubmit it as is",
     ] {
         assert!(
-            transcript.contains(message),
+            replies.iter().any(|reply| reply.contains(message)),
             "missing submission feedback: {message}"
         );
     }
@@ -1875,8 +1918,52 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
 /// artifact picker no longer offer a plan whose start the transcript no longer shows.
 #[tokio::test]
 async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
+    use forge_buffer::{identity::{DocumentId, ViewId}, node::NodeKind, patch::BufferSnapshot};
+
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
+    let opened_activity = if fixture.store()?.uses_event_history() {
+        fixture.settled("closed plan submission", |fixture| {
+            let store = fixture.store()?;
+            let Some(exchange) = store.latest_exchange(&fixture.session_id)? else {
+                return Ok(false);
+            };
+            store.has_exchange_summary(&fixture.session_id, &exchange.id)
+        }).await?;
+        let store = fixture.store()?;
+        let exchange = store.latest_exchange(&fixture.session_id)?
+            .context("missing closed planning exchange")?;
+        let document = DocumentId("acceptance-refresh".into());
+        let view = ViewId("acceptance-refresh-view".into());
+        let width = forge_buffer::width::WidthProfile::default();
+        let opened = fixture.service.document(
+            Some(fixture.session_id.clone()),
+            PresentationRequest::Open {
+                document: document.clone(), view: view.clone(), width: width.clone(),
+            },
+            &fixture.sink,
+        ).await?;
+        let snapshot: BufferSnapshot = serde_json::from_value(opened["transcript"].clone())?;
+        let activity = snapshot.block.iter().find_map(|block| {
+            block.metadata.node.as_ref().filter(|node| {
+                node.kind == NodeKind::Exchange
+                    && block.metadata.transcript_exchange.as_deref() == Some(exchange.id.as_str())
+            })
+        }).context("missing closed planning activity")?;
+        fixture.service.document(
+            Some(fixture.session_id.clone()),
+            serde_json::from_value(json!({
+                "operation":"node", "document":document, "view":view, "sequence":1,
+                "node":activity.id.0, "generation":activity.generation,
+                "action":"set_expansion", "expanded":true, "rows":1, "width":width,
+            }))?,
+            &fixture.sink,
+        ).await?;
+        Some((document, exchange.id))
+    } else {
+        None
+    };
     fixture.accept_and_answer(20).await?;
     fixture
         .settled("accepted plan execution settled", |fixture| {
@@ -1895,6 +1982,15 @@ async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()
                     .is_some_and(|exchange| exchange.ordinal > 1 && exchange.is_finished()))
         })
         .await?;
+    if let Some((document, exchange_id)) = opened_activity {
+        let snapshot = fixture.controller.presentation.lock().unwrap().snapshot(&document)?;
+        let notice_owners = snapshot.block.iter()
+            .filter(|block| block.text.rows().any(|row| row.contains("Approved plan entered execution")))
+            .map(|block| block.metadata.transcript_exchange.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(notice_owners, [Some(exchange_id.as_str())],
+            "the open transcript should show one committed acceptance for the planning exchange");
+    }
     let start = fixture
         .store()?
         .list_exchange(&fixture.session_id)?
@@ -1959,6 +2055,7 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
         TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
     };
     let fixture = ReviewFixture::open(true).await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
     let plan = fixture.plan_in_review().await?;
     let control = fixture
         .controller
@@ -2006,8 +2103,16 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
     let response = fixture.response(21).await?;
     assert!(response.get("error").is_none(), "{response}");
     fixture
-        .settled("the revision that ran again", |fixture| {
-            Ok(fixture.submitted_turns()?.len() > 2)
+        .settled_while_running("the revision that ran again", |fixture| {
+            let latest = fixture.store()?.latest_exchange(&fixture.session_id)?;
+            if latest.as_ref().is_some_and(|exchange| {
+                exchange.state() == crate::exchange::ExchangeState::Failed
+            }) {
+                let failure = fixture.trace_events("exchange.configuration.effect_failed");
+                anyhow::bail!("compaction replacement failed: {failure:#?}");
+            }
+            Ok(fixture.controller.coordinator.execution.available_permits() == 1
+                && latest.is_some_and(|exchange| exchange.turn.len() > 1))
         })
         .await?;
     let turns = fixture.submitted_turns()?;
@@ -2301,10 +2406,19 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
             },
         )
         .await?;
-    let accepted = fixture
-        .store()?
-        .load_plan(&plan.id)?
-        .context("plan missing")?;
+    let store = fixture.store()?;
+    if store.uses_event_history() {
+        let decision_count = store
+            .list_plan_lifecycle(&fixture.session_id)?
+            .into_iter()
+            .filter(|event| {
+                event.plan_id == plan.id && event.model_revision == 2
+                    && event.kind == crate::plan::PlanLifecycleKind::Accepted
+            })
+            .count();
+        assert_eq!(decision_count, 1, "the automatic amendment decision was not committed");
+    }
+    let accepted = store.load_plan(&plan.id)?.context("plan missing")?;
     assert_eq!(accepted.accepted_revision, Some(2));
     let task = fixture.task()?;
     assert!(
@@ -2495,6 +2609,17 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
             Ok(fixture.task()?.status() == crate::task::TaskStatus::Waiting)
         })
         .await?;
+    let review_exchange = fixture.store()?.latest_exchange(&fixture.session_id)?
+        .context("amendment has no originating exchange")?;
+    fixture.dispatch(25, "session.preview", json!({"session_id":fixture.session_id})).await?;
+    let preview = fixture.response(25).await?;
+    let lines = preview["result"]["lines"].as_array()
+        .with_context(|| format!("preview failed: {preview}"))?;
+    assert!(
+        lines.iter().filter_map(Value::as_str)
+            .any(|line| line.contains("Plan revision requested · revision 2")),
+        "the saved preview omitted the amendment heading: {lines:?}"
+    );
     control
         .dispatch(
             &fixture.session_id,
@@ -2528,6 +2653,10 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         crate::plan::PlanExecutionState::Complete
     );
     assert_eq!(completed[0].revision, 1);
+    let resumed = fixture.store()?.latest_exchange(&fixture.session_id)?
+        .context("amendment continuation disappeared")?;
+    assert_eq!(resumed.id, review_exchange.id);
+    assert!(resumed.turn.len() > review_exchange.turn.len());
     fixture.finish().await
 }
 

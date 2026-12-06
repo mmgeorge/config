@@ -24,6 +24,12 @@ pub(crate) struct TerminalCommit {
     pub result: serde_json::Value,
 }
 
+#[derive(Deserialize, Serialize)]
+struct IndexedRequest {
+    intent: String,
+    task_id: Option<String>,
+}
+
 impl SqliteStore {
     /// A replay must retain exactly the first immutable intent and its original disposition.
     #[cfg(test)]
@@ -46,9 +52,27 @@ impl SqliteStore {
         event: Option<crate::timeline::SessionEventRecord>,
     ) -> Result<()> {
         let intent = serde_json::to_string(intent)?;
+        let indexed = self.uses_event_history();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if indexed {
+            let request = IndexedRequest { intent, task_id: task.map(|task| task.as_str().to_owned()) };
+            if let Some(previous) = indexed_request(&tx, session, id)? {
+                ensure!(
+                    previous.intent == request.intent && previous.task_id == request.task_id,
+                    "terminal request identity was reused with different intent"
+                );
+            } else {
+                append_indexed(&tx, session, id, "task_terminal_requested", &request)?;
+                if let Some(event) = event {
+                    ensure!(event.session_id == session, "terminal event belongs to another session");
+                    Self::event_task_timeline(&tx, &event)?;
+                }
+            }
+            tx.commit()?;
+            return Ok(());
+        }
         let existing: Option<String> = tx
             .query_row(
                 "SELECT intent FROM terminal_request WHERE session_id=?1 AND id=?2",
@@ -83,9 +107,18 @@ impl SqliteStore {
         session: &str,
         selection: &crate::exchange::command::PlanExecutionSelection,
     ) -> Result<Option<crate::exchange::command::CommandId>> {
-        let mut query = self.connection.prepare(
-            "SELECT id,intent FROM terminal_request WHERE session_id=?1 AND id LIKE 'plan_acceptance:%' AND json_extract(disposition,'$.state')='committed' ORDER BY rowid",
-        )?;
+        let query = if self.uses_event_history() {
+            "SELECT item_id, json_extract(details, '$.intent') FROM session_event AS request
+             WHERE session_id = ?1 AND request.kind = 'task_terminal_requested'
+               AND item_id LIKE 'plan_acceptance:%' AND EXISTS (
+                 SELECT 1 FROM session_event AS result WHERE result.session_id = request.session_id
+                   AND result.item_id = request.item_id AND result.kind = 'task_terminal_disposition'
+                   AND json_extract(result.details, '$.state') = 'committed')
+             ORDER BY event_id"
+        } else {
+            "SELECT id,intent FROM terminal_request WHERE session_id=?1 AND id LIKE 'plan_acceptance:%' AND json_extract(disposition,'$.state')='committed' ORDER BY rowid"
+        };
+        let mut query = self.connection.prepare(query)?;
         let rows = query.query_map([session], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -114,7 +147,16 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<(String, Option<String>)>> {
-        let mut query = self.connection.prepare("SELECT id,task_id FROM terminal_request WHERE session_id=?1 AND json_extract(disposition,'$.state')='pending'")?;
+        let query = if self.uses_event_history() {
+            "SELECT item_id,json_extract(details,'$.task_id') FROM session_event AS request
+             WHERE session_id = ?1 AND request.kind = 'task_terminal_requested' AND NOT EXISTS (
+                 SELECT 1 FROM session_event AS result WHERE result.session_id = request.session_id
+                   AND result.item_id = request.item_id AND result.kind = 'task_terminal_disposition')
+             ORDER BY event_id"
+        } else {
+            "SELECT id,task_id FROM terminal_request WHERE session_id=?1 AND json_extract(disposition,'$.state')='pending'"
+        };
+        let mut query = self.connection.prepare(query)?;
         Ok(query
             .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -126,6 +168,9 @@ impl SqliteStore {
         session: &str,
         id: &str,
     ) -> Result<Option<TerminalDisposition>> {
+        if self.uses_event_history() {
+            return self.read_snapshot(|| indexed_disposition(&self.connection, session, id));
+        }
         let payload: Option<String> = self
             .connection
             .query_row(
@@ -146,9 +191,19 @@ impl SqliteStore {
         id: &str,
         reason: &str,
     ) -> Result<()> {
+        let indexed = self.uses_event_history();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if indexed {
+            if indexed_disposition(&tx, session, id)? == Some(TerminalDisposition::Pending) {
+                append_indexed(&tx, session, id, "task_terminal_disposition",
+                    &TerminalDisposition::Rejected { reason: reason.into() })?;
+                Self::refresh_event_terminal_notice(&tx, session, id)?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
         let payload: Option<String> = tx
             .query_row(
                 "SELECT disposition FROM terminal_request WHERE session_id=?1 AND id=?2",
@@ -181,6 +236,56 @@ impl SqliteStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Commit the terminal receipt inside the indexed task effect transaction.
+pub(super) fn commit_indexed(
+    transaction: &rusqlite::Transaction<'_>,
+    session: &str,
+    receipt: TerminalCommit,
+) -> Result<()> {
+    let next = TerminalDisposition::Committed { result: receipt.result };
+    match indexed_disposition(transaction, session, &receipt.id)? {
+        Some(TerminalDisposition::Pending) => {
+            append_indexed(transaction, session, &receipt.id, "task_terminal_disposition", &next)?;
+            SqliteStore::refresh_event_terminal_notice(transaction, session, &receipt.id)
+        }
+        Some(previous) if previous == next => Ok(()),
+        _ => anyhow::bail!("terminal request is no longer pending"),
+    }
+}
+
+fn indexed_request(connection: &rusqlite::Connection, session: &str, id: &str) -> Result<Option<IndexedRequest>> {
+    indexed_read(connection, session, id, "task_terminal_requested")
+}
+
+fn indexed_disposition(connection: &rusqlite::Connection, session: &str, id: &str) -> Result<Option<TerminalDisposition>> {
+    if let Some(result) = indexed_read(connection, session, id, "task_terminal_disposition")? {
+        return Ok(Some(result));
+    }
+    Ok(indexed_request(connection, session, id)?.map(|_| TerminalDisposition::Pending))
+}
+
+fn indexed_read<T: serde::de::DeserializeOwned>(
+    connection: &rusqlite::Connection, session: &str, id: &str, kind: &str,
+) -> Result<Option<T>> {
+    let details: Option<String> = connection.query_row(
+        "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
+         ORDER BY event_id DESC LIMIT 1",
+        params![session, id, kind], |row| row.get(0),
+    ).optional()?;
+    Ok(details.as_deref().map(crate::codec::from_str).transpose()?)
+}
+
+fn append_indexed(
+    connection: &rusqlite::Connection, session: &str, id: &str, kind: &str, evidence: &impl Serialize,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session, id, kind, crate::provider::retry::now_ms(), crate::codec::to_string(evidence)?],
+    )?;
+    Ok(())
 }
 
 /// Commit a terminal receipt and settle its timeline row.
@@ -262,6 +367,14 @@ mod tests {
     #[test]
     fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()> {
         let (root, mut store, _) = crate::task::SessionTaskController::test_goal();
+        let indexed = store.uses_event_history();
+        let commit_receipt = |tx: &rusqlite::Transaction<'_>, receipt| {
+            if indexed {
+                commit_indexed(tx, "session", receipt)
+            } else {
+                commit(tx, "session", receipt, false)
+            }
+        };
         store.record_terminal_request(
             "session",
             "request",
@@ -285,14 +398,12 @@ mod tests {
             let tx = store
                 .connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            commit(
+            commit_receipt(
                 &tx,
-                "session",
                 TerminalCommit {
                     id: "request".into(),
                     result: serde_json::json!({"next":"checking"}),
                 },
-                false,
             )?;
             // Dropping the enclosing transaction must also undo its receipt.
         }
@@ -303,14 +414,12 @@ mod tests {
         let tx = store
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        commit(
+        commit_receipt(
             &tx,
-            "session",
             TerminalCommit {
                 id: "request".into(),
                 result: serde_json::json!({"next":"checking"}),
             },
-            false,
         )?;
         tx.commit()?;
         let reopened = SqliteStore::open(root.path())?;
@@ -402,34 +511,22 @@ mod tests {
         Ok(())
     }
 
-    /// Commit one plan acceptance whose pending row was recorded, with `install` producing the
-    /// task the commit leaves, and return the transcript rows the acceptance left.
-    fn acceptance_rows(
-        install: impl FnOnce(&crate::task::Task) -> Result<crate::task::Task>,
-        prepare_execute: bool,
-    ) -> Result<Vec<String>> {
-        use crate::plan::PlanExecutionRecord;
-        let (_root, mut store, controller) = crate::task::SessionTaskController::test_goal();
-        if prepare_execute {
-            let previous = controller.current()?.unwrap();
-            let record: PlanExecutionRecord = serde_json::from_value(serde_json::json!({
-                "id":"execution", "session_id":"session", "plan_id":"accepted-plan",
-                "state":"active", "phase":"implement", "original_revision":1,"revision":1,
-                "generation":0, "lifecycle":[],"findings":[],
-                "progress":crate::plan::execution::SemanticProgress::default(),
-                "verification":[],"revision_history":[],"resume_after_review":false,
-                "observed_source":{},"observed_document_version":0,"observed_check":[],
-                "created_at_ms":1
-            }))?;
+    /// Commit a pending plan acceptance and get the transcript rows it leaves.
+    fn acceptance_rows(execution_started: bool) -> Result<Vec<String>> {
+        let (root, mut store, controller) = crate::task::SessionTaskController::test_goal();
+        let previous = controller.current()?.unwrap();
+        let record = crate::task::accepted_execution_fixture(root.path(), &mut store, &previous)?;
+        let execution = crate::task::Task::execute(
+            "Execute the accepted plan".into(),
+            record,
+            Default::default(),
+            2,
+        )?;
+        if execution_started {
             controller.change(
                 &mut store,
                 Some(&previous.revision),
-                crate::task::TaskChange::Install(Box::new(crate::task::Task::execute(
-                    "Execute the accepted plan".into(),
-                    record,
-                    Default::default(),
-                    2,
-                )?)),
+                crate::task::TaskChange::Install(Box::new(execution.clone())),
                 2,
             )?;
         }
@@ -449,7 +546,13 @@ mod tests {
                 },
             }),
         )?;
-        let installed = install(&before)?;
+        let mut installed = if execution_started {
+            before.draft()
+        } else {
+            execution.draft()
+        };
+        installed.updated_at_ms = 4;
+        let installed = crate::task::Task::try_from(installed)?;
         store.commit_task_effects("session", Some(&before.revision), 4, |active| {
             *active = Some(installed);
             Ok((
@@ -457,7 +560,7 @@ mod tests {
                 crate::storage::TaskEffects {
                     terminal_commit: Some(TerminalCommit {
                         id: "plan_acceptance:accept".into(),
-                        result: serde_json::json!(true),
+                        result: serde_json::json!({}),
                     }),
                     ..Default::default()
                 },
@@ -476,26 +579,7 @@ mod tests {
     /// An acceptance that installs the Execute task says execution started.
     #[test]
     fn an_acceptance_that_starts_execution_says_so() -> Result<()> {
-        let rows = acceptance_rows(
-            |_| {
-                let record = serde_json::from_value(serde_json::json!({
-                    "id":"execution", "session_id":"session", "plan_id":"accepted-plan",
-                    "state":"active", "phase":"implement", "original_revision":1,"revision":1,
-                    "generation":0, "lifecycle":[],"findings":[],
-                    "progress":crate::plan::execution::SemanticProgress::default(),
-                    "verification":[],"revision_history":[],"resume_after_review":false,
-                    "observed_source":{},"observed_document_version":0,"observed_check":[],
-                    "created_at_ms":1
-                }))?;
-                crate::task::Task::execute(
-                    "Execute the accepted plan".into(),
-                    record,
-                    Default::default(),
-                    4,
-                )
-            },
-            false,
-        )?;
+        let rows = acceptance_rows(false)?;
         assert_eq!(rows, ["Approved plan entered execution"]);
         Ok(())
     }
@@ -507,14 +591,7 @@ mod tests {
     /// row records the acceptance where it happened.
     #[test]
     fn a_revision_accepted_during_execution_adds_no_entered_execution_row() -> Result<()> {
-        let rows = acceptance_rows(
-            |current| {
-                let mut draft = current.draft();
-                draft.updated_at_ms = 4;
-                crate::task::Task::try_from(draft)
-            },
-            true,
-        )?;
+        let rows = acceptance_rows(true)?;
         assert!(rows.is_empty(), "{rows:?}");
         Ok(())
     }

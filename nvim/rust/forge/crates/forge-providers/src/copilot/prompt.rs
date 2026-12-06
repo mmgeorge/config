@@ -130,8 +130,7 @@ pub async fn run(
             .with_spill_directory(owned_session.generation.spill_directory())
             .with_callbacks(native_callbacks)
             .with_instructions(owned_session.instructions.clone())
-            .with_reported_event_types(options.reported_event_types.clone())
-            .with_turn_owner(owner_sink.clone());
+            .with_reported_event_types(options.reported_event_types.clone());
     let retained_context = Arc::new(tokio::sync::Mutex::new(super::intake::TurnContext {
         decoder,
         output,

@@ -1,6 +1,5 @@
 //! Advance task control through owner collection, atomic task commits, and journaled input scheduling.
 
-use anyhow::Context;
 use forge_protocol::message::SessionEvent;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
@@ -38,6 +37,7 @@ pub(super) struct TaskCommandRun {
     checkpoint: Option<TaskCommandCheckpoint>,
     control: Option<OwnedSemaphorePermit>,
     transition: Option<ExchangeStop>,
+    outcome_owner: Option<crate::timeline::TimelineOwner>,
     /// Questions collection retired, reported once the commit shows whether their task survives.
     lost_questions: Vec<crate::question::QuestionRecord>,
 }
@@ -52,6 +52,7 @@ impl TaskCommandRun {
             checkpoint: None,
             control: None,
             transition: None,
+            outcome_owner: None,
             lost_questions: Vec::new(),
             stage,
         }
@@ -82,11 +83,16 @@ impl TaskCommandRun {
         debug_assert!(matches!(self.stage, TaskStage::AwaitingPlanning(_)));
         self.control = None;
         self.transition = None;
+        self.outcome_owner = None;
         self.stage = Self::first_stage(&self.command, services);
     }
 
     /// Persist the selected revision and resolved authorization before sealing its invocation.
-    pub(super) fn record_plan_acceptance(&self, services: &OwnerServices) -> anyhow::Result<()> {
+    pub(super) fn record_plan_acceptance(
+        &mut self,
+        owner: crate::timeline::TimelineOwner,
+        services: &OwnerServices,
+    ) -> anyhow::Result<()> {
         let TaskStage::AwaitingPlanning(TaskCollection::Execution {
             selection,
             validated,
@@ -95,38 +101,67 @@ impl TaskCommandRun {
         else {
             anyhow::bail!("plan acceptance is not pending");
         };
-        self.record_acceptance(selection, validated, services)
+        self.outcome_owner = self.record_acceptance(selection, validated, Some(owner), services)?;
+        Ok(())
     }
 
     fn record_acceptance(
         &self,
         selection: &super::command::PlanExecutionSelection,
         validated: &crate::broker::ValidatedPlanExecution,
+        owner: Option<crate::timeline::TimelineOwner>,
         services: &OwnerServices,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<crate::timeline::TimelineOwner>> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
         let session = services.observer.session_id();
         let id = format!(
             "plan_acceptance:{}",
             self.command.record.request.id.as_str()
         );
+        let waiting_for_turn = owner.is_some();
+        let owner = if store.uses_event_history() {
+            match owner {
+                Some(owner) => Some(owner),
+                None => store.plan_submission_notice_owner(session, selection.source())?,
+            }
+        } else {
+            Some(crate::timeline::TimelineOwner::session(session))
+        };
+        let new_notice = store.uses_event_history()
+            && store.terminal_disposition(session, &id)?.is_none();
+        let exchange = owner.as_ref().and_then(|owner| owner.exchange_id())
+            .map(str::to_owned);
+        let event = if let Some(owner) = owner.as_ref() {
+            let message = if waiting_for_turn {
+                "Plan approved. Execution is waiting for the planning turn to finish"
+            } else {
+                "Plan approved. Execution is waiting to start"
+            };
+            Some(crate::timeline::SessionEventRecord {
+                id: format!("{session}:terminal:{id}"),
+                session_id: session.into(),
+                owner: owner.clone(),
+                created_at_ms: owner_now_ms()
+                    .map_err(|error| anyhow::anyhow!(error.diagnostic()))?,
+                detail: crate::timeline::SessionEventKind::TaskAdvancement {
+                    message: message.into(),
+                },
+            })
+        } else {
+            None
+        };
         store.record_task_terminal_request(
             session,
             &id,
             selection.prior().map(|task| task.id()),
             &(selection, validated.request()),
-            Some(crate::timeline::SessionEventRecord {
-                id: format!("{session}:terminal:{id}"),
-                session_id: session.into(),
-                owner: crate::timeline::TimelineOwner::session(session),
-                created_at_ms: owner_now_ms()
-                    .map_err(|error| anyhow::anyhow!(error.diagnostic()))?,
-                detail: crate::timeline::SessionEventKind::TaskAdvancement {
-                    message: "Plan approved; execution is waiting for the planning turn to finish"
-                        .into(),
-                },
-            }),
-        )
+            event,
+        )?;
+        drop(store);
+        if new_notice {
+            services.publish_settled_task_notices(exchange.into_iter().collect());
+        }
+        Ok(owner.filter(|owner| owner.exchange_id().is_some()))
     }
 
     /// Preserve a definite failed acceptance instead of leaving its timeline waiting forever.
@@ -135,14 +170,22 @@ impl TaskCommandRun {
         services: &OwnerServices,
         reason: &str,
     ) -> anyhow::Result<()> {
-        crate::storage::writer::HistoryWriter::lease_for(&services.root)?.reject_terminal_request(
-            services.observer.session_id(),
-            &format!(
-                "plan_acceptance:{}",
-                self.command.record.request.id.as_str()
-            ),
-            reason,
-        )
+        use crate::storage::TerminalDisposition;
+        let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
+        let session_id = services.observer.session_id();
+        let request_id = format!("plan_acceptance:{}", self.command.record.request.id.as_str());
+        let owner = if store.uses_event_history()
+            && store.terminal_disposition(session_id, &request_id)? == Some(TerminalDisposition::Pending)
+        {
+            store.task_terminal_notice_owner(session_id, &request_id)?
+        } else {
+            None
+        };
+        store.reject_terminal_request(session_id, &request_id, reason)?;
+        drop(store);
+        let exchange = owner.as_ref().and_then(|owner| owner.exchange_id()).map(str::to_owned);
+        services.publish_settled_task_notices(exchange.into_iter().collect());
+        Ok(())
     }
 
     /// Join only an identical selected revision and execution authorization.
@@ -659,6 +702,7 @@ impl TaskCommandRun {
                     .map_err(|error| OperationFailure::Domain(error.into()))?;
                 let now_ms = i64::try_from(now.as_millis())
                     .map_err(|error| OperationFailure::Domain(error.into()))?;
+                let mut acceptance_owner = None;
                 let committed = match mutation {
                     TaskCommit::Mutation {
                         intent,
@@ -672,11 +716,14 @@ impl TaskCommandRun {
                             .tasks
                             .apply_owner_mutation(
                                 &mut store,
-                                &self.command.record.request.id,
+                                crate::task::OwnerTaskCommit {
+                                    id: &self.command.record.request.id,
+                                    permit: prior.as_ref(),
+                                    now_ms,
+                                    notice_owner: self.outcome_owner.as_ref(),
+                                },
                                 &intent,
-                                prior.as_ref(),
                                 *change,
-                                now_ms,
                             )
                             .map(|checkpoint| match checkpoint {
                                 TaskCommandCheckpoint::Control { outcome } if finite => {
@@ -715,6 +762,7 @@ impl TaskCommandRun {
                                     id: &self.command.record.request.id,
                                     permit: prior.as_ref(),
                                     now_ms,
+                                    notice_owner: None,
                                 },
                                 &request,
                                 change,
@@ -739,6 +787,16 @@ impl TaskCommandRun {
                         {
                             change.effects.continuation_guard.push(request.clone());
                         }
+                        if let Some(receipt) = &change.effects.terminal_commit
+                            && store.uses_event_history()
+                            && store.terminal_disposition(services.observer.session_id(), &receipt.id)
+                                .map_err(OperationFailure::Domain)?
+                                == Some(crate::storage::TerminalDisposition::Pending)
+                        {
+                            acceptance_owner = store.task_terminal_notice_owner(
+                                services.observer.session_id(), &receipt.id,
+                            ).map_err(OperationFailure::Domain)?;
+                        }
                         services
                             .tasks
                             .apply_owner_execution(
@@ -747,6 +805,7 @@ impl TaskCommandRun {
                                     id: &self.command.record.request.id,
                                     permit: prior.as_ref(),
                                     now_ms,
+                                    notice_owner: self.outcome_owner.as_ref(),
                                 },
                                 &selection,
                                 change,
@@ -771,6 +830,7 @@ impl TaskCommandRun {
                             self.intent(),
                             &permit,
                             now_ms,
+                            self.outcome_owner.as_ref(),
                         )
                         .map(|outcome| match outcome {
                             outcome @ TaskCommandOutcome::AutoAcceptChanged { .. } => {
@@ -811,10 +871,13 @@ impl TaskCommandRun {
                             .tasks
                             .apply_owner_creation(
                                 &mut store,
-                                &self.command.record.request.id,
-                                prior.as_ref(),
+                                crate::task::OwnerTaskCommit {
+                                    id: &self.command.record.request.id,
+                                    permit: prior.as_ref(),
+                                    now_ms,
+                                    notice_owner: self.outcome_owner.as_ref(),
+                                },
                                 prepared,
-                                now_ms,
                             )
                             .map(TaskCommitResult::ScheduleInput)
                     }
@@ -831,9 +894,19 @@ impl TaskCommandRun {
                 drop(store);
                 // A question collection retired is lost to the task only if the task survived the
                 // commit, refused or not; a control that cleared or replaced it ended it instead.
-                broker
+                let mut notice_owners = broker
                     .report_lost_questions(&std::mem::take(&mut self.lost_questions))
                     .map_err(OperationFailure::Domain)?;
+                if committed.is_ok() {
+                    notice_owners.extend(
+                        [acceptance_owner.as_ref(), self.outcome_owner.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|owner| owner.exchange_id())
+                            .map(str::to_owned),
+                    );
+                }
+                services.publish_settled_task_notices(notice_owners);
                 let committed = committed?;
                 // Collection parked any running exchange for a later admission to close. A finite
                 // control that removed the task schedules none, so close it while control is held.
@@ -851,15 +924,12 @@ impl TaskCommandRun {
                 };
                 self.transition.take();
                 self.control.take();
-                if matches!(
-                    &committed,
-                    TaskCommitResult::ScheduleInput(
-                        TaskCommandCheckpoint::WorkflowInputPending { .. }
-                    )
-                ) {
+                if let TaskCommitResult::ScheduleInput(
+                    TaskCommandCheckpoint::WorkflowInputPending { input, .. },
+                ) = &committed {
                     services
                         .input
-                        .refresh_workflow_reservation()
+                        .refresh_workflow_reservation(input.as_str())
                         .map_err(OperationFailure::Domain)?;
                 }
                 services.input.changed.notify_one();
@@ -1060,16 +1130,37 @@ impl TaskCommandRun {
                 .map_err(|error| OperationFailure::Domain(error.into()))?;
                 let record = journal
                     .lookup(&original)
-                    .map_err(|error| OperationFailure::Domain(error.into()))?
-                    .context("committed acceptance has no original command")
-                    .map_err(OperationFailure::Domain)?;
-                let outcome = match record.completion() {
+                    .map_err(|error| OperationFailure::Domain(error.into()))?;
+                let outcome = match record.as_ref().and_then(|record| record.completion()) {
                     Some(Ok(result)) => match result.outcome {
                         super::command::CommandOutcome::Task(outcome) => Ok(outcome),
                         _ => return Err(rejected(TaskCommandFailure::Changed)),
                     },
                     Some(Err(error)) => Err(error),
-                    None => return Err(OperationFailure::StorageUncommitted),
+                    None if record.is_some() && original != self.command.record.request.id => {
+                        return Err(OperationFailure::StorageUncommitted);
+                    }
+                    None => {
+                        let receipt = store.terminal_disposition(
+                            services.observer.session_id(),
+                            &format!("plan_acceptance:{}", original.as_str()),
+                        ).map_err(OperationFailure::Domain)?;
+                        let Some(crate::storage::TerminalDisposition::Committed { result }) = receipt
+                        else {
+                            return Err(rejected(TaskCommandFailure::Changed));
+                        };
+                        let task = current.as_ref().filter(|task| matches!(
+                            &task.workflow,
+                            crate::task::WorkflowSnapshot::Implement { execution }
+                                if execution.record.plan_id == selection.source().id().as_str()
+                                    && result["execution_task_id"].as_str() == Some(task.id.as_str())
+                                    && result["revision"].as_u64() == Some(u64::from(execution.record.revision))
+                        )).ok_or_else(|| rejected(TaskCommandFailure::Changed))?;
+                        Ok(TaskCommandOutcome::ExecutionUpdated {
+                            task: super::command::TaskSelection::capture(task),
+                            source: selection.source().clone(),
+                        })
+                    }
                 };
                 self.stage = TaskStage::Consumed;
                 return Ok(TaskCommandProgress::Finished {
@@ -1130,6 +1221,8 @@ impl TaskCommandRun {
                     change,
                     question_set,
                 } => {
+                    self.outcome_owner = broker.owner_task_outcome_notice()
+                        .map_err(OperationFailure::Domain)?;
                     self.stage =
                         TaskStage::Commit(TaskCommit::Execution(Box::new(PreparedExecution {
                             selection,
@@ -1142,7 +1235,7 @@ impl TaskCommandRun {
                 crate::broker::PlanExecutionPreparation::Ready(validated) => {
                     let prior = current.as_ref().map(|task| task.permit());
                     if matches!(foreground, TurnStatus::Idle) {
-                        self.record_acceptance(&selection, &validated, services)
+                        self.record_acceptance(&selection, &validated, None, services)
                             .map_err(OperationFailure::Domain)?;
                         self.prepare_execution(selection, validated, prior, services)?;
                         return Ok(TaskCommandProgress::waiting());
@@ -1509,6 +1602,8 @@ impl TaskCommandRun {
         broker: &mut crate::broker::HarnessBroker,
         services: &OwnerServices,
     ) -> Result<TaskCommandProgress, OperationFailure> {
+        self.outcome_owner = broker.owner_task_outcome_notice()
+            .map_err(OperationFailure::Domain)?;
         // Revoke delivery before collection releases waiting model tools.
         let lost = broker
             .revoke_question_delivery()

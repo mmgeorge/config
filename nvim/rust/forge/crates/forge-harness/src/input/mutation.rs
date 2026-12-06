@@ -39,6 +39,13 @@ impl<'queue> QueueMutation<'queue> {
         self.snapshot
     }
 
+    pub(super) fn removed_ids(&self) -> std::collections::HashSet<&str> {
+        self.undo.iter().filter_map(|edit| match edit {
+            Undo::Insert(_, message) | Undo::Replace(_, message) => Some(message.id.as_str()),
+            _ => None,
+        }).collect()
+    }
+
     pub(super) fn messages(&self) -> &[InputMessage] {
         &self.snapshot.messages
     }

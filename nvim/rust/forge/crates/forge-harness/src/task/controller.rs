@@ -6,6 +6,7 @@ use crate::{
     goal::GoalState,
     plan::PlanExecutionState,
     storage::{SqliteStore, admission::SessionAdmission},
+    timeline::TimelineOwner,
 };
 
 use super::{Task, TaskKind, TaskPermit, TaskRevision, TaskStatus, WorkflowSnapshot};
@@ -15,6 +16,7 @@ pub(crate) struct OwnerTaskCommit<'command> {
     pub id: &'command crate::exchange::command::CommandId,
     pub permit: Option<&'command TaskPermit>,
     pub now_ms: i64,
+    pub notice_owner: Option<&'command TimelineOwner>,
 }
 
 pub(crate) enum TaskChange {
@@ -348,7 +350,7 @@ impl SessionTaskController {
                     }
                     crate::storage::TaskEffects::default()
                 } else {
-                    let mut effects = clear_effect(&self.session_id, active.as_ref(), None, now_ms);
+                    let mut effects = clear_effect(&self.session_id, active.as_ref(), None, now_ms, None);
                     effects.event.clear();
                     *active = None;
                     effects
@@ -494,6 +496,7 @@ impl SessionTaskController {
             &mut super::active::TaskSnapshot,
         ) -> Result<(Output, crate::storage::TaskEffects<'exchange>)>,
     ) -> Result<Output> {
+        let indexed = store.uses_event_history();
         store
             .commit_task_effects(
                 &self.session_id,
@@ -506,13 +509,31 @@ impl SessionTaskController {
                     let (output, mut effects) = change(&mut draft)?;
                     draft.record_observation(current, now_ms);
                     if retire_completed && draft.status() == TaskStatus::Completed {
+                        let owner = if indexed {
+                            TimelineOwner::exchange(
+                                effects.borrowed_exchange.context("execution completion has no exchange")?,
+                            )
+                        } else {
+                            TimelineOwner::session(&self.session_id)
+                        };
+                        let title = match &draft.workflow {
+                            WorkflowSnapshot::Implement { execution } if indexed => {
+                                execution.record.lifecycle.last()
+                                    .and_then(|entry| match &entry.event {
+                                        crate::plan::PlanExecutionLifecycleEvent::Completed { title } => Some(title.as_str()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| draft.title())
+                            }
+                            _ => draft.title(),
+                        };
                         let terminal = outcome_effect(
-                            &self.session_id,
+                            owner,
                             &draft,
                             super::TaskOutcome {
                                 id: draft.id.clone(),
                                 kind: draft.kind(),
-                                title: draft.title().into(),
+                                title: title.into(),
                                 state: super::TaskOutcomeState::Complete,
                                 summary: "Accepted plan completed".into(),
                             },
@@ -694,7 +715,8 @@ impl SessionTaskController {
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
-        self.observe_goal_report(store, permit, completed_turn, evidence, now_ms, None, None)
+        let turn = (completed_turn, TimelineOwner::session(&self.session_id));
+        self.observe_goal_report(store, permit, turn, evidence, now_ms, None, None)
     }
 
     /// Commit the captured workspace and ordinary Goal accounting together.
@@ -703,14 +725,14 @@ impl SessionTaskController {
         store: &mut SqliteStore,
         permit: &TaskPermit,
         workspace: Option<(crate::checkpoint::CheckpointRecord, Option<String>)>,
-        completed_turn: crate::task::TaskTurnId,
+        turn: (crate::task::TaskTurnId, TimelineOwner),
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
         self.observe_goal_report(
             store,
             permit,
-            completed_turn,
+            turn,
             evidence,
             now_ms,
             None,
@@ -724,14 +746,14 @@ impl SessionTaskController {
         store: &mut SqliteStore,
         control: &crate::goal::GoalControl,
         workspace: Option<(crate::checkpoint::CheckpointRecord, Option<String>)>,
-        completed_turn: crate::task::TaskTurnId,
+        turn: (crate::task::TaskTurnId, TimelineOwner),
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
         self.observe_goal_report(
             store,
             &control.permit,
-            completed_turn,
+            turn,
             evidence,
             now_ms,
             Some(control),
@@ -748,12 +770,20 @@ impl SessionTaskController {
         &self,
         store: &mut SqliteStore,
         permit: &TaskPermit,
-        completed_turn: crate::task::TaskTurnId,
+        (completed_turn, owner): (crate::task::TaskTurnId, TimelineOwner),
         mut evidence: crate::goal::TurnEvidence,
         now_ms: i64,
         control: Option<&crate::goal::GoalControl>,
         workspace: Option<(crate::checkpoint::CheckpointRecord, Option<String>)>,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
+        let owner = if store.uses_event_history() {
+            owner
+        } else {
+            TimelineOwner::session(&self.session_id)
+        };
+        let checkpoint_identity = workspace.as_ref()
+            .map(|(checkpoint, _)| store.checkpoint_identity(checkpoint))
+            .transpose()?;
         store
             .commit_task_observation(&self.session_id, permit, now_ms, |active| {
                 permit.validate_observation(active.as_ref())?;
@@ -779,7 +809,7 @@ impl SessionTaskController {
                     "{}:{}",
                     completed_turn.exchange_ordinal, completed_turn.turn_ordinal
                 );
-                if let Some((checkpoint, previous_id)) = &workspace {
+                if let Some((_, previous_id)) = &workspace {
                     let WorkflowSnapshot::Goal { goal } = &mut task.workflow else {
                         anyhow::bail!("workspace evidence requires a Goal task");
                     };
@@ -787,7 +817,7 @@ impl SessionTaskController {
                         goal.observed_checkpoint == *previous_id,
                         "goal workspace baseline changed during capture"
                     );
-                    goal.observed_checkpoint = Some(checkpoint.id.clone());
+                    goal.observed_checkpoint = checkpoint_identity;
                 }
                 let decision = match &mut task.workflow {
                     WorkflowSnapshot::Goal { goal } => {
@@ -879,7 +909,7 @@ impl SessionTaskController {
                             task.id.as_str()
                         ),
                         session_id: self.session_id.clone(),
-                        owner: crate::timeline::TimelineOwner::session(&self.session_id),
+                        owner: owner.clone(),
                         created_at_ms: now_ms,
                         detail: crate::timeline::SessionEventKind::TaskAdvancement { message },
                     });
@@ -899,7 +929,7 @@ impl SessionTaskController {
                             _ => "Task cleared".into(),
                         },
                     };
-                    effects = outcome_effect(&self.session_id, task, outcome, now_ms);
+                    effects = outcome_effect(owner, task, outcome, now_ms);
                     *active = None;
                 }
                 if active.is_some() {
@@ -1235,6 +1265,7 @@ impl SessionTaskController {
         command: &crate::exchange::command::TaskCommand,
         permit: &TaskPermit,
         now_ms: i64,
+        notice_owner: Option<&TimelineOwner>,
     ) -> std::result::Result<
         crate::exchange::command::TaskCommandOutcome,
         crate::exchange::command::TaskCommandFailure,
@@ -1305,8 +1336,9 @@ impl SessionTaskController {
                     enabled: policy.enabled,
                 },
             };
-            let mut effects =
-                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+            let mut effects = clear_effect(
+                &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+            );
             effects.retire_questions = matches!(command, TaskCommand::Clear(_));
             effects.owner_task_commit = Some(match command {
                 TaskCommand::EditPlan(_)
@@ -1406,14 +1438,13 @@ impl SessionTaskController {
     pub(crate) fn apply_owner_creation(
         &self,
         store: &mut SqliteStore,
-        id: &crate::exchange::command::CommandId,
-        permit: Option<&TaskPermit>,
+        context: OwnerTaskCommit<'_>,
         prepared: super::TaskInstallation,
-        now_ms: i64,
     ) -> std::result::Result<
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
+        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
         use crate::exchange::command::{TaskCommandCheckpoint, TaskCommandFailure, TaskSelection};
         let (task, work, mut effects) = prepared.into_parts();
         let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
@@ -1433,8 +1464,9 @@ impl SessionTaskController {
                 [source] => Some(source.clone()),
                 _ => return Err(TaskCommandFailure::IdentityConflict.into()),
             };
-            let terminal =
-                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+            let terminal = clear_effect(
+                &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+            );
             effects.event.extend(terminal.event);
             effects.plan.extend(terminal.plan);
             effects.execution.extend(terminal.execution);
@@ -1515,7 +1547,7 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms } = context;
+        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
         use crate::exchange::command::{
             PlanSourceGuard, TaskCommandCheckpoint, TaskCommandFailure, TaskCommandOutcome,
             TaskSelection,
@@ -1536,8 +1568,9 @@ impl SessionTaskController {
             let installing = matches!(&change, TaskChange::Install(_));
             let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
-                let terminal =
-                    clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+                let terminal = clear_effect(
+                    &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                );
                 effects.event.extend(terminal.event);
                 effects.plan.extend(terminal.plan);
                 effects.execution.extend(terminal.execution);
@@ -1629,15 +1662,14 @@ impl SessionTaskController {
     pub(crate) fn apply_owner_mutation(
         &self,
         store: &mut SqliteStore,
-        id: &crate::exchange::command::CommandId,
+        context: OwnerTaskCommit<'_>,
         intent: &crate::exchange::command::TaskCommand,
-        permit: Option<&TaskPermit>,
         prepared: crate::broker::plan_entry::PreparedTaskChange,
-        now_ms: i64,
     ) -> std::result::Result<
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
+        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
         use crate::exchange::command::{
             TaskCommand, TaskCommandCheckpoint, TaskCommandFailure, TaskCommandOutcome,
             TaskSelection,
@@ -1661,8 +1693,9 @@ impl SessionTaskController {
             let installing = matches!(&change, TaskChange::Install(_));
             let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
-                let terminal =
-                    clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+                let terminal = clear_effect(
+                    &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                );
                 effects.event.extend(terminal.event);
                 effects.plan.extend(terminal.plan);
                 effects.execution.extend(terminal.execution);
@@ -1788,7 +1821,7 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms } = context;
+        let OwnerTaskCommit { id, permit, now_ms, .. } = context;
         use crate::exchange::command::{
             InputId, TaskCommandCheckpoint, TaskCommandFailure, TaskSelection,
         };
@@ -1978,7 +2011,7 @@ impl SessionTaskController {
             .commit_task_effects(&self.session_id, expected, now_ms, |active| {
                 let previous = Self::apply_change(active, change, now_ms)?;
                 let mut effects =
-                    clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+                    clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms, None);
                 effects.retire_questions = retire_questions;
                 Ok((active.clone(), effects))
             })?
@@ -2000,7 +2033,7 @@ impl SessionTaskController {
         store.commit_task_effects(&self.session_id, expected, now_ms, |active| {
             let previous = Self::apply_change(active, change, now_ms)?;
             let terminal =
-                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms);
+                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms, None);
             effects.event.extend(terminal.event);
             effects.plan.extend(terminal.plan);
             effects.execution.extend(terminal.execution);
@@ -2310,6 +2343,7 @@ fn clear_effect(
     previous: Option<&Task>,
     active: Option<&Task>,
     now_ms: i64,
+    notice_owner: Option<&TimelineOwner>,
 ) -> crate::storage::TaskEffects<'static> {
     if let Some(task) = previous.filter(|previous| {
         !previous.status().terminal() && active.is_none_or(|current| current.id != previous.id)
@@ -2326,24 +2360,26 @@ fn clear_effect(
             }
             .into(),
         };
-        outcome_effect(session_id, task, outcome, now_ms)
+        let owner = notice_owner.cloned().unwrap_or_else(|| TimelineOwner::session(session_id));
+        outcome_effect(owner, task, outcome, now_ms)
     } else {
         crate::storage::TaskEffects::default()
     }
 }
 
 fn outcome_effect(
-    session_id: &str,
+    owner: TimelineOwner,
     task: &super::active::TaskSnapshot,
     outcome: super::TaskOutcome,
     now_ms: i64,
 ) -> crate::storage::TaskEffects<'static> {
+    let session_id = owner.session_id();
     let terminal = outcome.state;
     let mut effects = crate::storage::TaskEffects {
         event: vec![crate::timeline::SessionEventRecord {
             id: format!("{session_id}:task-finished:{}", task.revision.as_str()),
             session_id: session_id.into(),
-            owner: crate::timeline::TimelineOwner::session(session_id),
+            owner,
             created_at_ms: now_ms,
             detail: crate::timeline::SessionEventKind::TaskFinished { outcome },
         }],
@@ -2527,7 +2563,11 @@ mod tests {
         let mut observed = artifact.clone();
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");
-        store.save_exchange(&exchange)?;
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(&exchange)?;
+        } else {
+            store.save_exchange(&exchange)?;
+        }
         exchange.set_awaiting_input(true);
         let error = controller
             .apply_with_plan_document(

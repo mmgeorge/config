@@ -170,6 +170,9 @@ M.empty_diff_rows = {}
 ---@field prompt_history (string|ForgePromptDraft)[]
 ---@field prompt_history_index integer
 ---@field prompt_history_draft ForgePromptDraft?
+---@field prompt_recall boolean? The host serves composer history by cursor.
+---@field prompt_recall_browse ForgePromptRecallBrowse?
+---@field prompt_recall_writes {count: integer}?
 ---@field agent table
 ---@field selected_agent_run_id string?
 

@@ -372,6 +372,7 @@ impl ConnectionHost {
                 task.abort();
             }
             drop(sink);
+            let maintenance_root = self.runtime.harness.initialized_data_root().await;
             let settled = self.runtime.editor_disconnected(Some(&log)).await;
             self.requests.abort_all();
             settled?;
@@ -381,6 +382,9 @@ impl ConnectionHost {
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
             {
                 return Err(error);
+            }
+            if let Some(root) = maintenance_root {
+                reclaim_after_editor_exit(root).await;
             }
             return Ok(());
         }
@@ -768,6 +772,23 @@ pub(crate) async fn run_nvim(runtime: Arc<ForgeRuntime>) -> NvimRunOutcome {
             .run(input, tokio::io::stdout())
             .await,
     )
+}
+
+async fn reclaim_after_editor_exit(root: std::path::PathBuf) {
+    let reclamation = tokio::task::spawn_blocking(move || {
+        forge_harness::storage::reclaim_pending_objects(&root)
+    }).await;
+    match reclamation {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(
+            error = %format!("{error:#}"),
+            "pending Forge object reclamation failed"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "pending Forge object reclamation task did not finish"
+        ),
+    }
 }
 
 fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> Result<Response> {

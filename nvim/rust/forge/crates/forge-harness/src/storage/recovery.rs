@@ -14,6 +14,10 @@ impl SqliteStore {
 
     /// Recover task state without allowing an admitted plan write to cross the recovery boundary.
     fn interrupt_detached_execution_locked(&mut self, session_id: &str) -> Result<()> {
+        if self.uses_event_history() {
+            self.recover_event_work(session_id, crate::provider::retry::now_ms())?;
+            return self.refresh_admission_membership(session_id);
+        }
         let check_root = super::state::directory(&self.data_root)
             .join(session_id)
             .join("checks");

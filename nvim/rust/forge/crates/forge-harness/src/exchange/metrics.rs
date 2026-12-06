@@ -93,7 +93,7 @@ pub(crate) struct WaitBlockerState {
     pub(crate) blocked_duration_ms: u64,
     pub(crate) blocked_started_ms: Option<u64>,
     pub(crate) blocker_count: usize,
-    user_wait_resume: bool,
+    pub(crate) user_wait_resume: bool,
 }
 
 impl ActivityBeforeSettlement {
@@ -396,7 +396,7 @@ struct UsageSample {
 /// nothing for a report that only repeats it. The baseline is durable because the repeat also
 /// follows a host restart, when no process remembers the earlier total.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct ThreadUsageBaseline {
+pub(crate) struct ThreadUsageBaseline {
     thread_id: forge_provider_api::ThreadId,
     cumulative: TokenUsage,
     cumulative_total: Option<u64>,
@@ -969,7 +969,14 @@ impl ExchangeMetrics {
     /// `previous` itself inherited and never superseded, so a provider's repeat of that total
     /// stays charged to the exchange that first received it.
     pub(crate) fn following(previous: &Self) -> Self {
-        let usage_baseline = previous.accounting.thread_totals(&previous.usage_baseline);
+        Self::from_usage_baseline(previous.accounting.thread_totals(&previous.usage_baseline))
+    }
+
+    pub(crate) fn usage_baseline(&self) -> &[ThreadUsageBaseline] {
+        &self.usage_baseline
+    }
+
+    pub(crate) fn from_usage_baseline(usage_baseline: Vec<ThreadUsageBaseline>) -> Self {
         Self {
             accounting: AccountingIndex::new(&usage_baseline),
             accounting_fingerprint: Self::baseline_fingerprint(&usage_baseline),

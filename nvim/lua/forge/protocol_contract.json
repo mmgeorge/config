@@ -1,5 +1,5 @@
 {
-  "version": 60,
+  "version": 62,
   "node": {
     "kind": [
       "exchange",
@@ -1001,12 +1001,6 @@
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.exchange.comment.save": {
-      "session_context": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "none"
-    },
     "session.exchange.list": {
       "session_context": "required",
       "readiness": "runtime",
@@ -1207,6 +1201,12 @@
     },
     "session.preview": {
       "session_context": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.prompt.history.recall": {
+      "session_context": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"

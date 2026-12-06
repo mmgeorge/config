@@ -17,9 +17,18 @@ impl super::SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
+        let indexed = self.uses_event_history();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if indexed {
+            // The native terminal transaction already owns checkpoint and clock evidence.
+            super::event_store::record_host_file_change(
+                &transaction, exchange, edit, crate::provider::retry::now_ms(),
+            )?;
+            transaction.commit()?;
+            return Ok(());
+        }
         let checkpoint = retain_completion
             .then_some(exchange.provider_checkpoint_id.as_deref())
             .flatten();
@@ -189,24 +198,9 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = super::super::SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+        let indexed = store.uses_event_history();
         let mut exchange = super::super::test::running_exchange("file-effects");
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        crate::turn::test_support::tool(
-            &mut exchange,
-            &address,
-            "native",
-            ItemStart::CommandExecution(ToolDescriptor {
-                name: "exec".into(),
-                title: "command".into(),
-                semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
-            }),
-            [],
-            40,
-        )?;
-        store.save_exchange(&exchange)?;
         let effect = |call_id| -> Result<HostFileChange> {
             Ok(HostFileChange {
                 reservation: None,
@@ -218,17 +212,64 @@ mod tests {
         };
         let first = effect("first")?;
         let last = effect("last")?;
-        for change in [&first, &last] {
+        let record = |exchange: &mut Exchange, store: &mut super::super::SqliteStore, change: &HostFileChange| -> Result<()> {
             assert!(exchange.commit_host_file_change(change, |current, edit| {
                 store.save_addressed_host_file_change(current, edit, false)
             })?);
+            Ok(())
+        };
+        let scope = address.scope.clone().into();
+        let descriptor = ToolDescriptor {
+            name: "exec".into(),
+            title: "command".into(),
+            semantics: Default::default(),
+            arguments: InspectableArguments::new(serde_json::Value::Null),
+        };
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+            let error = exchange.commit_host_file_change(&first, |current, edit| {
+                store.save_addressed_host_file_change(current, edit, false)
+            }).unwrap_err();
+            assert!(format!("{error:#}").contains("no original admitted invocation"));
+            assert!(exchange.host_file_changes.is_empty());
+            super::super::test::seed_event_turn_request(&store, &address.scope, 29)?;
+            record(&mut exchange, &mut store, &first)?;
+            let start = exchange.observe_provider_evidence(
+                &scope, &forge_provider_api::ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(30)),
+                }, 30, Vec::new(),
+            )?.turn_start.context("fixture turn did not start")?;
+            assert!(store.save_native_turn_start(&exchange, &start)?);
+            let tool = exchange.observe_provider_evidence(
+                &scope, &forge_provider_api::ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    item_id: ItemId::new("native")?,
+                    event: forge_provider_api::ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
+                }, 40, Vec::new(),
+            )?.tool_lifecycle.context("fixture tool did not start")?;
+            assert!(store.save_addressed_item_admission(&exchange, None, Some(&tool))?);
+        } else {
+            store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+            exchange.start_turn(address.clone(), 30)?;
+            crate::turn::test_support::tool(&mut exchange, &address, "native",
+                ItemStart::CommandExecution(descriptor), [], 40)?;
+            store.save_exchange(&exchange)?;
+            record(&mut exchange, &mut store, &first)?;
         }
+        record(&mut exchange, &mut store, &last)?;
         let mut correlated = first.clone();
         correlated.native_item_id = Some(ItemId::new("native")?);
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER reject_file_correlation BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'host_file_correlated'
+             BEGIN SELECT RAISE(ABORT,'file correlation unavailable'); END;"
+        } else {
             "CREATE TEMP TRIGGER reject_file_correlation BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'file correlation unavailable'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'file correlation unavailable'); END;"
+        })?;
         let error = exchange
             .commit_host_file_change(&correlated, |current, edit| {
                 store.save_addressed_host_file_change(current, edit, false)

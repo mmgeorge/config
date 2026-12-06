@@ -651,6 +651,27 @@ mod tests {
         }
     }
 
+    fn fixture_session(
+        native: Arc<crate::provider::test_support::EventFixtureProvider>,
+        directory: Arc<tempfile::TempDir>,
+    ) -> Result<crate::provider::test_support::ProviderTestSession> {
+        use crate::session::SessionStore;
+        use crate::storage::{SqliteStore, test};
+
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let invocation = scope();
+            let owner = invocation.owner();
+            let request = request();
+            let mut store = SqliteStore::open(directory.path())?;
+            store.save_session(&test::session(owner.session_id().as_str(), &request.workspace))?;
+            let mut exchange = test::running_exchange(invocation.exchange_id.as_str());
+            exchange.session_id = owner.session_id().as_str().to_owned();
+            exchange.agent_id = owner.agent_id().as_str().to_owned();
+            store.save_event_exchange_opening(&exchange)?;
+        }
+        crate::provider::test_support::ProviderTestSession::from_native_in(native, directory)
+    }
+
     #[test]
     fn replay_rejects_tools_and_control_mutations() {
         let mut output = ProviderCompletion::default();
@@ -672,12 +693,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn provider_cancellation_reaches_broker_without_another_retry() -> Result<()> {
         for failure_count in [0, 1] {
-            let directory = tempfile::tempdir()?;
+            let directory = Arc::new(tempfile::tempdir()?);
             let trace = std::sync::Arc::new(TraceStore::open(directory.path())?);
             let submission_store =
                 super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
             let (native, log) = provider(failure_count, Ending::Cancelled);
-            let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+            let provider = fixture_session(native, directory)?;
             let (sink, mut stream) = crate::provider::events::channel(scope());
             let error = prompt(&provider, request(), Some(sink), &trace, &submission_store)
                 .await
@@ -730,13 +751,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_during_delay_never_dispatches_another_attempt() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = Arc::new(tempfile::tempdir()?);
         let trace = std::sync::Arc::new(TraceStore::open(directory.path())?);
         let submission_store =
             super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
         trace.configure(crate::trace::LogLevel::Trace)?;
         let (native, log) = provider(6, Ending::Completed);
-        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+        let provider = fixture_session(native, directory)?;
         let (sink, mut stream) = crate::provider::events::channel(scope());
         {
             let pending = prompt(&provider, request(), Some(sink), &trace, &submission_store);

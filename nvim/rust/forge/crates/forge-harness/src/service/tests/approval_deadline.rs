@@ -140,7 +140,7 @@ pub(super) async fn start_controller(
     native: Arc<crate::provider::test_support::EventFixtureProvider>,
 ) -> Result<(
     Arc<SessionController>,
-    crate::provider::test_support::ProviderTestSession,
+    Arc<crate::provider::Provider>,
     forge_protocol::outbound::MessageSender,
     tokio::task::JoinHandle<Result<()>>,
 )> {
@@ -154,7 +154,7 @@ async fn start_recording_controller(
     frames: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 ) -> Result<(
     Arc<SessionController>,
-    crate::provider::test_support::ProviderTestSession,
+    Arc<crate::provider::Provider>,
     forge_protocol::outbound::MessageSender,
     tokio::task::JoinHandle<Result<()>>,
 )> {
@@ -163,12 +163,13 @@ async fn start_recording_controller(
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
     let mut broker = HarnessBroker::initialize(initialize(root, "mock"))?;
-    let provider =
-        crate::provider::test_support::ProviderTestSession::from_native_with_permissions(
-            native,
-            broker.permission_coordinator(),
-        )?;
-    broker.set_provider_for_test(provider.provider_handle());
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native,
+    );
+    broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
@@ -188,7 +189,7 @@ async fn start_recording_controller(
 /// Stop the controller's owner, provider, and session services after a scenario.
 pub(super) async fn stop_controller(
     controller: Arc<SessionController>,
-    provider: crate::provider::test_support::ProviderTestSession,
+    provider: Arc<crate::provider::Provider>,
     reader: tokio::task::JoinHandle<Result<()>>,
 ) -> Result<()> {
     controller.input_stopping.store(true, Ordering::Release);
@@ -196,7 +197,7 @@ pub(super) async fn stop_controller(
     // The paused clock runs this bound out at once when a wedged owner never shuts down.
     let teardown = tokio::time::timeout(Duration::from_secs(3600), async {
         controller.finish_exchange_owner().await?;
-        provider.provider_handle().shutdown().await?;
+        provider.shutdown().await?;
         controller.finish_session_events().await
     })
     .await
@@ -205,6 +206,57 @@ pub(super) async fn stop_controller(
     reader.abort();
     drop(controller);
     teardown
+}
+
+/// Reopen the saved transcript and expand the tool sections the editor would request.
+fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
+    use forge_buffer::{
+        identity::{DocumentId, ViewId},
+        node::{NodeDisplay, NodeKind},
+        width::WidthProfile,
+    };
+
+    let store = SqliteStore::read_only(&controller.data_root)?;
+    if !store.uses_event_history() {
+        let mut rows = Vec::new();
+        for entry in &controller.observer.snapshot()?.timeline {
+            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
+                rows.extend(crate::buffer::projection::tests::project_rows_expanded(entry)?);
+            }
+        }
+        return Ok(rows);
+    }
+
+    let document = DocumentId("approval-test-document".into());
+    let view = ViewId("approval-test-view".into());
+    let width = WidthProfile::default();
+    let questions = controller.questions.snapshot()?;
+    let mut presentation = crate::buffer::session::SessionPresentation::new(
+        controller.observer.session_id().to_owned(),
+    );
+    presentation.initialize(Vec::new())?;
+    let initial = presentation
+        .open_with_history(&store, document.clone(), view.clone(), width.clone())
+        .context("open indexed approval transcript")?;
+    let mut snapshot = initial.transcript;
+    let mut opened = std::collections::HashSet::new();
+    let mut sequence = 0;
+    loop {
+        let folded = snapshot.block.iter().filter_map(|block| block.metadata.node.as_ref())
+            .find(|node| {
+                matches!(node.kind, NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool)
+                    && node.display != NodeDisplay::Full && opened.insert(node.id.0.clone())
+            });
+        let Some(node) = folded else { break };
+        sequence += 1;
+        presentation.dispatch(serde_json::from_value(json!({
+            "operation": "node", "document": document, "view": view, "sequence": sequence,
+            "node": node.id.0, "generation": node.generation, "action": "set_expansion",
+            "expanded": true, "rows": 64, "width": width,
+        }))?, &questions).with_context(|| format!("expand {:?} {:?}", node.kind, node.id))?;
+        snapshot = presentation.snapshot(&document)?;
+    }
+    Ok(snapshot.block.iter().flat_map(|block| block.text.wire_rows()).map(str::to_owned).collect())
 }
 
 /// Run one scenario whose first turn asks for the gated command and ends with `first_outcome`.
@@ -269,12 +321,7 @@ async fn run_expiring_approval(
         }
         let exchanges = SqliteStore::open(&controller.data_root)?
             .list_exchange(controller.observer.session_id())?;
-        let mut rows = Vec::new();
-        for entry in &controller.observer.snapshot()?.timeline {
-            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                rows.extend(crate::buffer::projection::tests::project_rows(entry)?);
-            }
-        }
+        let rows = transcript_rows(&controller)?;
         Ok::<_, anyhow::Error>((exchanges, kinds, rows))
     }
     .await;
@@ -902,12 +949,7 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             "the exchange did not keep the expiry: {:?}",
             exchange.tool_timeout
         );
-        let mut rows = Vec::new();
-        for entry in &controller.observer.snapshot()?.timeline {
-            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                rows.extend(crate::buffer::projection::tests::project_rows(entry)?);
-            }
-        }
+        let rows = transcript_rows(&controller)?;
         ensure!(
             rows.iter().any(|row| row
                 .contains("Stopped: `Held fixture command` exceeded its 10m tool timeout.")),
@@ -917,19 +959,11 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             !rows.iter().any(|row| row.contains("held-command")),
             "the stop reason repeated the tool's identifier: {rows:#?}"
         );
-        let mut expanded = Vec::new();
-        for entry in &controller.observer.snapshot()?.timeline {
-            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                expanded.extend(crate::buffer::projection::tests::project_rows_expanded(
-                    entry,
-                )?);
-            }
-        }
         ensure!(
-            expanded
+            rows
                 .iter()
                 .any(|row| row.contains("Failed: timed out after 10m; execution stopped.")),
-            "the tool row did not record its timeout: {expanded:#?}"
+            "the tool row did not record its timeout: {rows:#?}"
         );
         // The editor shows each provider error as a notice, and the expiry used to arrive twice.
         let notices = frames
@@ -1007,17 +1041,7 @@ async fn harness_refusal_before_any_approval_shows_its_reason_on_the_tool_row() 
                 && resolution[0]["Resolved"]["scope"]["Item"]["item_id"] == COMMAND_ITEM,
             "the refusal was not recorded on its item: {resolution}"
         );
-        let rows = {
-            let mut rows = Vec::new();
-            for entry in &controller.observer.snapshot()?.timeline {
-                if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                    rows.extend(crate::buffer::projection::tests::project_rows_expanded(
-                        entry,
-                    )?);
-                }
-            }
-            rows
-        };
+        let rows = transcript_rows(&controller)?;
         let text = rows.join(
             "
 ",

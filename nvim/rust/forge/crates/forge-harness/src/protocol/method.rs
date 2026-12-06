@@ -107,6 +107,9 @@ pub enum RuntimeMethod {
     SessionPermissionSet,
     #[serde(rename = "session.prompt.submit")]
     SessionPromptSubmit,
+    /// Recall one authored composer draft across sessions.
+    #[serde(rename = "session.prompt.history.recall")]
+    SessionPromptHistoryRecall,
     #[serde(rename = "session.prompt.history.record")]
     SessionPromptHistoryRecord,
     #[serde(rename = "session.plan.accept")]
@@ -158,8 +161,6 @@ pub enum RuntimeMethod {
     /// Attach an accepted session input to a diff change.
     #[serde(rename = "session.status.question.save")]
     SessionStatusQuestionSave,
-    #[serde(rename = "session.exchange.comment.save")]
-    SessionExchangeCommentSave,
     #[serde(rename = "session.exchange.rollback.prepare")]
     SessionExchangeRollbackPrepare,
     #[serde(rename = "session.exchange.rollback.apply")]

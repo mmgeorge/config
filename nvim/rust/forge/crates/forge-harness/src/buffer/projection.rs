@@ -24,6 +24,7 @@ use super::tool::ToolOutputView;
 use super::transcript::TranscriptRenderer;
 
 mod checks;
+pub(crate) use checks::CheckRunFacts;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -40,6 +41,18 @@ pub enum TranscriptAction {
         syntax: bool,
         #[serde(skip)]
         checkpoint: Option<SavedCheckpoint>,
+    },
+    CheckpointDiff {
+        #[serde(skip)]
+        source: crate::storage::IndexedCheckpointDiff,
+    },
+    ProviderChanges {
+        #[serde(skip)]
+        source: crate::storage::IndexedFileChanges,
+    },
+    IndexedPlanPatch {
+        #[serde(skip)]
+        source: crate::storage::IndexedPlanPatch,
     },
     File {
         path: String,
@@ -99,6 +112,12 @@ pub struct SavedCheckpoint {
     pub after: String,
 }
 
+pub(crate) struct RetainedFileChange {
+    pub entry: ProjectedEntry,
+    pub state: crate::turn::ToolState,
+    pub failed: bool,
+}
+
 pub struct ProjectedEntry {
     pub(super) status: super::status::StatusProjection,
     pub(crate) workspace_error: Option<String>,
@@ -106,6 +125,7 @@ pub struct ProjectedEntry {
     pub prompt: Vec<BlockId>,
     pub action: HashMap<TargetId, TranscriptAction>,
     pub tool: HashMap<super::identity::DisplayId, ToolOutputView>,
+    pub(crate) text_body: HashMap<BlockId, crate::storage::DocumentTextBody>,
     pub(super) tool_groups: HashMap<String, ToolGroupSummary>,
     pub(super) exchange_headings: HashMap<String, ExchangeHeading>,
     pub(super) message_tail: HashMap<BlockId, super::message::MessageTail>,
@@ -137,12 +157,446 @@ pub(super) struct ActivityTail {
 }
 
 impl ProjectedEntry {
+    /// Preserve the answered-question heading and one owned branch for every recorded reply.
+    pub(crate) fn retained_answered_questions(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: BlockId,
+        answers: &[RetainedQuestionAnswer],
+    ) -> Result<Self> {
+        let first = answers.first().context("answered question group is empty")?;
+        let renderer = TranscriptRenderer::new(width)?;
+        let noun = if answers.len() == 1 { "question" } else { "questions" };
+        let mut heading = renderer.literal(id.clone(), &format!("▸ Answered {} {noun}", answers.len()), 0)?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        TranscriptRenderer::heading_marker(&mut heading, "ForgeHarnessPrompt");
+        heading.metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition { row: heading.text.row_count(), column: 0 },
+            },
+            capture: "ForgeHarnessPrompt".into(),
+            priority: 100,
+        });
+        let mut projected = Self::retained_block(heading, width, true)?;
+        retained_question_action(&mut projected, TargetId(id.0.clone()), &first.question_set);
+        for answer in answers {
+            let branch = format!("{}:question:{}", id.0, answer.question.id);
+            let mut question = renderer.literal(BlockId(branch.clone()), &answer.question.question, 2)?;
+            question.metadata.transcript_exchange = Some(exchange_id.to_owned());
+            let mut question = Self::retained_block(question, width, false)?;
+            retained_question_action(&mut question, TargetId(branch.clone()), &answer.question_set);
+            projected.retain_rows([question]);
+            for (index, option) in answer.question.options.iter().enumerate() {
+                let mut block = renderer.literal(
+                    BlockId(format!("{branch}:option:{index}")),
+                    &format!("○ {}: {}", option.label, option.description),
+                    4,
+                )?;
+                block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                projected.retain_rows([Self::retained_block(block, width, false)?]);
+            }
+            let mut reply = renderer.literal(
+                BlockId(format!("{branch}:answer")), &format!("● You answered: {}", answer.answer), 4,
+            )?;
+            reply.metadata.transcript_exchange = Some(exchange_id.to_owned());
+            TranscriptRenderer::heading_marker(&mut reply, "ForgeHarnessPrompt");
+            projected.retain_rows([Self::retained_block(reply, width, true)?]);
+        }
+        Self::retained_fold(&mut projected.entry.block, 0, NodeKind::Group)?;
+        Ok(projected)
+    }
+
+    /// Project durable prose through the same Markdown links and source-decoration pipeline as live prose.
+    pub(crate) fn retained_prose(
+        id: BlockId,
+        text: &str,
+        role: MarkdownRole,
+        node: Option<NodeState>,
+        exchange_id: &str,
+        width: &WidthProfile,
+    ) -> Result<Self> {
+        let mut rendered = render_message(&id, text, Some(role), 2, width, &Default::default())?;
+        rendered.block.metadata.node = node;
+        rendered.block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut entry = Self::retained_block(rendered.block, width, false)?;
+        entry.action = rendered.action;
+        entry.syntax = rendered.syntax;
+        Ok(entry)
+    }
+
+    /// Render a Plan artifact's persisted heading and retain its exact submitted patch address.
+    pub(crate) fn retained_plan_patch(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        stats: forge_diff::patch::PatchStats,
+        source: crate::storage::IndexedPlanPatch,
+    ) -> Result<Self> {
+        Self::retained_patch(width, exchange_id, id, label, source.subject(), stats, TranscriptAction::IndexedPlanPatch { source })
+    }
+
+    /// Render the current parent name and keep navigation tied to its durable session ID.
+    pub(crate) fn retained_fork_origin(
+        width: &WidthProfile,
+        session_id: &str,
+        parent_id: String,
+        parent_name: &str,
+    ) -> Result<Self> {
+        let id = format!("{session_id}:fork-origin");
+        let name = if parent_name.trim().is_empty() { parent_id.as_str() } else { parent_name };
+        let mut block = TranscriptRenderer::new(width)?
+            .literal(BlockId(id.clone()), &format!("◇ Forked from {name}"), 2)?;
+        let heading_rows = block.text.row_count();
+        TranscriptRenderer::prepare_event(&mut block, heading_rows);
+        let target = TargetId(id);
+        let range = super::changes::whole_block(&block);
+        block.metadata.target.push(TargetRange { id: target.clone(), range });
+        let mut projected = Self::retained_block(block, width, false)?;
+        projected.action.insert(target, TranscriptAction::Session { session_id: parent_id });
+        Ok(projected)
+    }
+
+    /// Retain the Edits heading and defer its saved checkpoint sources until expansion.
+    pub(crate) fn retained_edits(
+        width: &WidthProfile,
+        exchange_id: &str,
+        stats: forge_diff::patch::PatchStats,
+        source: crate::storage::IndexedCheckpointDiff,
+    ) -> Result<Self> {
+        Self::retained_patch(
+            width, exchange_id, format!("{exchange_id}:results:changes"), "Edits", "file", stats,
+            TranscriptAction::CheckpointDiff { source },
+        )
+    }
+
+    /// Retain the native file-change summary and defer its reported operations.
+    pub(crate) fn retained_file_changes(
+        width: &WidthProfile,
+        exchange_id: &str,
+        call_id: super::identity::DisplayId,
+        summary: crate::storage::EditsSummary,
+        source: crate::storage::IndexedFileChanges,
+    ) -> Result<Self> {
+        Self::retained_reported_changes(width, exchange_id, format!("{call_id}:changes"), "Changed", summary, source)
+    }
+
+    /// Keep the host callback heading stable across settlement and defer its patch.
+    pub(crate) fn retained_host_file_changes(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        summary: crate::storage::EditsSummary,
+        source: crate::storage::IndexedFileChanges,
+    ) -> Result<Self> {
+        Self::retained_reported_changes(width, exchange_id, id, "Host file changes", summary, source)
+    }
+
+    fn retained_reported_changes(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        summary: crate::storage::EditsSummary,
+        source: crate::storage::IndexedFileChanges,
+    ) -> Result<Self> {
+        let action = TranscriptAction::ProviderChanges { source };
+        match summary {
+            crate::storage::EditsSummary::Compared { files, additions, deletions } => {
+                let stats = forge_diff::patch::PatchStats { file_count: files, additions, deletions };
+                Self::retained_patch(width, exchange_id, id, label, "file", stats, action)
+            }
+            crate::storage::EditsSummary::Unavailable { reason } => {
+                let target = TargetId(id.clone());
+                let mut block = TranscriptRenderer::new(width)?.literal(
+                    BlockId(id), &format!("◇ {label}: preview unavailable ({reason})"), 2,
+                )?;
+                block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                TranscriptRenderer::heading_marker(&mut block, "Normal");
+                let range = super::changes::whole_block(&block);
+                block.metadata.target.push(TargetRange { id: target.clone(), range });
+                let mut projected = Self::retained_block(block, width, false)?;
+                projected.action.insert(target, action);
+                Ok(projected)
+            }
+        }
+    }
+
+    fn retained_patch(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        unit: &str,
+        stats: forge_diff::patch::PatchStats,
+        action: TranscriptAction,
+    ) -> Result<Self> {
+        let target = TargetId(id.clone());
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = super::changes::summary_heading(&renderer, BlockId(id.clone()), label, unit, "", stats)?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let range = super::changes::whole_block(&heading);
+        heading.metadata.target.push(TargetRange { id: target.clone(), range });
+        let mut projected = Self::retained_block(heading, width, false)?;
+        projected.entry.block.push(BufferBlock {
+            id: BlockId(format!("{id}:unloaded")),
+            text: Default::default(),
+            metadata: Default::default(),
+        });
+        Self::retained_fold(&mut projected.entry.block, 0, NodeKind::Changes)?;
+        TranscriptRenderer::fold_marker(&mut projected.entry.block[0]);
+        TranscriptRenderer::resolve_marker(&mut projected.entry.block[0])?;
+        projected.action.insert(target, action);
+        Ok(projected)
+    }
+
+    /// Identify a retained tool row before it is inserted into its group.
+    pub(crate) fn retains_tool(&self) -> bool {
+        !self.tool.is_empty()
+    }
+
+    /// Render the loaded calls under the stable fold for their original activity boundary.
+    pub(crate) fn retained_tool_group(
+        width: &WidthProfile,
+        exchange_id: &str,
+        boundary: i64,
+        rows: impl IntoIterator<Item = Self>,
+    ) -> Result<Self> {
+        let id = format!("history-tools:{boundary}");
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = renderer.literal(BlockId(id.clone()), "Tools", 0)?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut group = Self::retained_block(heading, width, false)?;
+        group.retain_rows(rows);
+        for output in group.tool.values_mut() {
+            output.group.clone_from(&id);
+        }
+        Self::retained_fold(&mut group.entry.block, 0, NodeKind::ToolGroup)?;
+        refresh_retained_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
+        Ok(group)
+    }
+
+    pub(crate) fn retained_file_change_group(
+        width: &WidthProfile,
+        exchange_id: &str,
+        boundary: i64,
+        changes: Vec<RetainedFileChange>,
+    ) -> Result<Self> {
+        use crate::turn::ToolState;
+
+        let running = changes.iter().filter(|change| change.state == ToolState::Running).count();
+        let denied = changes.iter().filter(|change| change.state == ToolState::Denied).count();
+        let unsuccessful = changes.iter().filter(|change| {
+            !matches!(change.state, ToolState::Running | ToolState::Denied)
+                && (change.failed || change.state != ToolState::Completed)
+        }).count();
+        let label = file_change_group_status(changes.len(), running, denied, unsuccessful);
+        let id = BlockId(format!("history-edits:{boundary}"));
+        let mut heading = TranscriptRenderer::new(width)?.literal(id, &label, 0)?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut group = Self::retained_block(heading, width, false)?;
+        group.retain_rows(changes.into_iter().map(|change| change.entry));
+        super::layout::nest_retained(&mut group.entry.block[1..], 2)?;
+        Self::retained_fold(&mut group.entry.block, 0, NodeKind::Changes)?;
+        TranscriptRenderer::heading_marker(&mut group.entry.block[0], "Normal");
+        Ok(group)
+    }
+
+    pub(crate) fn nest_retained(&mut self, from: usize) -> Result<()> {
+        super::layout::nest_retained(&mut self.entry.block[from..], 2)
+    }
+
+    /// Join indexed rows into the document owner for their exchange.
+    pub(crate) fn retain_rows(&mut self, rows: impl IntoIterator<Item = Self>) {
+        for mut row in rows {
+            self.entry.block.append(&mut row.entry.block);
+            self.prompt.append(&mut row.prompt);
+            self.action.extend(row.action);
+            self.tool.extend(row.tool);
+            self.text_body.extend(row.text_body);
+            self.syntax.extend(row.syntax);
+        }
+    }
+
+    /// Attach a retained fold to its stable heading and last loaded block.
+    pub(crate) fn retained_fold(
+        blocks: &mut [BufferBlock],
+        heading: usize,
+        kind: NodeKind,
+    ) -> Result<()> {
+        let end = blocks.last().context("retained section has no blocks")?;
+        let end = BlockAnchor {
+            block: end.id.clone(),
+            position: TextPosition { row: end.text.row_count(), column: 0 },
+        };
+        let heading = &mut blocks[heading];
+        let id = FoldId(heading.id.0.clone());
+        let open = kind == NodeKind::Exchange;
+        heading.metadata.fold.retain(|fold| fold.id != id);
+        heading.metadata.fold.push(FoldRange {
+            id: id.clone(),
+            start: TextPosition { row: heading.text.row_count(), column: 0 },
+            end,
+            closed: !open,
+            heading_start: Some(BlockAnchor {
+                block: heading.id.clone(),
+                position: TextPosition { row: 0, column: 0 },
+            }),
+            collapsed_suffix: None,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+        });
+        heading.metadata.node.get_or_insert_with(|| NodeState::new(
+            id,
+            kind,
+            if open { NodeDisplay::Full } else { NodeDisplay::Heading },
+        ));
+        super::nodes::link(blocks);
+        Ok(())
+    }
+
+    /// Register an indexed tool with the ordinary fold and output action.
+    pub(crate) fn retained_tool(
+        width: &WidthProfile,
+        exchange_id: &str,
+        call_id: super::identity::DisplayId,
+        call: &crate::turn::ToolCall,
+        mut output: ToolOutputView,
+        outcome: Option<String>,
+    ) -> Result<Self> {
+        let id = format!("{call_id}:tool");
+        let target = TargetId(id.clone());
+        let instant = crate::turn::ToolInstant::wall(0);
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = renderer.tool_header(
+            BlockId(id.clone()),
+            target.clone(),
+            super::transcript::ToolHeading::of(call, instant, false),
+        )?;
+        let preview = BlockId(format!("{call_id}:preview"));
+        let hidden = BlockId(format!("{call_id}:hidden"));
+        heading.metadata.fold.push(FoldRange {
+            id: FoldId(id.clone()),
+            start: TextPosition { row: 0, column: 0 },
+            end: BlockAnchor { block: hidden.clone(), position: TextPosition { row: 0, column: 0 } },
+            closed: true,
+            heading_start: None,
+            collapsed_suffix: None,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+        });
+        let mut node = NodeState::new(FoldId(id), NodeKind::Tool, NodeDisplay::Heading);
+        node.lifecycle = if call.state() == crate::turn::ToolState::Running {
+            NodeLifecycle::Live
+        } else {
+            NodeLifecycle::Settled
+        };
+        heading.metadata.node = Some(node);
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        TranscriptRenderer::fold_marker(&mut heading);
+        let mut entry = Self::retained_block(heading, width, false)?;
+        for id in [preview, hidden] {
+            entry.entry.block.push(BufferBlock {
+                id,
+                text: Default::default(),
+                metadata: Default::default(),
+            });
+        }
+        super::nodes::link(&mut entry.entry.block);
+        output.heading(call, instant);
+        output.conclude(outcome.filter(|_| call.state() != crate::turn::ToolState::Denied), None);
+        entry.action.insert(target, TranscriptAction::Tool { call_id });
+        entry.tool.insert(call_id, output);
+        Ok(entry)
+    }
+
+    /// Finish a history block with the same layout preparation used by the live timeline.
+    pub(crate) fn retained_block(
+        mut block: BufferBlock,
+        width: &WidthProfile,
+        prompt: bool,
+    ) -> Result<Self> {
+        TranscriptRenderer::resolve_marker(&mut block)?;
+        super::layout::materialize(&mut block)?;
+        super::message::prepare(&mut block, width)?;
+        let prompt = prompt.then(|| block.id.clone()).into_iter().collect();
+        Ok(Self {
+            status: super::status::StatusProjection::Unchanged,
+            workspace_error: None,
+            entry: TranscriptEntry { id: block.id.0.clone(), block: vec![block] },
+            prompt,
+            action: HashMap::new(),
+            tool: HashMap::new(),
+            text_body: HashMap::new(),
+            tool_groups: HashMap::new(),
+            exchange_headings: HashMap::new(),
+            message_tail: HashMap::new(),
+            response_tail: None,
+            checklist_tail: None,
+            activity_tail: None,
+            syntax: HashMap::new(),
+        })
+    }
+
     pub(super) fn require_workspace_preview(&self) -> Result<()> {
         if let Some(error) = &self.workspace_error {
             anyhow::bail!("Edits preview failed, retaining the previous document: {error}");
         }
         Ok(())
     }
+}
+
+/// Retain an answered question's original action and authored response.
+pub(crate) struct RetainedQuestionAnswer {
+    pub(crate) question_set: String,
+    pub(crate) question: crate::plan::PlanQuestion,
+    pub(crate) answer: String,
+}
+
+/// Attach the original question action to an answered opening's stable heading.
+pub(crate) fn retained_question_action(entry: &mut ProjectedEntry, target: TargetId, question_set_id: &str) {
+    let block = &mut entry.entry.block[0];
+    let range = super::changes::whole_block(block);
+    block.metadata.target.push(TargetRange { id: target.clone(), range });
+    entry.action.insert(target, TranscriptAction::Question { question_set_id: question_set_id.to_owned() });
+}
+
+/// Refresh Tools headings from the materialized calls under their original fold.
+fn refresh_retained_tool_labels<'tool>(
+    blocks: &mut [BufferBlock],
+    width: &WidthProfile,
+    output: impl Fn(super::identity::DisplayId) -> Option<&'tool ToolOutputView>,
+) -> Result<()> {
+    let mut calls = HashMap::<FoldId, Vec<&crate::turn::ToolCall>>::new();
+    for block in blocks.iter() {
+        let Some(node) = block.metadata.node.as_ref().filter(|node| node.kind == NodeKind::Tool) else {
+            continue;
+        };
+        if let Some(group) = &node.parent
+            && let Some((call, _)) = super::identity::DisplayId::from_node(&node.id.0)
+                .and_then(&output).and_then(ToolOutputView::header)
+        {
+            calls.entry(group.clone()).or_default().push(call);
+        }
+    }
+    for block in blocks {
+        let Some(node) = block.metadata.node.as_ref().filter(|node| node.kind == NodeKind::ToolGroup) else {
+            continue;
+        };
+        let Some(group) = calls.remove(&node.id) else {
+            continue;
+        };
+        let summary = ToolGroupSummary::of_calls(group, false, false);
+        let mut replacement = summary.refresh(block, width, crate::turn::ToolInstant::wall(0))?;
+        if let Some(fold) = replacement.metadata.fold.first_mut() {
+            fold.start.row = replacement.text.row_count();
+        }
+        *block = replacement;
+    }
+    Ok(())
 }
 
 pub(super) struct ProjectedMessage {
@@ -197,7 +651,7 @@ struct TimelineRenderer<'profile> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MarkdownRole {
+pub(crate) enum MarkdownRole {
     Response,
     Commentary,
     Message,
@@ -282,6 +736,128 @@ impl std::ops::DerefMut for RenderBlock {
 pub enum ProjectionSource<'source> {
     Entry(&'source TimelineEntry),
     Exchange(&'source Exchange),
+    /// A question selected by the indexed history reader.
+    RetainedQuestion {
+        identity: &'source str,
+        exchange_id: &'source str,
+        question: &'source crate::plan::PlanQuestionSet,
+        answer: Option<&'source str>,
+    },
+    RetainedPlanSubmission {
+        exchange_id: &'source str,
+        resolution: Option<&'source crate::exchange::PlanCommentResolution>,
+        artifact: Option<&'source crate::exchange::ArtifactChange>,
+        event: &'source crate::plan::ExchangePlanEvent,
+    },
+    RetainedRead {
+        exchange_id: &'source str,
+        id: &'source str,
+        read: ReadRow<'source>,
+    },
+    RetainedAgentSpawn {
+        delegation: &'source crate::agent::Delegation,
+        run: Option<&'source crate::agent::Agent>,
+    },
+    RetainedAgentSummary {
+        exchange_id: &'source str,
+        identity: &'source str,
+        runs: &'source [RetainedAgentRun<'source>],
+        closed: bool,
+        stop_started_ms: Option<i64>,
+    },
+    /// One settled Checks fold with its authenticated result records.
+    RetainedCheckGroup {
+        exchange_id: &'source str,
+        identity: &'source str,
+        runs: &'source [crate::checks::CheckRun],
+    },
+}
+
+/// The facts the indexed Agents summary needs for a selected assignment.
+pub struct RetainedAgentRun<'source> {
+    pub(crate) delegation: &'source crate::agent::Delegation,
+    pub(crate) run: &'source crate::agent::Agent,
+    pub(crate) exchange: Exchange,
+    pub(crate) files: Option<usize>,
+}
+
+/// Store the labels and stable actions of a settled Agents summary independently of width.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct RetainedAgentDisplay {
+    heading: String,
+    run: Vec<RetainedAgentLabel>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct RetainedAgentLabel {
+    delegation_id: String,
+    run_id: String,
+    label: String,
+}
+
+impl RetainedAgentDisplay {
+    /// Capture the completed child results already selected for a parent exchange.
+    pub(crate) fn capture(runs: &[RetainedAgentRun<'_>]) -> Option<Self> {
+        let finished: Vec<_> = runs.iter().filter(|run| run.exchange.is_finished()).map(|run| {
+            DelegatedAgent {
+                delegation: run.delegation,
+                run: run.run,
+                exchange: &run.exchange,
+                children: &[],
+                retained_files: run.files,
+            }
+        }).collect();
+        if finished.is_empty() {
+            return None;
+        }
+        let heading = agent_group_heading(0, runs.len(), &finished.iter().collect::<Vec<_>>());
+        let run = finished.iter().map(|run| RetainedAgentLabel {
+            delegation_id: run.delegation.id.clone(),
+            run_id: run.run.id.clone(),
+            label: agent_result_label(0, run),
+        }).collect();
+        Some(Self { heading, run })
+    }
+
+    /// Render the settled heading and optionally its compact child-result rows.
+    pub(crate) fn render(
+        &self,
+        width: &WidthProfile,
+        exchange_id: &str,
+        expanded: bool,
+    ) -> Result<ProjectedEntry> {
+        let renderer = TranscriptRenderer::new(width)?;
+        let id = format!("{exchange_id}:agents");
+        let mut heading = renderer.literal(BlockId(id.clone()), &self.heading, 0)?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut projected = ProjectedEntry::retained_block(heading, width, false)?;
+        if expanded {
+            for run in &self.run {
+                let id = format!("{id}:{}", run.delegation_id);
+                let mut block = renderer.literal(BlockId(id.clone()), &run.label, 2)?;
+                block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                let target = TargetId(id);
+                let range = super::changes::whole_block(&block);
+                block.metadata.target.push(TargetRange { id: target.clone(), range });
+                projected.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
+                projected.action.insert(target, TranscriptAction::Agent { run_id: run.run_id.clone() });
+            }
+        } else {
+            projected.entry.block.push(BufferBlock {
+                id: BlockId(format!("{id}:unloaded")),
+                text: Default::default(),
+                metadata: Default::default(),
+            });
+        }
+        ProjectedEntry::retained_fold(&mut projected.entry.block, 0, NodeKind::Group)?;
+        Ok(projected)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ReadRow<'source> {
+    Instruction(&'source forge_provider_api::InstructionRead),
+    Skill(&'source crate::skill::SkillRead),
 }
 
 impl<'source> From<&'source TimelineEntry> for ProjectionSource<'source> {
@@ -295,6 +871,12 @@ impl<'source> ProjectionSource<'source> {
         match self {
             Self::Entry(entry) => entry.id(),
             Self::Exchange(exchange) => exchange.id.clone(),
+            Self::RetainedQuestion { identity, .. } => identity.to_owned(),
+            Self::RetainedPlanSubmission { event, .. } => event.id.clone(),
+            Self::RetainedRead { id, .. } => id.to_owned(),
+            Self::RetainedAgentSpawn { delegation, .. } => delegation.id.clone(),
+            Self::RetainedAgentSummary { identity, .. }
+            | Self::RetainedCheckGroup { identity, .. } => identity.to_owned(),
         }
     }
 
@@ -303,6 +885,9 @@ impl<'source> ProjectionSource<'source> {
         let mut entry = match self {
             Self::Entry(entry) => entry,
             Self::Exchange(exchange) => return Some(exchange),
+            Self::RetainedQuestion { .. } | Self::RetainedPlanSubmission { .. }
+            | Self::RetainedRead { .. } | Self::RetainedAgentSpawn { .. }
+            | Self::RetainedAgentSummary { .. } | Self::RetainedCheckGroup { .. } => return None,
         };
         loop {
             match entry {
@@ -1356,12 +1941,29 @@ pub(super) fn checklist_blocks(
     order: usize,
     width: &WidthProfile,
 ) -> Result<Vec<BufferBlock>> {
+    if !section.is_last() {
+        return Ok(Vec::new());
+    }
+    let Some(checklist) = section.exchange.checklist.as_ref() else {
+        return Ok(Vec::new());
+    };
+    retained_checklist_blocks(checklist, &section.id(), section.is_finished(), order, width)
+}
+
+/// Render one retained checklist with the same identity and fold as a live section.
+pub(crate) fn retained_checklist_blocks(
+    checklist: &crate::exchange::ChecklistSnapshot,
+    section: &str,
+    finished: bool,
+    order: usize,
+    width: &WidthProfile,
+) -> Result<Vec<BufferBlock>> {
     let excerpts = super::source_excerpt::ExcerptCache::default();
     let mut display = super::identity::DisplayRegistry::default();
     let mut renderer = TimelineRenderer {
         excerpts: &excerpts,
         workspace_error: None,
-        display: display.project(section.exchange.id.clone()),
+        display: display.project(section.to_owned()),
         width: width.into(),
         margin: RenderMargin::default(),
         now_ms: 0,
@@ -1381,7 +1983,7 @@ pub(super) fn checklist_blocks(
         expansion: &HashMap::new(),
         tool_limit: &HashMap::new(),
     };
-    renderer.provider_checklist(section)?;
+    renderer.checklist(checklist, section, finished)?;
     let mut block = renderer
         .block
         .into_iter()
@@ -1399,12 +2001,31 @@ pub(super) fn checklist_blocks(
     {
         node.order = order;
     }
-    let section_id = section.id();
     for block in &mut block {
-        block.metadata.transcript_exchange = Some(section_id.to_string());
+        block.metadata.transcript_exchange = Some(section.to_owned());
         TranscriptRenderer::resolve_marker(block)?;
     }
     Ok(block)
+}
+
+/// Summarize the provider's current checklist using the same heading in live and settled rows.
+pub(crate) fn retained_checklist_heading(checklist: &crate::exchange::ChecklistSnapshot) -> Option<String> {
+    use crate::provider::ChecklistStatus;
+
+    if checklist.current.is_empty() {
+        return None;
+    }
+    let completed = checklist.current.iter().filter(|item| item.status == ChecklistStatus::Completed).count();
+    let mut heading = format!(
+        "Provider-reported checklist · {completed}/{} completed", checklist.current.len(),
+    );
+    if let Some(name) = checklist.heading_name() {
+        heading.push_str(&format!(" · {name}"));
+    }
+    if !checklist.superseded.is_empty() {
+        heading.push_str(&format!(" · {} superseded", checklist.superseded.len()));
+    }
+    Some(heading)
 }
 
 fn render_message(
@@ -1509,6 +2130,36 @@ pub(super) fn project_with_options(
         ProjectionSource::Exchange(exchange) => {
             projection.interaction(exchange, &HashMap::new(), 0)?
         }
+        ProjectionSource::RetainedQuestion { identity, question, answer, .. } => {
+            projection.question(identity, question, answer)?
+        }
+        ProjectionSource::RetainedPlanSubmission { resolution, artifact, event, .. } => {
+            if let Some(resolution) = resolution {
+                projection.plan_comment_resolution(resolution)?;
+            }
+            if let Some(artifact) = artifact {
+                let label = if artifact.declaration.is_some() { None } else { submitted_artifact_label(event) };
+                projection.artifact_change(artifact, label.as_deref())?;
+            }
+            projection.plan_event(event)?;
+        }
+        ProjectionSource::RetainedRead { id, read, .. } => projection.read_row(id, read)?,
+        ProjectionSource::RetainedAgentSpawn { delegation, run } => {
+            projection.agent_spawn(delegation, run)?;
+        }
+        ProjectionSource::RetainedAgentSummary { identity, runs, closed, stop_started_ms, .. } => {
+            let delegates: Vec<_> = runs.iter().map(|run| DelegatedAgent {
+                delegation: run.delegation,
+                run: run.run,
+                exchange: &run.exchange,
+                children: &[],
+                retained_files: run.files,
+            }).collect();
+            projection.agent_group(identity, &delegates, closed, stop_started_ms)?;
+        }
+        ProjectionSource::RetainedCheckGroup { identity, runs, .. } => {
+            projection.check_group(identity, runs.iter())?;
+        }
     }
     if projection.block.is_empty() {
         if matches!(entry, ProjectionSource::Entry(TimelineEntry::Status { .. })) {
@@ -1589,9 +2240,20 @@ pub(super) fn project_with_options(
             next_order,
         }
     });
+    let exchange_id = match entry {
+        ProjectionSource::RetainedQuestion { exchange_id, .. }
+        | ProjectionSource::RetainedPlanSubmission { exchange_id, .. }
+        | ProjectionSource::RetainedRead { exchange_id, .. }
+        | ProjectionSource::RetainedAgentSummary { exchange_id, .. }
+        | ProjectionSource::RetainedCheckGroup { exchange_id, .. } => Some(exchange_id),
+        ProjectionSource::RetainedAgentSpawn { delegation, .. } => Some(delegation.parent_exchange_id.as_str()),
+        ProjectionSource::Entry(_) | ProjectionSource::Exchange(_) => {
+            exchange.map(|exchange| exchange.id.as_str())
+        }
+    };
     for block in &mut blocks {
         if block.metadata.transcript_exchange.is_none() {
-            block.metadata.transcript_exchange = exchange.map(|exchange| exchange.id.clone());
+            block.metadata.transcript_exchange = exchange_id.map(str::to_owned);
         }
         TranscriptRenderer::resolve_marker(block)?;
         super::layout::materialize(block)?;
@@ -1602,7 +2264,15 @@ pub(super) fn project_with_options(
             ProjectionSource::Entry(entry) => {
                 super::status::StatusProjection::render(entry, width, now_ms)?
             }
-            ProjectionSource::Exchange(_) => super::status::StatusProjection::Unchanged,
+            ProjectionSource::Exchange(_)
+            | ProjectionSource::RetainedQuestion { .. }
+            | ProjectionSource::RetainedPlanSubmission { .. }
+            | ProjectionSource::RetainedRead { .. }
+            | ProjectionSource::RetainedAgentSpawn { .. }
+            | ProjectionSource::RetainedAgentSummary { .. }
+            | ProjectionSource::RetainedCheckGroup { .. } => {
+                super::status::StatusProjection::Unchanged
+            }
         },
         workspace_error: projection.workspace_error,
         entry: TranscriptEntry {
@@ -1612,6 +2282,7 @@ pub(super) fn project_with_options(
         action: projection.action,
         prompt: projection.prompt,
         tool: projection.tool,
+        text_body: HashMap::new(),
         tool_groups: projection.tool_groups,
         exchange_headings: projection.exchange_headings,
         message_tail: projection.message_tail,
@@ -1622,7 +2293,34 @@ pub(super) fn project_with_options(
     })
 }
 
+fn submitted_artifact_label(event: &crate::plan::ExchangePlanEvent) -> Option<String> {
+    use crate::plan::{PlanEventContent, PlanLifecycleKind};
+
+    match &event.content {
+        PlanEventContent::Lifecycle { title, lifecycle }
+            if matches!(lifecycle.kind, PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated) =>
+        {
+            Some(format!("Artifact: {title} (revision {})", lifecycle.model_revision))
+        }
+        _ => None,
+    }
+}
+
 impl<'profile> TimelineRenderer<'profile> {
+    fn agent_spawn(&mut self, delegation: &crate::agent::Delegation, run: Option<&crate::agent::Agent>) -> Result<()> {
+        let text = match run {
+            Some(run) => format!("◇ Spawned {}{}", run.label(), agent_selection_label(run)),
+            None => "◇ Spawned agent".into(),
+        };
+        self.literal(
+            &delegation.id,
+            &text,
+            Some(TranscriptAction::Agent {
+                run_id: run.map_or_else(|| delegation.child_agent_id.clone(), |run| run.id.clone()),
+            }),
+        )
+    }
+
     fn entry(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.entry_content(entry, depth))
     }
@@ -2091,66 +2789,11 @@ impl<'profile> TimelineRenderer<'profile> {
                 delegated.exchange.is_finished() && !cancelled_by_stop
             })
             .collect::<Vec<_>>();
-        let Some((first, rest)) = finished.split_first() else {
+        if finished.is_empty() {
             return Ok(());
-        };
-        let completed = finished
-            .iter()
-            .filter(|delegated| delegated.exchange.state() == ExchangeState::Complete)
-            .count();
-        // Children run concurrently, so the heading reports the span from the first child's
-        // creation to the last child's settlement rather than the sum of their durations.
-        let first_created_ms = finished
-            .iter()
-            .map(|delegated| delegated.exchange.created_at_ms)
-            .min();
-        let last_completed_ms = finished
-            .iter()
-            .filter_map(|delegated| delegated.exchange.completed_at_ms())
-            .max();
-        let longest_ms = finished
-            .iter()
-            .map(|delegated| delegated.exchange.elapsed(self.now_ms))
-            .max()
-            .unwrap_or_default();
-        let wall_ms = match (first_created_ms, last_completed_ms) {
-            (Some(created), Some(completed)) => u64::try_from(completed - created)
-                .unwrap_or_default()
-                .max(longest_ms),
-            _ => longest_ms,
-        };
-        let mut sections = vec![format!(
-            "Agents · {completed}/{} completed · {}s",
-            latest_runs.len(),
-            wall_ms / 1000
-        )];
-        let tally = finished
-            .iter()
-            .fold(ToolTally::default(), |tally, delegated| ToolTally {
-                successful: tally.successful + delegated.exchange.tool_counter.completed,
-                denied: tally.denied + delegated.exchange.tool_counter.denied,
-                total: tally.total + delegated.exchange.tool_counter.total,
-            });
-        let tool_ms = finished
-            .iter()
-            .map(|delegated| {
-                delegated
-                    .exchange
-                    .metrics
-                    .tool_ms(delegated.exchange.elapsed(self.now_ms))
-            })
-            .sum::<Option<u64>>();
-        if let Some(tools) = tool_count_label(tally, tool_ms) {
-            sections.push(tools);
         }
-        let mut usage = first.exchange.usage();
-        for delegated in rest {
-            usage.accumulate(&delegated.exchange.usage());
-        }
-        if let Some(tokens) = token_usage_label(&usage) {
-            sections.push(tokens);
-        }
-        self.literal(identity, &sections.join(" │ "), None)?;
+        let heading = agent_group_heading(self.now_ms, latest_runs.len(), &finished);
+        self.literal(identity, &heading, None)?;
         let section = self.begin_section(2);
         for delegated in finished {
             self.agent_result(identity, delegated)?;
@@ -2162,22 +2805,10 @@ impl<'profile> TimelineRenderer<'profile> {
     fn agent_result(&mut self, identity: &str, delegated: &DelegatedAgent<'_>) -> Result<()> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
             let exchange = delegated.exchange;
-            let (marker, outcome) = match exchange.state() {
-                ExchangeState::Complete => ("✓", "Ran"),
-                ExchangeState::Cancelled => ("✗", "Cancelled"),
-                ExchangeState::Interrupted => ("✗", "Interrupted"),
-                _ => ("✗", "Failed"),
-            };
-            let heading = format!(
-                "{marker} {}{} · {outcome} {}s",
-                delegated.run.label(),
-                agent_selection_label(delegated.run),
-                exchange.elapsed(self.now_ms) / 1000,
-            );
             let leaf = format!("{identity}:{}", delegated.delegation.id);
             self.literal(
                 &leaf,
-                &agent_metrics_summary(exchange, self.now_ms, heading),
+                &agent_result_label(self.now_ms, delegated),
                 Some(TranscriptAction::Agent {
                     run_id: delegated.run.id.clone(),
                 }),
@@ -2416,20 +3047,9 @@ impl<'profile> TimelineRenderer<'profile> {
             let [previous, restarted] = attempts else {
                 unreachable!()
             };
-            if !matches!(
-                previous.state(),
-                crate::turn::TurnState::Finished {
-                    outcome: crate::turn::TurnOutcome::Interrupted
-                }
-            ) {
-                continue;
-            }
-            if let Some(label) = restarted
-                .access_label()
-                .filter(|label| previous.access_label() != Some(*label))
-            {
+            if let Some(label) = restarted.restarted_access_after(previous) {
                 let block = TranscriptRenderer::new(self.content_width())?
-                    .restarted_turn(BlockId(format!("{id}:restart:{}", restarted.id())), label)?;
+                    .restarted_turn(TranscriptRenderer::restarted_turn_id(&id, restarted.id()), label)?;
                 self.push(block)?;
             }
         }
@@ -2537,18 +3157,7 @@ impl<'profile> TimelineRenderer<'profile> {
                     },
             } = turn.state()
             {
-                use forge_provider_api::turn::TurnCompletionReason;
-                let notice = match reason {
-                    TurnCompletionReason::Normal => None,
-                    TurnCompletionReason::Refusal => Some("The provider refused to continue."),
-                    TurnCompletionReason::TokenLimit => {
-                        Some("The provider stopped because it reached its token limit.")
-                    }
-                    TurnCompletionReason::RequestLimit => Some(
-                        "The provider stopped because this turn reached its model-request limit.",
-                    ),
-                };
-                if let Some(notice) = notice {
+                if let Some(notice) = turn_stop_notice(reason) {
                     self.literal(
                         &format!("{id}:turn:{}:stop-reason", turn.id()),
                         notice,
@@ -2648,11 +3257,8 @@ impl<'profile> TimelineRenderer<'profile> {
                 command
             })
             .collect();
-        let heading = format!(
-            "Checks · {} · {}",
-            super::duration::duration_label(runs.iter().map(|run| run.duration_ms()).sum()),
-            checks::check_summary(&combined)
-        );
+        let facts: Vec<_> = runs.iter().map(|run| CheckRunFacts::capture(run)).collect();
+        let (heading, _) = CheckRunFacts::group(&facts).context("check group lost its runs")?;
         self.checks(&combined, false, Some(&heading))
     }
 
@@ -3106,26 +3712,10 @@ Action",
                     }
                 },
                 ExchangeNode::SkillRead { id, read, .. } => {
-                    self.literal(
-                        id,
-                        &format!("≡ Skill · {}", read.name),
-                        Some(TranscriptAction::File {
-                            path: read.path.clone(),
-                            line: 1,
-                            column: None,
-                        }),
-                    )?;
+                    self.read_row(id, ReadRow::Skill(read))?;
                 }
                 ExchangeNode::InstructionRead { id, read, .. } => {
-                    self.literal(
-                        id,
-                        &format!("≡ Instruction · {}", instruction_display_path(&read.path)),
-                        Some(TranscriptAction::File {
-                            path: read.path.clone(),
-                            line: 1,
-                            column: None,
-                        }),
-                    )?;
+                    self.read_row(id, ReadRow::Instruction(read))?;
                 }
                 ExchangeNode::Compaction { id, compaction } => {
                     self.compaction(id, compaction, compaction_restarted(section, compaction))?
@@ -3220,20 +3810,7 @@ Action",
                             TimelineEntry::AgentLifecycle { run, .. } => Some(run.as_ref()),
                             _ => None,
                         });
-                    let text = match run {
-                        Some(run) => {
-                            format!("◇ Spawned {}{}", run.label(), agent_selection_label(run))
-                        }
-                        None => "◇ Spawned agent".into(),
-                    };
-                    self.literal(
-                        &agent.id,
-                        &text,
-                        Some(TranscriptAction::Agent {
-                            run_id: run
-                                .map_or_else(|| agent.child_agent_id.clone(), |run| run.id.clone()),
-                        }),
-                    )?;
+                    self.agent_spawn(agent, run)?;
                 }
                 ExchangeNode::QuestionPresented {
                     id,
@@ -3244,17 +3821,7 @@ Action",
                 }
                 ExchangeNode::QuestionWithdrawn { .. } => {}
                 ExchangeNode::PlanCommentResolution { resolution } => {
-                    for (index, annotation) in resolution.annotation.iter().enumerate() {
-                        let identity = format!("{}:comment:{index}", resolution.id);
-                        self.literal(&identity, &format!("▸ Resolved {}", annotation.label), None)?;
-                        let section = self.begin_section(2);
-                        self.markdown(
-                            &format!("{identity}:body"),
-                            &annotation.body,
-                            MarkdownRole::Detail,
-                        )?;
-                        self.finish_section(section, &identity, true);
-                    }
+                    self.plan_comment_resolution(resolution)?;
                 }
                 ExchangeNode::ImplementationReport {
                     id,
@@ -3320,81 +3887,81 @@ Action",
                     self.verification_result(&section.id(), id, result)?;
                 }
                 ExchangeNode::ArtifactChange { change } => {
-                    if let Some(declaration) = &change.declaration {
-                        let revision_request = change.revision_request;
-                        let revision_section = if revision_request {
-                            self.literal(
-                                &format!("{}:request", change.id),
-                                &format!(
-                                    "▸ Plan revision requested · revision {}",
-                                    declaration.revision
-                                ),
-                                None,
-                            )?;
-                            Some(self.begin_section(2))
-                        } else {
-                            None
-                        };
-                        if let Some(reason) = &declaration.reason {
-                            self.literal(&format!("{}:reason", change.id), reason, None)?;
-                        }
-                        self.diff(
-                            &change.id,
-                            if revision_request {
-                                "Changes"
-                            } else {
-                                "Proposed changes"
-                            },
-                            &change.diff_text,
-                            "",
-                            None,
-                            Some((declaration, false)),
-                        )?;
-                        self.diff(
-                            &format!("{}:document", change.id),
-                            "Plan overview",
-                            &declaration.document_diff,
-                            "",
-                            None,
-                            Some((declaration, true)),
-                        )?;
-                        if let Some(section) = revision_section {
-                            self.finish_section(section, &format!("{}:request", change.id), true);
-                        }
-                        continue;
-                    }
-                    let label = visible
-                        .iter()
-                        .skip(position + 1)
-                        .take_while(|node| !matches!(node, ExchangeNode::ArtifactChange { .. }))
-                        .find_map(|node| match node {
-                            ExchangeNode::PlanEvent { event } => match &event.content {
-                                crate::plan::PlanEventContent::Lifecycle { title, lifecycle }
-                                    if matches!(
-                                        lifecycle.kind,
-                                        crate::plan::PlanLifecycleKind::Created
-                                            | crate::plan::PlanLifecycleKind::RevisionCreated
-                                    ) =>
-                                {
-                                    Some(format!(
-                                        "Artifact: {title} (revision {})",
-                                        lifecycle.model_revision
-                                    ))
-                                }
+                    let label = if change.declaration.is_some() {
+                        None
+                    } else {
+                        visible.iter()
+                            .skip(position + 1)
+                            .take_while(|node| !matches!(node, ExchangeNode::ArtifactChange { .. }))
+                            .find_map(|node| match node {
+                                ExchangeNode::PlanEvent { event } => submitted_artifact_label(event),
                                 _ => None,
-                            },
-                            _ => None,
-                        });
-                    self.diff(
-                        &change.id,
-                        "Changed",
-                        &change.diff_text,
-                        "",
-                        label.as_deref().map(|label| (change.path.as_str(), label)),
-                        None,
-                    )?
+                            })
+                    };
+                    self.artifact_change(change, label.as_deref())?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn plan_comment_resolution(&mut self, resolution: &crate::exchange::PlanCommentResolution) -> Result<()> {
+        for (index, annotation) in resolution.annotation.iter().enumerate() {
+            let identity = format!("{}:comment:{index}", resolution.id);
+            self.literal(&identity, &format!("▸ Resolved {}", annotation.label), None)?;
+            let section = self.begin_section(2);
+            self.markdown(
+                &format!("{identity}:body"),
+                &annotation.body,
+                MarkdownRole::Detail,
+            )?;
+            self.finish_section(section, &identity, true);
+        }
+        Ok(())
+    }
+
+    fn artifact_change(&mut self, change: &crate::exchange::ArtifactChange, label: Option<&str>) -> Result<()> {
+        let Some(declaration) = &change.declaration else {
+            return self.diff(
+                &change.id,
+                "Changed",
+                &change.diff_text,
+                "",
+                label.map(|label| (change.path.as_str(), label)),
+                None,
+            );
+        };
+        let revision_section = if change.revision_request {
+            self.literal(
+                &format!("{}:request", change.id),
+                &format!("▸ Plan revision requested · revision {}", declaration.revision),
+                None,
+            )?;
+            Some(self.begin_section(2))
+        } else {
+            None
+        };
+        if let Some(reason) = &declaration.reason {
+            self.literal(&format!("{}:reason", change.id), reason, None)?;
+        }
+        self.diff(
+            &change.id,
+            if change.revision_request { "Changes" } else { "Proposed changes" },
+            &change.diff_text,
+            "",
+            None,
+            Some((declaration, false)),
+        )?;
+        self.diff(
+            &format!("{}:document", change.id),
+            "Plan overview",
+            &declaration.document_diff,
+            "",
+            None,
+            Some((declaration, true)),
+        )?;
+        if let Some(section) = revision_section {
+            self.finish_section(section, &format!("{}:request", change.id), true);
         }
         Ok(())
     }
@@ -3812,7 +4379,6 @@ Action",
     /// identities from it. Superseded entries stay in the snapshot and appear only as a count,
     /// and a missing or empty checklist adds no section rather than implying finished work.
     fn provider_checklist(&mut self, exchange: ConversationSection<'_>) -> Result<()> {
-        use crate::provider::ChecklistStatus;
         let Some(checklist) = exchange
             .exchange
             .checklist
@@ -3821,25 +4387,20 @@ Action",
         else {
             return Ok(());
         };
-        if checklist.current.is_empty() {
+        self.checklist(checklist, &exchange.id(), exchange.is_finished())
+    }
+
+    fn checklist(
+        &mut self,
+        checklist: &crate::exchange::ChecklistSnapshot,
+        section_id: &str,
+        finished: bool,
+    ) -> Result<()> {
+        use crate::provider::ChecklistStatus;
+        let Some(heading) = retained_checklist_heading(checklist) else {
             return Ok(());
-        }
-        let identity = format!("{}:provider-checklist", exchange.id());
-        let completed = checklist
-            .current
-            .iter()
-            .filter(|item| item.status == ChecklistStatus::Completed)
-            .count();
-        let mut heading = format!(
-            "Provider-reported checklist · {completed}/{} completed",
-            checklist.current.len()
-        );
-        if let Some(name) = checklist.heading_name() {
-            heading = format!("{heading} · {name}");
-        }
-        if !checklist.superseded.is_empty() {
-            heading = format!("{heading} · {} superseded", checklist.superseded.len());
-        }
+        };
+        let identity = format!("{section_id}:provider-checklist");
         self.literal(&identity, &heading, None)?;
         let section = self.begin_section(2);
         for item in &checklist.current {
@@ -3860,7 +4421,7 @@ Action",
                 None,
             )?;
         }
-        self.finish_section(section, &identity, exchange.is_finished());
+        self.finish_section(section, &identity, finished);
         Ok(())
     }
 
@@ -3874,12 +4435,7 @@ Action",
             else {
                 continue;
             };
-            let call = serde_json::to_vec(&(&effect.scope, &effect.call_id))?;
-            let identity = format!(
-                "{}:host-file-changes:{}",
-                effect.scope.exchange_id,
-                crate::plan::digest(&call)
-            );
+            let identity = effect.heading_id()?;
             self.diff(&identity, "Host file changes", &diff, "", None, None)?;
         }
         Ok(())
@@ -3963,16 +4519,7 @@ Action",
                     && (call.tool.failed || call.tool.state() != ToolState::Completed)
             })
             .count();
-        let mut label = file_change_group_label(calls.len());
-        if running > 0 {
-            label.push_str(&format!(" · {running} running"));
-        }
-        if denied > 0 {
-            label.push_str(&format!(" · {denied} denied"));
-        }
-        if unsuccessful > 0 {
-            label.push_str(&format!(" · {unsuccessful} unsuccessful"));
-        }
+        let label = file_change_group_status(calls.len(), running, denied, unsuccessful);
         self.literal(&identity, &label, None)?;
         let fold = self.begin_section(2);
         let instant = section.tool_clock().instant(self.now_ms);
@@ -4390,6 +4937,19 @@ Action",
         Ok(rendered.block)
     }
 
+    fn read_row(&mut self, id: &str, read: ReadRow<'_>) -> Result<()> {
+        let (label, path) = match read {
+            ReadRow::Instruction(read) => (
+                format!("≡ Instruction · {}", instruction_display_path(&read.path)),
+                &read.path,
+            ),
+            ReadRow::Skill(read) => (format!("≡ Skill · {}", read.name), &read.path),
+        };
+        self.literal(id, &label, Some(TranscriptAction::File {
+            path: path.clone(), line: 1, column: None,
+        }))
+    }
+
     fn literal(&mut self, id: &str, text: &str, action: Option<TranscriptAction>) -> Result<()> {
         let mut block =
             TranscriptRenderer::new(self.content_width())?.literal(BlockId(id.into()), text, 2)?;
@@ -4492,6 +5052,17 @@ Action",
     }
 }
 
+/// Describe the native limiting condition without treating normal completion as a notice.
+pub(crate) fn turn_stop_notice(reason: forge_provider_api::turn::TurnCompletionReason) -> Option<&'static str> {
+    use forge_provider_api::turn::TurnCompletionReason;
+    match reason {
+        TurnCompletionReason::Normal => None,
+        TurnCompletionReason::Refusal => Some("The provider refused to continue."),
+        TurnCompletionReason::TokenLimit => Some("The provider stopped because it reached its token limit."),
+        TurnCompletionReason::RequestLimit => Some("The provider stopped because this turn reached its model-request limit."),
+    }
+}
+
 /// Get the prior and next heading when the child body and fold defaults stay compatible.
 pub(crate) fn observed_heading_text_change(
     previous: &crate::agent::ObservedAgentHead,
@@ -4551,6 +5122,7 @@ struct DelegatedAgent<'source> {
     run: &'source crate::agent::Agent,
     exchange: &'source Exchange,
     children: &'source [TimelineEntry],
+    retained_files: Option<usize>,
 }
 
 impl<'source> DelegatedAgent<'source> {
@@ -4575,6 +5147,7 @@ impl<'source> DelegatedAgent<'source> {
             run,
             exchange,
             children: agent,
+            retained_files: None,
         })
     }
 }
@@ -4642,7 +5215,7 @@ fn agent_summary(run: &crate::agent::Agent, exchange: Option<&Exchange>, now_ms:
             exchange.elapsed(now_ms) / 1000,
             run.label()
         );
-        return agent_metrics_summary(exchange, now_ms, heading);
+        return agent_metrics_summary(exchange, now_ms, heading, None);
     }
 
     use crate::agent::AgentState;
@@ -4733,6 +5306,87 @@ fn session_event_text(event: &SessionEventKind) -> String {
     }
 }
 
+fn agent_group_heading(
+    now_ms: i64,
+    latest_run_count: usize,
+    finished: &[&DelegatedAgent<'_>],
+) -> String {
+    let completed = finished
+        .iter()
+        .filter(|delegated| delegated.exchange.state() == ExchangeState::Complete)
+        .count();
+    // Children run concurrently, so the heading reports the span from the first child's
+    // creation to the last child's settlement rather than the sum of their durations.
+    let first_created_ms = finished
+        .iter()
+        .map(|delegated| delegated.exchange.created_at_ms)
+        .min();
+    let last_completed_ms = finished
+        .iter()
+        .filter_map(|delegated| delegated.exchange.completed_at_ms())
+        .max();
+    let longest_ms = finished
+        .iter()
+        .map(|delegated| delegated.exchange.elapsed(now_ms))
+        .max()
+        .unwrap_or_default();
+    let wall_ms = match (first_created_ms, last_completed_ms) {
+        (Some(created), Some(completed)) => u64::try_from(completed - created)
+            .unwrap_or_default()
+            .max(longest_ms),
+        _ => longest_ms,
+    };
+    let mut sections = vec![format!(
+        "Agents · {completed}/{} completed · {}s",
+        latest_run_count,
+        wall_ms / 1000
+    )];
+    let tally = finished
+        .iter()
+        .fold(ToolTally::default(), |tally, delegated| ToolTally {
+            successful: tally.successful + delegated.exchange.tool_counter.completed,
+            denied: tally.denied + delegated.exchange.tool_counter.denied,
+            total: tally.total + delegated.exchange.tool_counter.total,
+        });
+    let tool_ms = finished
+        .iter()
+        .map(|delegated| {
+            delegated
+                .exchange
+                .metrics
+                .tool_ms(delegated.exchange.elapsed(now_ms))
+        })
+        .sum::<Option<u64>>();
+    if let Some(tools) = tool_count_label(tally, tool_ms) {
+        sections.push(tools);
+    }
+    let mut usage = finished[0].exchange.usage();
+    for delegated in &finished[1..] {
+        usage.accumulate(&delegated.exchange.usage());
+    }
+    if let Some(tokens) = token_usage_label(&usage) {
+        sections.push(tokens);
+    }
+    sections.join(" │ ")
+}
+
+fn agent_result_label(now_ms: i64, delegated: &DelegatedAgent<'_>) -> String {
+    let exchange = delegated.exchange;
+    let (marker, outcome) = match exchange.state() {
+        ExchangeState::Complete => ("✓", "Ran"),
+        ExchangeState::Cancelled => ("✗", "Cancelled"),
+        ExchangeState::Interrupted => ("✗", "Interrupted"),
+        _ => ("✗", "Failed"),
+    };
+    let heading = format!(
+        "{marker} {}{} · {outcome} {}s",
+        delegated.run.label(),
+        agent_selection_label(delegated.run),
+        exchange.elapsed(now_ms) / 1000,
+    );
+    agent_metrics_summary(exchange, now_ms, heading, delegated.retained_files)
+}
+
 /// Distinguish workspace history from the preserved execution outcome.
 fn history_prefix(disposition: crate::exchange::HistoryDisposition) -> &'static str {
     match disposition {
@@ -4775,6 +5429,48 @@ fn finalization_label(outcome: Option<crate::exchange::ExchangeOutcome>) -> &'st
     } else {
         "Saving exchange"
     }
+}
+
+fn exchange_lifecycle_label(
+    state: ExchangeState,
+    outcome: Option<crate::exchange::ExchangeOutcome>,
+) -> Option<&'static str> {
+    match state {
+        ExchangeState::Queued => Some("Starting"),
+        ExchangeState::Finalizing => Some(finalization_label(outcome)),
+        ExchangeState::Failed => Some("Failed"),
+        ExchangeState::Cancelled => Some("Cancelled"),
+        ExchangeState::Interrupted => Some("Interrupted"),
+        ExchangeState::Running | ExchangeState::Complete => None,
+    }
+}
+
+/// Render a historical exchange's activity from its visible phase and committed clock.
+pub(crate) fn retained_exchange_heading(
+    width: &WidthProfile,
+    id: BlockId,
+    phase: &crate::exchange::ExchangePhase,
+    elapsed_ms: Option<u64>,
+    tools: Option<crate::exchange::ToolCounter>,
+) -> Result<BufferBlock> {
+    let state = phase.state();
+    let label = exchange_lifecycle_label(state, phase.outcome()).unwrap_or(match state {
+        ExchangeState::Complete => "Thought",
+        _ => "Thinking",
+    });
+    let mut summary = format!("● {}{label}", history_prefix(phase.disposition()));
+    if let Some(elapsed_ms) = elapsed_ms {
+        summary.push(' ');
+        summary.push_str(&super::duration::elapsed_label(elapsed_ms / 1000));
+    }
+    let tools = tools.and_then(|counter| tool_count_label(counter.into(), None));
+    let summary = format_exchange_metrics(summary, tools, None, None, None);
+    activity_heading_block(
+        width.into(),
+        id,
+        &summary,
+        matches!(phase, crate::exchange::ExchangePhase::Finished(_)),
+    )
 }
 
 /// Retain edit counts and the timing facts of a rendered follow-up section.
@@ -5062,6 +5758,20 @@ fn file_change_group_label(count: usize) -> String {
     )
 }
 
+fn file_change_group_status(count: usize, running: usize, denied: usize, unsuccessful: usize) -> String {
+    let mut label = file_change_group_label(count);
+    if running > 0 {
+        label.push_str(&format!(" · {running} running"));
+    }
+    if denied > 0 {
+        label.push_str(&format!(" · {denied} denied"));
+    }
+    if unsuccessful > 0 {
+        label.push_str(&format!(" · {unsuccessful} unsuccessful"));
+    }
+    label
+}
+
 fn changing_files_label(tool: &crate::turn::ToolCall) -> String {
     let count = tool.change.files().len();
     if count == 0 {
@@ -5095,16 +5805,8 @@ fn exchange_activity_kind(
         } else {
             "Thinking"
         }
-    } else if section.state() == ExchangeState::Cancelled {
-        "Cancelled"
-    } else if section.state() == ExchangeState::Finalizing {
-        finalization_label(interaction.finalization_outcome())
-    } else if section.state() == ExchangeState::Interrupted {
-        "Interrupted"
-    } else if section.state() == ExchangeState::Failed {
-        "Failed"
-    } else if section.state() == ExchangeState::Queued {
-        "Starting"
+    } else if let Some(label) = exchange_lifecycle_label(section.state(), interaction.finalization_outcome()) {
+        label
     } else if status == ExchangeActivity::AwaitingApproval {
         "Waiting for your approval"
     } else if status == ExchangeActivity::AwaitingInput {
@@ -5189,23 +5891,7 @@ fn render_exchange_activity_heading(
         .flatten();
     let summary = format_exchange_metrics(summary, tools, tokens, None, frame.finalization_error);
     let id = BlockId(format!("{}:summary", frame.id));
-    let mut block = TranscriptRenderer::new(width)?.literal(id, &summary, 2)?;
-    let capture = if frame.finished {
-        "ForgeHarnessThought"
-    } else {
-        "ForgeHarnessThinking"
-    };
-    block.metadata.decoration.push(Decoration {
-        range: TextRange {
-            start: TextPosition { row: 0, column: 0 },
-            end: TextPosition {
-                row: block.text.row_count(),
-                column: 0,
-            },
-        },
-        capture: capture.into(),
-        priority: 100,
-    });
+    let mut block = activity_heading_block(width, id, &summary, frame.finished)?;
     if !count_spans.is_empty() {
         // Plain wrapping retains source bytes and inserts only the continuation indentation.
         let continuation_indent = 2.min(width.columns() - 1);
@@ -5236,6 +5922,28 @@ fn render_exchange_activity_heading(
             offset = end;
         }
     }
+    Ok(block)
+}
+
+fn activity_heading_block(
+    width: LayoutWidth<'_>,
+    id: BlockId,
+    summary: &str,
+    finished: bool,
+) -> Result<BufferBlock> {
+    let mut block = TranscriptRenderer::new(width)?.literal(id, summary, 2)?;
+    let capture = if finished { "ForgeHarnessThought" } else { "ForgeHarnessThinking" };
+    block.metadata.decoration.push(Decoration {
+        range: TextRange {
+            start: TextPosition { row: 0, column: 0 },
+            end: TextPosition {
+                row: block.text.row_count(),
+                column: 0,
+            },
+        },
+        capture: capture.into(),
+        priority: 100,
+    });
     TranscriptRenderer::heading_marker(&mut block, capture);
     Ok(block)
 }
@@ -5271,14 +5979,17 @@ fn heading_compaction(
     })
 }
 
-fn agent_metrics_summary(interaction: &Exchange, now_ms: i64, summary: String) -> String {
-    let mut changes = crate::exchange::ProviderChangeIndex::default();
-    changes.record(interaction);
-    let files = changes
-        .paths()
-        .iter()
-        .filter(|path| !crate::plan::is_authoring_path(path))
-        .count();
+fn agent_metrics_summary(
+    interaction: &Exchange,
+    now_ms: i64,
+    summary: String,
+    retained_files: Option<usize>,
+) -> String {
+    let files = retained_files.unwrap_or_else(|| {
+        let mut changes = crate::exchange::ProviderChangeIndex::default();
+        changes.record(interaction);
+        changes.paths().iter().filter(|path| !crate::plan::is_authoring_path(path)).count()
+    });
     let file_label = (files > 0).then(|| {
         let noun = if files == 1 { "file" } else { "files" };
         format!("{files} {noun} changed")

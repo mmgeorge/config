@@ -6,7 +6,9 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 The exchange indexes steering rows in source order and tracks waiting inputs
 separately for status and settlement. Native echoes resolve through submission
-and invocation identity. A restarted submission can confirm several retained
+and invocation identity. Indexed history retains the echo's native item, text,
+and settlement under its original turn. The canonical prompt supplies the
+visible row and source boundary. A restarted submission can confirm several retained
 inputs. Completed answers are indexed by turn and source order, so a
 steering receipt can find its prior answer, follow-up boundary, and nearest
 check input without walking unrelated nodes. History load and structural
@@ -57,8 +59,51 @@ revision. An incompatible source boundary uses normal reconciliation.
 An ordinary admitted root opening publishes its own timeline entry before
 the execution-state snapshot. That snapshot takes the current phase from the
 admitted exchange and reads only the historical fields it sends to the editor.
+An indexed user opening commits the prepared input receipt with the opening,
+before publication. If the owner is lost before requesting a native turn,
+recovery retains the interrupted exchange and retires the linked receipt. An
+explicit Stop or queue return can still restore the draft through that receipt.
+Initialize, resume, and reconnect responses use the indexed client state read.
+The editor requests transcript rows separately through the document interface.
 Explicit session snapshots still reconstruct the timeline and continuation
 choices for internal consumers.
+
+### Summary-backed transcripts
+
+Each settled exchange has one `exchange_summary` row keyed by its exchange ID.
+Its opening and closing event IDs preserve the local order and source boundaries.
+The typed summary contains the width-independent data for the collapsed exchange,
+including its displayed metrics and stable fold references. Exchange closure
+commits the summary and the closing record together before publishing the
+collapsed exchange to Lua. Subsequent changes to its collapsed presentation
+update the summary under the same exchange identity.
+
+Opening or reopening a document reads every current local exchange summary in
+order, along with the active exchange and any standalone notices. This read
+needs no replay of completed exchange contents. Rust retains full details for
+the active exchange and most recently completed live exchange. A cold resume
+uses SQLite for completed exchange details, and expanding an older exchange
+does not add it to that live cache.
+
+The first view starts completed exchange folds closed. An expansion reads the
+addressed exchange, conversation section, or fold and returns all direct children
+in source order. Nested folds keep their own load boundaries. A tool fold can
+therefore list every tool while each tool's output remains unopened. Scrolling
+moves through the loaded summary rows. Width changes and subsequent syncs keep
+fold and cursor identities while refreshing changed content. Collapsing a
+historical fold removes its materialized detail rows from Neovim and releases
+the corresponding loaded detail in Rust. Re-expansion loads the addressed fold
+again from the live detail cache or SQLite.
+
+Forks start with a derived origin row followed by child-local exchanges. Provider
+lineage and explicit history inspection still follow the saved checkpoint and
+ancestor cutoff. A transcript notice with a causal exchange stays with that
+exchange. The standalone notice query serves compactions with no exchange and
+idle task clears. Rename changes session metadata. Settings failures can notify
+the current view as they happen. Settings success, cancellation, and interruption
+produce no notice. A background-session failure can notify the current Neovim
+session upon delivery. Neither failure becomes transcript history or a replayed
+notification.
 
 Periodic execution scans update task progress. The phase resolver borrows the
 execution record and retains display progress only in the working phase. A
@@ -68,6 +113,15 @@ change the parent status without a history write. Starting or ending a child
 wait commits its blocker membership and activity timing together. The
 retained root applies the occupancy change and refreshes its heading and
 status after that commit.
+
+Indexed history records question, approval, and child wait changes under their
+exchange. Each write validates the committed membership and clock before
+appending the change. The same transaction records the elapsed coordinates
+needed to restore overlapping waits. Reopening applies the visible wait
+changes and restores the clock at the requested cutoff. The exchange retains
+terminal approval reasons so restored tools can show their original decisions.
+An accepted input or task start records any child-wait release with its receipt.
+Question and approval waits remain attached to their own observations.
 
 The editor keeps the host's input snapshot for reconciliation but uses each
 entry's purpose to exclude host-generated work from the user queue and steering
@@ -131,6 +185,15 @@ Instruction and skill reads append their source rows at the validated tail of
 the original root or managed-child exchange. The timeline updates that owner
 in place. The buffer refreshes the containing entry or scoped child view and
 keeps other owners and document views intact.
+
+Indexed history commits an ordinary read introduction and the exchange's
+elapsed time together under the original local turn. Exchange hydration
+merges visible read introductions with native items at their event positions.
+The reader restores the row identity and file action from the recorded path or
+skill reference. File content stays on disk until the user opens it.
+Indexed transcript expansion places read rows beside the Thought that precedes
+them, outside its tool fold. The addressed section retains the same activity and
+tool identities when the document reloads it.
 
 Native model confirmations and diagnostics also target their original turn.
 Only a diagnostic changes the transcript revision. The winbar still follows
@@ -277,6 +340,11 @@ Transcript and tool-output requests share `forge.infra.request_completion`, whic
 
 The host records the effective access abbreviation when it dispatches a turn and saves it with the turn header. The opening prompt uses the first turn's label. A restart under a different policy shows its own label beside that prompt. Prompts under `r` or `rx` use the green highlight while retaining their semantic marker for navigation and response reveal. Writable and older unlabeled prompts use salmon. The composer and winbar permission code use the committed access from the current session snapshot. A code containing `w` uses salmon. A read-only code uses green, including when it has an approval suffix.
 
+Indexed history records the changed access policy with the positive native
+start that follows an interrupted attempt in an unsplit exchange. The reader
+uses the start's event ID for source order. The opening shows the recorded
+policies before the activity fold.
+
 For an existing tool, output operations extend its projected stream at the byte
 offset accepted by the exchange. The ordered tool admission write creates the
 durable output owner, so the first append and later appends use the same
@@ -335,14 +403,57 @@ for rows, using either the captured raw chunks or a paged storage reader.
 The inline transcript keeps its own parsed text and row index writable across
 appends while the standalone document stays open.
 
+An indexed transcript keeps each local tool's opening identity. Expanding the
+tool or first reading a standalone output document selects the current stream
+and its committed byte extent in one database snapshot. Output byte paging
+keeps that selection so a replacement cannot mix bytes from different streams.
+Reopening an inline tool selects the current stream again.
+Each byte page seeks the chunk that covers its start and selects subsequent
+chunk identities up to its end. The range reader asks SQLite to copy only
+the intersecting bytes from those blobs into the page.
+
+For indexed history, the initialize and resume responses return current
+session state before the editor requests its transcript document. The owner
+builds its live reconciliation state independently of that response.
+
+Indexed exchange headings read the latest admitted phase change and clock
+observation through the visible cutoff. The session picker previews
+unowned local work as interrupted when no pending check or required
+question keeps the exchange open. A saved cancellation keeps its cancelled
+outcome. Preview leaves history untouched.
+
+Indexed compaction rows keep their original position and show the latest saved
+metadata. The collapsed row leaves its generated summary in the content stream.
+Expanding the row reads the first byte range. Further demand continues from the
+loaded offset and renders the accumulated Markdown with its earlier context.
+
+Durable task notices use their introduction's position in indexed history.
+The exchange summary and addressed details apply terminal dispositions and
+rollback retirements. A terminal acceptance that sends a plan back for revision
+stays out of the transcript. Live updates and reopened summaries share notice
+identities. If a loaded notice is retired, the owner removes that identity in a
+document revision.
+
 Message appends share the accepted offset and sequence with the history
 writer. Authoritative completion text updates the existing item and can
 change which response the transcript shows. Reasoning summaries update the
 root or owning child's status row without projecting a prose block.
 
+The indexed document reads the first byte window of a visible authored body.
+Long prompts and messages keep their block identities and fetch more bytes from
+the selected stream. A later replacement uses a different stream and leaves an
+already opened body consistent. A long opening prompt owns its own fold. The
+activity heading owns the exchange fold and can load details independently of
+the prompt expansion.
+
 A steering interrupt appends a turn to the original exchange. Its restart
 notice belongs to the provider request, not a second opening prompt. The
 replacement's consumption report confirms the existing steering rows.
+
+Indexed history commits the open exchange's resume and each carried steer
+binding before provider dispatch. The consumption report must name the
+replacement receipt and its addressed invocation. Reopening restores the
+original row and applies the consumption state through the viewer's fork cutoff.
 
 Each conversation exchange has one opening prompt, a Thinking section that owns
 its commentary, and one optional response. Only the response slot emits an answer
@@ -356,11 +467,12 @@ This also handles a provider that streams its reply before Harness records
 acceptance of the turn's prompt. A provisional response keeps subsequent
 steering in the same conversation section.
 
-An ordinary user prompt arriving between provider turns also belongs to the
-latest exchange if it still owns an admitted check whose complete result has
-not arrived. Foreground admission records the prompt as steering and starts
-its turn under that exchange rather than opening a second one. A partial
-result does not release ownership. An explicit Stop retires the check receipts.
+An exchange remains open while its checks run and their results reach the
+provider. A result received between turns starts a follow-up under that same
+exchange. An ordinary queued prompt waits for the check delivery and any
+result-triggered turns to settle before opening its own exchange. A partial
+result leaves the complete delivery outstanding. An explicit Stop retires
+pending delivery and preserves the collected check evidence.
 
 Provider compaction tied to a native turn appears in that exchange's Thinking
 section, even if the notification arrives after the turn settles.
@@ -375,6 +487,8 @@ materialize the selected section. Tool results stay with the section containing
 the request, even when they settle after the split. Search obtains tool output
 from its original execution and turn address. Confirmed steers read before the
 answer stay inside Thought. Unconfirmed input does not start an exchange.
+
+In indexed history, the tool opening records its original commentary and group position. Later native metadata, lifecycle, and output events keep that same owner, including callbacks from a certified background tool after its turn settles. Each output event records the selected stream and its committed extent. Range reads use that extent and stream from one database snapshot.
 
 The split does not submit another request or create a checkpoint. The original
 execution record still owns provider callbacks and recovery. `/undo` shows an
@@ -399,6 +513,11 @@ The transcript omits assistant responses whose message state is `Interrupted`, w
 While an exchange runs, active commentary stays expanded and its tool group stays folded until explicitly opened. The group heading reads `Tools · successful/total`, followed by a parenthesized denied count when nonzero, then elapsed time. Only successfully completed calls enter the numerator; running, denied, cancelled, interrupted, and failed calls remain in the total. Opening the group shows individual tool headings; opening a tool reveals its output. This includes the synthetic "Considering initial steps" commentary. Commentary settles and folds when its activity is no longer live, and live expansion overrides clear at that transition. A Tools group is folded whether live or settled, so `NodeMap::register` keeps a reader's choice to open it when it settles; clearing it refolded a group opened just before its calls finished. The Thought heading's `successful/total tools · (N denied) · duration` and the group heading share `tool_tally_label` and count through `ToolCounter::of`, so they cannot disagree. Each tool row's duration column shows milliseconds below one second (`92ms`), as the headings do, and completed whole seconds up to one minute. From one minute, elapsed labels show completed tenths of minutes, hours, or days (150 seconds reads as `2.5m`). A call that never executed, including every denied call, shows `—` on every provider, and its group and heading durations leave it out, because a provider that announces a call before its approval would otherwise report the wait as execution. A tool row that did not succeed shows one outcome line, preferring the host's own decision: `Failed: timed out after …` for a tool deadline, the approval's actor and reason for a denial (`Denied by Harness policy: …`, `Rejected by user: …`), `Cancelled by you; the turn stopped.` for a call whose approval the user cancelled, and `Interrupted before it finished.` for a call stopped mid-run. `ToolOutputView` carries that line and the row's marker state, so opening a tool after it ended renders them without re-projecting the entry. In an Edits group, a change refused by policy counts as denied, not unsuccessful. After the exchange completes, the activity node collapses, and the final response stays outside the fold. Liveness requires a running execution clock, not merely an unfinished exchange: `Exchange::content` settles the newest group once the exchange parks, finalizes, or pauses for restart. A stop is the exception: its collection pauses the clock as well, but the newest group stays live while `Exchange::collection` is set, because the stop changes the rows in place and the exchange settles moments later; folding the group at the stop's first frame moved every row below it. Lifecycle metadata remains independent of the heading text.
 
 Tool groups omit an explicit failed count; the successful/total ratio and optional denied count summarize outcomes. Their duration is the union of execution intervals on a shared clock. An announced tool contributes to the count but not to elapsed execution until its start is observed, so it cannot temporarily erase the group's existing duration. `Edits` headings count reported edit operations, and folded `Checks` headings retain latest result counts, total runs, and durations. Each tool row's marker comes from the call's typed `ToolState`, which `ToolHeading::of` carries from the retained call to `decorate_tool_heading`: green for a completed or running call, red for a failed one, orange for a denied one, and gray (`ForgeHarnessToolInterrupted`) for a cancelled or interrupted one. The heading once carried only failed and denied flags, so a call stopped by an interruption or a restart rendered as a success beneath a heading that counted it as unsuccessful. Denied calls, including approval timeouts, use orange markers without changing their retained `Denied` lifecycle. Expanding a denied tool shows its host approval reason instead of output, falling back to the provider diagnostic when no matching host decision exists.
+
+The indexed store records a foreground watchdog expiry as `tool_timed_out`
+under the tool's original turn and item in the failure settlement transaction.
+Tool expansion reads that event and the matching approval decision and shows
+any expiry notice beside the call.
 
 An exchange heading's `N files changed` counts the workspace files its successful edits changed. `exchange_metrics_summary` leaves out every path that `plan::is_authoring_path` places in a plan authoring tree under the Harness state directory, because a planner writes its design and proposed files there: counting them made a plan draft read `3 files changed` while the workspace had no change.
 
@@ -473,7 +592,16 @@ A configuration change during a turn interrupts that turn and restarts the reque
 
 Approval-timeout continuations keep their original request reason, target details, complete command sources, and associated tool arguments in the notice body. The coordinator retains every expired request until consumption; admission persists this human-facing body separately from the provider's unchanged continuation guidance, including task continuations.
 
-A committed conversation rollback publishes `interaction_rolled_back` together with the `document_changed` patch that removes the rolled-back exchanges; the event alone only refreshes session state. The patch removes the session rows recorded during those exchanges too: a task finish, configuration failure, or compaction row is a session-owned event, so the rollback commit re-owns each one created since the first rolled-back exchange began to that exchange, and `TimelineEntry::build` drops events whose owner is retired. Without that step a rolled-back goal left its `Goal completed` row behind. The rollback itself records no `Goal cleared` row when it removes a goal whose start it rolled back.
+A committed conversation rollback publishes `interaction_rolled_back` together
+with the `document_changed` patch that removes the rolled-back exchanges. Task
+and compaction notices owned by those exchanges leave with them. The rollback
+records no `Goal cleared` row when it removes a goal whose start it rolled back.
+
+Indexed history supplies the same session compaction boundary to rollback review
+and rewind admission. For each session-owned compaction, the store reads its
+latest lifecycle state and uses the original start or introduction time. Only
+completed and unconfirmed compactions can invalidate an earlier native
+checkpoint. This lookup leaves compaction summaries unread.
 
 Tool descriptor refinements update the same item without changing its family. Final descriptor and output snapshots replace prior content only when supplied. Output appends and replacements remain distinct, and repeated final snapshots must agree. Display identities use structured turn/item addresses; late output and verification links cannot be rebound through a concatenated key or the newest turn.
 
@@ -489,11 +617,17 @@ Harness retains each provider's checklist on its exchange, but nothing displayed
 
 Each committed host callback's file diff appears as **Host file changes** after activity and before results. Its identity includes the original scope's exchange and a digest of that scope and exact host call ID. The view remains independent from native file-change snapshots, including when the host effect arrives before the matching native transcript item.
 
+Indexed history retains a provider checklist revision and its elapsed clock observation under the original running turn in one transaction. The first tool attribution also commits its checklist item and tool evidence together. Late revisions seek the original turn and its checklist without loading messages or tool output. A reopened transcript renders the latest local checklist revision under the last conversation section.
+
 ## Check results
+
+The indexed transcript renders the confirmed final reply outside the Thought
+fold. The live projection and the saved summary resolve the same check
+dependencies before choosing the reply's display role.
 
 Internal check-result deliveries retain receipt and replay evidence but have no standalone transcript row or status section. The Checks categories show their outcomes. Rust schedules delivery directly from its internal inbox; Lua does not schedule delivery.
 
-A response followed by an internal check-result input remains inside the exchange's Thought fold, rendered as commentary alongside the resumed work. The latest response stays outside the fold. The layout derives this boundary from retained inputs without changing provider message roles; user replies and question answers preserve their existing response boundaries.
+Replies produced while exchange-owned check results are outstanding stay inside the exchange's Thought fold as commentary. The exchange stays open through those checks and their deliveries. Its final reply appears outside the fold after the provider receives the last result. On reopen, the indexed reader uses saved message dependencies and delivery positions to keep the same boundary. User replies and question answers still establish their own response boundaries. [Exchange completion](project-checks.md#exchange-completion)
 
 An active check is status, not history. `TimelineStream::update_checks` replaces only the status during a run, and it removes the status atomically when it inserts the final result. Completed results form one Checks root that groups runs by Formatting, Lint, Type checking, Tests, Builds, and Custom. Tests and Builds list executions directly in recorded order; other categories group by source file or target.
 
@@ -503,7 +637,7 @@ Check logs load on expansion and display at most 100 lines without a paging acti
 
 The root and category summaries count distinct definition IDs using each definition's latest executed command state, independently of selection paths and case rows. Case totals use the latest reported outcome for each definition-and-case identity. Missing and unfinished cases remain visible in their run but do not replace earlier outcomes in the summary. Runs count every executed command, including prerequisites and failed executions, while pending and skipped commands count as no execution. The supervisor reads an optional generic JSON report from callbacks and never parses runner output itself.
 
-`CheckSupervisor` holds admission and records under one lock, and the active run owns the source-work permit until its processes are collected. Process cancellation runs in an independent task, so blocked output cannot delay termination. `CheckPublication` coalesces intermediate snapshots in a separate persistence worker and flushes the terminal snapshot before the result returns. Automatic repair reopens the owning exchange through a dedicated transition that keeps its prompt, usage, and checkpoint.
+`CheckSupervisor` holds admission and records under one lock, and the active run owns the source-work permit until its processes are collected. Process cancellation runs in an independent task, so blocked output cannot delay termination. `CheckPublication` coalesces intermediate snapshots in a separate persistence worker and flushes the terminal snapshot before the result returns. Automatic repair continues the owning exchange through a dedicated transition that keeps its prompt, usage, and checkpoint.
 
 ## Status
 

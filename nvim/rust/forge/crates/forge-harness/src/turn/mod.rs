@@ -5,11 +5,14 @@ mod tool;
 pub(crate) use execution::TurnHeader;
 
 pub use execution::{Turn, TurnOutcome, TurnState};
-pub(crate) use execution::{TurnCompletion, TurnFinishUndo, TurnMetadataChange, TurnMetadataEdit};
+pub(crate) use execution::{
+    StreamingMessageFinish, TurnCompletion, TurnFinishUndo, TurnMetadataChange, TurnMetadataEdit,
+};
 pub use identity::ToolAddress;
 pub use output::ToolOutputText;
 pub(crate) use tool::{ToolLifecycle, ToolMetadataChange};
 pub use tool::{ToolCall, ToolExecution, ToolInstant, ToolState, ToolStore};
+pub(crate) use tool::ToolKind;
 pub(crate) use tool::{ChecklistToolEventUndo, ToolFinishUndo, ToolTransitionPredecessor, ToolTurnFinish};
 
 pub use message::{Message, MessageDelivery, MessageKind, MessageState, TurnItem};

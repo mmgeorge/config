@@ -1017,6 +1017,30 @@ impl HarnessBroker {
         input: ProviderInput,
         selected: Option<&crate::provider::ExchangeId>,
     ) -> Result<StagedInteraction> {
+        self.stage_foreground_with_decision(text, mode, admission, input, selected, None)
+    }
+
+    /// Stage the exact exchange continued by a retained answer or review decision.
+    pub(super) fn stage_terminal_foreground_interaction(
+        &mut self,
+        text: &str,
+        mode: PromptMode,
+        exchange_id: &crate::provider::ExchangeId,
+        input: ProviderInput,
+        decision: crate::storage::TerminalExchangeDecision<'_>,
+    ) -> Result<StagedInteraction> {
+        self.stage_foreground_with_decision(text, mode, None, input, Some(exchange_id), Some(decision))
+    }
+
+    fn stage_foreground_with_decision(
+        &mut self,
+        text: &str,
+        mode: PromptMode,
+        admission: Option<&ExchangeAdmission>,
+        input: ProviderInput,
+        selected: Option<&crate::provider::ExchangeId>,
+        decision: Option<crate::storage::TerminalExchangeDecision<'_>>,
+    ) -> Result<StagedInteraction> {
         let submission = match self.input_submission.take() {
             Some(submission) => submission,
             None => self.submission_store.prepare(
@@ -1041,7 +1065,7 @@ impl HarnessBroker {
             Some(_) | None => None,
         };
         let (exchange, new_runtime, events, effects) = self.stage_admit_interaction(
-            text, mode, admission, user_opening, selected, &input, &submission,
+            text, mode, admission, user_opening, selected, &input, &submission, decision,
         )?;
         Ok(StagedInteraction {
             exchange,
@@ -1678,7 +1702,10 @@ impl HarnessBroker {
                 )),
             "required answer task is no longer active"
         );
-        exchange.continue_required_question(question, self.clock.now_ms())?;
+        let indexed = self.store.uses_event_history();
+        if !indexed {
+            exchange.continue_required_question(question, self.clock.now_ms())?;
+        }
         let mode = match task.as_ref().map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Plan { plan })
                 if plan.artifact.state == PlanState::ConfiguringChecks =>
@@ -1701,8 +1728,6 @@ impl HarnessBroker {
             admission.planning = self.planning_context(task, mode)?;
         }
 
-        // The explicit recorded answer authorizes continuation; a late native event does not.
-        self.store.save_exchange(&exchange)?;
         let text = admission.text.clone();
         let input = match &admission.purpose {
             crate::input::InputPurpose::Question {
@@ -1712,8 +1737,22 @@ impl HarnessBroker {
             } => ProviderInput::question_replies(reply, additional_replies),
             _ => ProviderInput::from_user_text(text.clone()),
         };
-        self.stage_foreground_interaction(&text, mode, None, input)
-            .map(Some)
+        // The explicit recorded answer authorizes continuation. Preserve the previous
+        // close and bind the authorization to this exact prepared input.
+        let staged = if indexed {
+            let selected = crate::provider::ExchangeId::from(exchange.id);
+            self.stage_terminal_foreground_interaction(
+                &text,
+                mode,
+                &selected,
+                input,
+                crate::storage::TerminalExchangeDecision::RequiredAnswer(question),
+            )
+        } else {
+            self.store.save_exchange(&exchange)?;
+            self.stage_foreground_interaction(&text, mode, None, input)
+        }?;
+        Ok(Some(staged))
     }
 
     /// Normalize a prompt into the same exchange mode and origin as legacy admission.
@@ -1738,16 +1777,18 @@ impl HarnessBroker {
                 .turn
                 .clone()
                 .context("check completion lost its typed result")?;
-            let mut exchange = self
-                .store
-                .load_exchange(exchange_id)?
-                .context("check result exchange is missing")?;
-            exchange.continue_check_result(self.clock.now_ms())?;
-            let content =
-                crate::question::input_content(&turn, &text, &self.questions.snapshot()?)?;
-            let (intent, label) = content.exchange_input();
-            exchange.append_input(intent, label, self.clock.now_ms())?;
-            self.store.save_exchange(&exchange)?;
+            if !self.store.uses_event_history() {
+                let mut exchange = self
+                    .store
+                    .load_exchange(exchange_id)?
+                    .context("check result exchange is missing")?;
+                exchange.continue_check_result(self.clock.now_ms())?;
+                let content =
+                    crate::question::input_content(&turn, &text, &self.questions.snapshot()?)?;
+                let (intent, label) = content.exchange_input();
+                exchange.append_input(intent, label, self.clock.now_ms())?;
+                self.store.save_exchange(&exchange)?;
+            }
             let mode = self.task_prompt_mode()?;
             if let Some(task) = self.task_controller.current()? {
                 admission.planning = self.planning_context(&task, mode)?;
@@ -1845,7 +1886,7 @@ impl HarnessBroker {
                 None
             };
             let review = task_entry.and_then(|entry| entry.review_exchange.as_ref());
-            if let Some(expected) = review {
+            if let Some(expected) = review && !self.store.uses_event_history() {
                 let mut exchange = self
                     .store
                     .latest_exchange(&self.session.id)?
@@ -1924,6 +1965,12 @@ impl HarnessBroker {
                 || ProviderInput::from_user_text(text.clone()),
                 ProviderInput::new,
             );
+            if let Some(review) = review && self.store.uses_event_history() {
+                return self.stage_terminal_foreground_interaction(
+                    &text, mode, &crate::provider::ExchangeId::from(review.as_str()), input,
+                    crate::storage::TerminalExchangeDecision::PlanReview { task: &task },
+                );
+            }
             return self.stage_foreground_interaction(
                 &text,
                 mode,
@@ -2741,30 +2788,179 @@ mod tests {
     use super::*;
     use crate::session::SessionStore;
 
-    /// Keep a follow-up between provider turns under its still-pending check request.
+    /// Recover an admitted opening when its owner exits before requesting the native turn.
+    #[tokio::test]
+    async fn indexed_opening_before_turn_request_settles_at_restore() -> Result<()> {
+        use crate::input::{InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose, InputRoute};
+        use crate::provider::submission::{SubmissionOrigin, SubmissionState};
+
+        if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+            return Ok(());
+        }
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let initialize = |client, session: Option<&str>| {
+            serde_json::from_value(json!({
+                "client_id": client, "workspace": workspace.path(), "data_root": data.path(),
+                "session_id": session, "provider": {"kind":"mock", "command":[]},
+                "model": "mock-model", "effort": "low",
+            }))
+        };
+        let mut broker = HarnessBroker::initialize(initialize("first", None)?)?;
+        let session = broker.session.id.clone();
+        let queue = broker.observer().input.clone();
+        let input = crate::exchange::command::InputId::new("opening-input")?;
+        let text = "Retain this interrupted opening";
+        let admitted = queue.apply(InputOperation {
+            id: "submit-opening".into(),
+            control_revision: queue.snapshot()?.control_revision,
+            after_control: None,
+            action: InputAction::Submit {
+                message: Box::new(InputMessage::queued(InputDraft {
+                    id: input.as_str().into(),
+                    text: text.into(),
+                    purpose: InputPurpose::User,
+                    attachments: Vec::new(),
+                    config: None,
+                    intent: InputIntent::Auto,
+                })),
+            },
+        })?;
+        let revision = admitted.upsert.first().context("admitted input")?.revision;
+        let message = queue.claim(input.as_str(), revision, InputRoute::Turn)?
+            .context("claimed input")?.message;
+        let request = broker.input_submission_request(ProviderInput::from_message(&message), PromptMode::Chat)?;
+        let submission = broker.submission_store.prepare_input_request(
+            &request,
+            broker.provider.descriptor().kind.clone(),
+            SubmissionOrigin::QueuedInput(input.clone()),
+        )?;
+        queue.delivery(input.as_str(), Some(crate::input::InputDelivery::Delivering), Some(submission.id().into()), None)?;
+
+        let (sink, _stream) = publication::channel();
+        let mut dispatch = broker.begin_queued_input_dispatch(message, submission.clone(), Vec::new(), sink)?;
+        let requested = dispatch.next().await?;
+        assert!(matches!(&requested, ForegroundSignal::AdmissionRequested));
+        assert!(matches!(broker.step_foreground(&mut dispatch, requested)?, ForegroundAction::Wait));
+        let prepared = dispatch.next().await?;
+        assert!(matches!(&prepared, ForegroundSignal::AdmissionPrepared));
+        assert!(matches!(
+            broker.step_foreground(&mut dispatch, prepared)?,
+            ForegroundAction::Effect(ForegroundJob::Publication(_))
+        ));
+        let TurnTransaction::Admitting(admission) = &dispatch else {
+            anyhow::bail!("opening must still own foreground admission");
+        };
+        let exchange = admission.staged_interaction.as_ref().context("committed opening")?.exchange.id.clone();
+        let connection = crate::storage::test::raw_connection(data.path())?;
+        let count = |kind: &str| -> Result<i64> {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND kind = ?3",
+                (&session, &exchange, kind),
+                |row| row.get(0),
+            )?)
+        };
+        assert_eq!(count("exchange_opened")?, 1);
+        assert_eq!(count("turn_requested")?, 0);
+        assert_eq!(submission.record()?.delivery, SubmissionState::Prepared);
+        let linked_receipt: String = connection.query_row(
+            "SELECT json_extract(submission, '$.delivery.receipt') FROM prompt
+             WHERE session_id = ?1 AND id = ?2 AND exchange_id = ?3",
+            (&session, input.as_str(), &exchange),
+            |row| row.get(0),
+        )?;
+        assert_eq!(linked_receipt, submission.id());
+        drop(dispatch);
+        drop(queue);
+        drop(broker);
+
+        let recovered = HarnessBroker::initialize(initialize("replacement", Some(&session))?)?;
+        let exchanges = recovered.store.list_exchange(&session)?;
+        let [opening] = exchanges.as_slice() else {
+            anyhow::bail!("recovery must keep exactly one exchange for the opening");
+        };
+        assert_eq!(opening.id, exchange);
+        assert_eq!(opening.prompt, text);
+        let outcome: String = connection.query_row(
+            "SELECT json_extract(details, '$.outcome') FROM session_event
+             WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_finalizing'",
+            (&session, &exchange),
+            |row| row.get(0),
+        )?;
+        assert_eq!(outcome, "interrupted");
+        assert_eq!(count("turn_requested")?, 0);
+        let queue = recovered.observer().input.snapshot()?;
+        assert!(queue.messages.is_empty(), "the interrupted opening reentered the queue: {:?}", queue.messages);
+        assert_eq!(submission.record()?.delivery, SubmissionState::Cancelled);
+        Ok(())
+    }
+
+    /// Keep a queued follow-up behind the still-pending check result.
     #[test]
     fn pending_check_owns_the_next_user_prompt() -> Result<()> {
+        use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
+
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.checkpoint = None;
-        let original =
+        let mut original =
             super::super::test::completed_interaction("original", &broker.session.id, Vec::new());
-        broker.store.save_exchange(&original)?;
-        let receipts = broker.check_runner.root.join("owner-receipts");
-        std::fs::create_dir_all(&receipts)?;
-        let scope = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root(&broker.session.id),
-            original.id.clone(),
-        );
-        std::fs::write(
-            receipts.join("run.json"),
-            crate::codec::to_vec(&json!({
-                "scope":scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
-                "run_id":"run", "state":"admitted"
-            }))?,
-        )?;
+        let address = crate::turn::test_support::address(&original, "check-requesting-turn");
+        let receipt = crate::codec::to_vec(&json!({
+            "scope":address.scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
+            "run_id":"run", "state":"admitted"
+        }))?;
+        if broker.store.uses_event_history() {
+            original.phase = crate::exchange::ExchangePhase::Running;
+            original.resume(10)?;
+            broker.store.save_event_exchange_opening(&original)?;
+            crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 20)?;
+            let started = ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(20)),
+            };
+            let start = original.observe_provider_evidence(&address.scope.clone().into(), &started, 20, Vec::new())?
+                .turn_start.context("check owner has no native start")?;
+            assert!(broker.store.save_native_turn_start(&original, &start)?);
+
+            // Closing waits for check execution to settle. Its result has yet to reach the model.
+            let run: crate::checks::CheckRun = serde_json::from_value(json!({
+                "id":"run", "owner":{"kind":"exchange","session_id":original.session_id,
+                    "exchange_id":original.id,"node_count":0},
+                "revision":0, "shell":"system", "workspace":workspace.path(),
+                "environment_digest":"fixture", "started_at_ms":25, "completed_at_ms":35,
+                "state":"passed", "progress":crate::plan::execution::SemanticProgress::default(),
+                "workspace_digest":{}, "commands":[]
+            }))?;
+            assert!(broker.store.event_check_write(&run, Some(&receipt))?);
+            let terminal = forge_provider_api::TurnResult::new(
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                40, None, Vec::new(), Vec::new(), None,
+            )?;
+            let completed = crate::provider::test_support::completed_turn(address.scope.clone(), terminal)?;
+            let terminal = original.prepare_terminal_turn(&address, &completed, 40)?
+                .context("check owner has no native completion")?;
+            broker.store.save_terminal_turn(&original, &terminal)?;
+            original.apply_terminal_turn(&terminal);
+            original.pause(41);
+            broker.store.save_paused_exchange_clock(&original, 41)?;
+        } else {
+            broker.store.save_exchange(&original)?;
+            let receipts = broker.check_runner.root.join("owner-receipts");
+            std::fs::create_dir_all(&receipts)?;
+            std::fs::write(receipts.join("run.json"), receipt)?;
+        }
+        let retained = broker.store.load_exchange(&original.id)?.context("original exchange")?;
+        let indexed = broker.store.uses_event_history();
+        assert_eq!(retained.is_parked(), indexed);
+        assert_eq!(retained.state(), if indexed { ExchangeState::Running } else { ExchangeState::Complete });
+        assert_eq!(broker.check_runner.pending_exchange_checks(&broker.store, &retained)?, ["run"]);
+
         let (sink, _stream) = publication::channel();
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
             Request {
@@ -2777,7 +2973,18 @@ mod tests {
         else {
             unreachable!()
         };
-        let staged = broker.normalize_foreground_interaction(&mut admission)?;
+        let staged = broker.normalize_foreground_interaction(&mut admission);
+        if indexed {
+            let Err(error) = staged else {
+                anyhow::bail!("a new exchange cannot bypass an undelivered check result");
+            };
+            assert!(format!("{error:#}").contains("the current exchange is waiting for check results"));
+            let latest = broker.store.latest_exchange(&original.session_id)?.context("current exchange")?;
+            assert_eq!(latest.id, original.id);
+            assert!(latest.is_parked());
+            return Ok(());
+        }
+        let staged = staged?;
         assert_eq!(staged.exchange.id, original.id);
         assert_eq!(staged.exchange.prompt, original.prompt);
         assert!(!staged.new_runtime);
@@ -2788,7 +2995,7 @@ mod tests {
         Ok(())
     }
 
-    /// Resume the requesting exchange even after a newer user exchange exists.
+    /// Resume the requesting exchange with its exact typed result.
     #[test]
     fn check_result_keeps_its_original_exchange_and_typed_input() -> Result<()> {
         let workspace = super::super::test::repository();
@@ -2796,13 +3003,19 @@ mod tests {
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.checkpoint = None;
-        let original =
+        let mut original =
             super::super::test::completed_interaction("original", &broker.session.id, Vec::new());
-        let mut newer =
-            super::super::test::completed_interaction("newer", &broker.session.id, Vec::new());
-        newer.ordinal = 2;
-        broker.store.save_exchange(&original)?;
-        broker.store.save_exchange(&newer)?;
+        if broker.store.uses_event_history() {
+            original.phase = crate::exchange::ExchangePhase::Running;
+            original.pause(1);
+            broker.store.save_event_exchange_opening(&original)?;
+        } else {
+            let mut newer =
+                super::super::test::completed_interaction("newer", &broker.session.id, Vec::new());
+            newer.ordinal = 2;
+            broker.store.save_exchange(&original)?;
+            broker.store.save_exchange(&newer)?;
+        }
         let turn = forge_provider_api::forge::TurnInput::new(
             forge_provider_api::forge::TurnKind::CheckResult {
                 result: forge_provider_api::forge::CheckResult {
@@ -2836,10 +3049,12 @@ mod tests {
         assert_eq!(staged.exchange.prompt, original.prompt);
         assert_eq!(staged.input.turn(), &turn);
         assert!(!staged.new_runtime);
-        assert_eq!(
-            broker.store.load_exchange("newer")?.unwrap().state(),
-            ExchangeState::Complete
-        );
+        if !broker.store.uses_event_history() {
+            assert_eq!(
+                broker.store.load_exchange("newer")?.unwrap().state(),
+                ExchangeState::Complete
+            );
+        }
         let mut cancelled =
             super::super::test::completed_interaction("cancelled", &broker.session.id, Vec::new());
         cancelled.phase =
@@ -2892,7 +3107,21 @@ mod tests {
             plan.accepted_revision = Some(1);
             plan.review_digest = Some(digest);
             plan.state = PlanState::Accepted;
-            broker.store.save_plan(&plan)?;
+            let acceptance = crate::plan::PlanLifecycleRecord {
+                id: "accepted-fixture-revision".into(),
+                plan_id: plan.id.clone(),
+                session_id: broker.session.id.clone(),
+                title: plan.title.clone(),
+                anchor: None,
+                kind: crate::plan::PlanLifecycleKind::Accepted,
+                model_revision: plan.model_revision,
+                user_revision: plan.user_revision,
+                overall_comment: None,
+                annotation: Vec::new(),
+                question: None,
+                answer: None,
+                created_at_ms: 2,
+            };
             let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
                 "id":"execution", "session_id":broker.session.id, "plan_id":plan.id,
                 "state":state, "phase":"resolve", "original_revision":1,"revision":1,
@@ -2904,7 +3133,7 @@ mod tests {
                 "created_at_ms":1
             }))?;
             let previous = broker.task_controller.current()?;
-            broker.task_controller.change(
+            broker.task_controller.change_with_effects(
                 &mut broker.store,
                 previous.as_ref().map(|task| &task.revision),
                 crate::task::TaskChange::Install(Box::new(crate::task::Task::execute(
@@ -2913,6 +3142,11 @@ mod tests {
                     Default::default(),
                     1,
                 )?)),
+                crate::storage::TaskEffects {
+                    plan: vec![plan],
+                    lifecycle: vec![acceptance],
+                    ..Default::default()
+                },
                 2,
             )?;
             let (sink, _stream) = publication::channel();

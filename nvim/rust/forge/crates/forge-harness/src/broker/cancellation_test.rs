@@ -21,6 +21,76 @@ async fn cancellation_signal_remains_bound_to_its_invocation() {
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test]
+async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result<()> {
+    use crate::input::{InputAction, InputDelivery, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose, InputRoute, SessionInputQueue};
+    use crate::provider::submission::SubmissionOrigin;
+
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("data");
+    let mut request: InitializeRequest = serde_json::from_value(json!({
+        "workspace": root.path(),
+        "data_root": data,
+        "client_id": "stop-recovery",
+        "provider": {"kind": "mock", "command": ["mock"]},
+    }))?;
+    let mut broker = HarnessBroker::initialize(request.clone())?;
+    if !broker.store.uses_event_history() {
+        return Ok(());
+    }
+    let session_id = broker.session.id.clone();
+    request.session_id = Some(session_id.clone());
+    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, &Default::default())?;
+    let input_id = "unsent";
+    let text = "Restore this draft";
+    let queued = queue.apply(InputOperation {
+        id: "queue-unsent".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: input_id.into(), text: text.into(), purpose: InputPurpose::User,
+                attachments: Vec::new(), config: None, intent: InputIntent::Queue,
+            })),
+        },
+    })?;
+    let revision = queued.upsert.first().context("opening input was not admitted")?.revision;
+    let claimed = queue.claim(input_id, revision, InputRoute::Turn)?.context("opening input was not claimed")?;
+    let input = ProviderInput::from_message(&claimed.message);
+    let submission = broker.submission_store.prepare_input_request(
+        &broker.provider_request(input.clone(), PromptMode::Chat)?,
+        broker.provider.descriptor().kind.clone(),
+        SubmissionOrigin::QueuedInput(crate::exchange::command::InputId::new(input_id)?),
+    )?;
+    broker.input_submission = Some(Arc::clone(&submission));
+    let staged = broker.stage_foreground_interaction(
+        text, PromptMode::Chat, Some(&ExchangeAdmission::chat(text.into())), input,
+    )?;
+    assert_eq!(staged.exchange.input_message_id.as_deref(), Some(input_id));
+    assert_eq!(broker.session.name, text);
+    assert!(broker.store.load_exchange(&staged.exchange.id)?.is_some());
+    let address = crate::turn::test_support::address(&staged.exchange, "prepared-stop");
+    crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 2)?;
+    let exchange_id = staged.exchange.id;
+    submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
+    drop(queue);
+    drop(broker);
+
+    let broker = HarnessBroker::initialize(request)?;
+    assert!(broker.store.load_exchange(&exchange_id)?.is_none());
+    assert!(broker.session.name.is_empty());
+    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, &Default::default())?;
+    let restored = queue.snapshot()?;
+    let [draft] = restored.messages.as_slice() else {
+        anyhow::bail!("recovery did not leave exactly one draft");
+    };
+    assert!(restored.suspended);
+    assert_eq!(draft.text, text);
+    assert_eq!(draft.delivery(), InputDelivery::Failed);
+    assert_ne!(draft.id, input_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn prepared_foreground_collection_prevents_native_submission() -> Result<()> {
     let workspace = super::test::repository();
     let data = tempfile::tempdir()?;
@@ -171,7 +241,11 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         crate::exchange::ExchangeOutcome::Cancelled,
         broker.clock.now_ms(),
     )?;
-    broker.store.save_exchange(&transaction.state.interaction)?;
+    if broker.store.uses_event_history() {
+        broker.store.save_event_exchange_close(&transaction.state.interaction)?;
+    } else {
+        broker.store.save_exchange(&transaction.state.interaction)?;
+    }
     let exchange_id = transaction.state.interaction.id.clone();
     let mut dispatch = TurnTransaction::Running {
         transaction: Box::new(transaction),

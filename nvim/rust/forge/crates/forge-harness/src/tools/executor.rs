@@ -298,6 +298,7 @@ mod test {
         context.checkpoint = Some(checkpoint.clone());
         let executor = ControlToolExecutor::new(context);
         let invocation = || ControlToolInvocation {
+            item_id: None,
             call_id: None,
             name: "goal_complete".into(),
             arguments: serde_json::json!({"summary":"Finish the old goal"}).into(),

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{TransactionBehavior, params};
 
-use super::{SqliteStore, decode_current_session, encode, encode_session};
+use super::{SessionRuntimeOwner, SqliteStore, decode_current_session, encode, encode_session};
 use crate::session::HarnessSession;
 use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
@@ -9,8 +9,8 @@ use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 pub(crate) struct SessionMetadataWriter {
     data_root: std::path::PathBuf,
     session_id: String,
-    client_id: String,
-    owner: std::sync::Weak<std::fs::File>,
+    owner: std::sync::Weak<SessionRuntimeOwner>,
+    uses_event_history: bool,
 }
 
 impl SessionMetadataWriter {
@@ -29,11 +29,16 @@ impl SessionMetadataWriter {
             clippy::disallowed_methods,
             reason = "history clearing must hold the only handle of the version it deletes"
         )]
-        let mut store = SqliteStore::open(&self.data_root)?;
+        let mut store = if self.uses_event_history {
+            SqliteStore::open_event_history(&self.data_root)?
+        } else {
+            SqliteStore::open(&self.data_root)?
+        };
+        let client_id = owner.client_id.clone();
         store.session_lock.insert(self.session_id.clone(), owner);
         store.rename_owned_session(
             &self.session_id,
-            &self.client_id,
+            &client_id,
             name,
             expected_name,
             now_ms,
@@ -42,6 +47,21 @@ impl SessionMetadataWriter {
 }
 
 impl SqliteStore {
+    /// Confirm the direct source of a retained fork.
+    pub(crate) fn session_forked_from(&self, session_id: &str, source: &str) -> Result<bool> {
+        if self.uses_event_history() {
+            return Ok(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND parent_id = ?2 AND deleted = 0)",
+                params![session_id, source],
+                |row| row.get(0),
+            )?);
+        }
+        Ok(self.list_session_event(session_id)?.iter().any(|event| {
+            matches!(&event.detail, SessionEventKind::Forked { source_session_id, .. }
+                if source_session_id == source)
+        }))
+    }
+
     /// Names a previously unnamed session without replacing a concurrent user rename.
     pub(crate) fn initialize_session_name(
         &mut self,
@@ -49,10 +69,12 @@ impl SqliteStore {
         client_id: &str,
         name: &str,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.session_lock.contains_key(session_id),
-            "session naming requires runtime ownership"
-        );
+        if self.uses_event_history() {
+            return self.event_session_change_automatic_name(session_id, client_id, name, |current| {
+                current.trim().is_empty()
+            });
+        }
+        self.session_owner(session_id, client_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -87,10 +109,12 @@ impl SqliteStore {
         client_id: &str,
         derived_name: &str,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.session_lock.contains_key(session_id),
-            "session naming requires runtime ownership"
-        );
+        if self.uses_event_history() {
+            return self.event_session_change_automatic_name(session_id, client_id, "", |current| {
+                current == derived_name
+            });
+        }
+        self.session_owner(session_id, client_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -121,15 +145,12 @@ impl SqliteStore {
         session_id: &str,
         client_id: &str,
     ) -> Result<SessionMetadataWriter> {
-        let owner = self
-            .session_lock
-            .get(session_id)
-            .context("session requires runtime ownership")?;
+        let owner = self.session_owner(session_id, client_id)?;
         Ok(SessionMetadataWriter {
             data_root: self.data_root.clone(),
             session_id: session_id.to_owned(),
-            client_id: client_id.to_owned(),
             owner: std::sync::Arc::downgrade(owner),
+            uses_event_history: self.uses_event_history(),
         })
     }
 
@@ -139,6 +160,20 @@ impl SqliteStore {
         session_id: &str,
         cleanup: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            let now_ms = crate::provider::retry::now_ms();
+            if self.connection.version() != super::state::VERSION {
+                // Plan file paths use the active version. A staged database must not clean it.
+                return self.event_session_delete(session_id, now_ms, || Ok(()));
+            }
+            ensure!(
+                !self.session_lock.contains_key(session_id),
+                "cannot delete an owned session"
+            );
+            let _owner = self.acquire_runtime_lock(session_id)?;
+            self.mark_event_session_deleted(session_id, now_ms)?;
+            return self.sweep_event_session_deletions([(session_id.to_owned(), cleanup)]);
+        }
         ensure!(
             !self.session_lock.contains_key(session_id),
             "cannot delete an owned session"
@@ -177,6 +212,12 @@ impl SqliteStore {
 
     /// Completes interrupted deletions before a new runtime selects a session.
     pub(crate) fn recover_session_deletions(&mut self) -> Result<()> {
+        if self.uses_event_history() {
+            if self.connection.version() != super::state::VERSION {
+                return Ok(());
+            }
+            return self.recover_event_session_deletions();
+        }
         let pending: Vec<String> = {
             let mut statement = self
                 .connection
@@ -200,6 +241,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn recover_event_session_deletions(&mut self) -> Result<()> {
+        let root = self.data_root.clone();
+        let mut owners = Vec::new();
+        let mut pending = Vec::new();
+        for session_id in self.event_session_tombstones()? {
+            match self.acquire_runtime_lock(&session_id) {
+                Ok(owner) => {
+                    owners.push(owner);
+                    pending.push(session_id);
+                }
+                Err(error) if error.is::<crate::session::SessionLeaseConflict>() => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let root = &root;
+        let result = self.sweep_event_session_deletions(pending.into_iter().map(|session_id| {
+            (session_id.clone(), move || {
+                crate::plan::PlanFileStore::new(root, "")?.delete_session(&session_id)
+            })
+        }));
+        drop(owners);
+        result
+    }
+
     /// Commits a name and its timeline event under the current owner and expected-name checks.
     pub(crate) fn rename_owned_session(
         &mut self,
@@ -209,10 +277,10 @@ impl SqliteStore {
         expected_name: Option<&str>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.session_lock.contains_key(session_id),
-            "session rename requires runtime ownership"
-        );
+        if self.uses_event_history() {
+            return self.event_session_rename(session_id, client_id, name, expected_name, now_ms);
+        }
+        self.session_owner(session_id, client_id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use super::SqliteStore;
@@ -316,6 +316,114 @@ pub(super) fn retire_task_questions(
 }
 
 impl SqliteStore {
+    /// Persist an interaction's owned decision set before acknowledging its presentation.
+    pub(crate) fn save_interaction_question(&mut self, exchange: &crate::exchange::Exchange, now: i64) -> Result<()> {
+        if !self.uses_event_history() {
+            return self.save_exchange(exchange);
+        }
+        self.verify_committed_exchange(exchange)?;
+        let elicitation = exchange.elicitation().context("interaction has no decision set")?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::event_questions::interaction::save(&transaction, &exchange.session_id, &exchange.id, elicitation, now)?;
+        transaction.commit()?;
+        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(true))
+    }
+
+    /// Persist withdrawal or continuation at the owning interaction's question boundary.
+    pub(crate) fn settle_interaction_question(
+        &mut self, exchange: &crate::exchange::Exchange, withdrawal: Option<&str>, now: i64,
+    ) -> Result<()> {
+        if !self.uses_event_history() {
+            return self.save_exchange(exchange);
+        }
+        self.verify_committed_exchange(exchange)?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(reason) = withdrawal {
+            super::event_questions::interaction::retire(&transaction, &exchange.session_id, &exchange.id, reason, now)?;
+        } else {
+            anyhow::ensure!(
+                super::event_questions::interaction::consume(&transaction, &exchange.session_id, &exchange.id, now)?,
+                "interaction no longer has an active decision set"
+            );
+        }
+        transaction.commit()?;
+        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(false))
+    }
+
+    /// Verify the detached answer and its current task against the prepared native input.
+    pub(in crate::storage) fn verify_required_answer_continuation(
+        connection: &Connection,
+        session_id: &str,
+        exchange_id: &str,
+        expected: &crate::question::QuestionRecord,
+        submission: &crate::provider::submission::SubmissionRecord,
+    ) -> Result<()> {
+        use crate::question::{
+            QuestionDelivery, QuestionMessageKind, QuestionRequirement, QuestionResolution,
+        };
+        use crate::task::{Task, TaskStatus};
+        use forge_provider_api::{QuestionReplyResponse, forge::TurnKind};
+
+        anyhow::ensure!(
+            !connection.is_autocommit(),
+            "required answer validation requires an admission transaction"
+        );
+        let current =
+            super::event_questions::record(connection, session_id, &expected.id, i64::MAX)?
+                .context("required answer is missing from its originating session")?;
+        let QuestionResolution::Answered { message_id, .. } = &current.resolution else {
+            anyhow::bail!("required answer is no longer resolved");
+        };
+        let QuestionResolution::Answered { message_id: expected_message, .. } = &expected.resolution
+        else {
+            anyhow::bail!("required answer was unresolved when admitted");
+        };
+        let reply = match submission.request.input.turn().kind() {
+            TurnKind::QuestionResponse { response } => Some(response),
+            TurnKind::QuestionBatch { responses } => responses.first(),
+            _ => None,
+        }
+        .context("required answer continuation has no prepared question reply")?;
+        let message = current.discussion.iter()
+            .find(|message| message.id == *message_id && message.kind == QuestionMessageKind::Answer)
+            .context("required answer lost its retained message")?;
+        anyhow::ensure!(
+            current.exchange_id == exchange_id
+                && current.exchange_id == expected.exchange_id
+                && current.task_id == expected.task_id
+                && current.requirement == QuestionRequirement::Required
+                && current.delivery == QuestionDelivery::ToolResult
+                && current.content.revision == expected.content.revision
+                && message_id == expected_message
+                && reply.question_id == current.id.as_str()
+                && reply.revision == current.content.revision
+                && reply.message_id == *message_id
+                && reply.question == current.content.question
+                && matches!(&reply.response, QuestionReplyResponse::Answer { answer, .. } if answer == &message.text),
+            "required answer authority changed before dispatch"
+        );
+        let cancelled: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_event
+             WHERE session_id = ?1 AND kind = 'question_runtime_fact'
+               AND json_extract(details, '$.kind') = 'execution_cancelled'
+               AND json_extract(details, '$.exchange_id') = ?2)",
+            params![session_id, exchange_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!cancelled, "required answer's exchange was cancelled");
+        let task: Option<Task> = Self::event_task_payload(connection, session_id)?
+            .as_deref()
+            .map(crate::codec::from_str)
+            .transpose()?;
+        anyhow::ensure!(
+            task.as_ref().map(|task| task.id.as_str()) == current.task_id.as_deref()
+                && task.as_ref().is_none_or(|task| task.entry_accepted()
+                    && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)),
+            "required answer task is no longer active"
+        );
+        Ok(())
+    }
+
     /// Commit a validated decision only from its session owner's event boundary.
     pub(crate) fn commit_question_answer(
         &mut self,
@@ -347,11 +455,18 @@ impl SqliteStore {
         use crate::plan::{PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionOwner};
         let identity = request.operation_id();
         let source = request.source_id();
-        let question_id = request.question_id();
         let encoded = request.encode_receipt()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::event_questions::enabled(&transaction)? {
+            let files = crate::plan::PlanFileStore::new(&self.data_root, std::path::PathBuf::new())
+                .map_err(PlanQuestionAnswerError::State)?;
+            let result = super::event_questions::answer_plan(&transaction, &files, session_id, request)?;
+            transaction.commit()?;
+            self.publish_admission(session_id).map_err(PlanQuestionAnswerError::State)?;
+            return Ok(result);
+        }
         let previous: Option<(String, String)> = transaction
             .query_row(
                 "SELECT request,result FROM command_receipt WHERE session_id=?1 AND id=?2",
@@ -402,28 +517,7 @@ impl SqliteStore {
         if matches!(request.owner(), PlanQuestionOwner::PlanReview) {
             elicitation.require_review_confirmation();
         }
-        if elicitation.question_set.id != request.set_id()
-            || elicitation.revision != request.revision()
-        {
-            return Err(PlanQuestionAnswerError::Changed);
-        }
-        let order = request.answer_order();
-        let superseded =
-            order.is_some_and(|(writer, sequence)| {
-                elicitation.answer_order.get(question_id).is_some_and(
-                    |(previous_writer, previous)| previous_writer == writer && previous >= sequence,
-                )
-            });
-        if !superseded {
-            elicitation
-                .answer(question_id, request.response().clone())
-                .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
-            if let Some(order) = order {
-                elicitation
-                    .answer_order
-                    .insert(question_id.into(), order.clone());
-            }
-        }
+        apply_plan_response(&mut elicitation, request)?;
         transaction.execute(
             &format!("UPDATE {table} SET payload=json_set(payload,?3,json(?4)) WHERE session_id=?1 AND id=?2"),
             params![session_id, source, pointer, serde_json::to_string(&elicitation)?],
@@ -495,6 +589,31 @@ impl SqliteStore {
     }
 }
 
+pub(super) fn apply_plan_response(
+    elicitation: &mut PlanElicitation,
+    request: &crate::plan::PlanQuestionAnswerRequest,
+) -> std::result::Result<(), crate::plan::PlanQuestionAnswerError> {
+    use crate::plan::PlanQuestionAnswerError;
+    if elicitation.question_set.id != request.set_id() || elicitation.revision != request.revision() {
+        return Err(PlanQuestionAnswerError::Changed);
+    }
+    let question_id = request.question_id();
+    let order = request.answer_order();
+    if order.is_some_and(|(writer, sequence)| {
+        elicitation.answer_order.get(question_id).is_some_and(
+            |(previous_writer, previous)| previous_writer == writer && previous >= sequence,
+        )
+    }) {
+        return Ok(());
+    }
+    elicitation.answer(question_id, request.response().clone())
+        .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+    if let Some(order) = order {
+        elicitation.answer_order.insert(question_id.into(), order.clone());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,21 +657,38 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "workspace"))?;
-        let mut exchange: crate::exchange::Exchange = serde_json::from_value(json!({
-            "id":"exchange","session_id":"session","agent_id":"session:agent:primary","ordinal":1,
-            "prompt":"question","kind":"chat","state":"complete","turn":[],"node_list":[],
-            "created_at_ms":1,"attributed_matches_checkpoint":false,"awaiting_input":true
-        }))?;
+        let indexed = store.uses_event_history();
+        let mut exchange = super::super::test::running_exchange("exchange");
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+        }
+        exchange.set_awaiting_input(true);
         exchange.set_elicitation(Some(PlanElicitation::new(serde_json::from_value(json!({
             "id":"set","questions":[{"id":"question","header":"Choice","question":"Which?",
                 "options":[{"label":"First","description":"First choice","recommended":true}],
                 "allow_freeform":true}]
         }))?)));
-        store.save_exchange(&exchange)?;
+        if indexed {
+            store.save_interaction_question(&exchange, 31)?;
+        }
+        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 32)?;
+        if indexed {
+            store.save_event_exchange_close(&exchange)?;
+        } else {
+            exchange.set_awaiting_input(true);
+            store.save_exchange(&exchange)?;
+        }
         let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"exchange",
             "set_id":"set","revision":1},"question_id":"question","response":{"kind":"selected","option":"First"}});
-        store.connection.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON command_receipt BEGIN SELECT RAISE(ABORT,'receipt failed'); END;")?;
-        assert!(store.answer_question_command("session", &request).is_err());
+        store.connection.execute_batch(if indexed {
+            "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'plan_question_answered' BEGIN SELECT RAISE(ABORT,'receipt failed'); END;"
+        } else {
+            "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON command_receipt
+             BEGIN SELECT RAISE(ABORT,'receipt failed'); END;"
+        })?;
+        let failure = store.answer_question_command("session", &request).unwrap_err();
+        assert!(format!("{failure:#}").contains("receipt failed"), "{failure:#}");
         assert!(
             store
                 .load_exchange("exchange")?
@@ -579,17 +715,19 @@ mod tests {
             latest["active_elicitation"]["elicitation"]["answer"][0]["response"]["text"],
             "Newer answer"
         );
-        store.save_exchange(&exchange)?;
-        assert_eq!(
-            store
-                .load_exchange("exchange")?
-                .unwrap()
-                .elicitation()
-                .unwrap()
-                .answer
-                .len(),
-            1
-        );
+        if indexed {
+            let failure = store.save_interaction_question(&exchange, 33).unwrap_err();
+            assert!(format!("{failure:#}").contains("interaction question revision changed"));
+        } else {
+            store.save_exchange(&exchange)?;
+        }
+        let retained = store.load_exchange("exchange")?.context("answer lost its original owner")?;
+        let answers = &retained.elicitation().context("answer lost its decision set")?.answer;
+        assert_eq!(answers.len(), 1);
+        assert!(matches!(
+            &answers[0].response, crate::plan::PlanQuestionResponse::Other { text }
+            if text == "Newer answer"
+        ));
         let mut reopened = SqliteStore::open(root.path())?;
         assert_eq!(
             reopened.answer_question_command("session", &request)?,
@@ -604,7 +742,7 @@ mod tests {
         );
         exchange.set_elicitation(None);
         exchange.set_awaiting_input(false);
-        store.save_exchange(&exchange)?;
+        store.settle_interaction_question(&exchange, None, 34)?;
         assert_eq!(
             reopened.answer_question_command("session", &request)?,
             result
@@ -612,6 +750,43 @@ mod tests {
         let mut stale = request;
         stale["operation_id"] = json!("late");
         assert!(reopened.answer_question_command("session", &stale).is_err());
+        Ok(())
+    }
+    #[test]
+    fn indexed_interaction_retains_its_wait_and_exact_answer_after_reopen() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open_event_history(root.path())?;
+        store.save_session(&super::super::test::session("session", "workspace"))?;
+        let mut exchange = super::super::test::running_exchange("exchange");
+        store.save_event_exchange_opening(&exchange)?;
+        exchange.set_awaiting_input(true);
+        exchange.set_elicitation(Some(PlanElicitation::new(serde_json::from_value(json!({
+            "id":"set","questions":[{"id":"question","header":"Choice","question":"Which?",
+                "options":[{"label":"First","description":"First choice","recommended":true}],
+                "allow_freeform":true}]
+        }))?)));
+        store.save_interaction_question(&exchange, 2)?;
+        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 3)?;
+        store.save_event_exchange_close(&exchange)?;
+        drop(store);
+
+        let mut reopened = SqliteStore::open_event_history(root.path())?;
+        let pending = reopened.pending_exchange("session")?.context("the closed exchange lost its decision set")?;
+        assert!(pending.awaiting_input());
+        assert_eq!(pending.state(), crate::exchange::ExchangeState::Complete);
+        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"exchange",
+            "set_id":"set","revision":1},"question_id":"question","response":{"kind":"selected","option":"First"}});
+        let stale = json!({"operation_id":"stale","target":{"owner":"interaction","id":"exchange",
+            "set_id":"set","revision":2},"question_id":"question","response":{"kind":"selected","option":"First"}});
+        assert!(reopened.answer_question_command("session", &stale).is_err());
+        let answered = reopened.answer_question_command("session", &request)?;
+        assert_eq!(
+            reopened.latest_exchange_elicitation("session")?.context("the answer lost its waiting action")?.1.answer.len(),
+            1
+        );
+        reopened.settle_interaction_question(&pending, None, 5)?;
+        assert!(reopened.pending_exchange("session")?.is_none());
+        assert_eq!(reopened.answer_question_command("session", &request)?, answered);
         Ok(())
     }
 }

@@ -75,7 +75,7 @@ fn reported_changes(interaction: &Exchange) -> impl Iterator<Item = &ProviderFil
         )
 }
 
-fn change_paths(change: &ProviderFileChange) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn change_paths(change: &ProviderFileChange) -> impl Iterator<Item = String> + '_ {
     std::iter::once(change.path.as_str())
         .chain(change.move_path.as_deref())
         .map(normalize_path)

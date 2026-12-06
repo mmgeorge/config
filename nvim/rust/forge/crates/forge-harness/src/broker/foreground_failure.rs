@@ -1,4 +1,6 @@
 //! Fence a failed foreground owner before exposing its error to the caller.
+use crate::exchange::ExchangeOutcome;
+
 use super::checkpoint_settlement::FinalCheckpointJob;
 use super::*;
 
@@ -332,6 +334,31 @@ impl std::fmt::Display for ForegroundFailureContext {
 impl std::error::Error for ForegroundFailureContext {}
 
 impl HarnessBroker {
+    fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
+        if self.store.uses_event_history() {
+            self.store.save_event_foreground_failure(exchange, now_ms)
+        } else {
+            self.store.commit_exchange_history(exchange)
+        }
+    }
+
+    fn persist_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
+        self.commit_failed_exchange(exchange, now_ms)?;
+        self.store.publish_checkpoint_exchange(exchange)
+    }
+
+    fn finish_failed_exchange(
+        &mut self,
+        exchange: &mut Exchange,
+        outcome: ExchangeOutcome,
+    ) -> Result<()> {
+        let now_ms = self.clock.now_ms();
+        exchange.commit_finish(outcome, now_ms, |settled, _| {
+            self.commit_failed_exchange(settled, now_ms)
+        })?;
+        self.store.publish_checkpoint_exchange(exchange)
+    }
+
     /// Fence the native owner and transfer its task to an owned cleanup job.
     pub(crate) fn fail_foreground(
         &mut self,
@@ -797,15 +824,14 @@ impl HarnessBroker {
                 self.retire_stopped_questions(Some(&staged.exchange.id))?;
                 staged.exchange.finalization_error =
                     (!cancelled).then(|| format!("{:#}", failure.original));
-                staged.exchange.finish(
+                self.finish_failed_exchange(
+                    &mut staged.exchange,
                     if cancelled {
                         crate::exchange::ExchangeOutcome::Cancelled
                     } else {
                         crate::exchange::ExchangeOutcome::Failed
                     },
-                    self.clock.now_ms(),
                 )?;
-                self.store.save_exchange(&staged.exchange)?;
                 None
             }
         };
@@ -897,7 +923,7 @@ impl HarnessBroker {
                     .cloned()
                     .unwrap_or_else(|| "staged checkpoint unavailable".into()),
             );
-            if let Err(error) = self.store.save_exchange(&staged.exchange) {
+            if let Err(error) = self.persist_failed_exchange(&staged.exchange, self.clock.now_ms()) {
                 failure
                     .secondary
                     .push(format!("persist staged failure: {error:#}"));
@@ -910,13 +936,10 @@ impl HarnessBroker {
                 crate::exchange::ExchangeOutcome::Failed
             };
             let prepared: Result<Option<FinalCheckpointJob>> = (|| {
-                staged
-                    .exchange
-                    .begin_finalization(outcome, self.clock.now_ms())?;
-                staged
-                    .exchange
-                    .settle_running_turns(outcome, self.clock.now_ms())?;
-                self.store.save_exchange(&staged.exchange)?;
+                let now_ms = self.clock.now_ms();
+                staged.exchange.begin_finalization(outcome, now_ms)?;
+                staged.exchange.settle_running_turns(outcome, now_ms)?;
+                self.persist_failed_exchange(&staged.exchange, now_ms)?;
                 if self.checkpoint.is_none() {
                     let mut changes = crate::exchange::ProviderDiffBuilder::default();
                     self.visit_provider_exchanges(&staged.exchange, |exchange| {
@@ -924,8 +947,7 @@ impl HarnessBroker {
                     })?;
                     staged.exchange.attributed_diff_text = changes.finish();
                     staged.exchange.attributed_matches_checkpoint = false;
-                    staged.exchange.finish(outcome, self.clock.now_ms())?;
-                    self.store.save_exchange(&staged.exchange)?;
+                    self.finish_failed_exchange(&mut staged.exchange, outcome)?;
                     Ok(None)
                 } else {
                     Ok(Some(
@@ -943,7 +965,7 @@ impl HarnessBroker {
                 Ok(None) => {}
                 Err(error) => {
                     staged.exchange.finalization_error = Some(format!("{error:#}"));
-                    if let Err(save) = self.store.save_exchange(&staged.exchange) {
+                    if let Err(save) = self.persist_failed_exchange(&staged.exchange, self.clock.now_ms()) {
                         failure
                             .secondary
                             .push(format!("record staged failure: {save:#}"));
@@ -968,7 +990,16 @@ impl HarnessBroker {
             .take()
             .expect("staged failure owner")
             .exchange;
-        match self.present_admitted_interaction(exchange) {
+        let patch = if self.store.uses_event_history() && exchange.is_finished() {
+            match self.store.has_exchange_summary(&self.session.id, &exchange.id) {
+                Ok(true) => self.present_indexed_settlement(exchange),
+                Ok(false) => self.present_admitted_interaction(exchange),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.present_admitted_interaction(exchange)
+        };
+        match patch {
             Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
             Err(error) => failure
                 .secondary
@@ -1020,7 +1051,7 @@ impl HarnessBroker {
             }
             Err(error) => {
                 staged.exchange.finalization_error = Some(format!("{error:#}"));
-                if let Err(save) = self.store.save_exchange(&staged.exchange) {
+                if let Err(save) = self.persist_failed_exchange(&staged.exchange, self.clock.now_ms()) {
                     failure
                         .secondary
                         .push(format!("record staged checkpoint failure: {save:#}"));
@@ -1245,24 +1276,25 @@ impl HarnessBroker {
                 )));
             }
             let interaction = &mut transaction.state.interaction;
-            self.retire_stopped_questions(Some(&interaction.id))?;
-            interaction.set_awaiting_input(false);
-            interaction.finalization_error = match &failure.cleanup {
-                Some(cleanup) => Some(format!(
-                    "{:#}; native cleanup failed: {cleanup}",
-                    failure.original
-                )),
-                None => (!cancelled).then(|| format!("{:#}", failure.original)),
-            };
-            interaction.finish(
-                if cancelled {
-                    crate::exchange::ExchangeOutcome::Cancelled
-                } else {
-                    crate::exchange::ExchangeOutcome::Failed
-                },
-                self.clock.now_ms(),
-            )?;
-            self.store.save_exchange(interaction)?;
+            let settled = (|| {
+                self.retire_stopped_questions(Some(&interaction.id))?;
+                interaction.set_awaiting_input(false);
+                interaction.finalization_error = match &failure.cleanup {
+                    Some(cleanup) => Some(format!(
+                        "{:#}; native cleanup failed: {cleanup}",
+                        failure.original
+                    )),
+                    None => (!cancelled).then(|| format!("{:#}", failure.original)),
+                };
+                self.finish_failed_exchange(
+                    interaction,
+                    if cancelled { ExchangeOutcome::Cancelled } else { ExchangeOutcome::Failed },
+                )
+            })();
+            if let Err(error) = settled {
+                // The baseline worker still needs to join even when the store rejects settlement.
+                failure.secondary.push(format!("settle failed pre-baseline exchange: {error:#}"));
+            }
             failure.checkpoint_done = true;
             return Ok(ForegroundAction::Effect(ForegroundJob::FailureBaseline(
                 FailureBaselineJob {
@@ -1298,10 +1330,11 @@ impl HarnessBroker {
                     crate::exchange::ExchangeOutcome::Failed
                 };
                 let prepared: Result<Option<FinalCheckpointJob>> = (|| {
-                    interaction.begin_finalization(outcome, self.clock.now_ms())?;
+                    let now_ms = self.clock.now_ms();
+                    interaction.begin_finalization(outcome, now_ms)?;
                     // Native cleanup has joined; a terminal it dropped will not arrive later.
-                    interaction.settle_running_turns(outcome, self.clock.now_ms())?;
-                    self.store.save_exchange(interaction)?;
+                    interaction.settle_running_turns(outcome, now_ms)?;
+                    self.persist_failed_exchange(interaction, now_ms)?;
                     if let Some(scope) = interaction
                         .turn
                         .last()
@@ -1316,8 +1349,7 @@ impl HarnessBroker {
                         })?;
                         interaction.attributed_diff_text = changes.finish();
                         interaction.attributed_matches_checkpoint = false;
-                        interaction.finish(outcome, self.clock.now_ms())?;
-                        self.store.save_exchange(interaction)?;
+                        self.finish_failed_exchange(interaction, outcome)?;
                         return Ok(None);
                     }
                     Ok(Some(self.prepare_final_checkpoint(interaction, outcome)?))
@@ -1348,7 +1380,7 @@ impl HarnessBroker {
                             self.host_settlement.end_settlement(&scope);
                         }
                         interaction.finalization_error = Some(format!("{error:#}"));
-                        if let Err(save) = self.store.save_exchange(interaction) {
+                        if let Err(save) = self.persist_failed_exchange(interaction, self.clock.now_ms()) {
                             failure
                                 .secondary
                                 .push(format!("record failure checkpoint: {save:#}"));
@@ -1382,7 +1414,18 @@ impl HarnessBroker {
                         .secondary
                         .push(format!("retire failed exchange native agents: {error:#}"));
                 }
-                match self.reconcile_timeline() {
+                let interaction = &transaction.state.interaction;
+                let patch = (|| {
+                    if self.store.uses_event_history() && interaction.is_finished()
+                        && self.store.has_exchange_summary(&self.session.id, &interaction.id)?
+                    {
+                        let exchange = self.load_committed_live_interaction(interaction)?;
+                        self.present_indexed_settlement(exchange)
+                    } else {
+                        self.reconcile_timeline()
+                    }
+                })();
+                match patch {
                     Ok(timeline) => {
                         let settled = AppliedProviderEvent::Timeline(timeline);
                         failure.admission_effects = Some(match failure.admission_effects.take() {
@@ -1588,7 +1631,7 @@ impl HarnessBroker {
                     .secondary
                     .push(format!("final failure checkpoint: {error:#}"));
                 transaction.state.interaction.finalization_error = Some(format!("{error:#}"));
-                if let Err(save) = self.store.save_exchange(&transaction.state.interaction) {
+                if let Err(save) = self.persist_failed_exchange(&transaction.state.interaction, self.clock.now_ms()) {
                     failure
                         .secondary
                         .push(format!("record failure checkpoint: {save:#}"));
@@ -2104,7 +2147,11 @@ mod tests {
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         let (mut exchange, _, _, _) =
             broker.stage_interaction_for_turn("prompt", "prompt", true, 100, None)?;
-        broker.store.save_exchange(&exchange)?;
+        if broker.store.uses_event_history() {
+            broker.store.save_event_exchange_opening(&exchange)?;
+        } else {
+            broker.store.save_exchange(&exchange)?;
+        }
         let exchange_id = exchange.id.clone();
         exchange.begin_finalization(crate::exchange::ExchangeOutcome::Failed, 100)?;
         exchange.finalization_error = Some("checkpoint failure before commit".into());

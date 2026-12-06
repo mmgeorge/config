@@ -39,6 +39,9 @@ pub(super) fn encode_header(agent: &Agent) -> Result<String> {
 impl SqliteStore {
     /// Look up one informational operation without reading its siblings.
     pub(crate) fn agent_message(&self, agent_id: &str, id: &str) -> Result<Option<AgentMessage>> {
+        if self.uses_event_history() {
+            return self.event_agent_message(agent_id, id);
+        }
         find(&self.connection, agent_id, id)
     }
 
@@ -52,6 +55,9 @@ impl SqliteStore {
         delivery: MessageDelivery,
         created_at_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
+        if self.uses_event_history() {
+            return self.event_append_agent_message(session_id, agent_id, id, message, delivery, created_at_ms);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -103,6 +109,9 @@ impl SqliteStore {
         task_id: &str,
         message_ids: &[String],
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.event_attach_agent_messages(agent, task_id, message_ids);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -211,10 +220,15 @@ mod tests {
     fn managed_inbox_appends_independently_and_requeues_original_attachments() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = SqliteStore::open(directory.path())?;
-        store.save_session(&super::super::test::session("session", "workspace"))?;
+        let root = super::super::test::session("session", "workspace");
+        store.save_session(&root)?;
         store.save_agent_run(&Agent::primary("session", 0))?;
         let mut agent = Agent::pending("session", "review", "inspect changes", 1);
+        agent.selection = Some(super::super::test::managed_child_selection(&root, "review")?);
         let mut parent = Exchange::agent_admission("session", 1, "review".into(), 1);
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(&parent)?;
+        }
         let task = AgentTask {
             id: "first-task".into(),
             session_id: agent.session_id.clone(),
@@ -236,30 +250,38 @@ mod tests {
         parent.append_agent_task(&task)?;
         store.admit_agent_task(&agent, &task, &parent, None)?;
 
-        let database = super::super::test::raw_connection(directory.path())?;
-        database.execute_batch(
-            "CREATE TRIGGER reject_agent_header_update BEFORE UPDATE ON agent_run_record
-             BEGIN SELECT RAISE(ABORT,'header rewritten'); END;",
-        )?;
+        let reject_header_update = if store.uses_event_history() {
+            "CREATE TEMP TRIGGER reject_agent_header_update BEFORE UPDATE ON session
+             WHEN json_extract(OLD.purpose, '$.kind') = 'managed_child'
+             BEGIN SELECT RAISE(ABORT,'header rewritten'); END;"
+        } else {
+            "CREATE TEMP TRIGGER reject_agent_header_update BEFORE UPDATE ON agent_run_record
+             BEGIN SELECT RAISE(ABORT,'header rewritten'); END;"
+        };
+        super::super::test::execute_fixture_sql(&store, reject_header_update)?;
         let text = Arc::new(String::from("Keep the first note"));
-        for (id, ordinal) in [("z", 1), ("a", 2)] {
+        let mut ordinals = Vec::new();
+        for (id, created_at_ms) in [("z", 1), ("a", 2)] {
             let (accepted, inserted) = store.append_agent_message(
-                "session", &agent.id, id.into(), Arc::clone(&text), MessageDelivery::Queued, ordinal,
+                "session", &agent.id, id.into(), Arc::clone(&text), MessageDelivery::Queued, created_at_ms,
             )?;
             assert!(inserted);
             assert!(Arc::ptr_eq(&accepted.message, &text));
-            assert_eq!(accepted.ordinal, u64::try_from(ordinal)?);
+            assert_eq!(accepted.created_at_ms, created_at_ms);
+            ordinals.push(accepted.ordinal);
         }
+        assert!(ordinals[0] < ordinals[1]);
         let (replay, inserted) = store.append_agent_message(
             "session", &agent.id, "z".into(), Arc::clone(&text), MessageDelivery::Steered, 3,
         )?;
         assert!(!inserted);
         assert_eq!(replay.delivery, MessageDelivery::Queued);
         assert_eq!(replay.created_at_ms, 1);
+        assert_eq!(replay.ordinal, ordinals[0]);
         assert!(store.append_agent_message(
             "session", &agent.id, "z".into(), Arc::new("another note".into()), MessageDelivery::Queued, 3,
         ).is_err());
-        database.execute_batch("DROP TRIGGER reject_agent_header_update")?;
+        super::super::test::execute_fixture_sql(&store, "DROP TRIGGER reject_agent_header_update")?;
 
         agent.updated_at_ms = 4;
         assert!(store.start_agent_inbox_task(&agent, &task.id, &["z".into(), "missing".into()]).is_err());
@@ -273,10 +295,16 @@ mod tests {
         assert_eq!(attachment.delivery, MessageDelivery::Attached);
         assert_eq!(attachment.task_id.as_deref(), Some(task.id.as_str()));
         assert_eq!(store.agent_message(&agent.id, "a")?.unwrap().delivery, MessageDelivery::Queued);
+        drop(store);
+        let mut store = SqliteStore::open(directory.path())?;
+        if store.uses_event_history() {
+            store.acquire_session_lease("session", "replacement")?;
+        }
         store.interrupt_detached_execution("session")?;
         let restored = store.list_agent_run("session")?.into_iter()
             .find(|candidate| candidate.id == agent.id).unwrap();
         assert_eq!(restored.inbox.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["z", "a"]);
+        assert_eq!(restored.inbox.iter().map(|message| message.ordinal).collect::<Vec<_>>(), ordinals);
         assert!(restored.inbox.iter().all(|message| message.delivery == MessageDelivery::Queued
             && message.task_id.is_none() && message.message.as_str() == text.as_str()));
         Ok(())

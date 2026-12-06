@@ -755,6 +755,7 @@ local function synchronize_state(callback, target_state)
   local synchronized_state = target_state or harness_state()
   local synchronized_session = synchronized_state.session and synchronized_state.session.id
   local synchronized_generation = client.host_get_generation()
+  local synchronized_epoch = synchronized_state.runtime_epoch
   if callback then
     synchronized_state.state_sync_callback = synchronized_state.state_sync_callback or {}
     table.insert(synchronized_state.state_sync_callback, callback)
@@ -764,13 +765,15 @@ local function synchronize_state(callback, target_state)
     M.render()
     return
   end
-  -- One read is in flight per session and host. A read issued for an earlier session of this view
-  -- does not satisfy the current one, so an in-place session switch supersedes it.
+  -- A session or owner replacement can issue its read while the previous read is outstanding.
   local pending = synchronized_state.state_sync_pending
-  if pending and pending.session_id == synchronized_session and pending.host_generation == synchronized_generation then
+  if pending and pending.session_id == synchronized_session and pending.host_generation == synchronized_generation
+    and pending.runtime_epoch == synchronized_epoch then
     return
   end
-  local observation = { session_id = synchronized_session, host_generation = synchronized_generation }
+  local observation = {
+    session_id = synchronized_session, host_generation = synchronized_generation, runtime_epoch = synchronized_epoch,
+  }
   synchronized_state.state_sync_pending = observation
   local invalidation = synchronized_state.state_invalidation or 0
   client.request({ session_id = synchronized_session, method = "session.state.get", params = {
@@ -795,6 +798,11 @@ local function synchronize_state(callback, target_state)
         { owner = synchronized_session, category = "protocol", severity = "error", recovery = "reconnect" })
       M.settle_state_sync(synchronized_state, nil, failure)
       if harness_state() == synchronized_state then M.render() end
+      return
+    end
+    if synchronized_state.runtime_epoch ~= synchronized_epoch
+      and (not result or result.runtime_epoch ~= synchronized_state.runtime_epoch) then
+      vim.schedule(function() synchronize_state(nil, synchronized_state) end)
       return
     end
     if result and result.session then snapshot.receive_publication(synchronized_state, result) end
@@ -832,6 +840,7 @@ local function synchronize_state(callback, target_state)
     snapshot.apply(state, result)
     if state.input and (state.input.runtime_epoch ~= state.runtime_epoch
       or state.input.host_generation ~= client.host_get_generation()) then input_state.refresh(state) end
+    if result.live_publication then client.adopt_live_publication(result) end
     if harness_state() ~= state then
       -- A background tab adopts the snapshot but leaves its presentation to its next activation.
       M.settle_state_sync(state, result, nil)
@@ -841,6 +850,13 @@ local function synchronize_state(callback, target_state)
     require("forge.views.harness.agent_picker").refresh()
     reconcile_approval_presentation(state)
     local elicitation = state.active_elicitation and state.active_elicitation.elicitation
+    if not elicitation then
+      question_presentation.reset(state)
+      if state.plan_question_open then
+        require("forge.views.harness.plan_question").close()
+        state.plan_question_open = false
+      end
+    end
     if elicitation and question_presentation.should_present(state) then
       if state.plan_question_open then
         require("forge.views.harness.plan_question").close()
@@ -1571,7 +1587,7 @@ end
 
 ---@class ForgeHarnessForkOptions
 ---@field aside_prompt string? Opens the fork as an aside of the current session and sends this question to it.
----@field retained_exchange_id? string Last exchange to copy instead of the current conversation tip.
+---@field retained_exchange_id? string Exchange whose settled turn supplies the fork cutoff.
 ---@field restore_draft? fun(): boolean Returns the submitted `/fork` or `/btw` command to the
 ---  composer when the fork is refused, from `composer_draft.take`.
 
@@ -2596,7 +2612,8 @@ function M.submit()
   local _, model_prompt, model_failure = model_command(text)
   if model_failure then report_configuration_error(model_failure) return end
   if model_prompt and model_prompt ~= "" then M.queue_submit() return end
-  prompt_history.record(text)
+  local command = text:match("^(/%S+)")
+  if not state.prompt_recall or command then prompt_history.record(text) end
   local permission_change = {
     ["/read full"] = { kind = "toggle_read_scope" },
     ["/write"] = { kind = "toggle_write_enabled" },
@@ -2616,7 +2633,6 @@ function M.submit()
     M.toggle_tui_test(state)
     return
   end
-  local command = text:match("^(/%S+)")
   if command == "/tui" then
     report_configuration_error("Use /tui to toggle tui-test")
     return
@@ -2874,7 +2890,7 @@ function M.submit()
   if not admit_execution(state) then return end
   if vim.api.nvim_get_current_win() == state.composer_win then vim.cmd.stopinsert() end
   if state.selected_agent_run_id then
-    prompt_history.record(text)
+    if not state.prompt_recall or not command then prompt_history.record(text) end
     M.agent_action("followup", state.selected_agent_run_id, text)
     return
   end
@@ -2907,7 +2923,7 @@ function M.steer_submit()
     M.agent_action("message", state.selected_agent_run_id, text)
     return
   end
-  prompt_history.record(text)
+  if not state.prompt_recall then prompt_history.record(text) end
   submit_immediate(state, text)
 end
 
@@ -2932,11 +2948,13 @@ function M.queue_submit()
   if not admit_execution(state) then return end
   local captured_config, prompt, failure = model_command(text)
   if failure then report_configuration_error(failure) return end
-  prompt_history.record(text)
+  if not state.prompt_recall then prompt_history.record(text) end
   local attachments = attachment.capture(state.composer_buf).attachments
+  local authored = state.prompt_recall and prompt and prompt ~= text and { text = text, attachments = attachments } or nil
+  local submitted = authored and prompt_submission.attachments_after_prefix(attachments, #text - #prompt) or attachments
   local restore = require("forge.views.harness.composer_draft").take(state.composer_buf,
     vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), attachments, function() return not state.queue_edit end)
-  input_state.submit(state, prompt or text, attachments, "queue", captured_config, nil, restore)
+  input_state.submit(state, prompt or text, submitted, "queue", captured_config, nil, restore, nil, authored)
   M.refresh_winbar()
 end
 

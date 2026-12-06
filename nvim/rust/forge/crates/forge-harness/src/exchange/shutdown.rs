@@ -290,12 +290,7 @@ impl ShutdownRetirement {
     async fn collect(&self) -> anyhow::Result<()> {
         // A registry and provider can serve sibling sessions. Retire only this
         // session's binding; service runtime shutdown owns process-wide teardown.
-        self.registry
-            .retire(
-                &self.owner,
-                crate::provider::session_execution::OwnerCloseReason::Shutdown,
-            )
-            .await?;
+        self.registry.retire_for_shutdown(&self.owner).await?;
         self.inbox
             .close_collected(crate::provider::session_execution::OwnerCloseReason::Shutdown);
         self.inbox.retire_background().await?;

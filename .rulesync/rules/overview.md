@@ -9,6 +9,8 @@ This repository holds the user's dotfiles: Neovim, Nushell, WezTerm, Git, and th
 
 # Persisted Data Compatibility
 
+Before implementing a database table change, show the user the current and proposed application table counts for each affected database. Name every table being added, removed, renamed, or structurally changed and explain what happens to existing data. For each new table, explain what it stores and why an existing table cannot serve that purpose. Get explicit user approval for the proposed table changes, even when the persisted-state version stays the same.
+
 Get explicit user approval before bumping a persisted-state compatibility version. Explain what changed and which existing work the new version would no longer open. In pre-alpha, prefer proposing a fresh store when a change fundamentally reorganizes session storage or recovery. Do not build migrations or maintain legacy paths for incompatible sessions.
 
 - If a preference is no longer honored or a piece of display state is obsolete, ignore just that value. For example, changing how a review tracks viewed lines can reset its viewed markers, not its comments, plan, or session. Do not bump the store version or add a legacy reader for that value. Preserve unrelated settings and user-authored configuration. When a supported setting changes format, try to migrate it and report failures rather than silently resetting it.

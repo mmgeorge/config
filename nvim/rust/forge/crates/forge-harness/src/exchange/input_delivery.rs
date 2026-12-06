@@ -1452,15 +1452,13 @@ impl InputDeliveryRun {
                     self.collect(ChildCollectionPolicy::Preserve, services);
                     return;
                 }
-                let root = services.root.clone();
+                let history = services.history.clone();
                 let attachments = self.message.attachments.clone();
                 self.stage = DeliveryStage::Attachments {
                     task: tokio::spawn(async move {
-                        crate::attachment::resolve_input(
-                            &root,
-                            &serde_json::json!({"attachments":attachments}),
-                        )
-                        .await
+                        let selections = attachments.into_iter().map(serde_json::from_value)
+                            .collect::<serde_json::Result<_>>()?;
+                        crate::attachment::resolve_history_selections(&history, selections).await
                     }),
                 };
             }

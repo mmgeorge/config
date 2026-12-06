@@ -440,7 +440,7 @@ impl PlanFileStore {
 
     /// Get the authoring root, which contains no host-owned metadata or snapshots.
     pub(crate) fn authoring_directory(&self, session_id: &str, plan_id: &str) -> PathBuf {
-        crate::storage::state::directory(&self.root)
+        self.state_root
             .join(AUTHORING_ROOT)
             .join(session_id)
             .join(plan_id)

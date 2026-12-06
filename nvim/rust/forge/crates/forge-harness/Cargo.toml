@@ -24,7 +24,7 @@ nextest-metadata = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite = { workspace = true, features = ["blob", "bundled"] }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }

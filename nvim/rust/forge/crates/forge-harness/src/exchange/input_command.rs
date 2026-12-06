@@ -1,11 +1,11 @@
 //! Prepare input I/O independently and apply its results only in the exchange owner.
 
 use super::services::OwnerServices;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use super::command::{Command, CommandFailure, InputCommand, InputRevision};
 use super::queue::QueuedCommand;
-use crate::input::{InputDelivery, InputUpdate};
+use crate::input::{InputDelivery, InputPurpose, InputUpdate};
 use crate::provider::submission::{Submission, SubmissionReconciliation, SubmissionState};
 
 /// Hold a command's active stage and resolver ownership in the persistent driver.
@@ -31,14 +31,23 @@ impl InputCommandRun {
             }
         };
         let stage = match input {
-            InputCommand::Submit(input) if !input.attachments.is_empty() => {
-                prepare_attachments(services.root.clone(), vec![input.attachments.clone()])
+            InputCommand::Submit(input)
+                if !input.attachments.is_empty()
+                    || input.authored.as_ref().is_some_and(|draft| !draft.attachments.is_empty()) =>
+            {
+                let mut drafts = vec![input.attachments.clone()];
+                if let Some(authored) = &input.authored
+                    && authored.attachments != input.attachments
+                {
+                    drafts.push(authored.attachments.clone());
+                }
+                prepare_attachments(services.history.clone(), drafts)
             }
             InputCommand::CommitEdit(edits)
                 if edits.edits.iter().any(|edit| !edit.attachments.is_empty()) =>
             {
                 prepare_attachments(
-                    services.root.clone(),
+                    services.history.clone(),
                     edits
                         .edits
                         .iter()
@@ -99,15 +108,12 @@ pub(super) enum PreparedInput {
 
 /// Validate the retained attachment sources without applying input or lifecycle changes.
 fn prepare_attachments(
-    root: PathBuf,
+    history: crate::storage::writer::HistoryWriter,
     drafts: Vec<Vec<crate::attachment::AttachmentSelection>>,
 ) -> InputStage {
     InputStage::Waiting(tokio::spawn(async move {
         for attachments in drafts {
-            crate::attachment::resolve_input(
-                &root,
-                &serde_json::json!({"attachments":attachments}),
-            )
+            crate::attachment::resolve_history_selections(&history, attachments)
             .await
             .map_err(|_| CommandFailure::AttachmentUnavailable)?;
         }
@@ -145,6 +151,7 @@ fn prepare_retry(input: &InputRevision, services: &OwnerServices) -> InputStage 
         Err(_) => return InputStage::Ready(Err(CommandFailure::PrerequisiteFailed)),
     };
     let input = input.clone();
+    let user_prompt = matches!(message.purpose, InputPurpose::User);
     let lane = services.provider_lane.clone();
     let provider = services.provider.clone();
     InputStage::Waiting(tokio::spawn(async move {
@@ -153,10 +160,12 @@ fn prepare_retry(input: &InputRevision, services: &OwnerServices) -> InputStage 
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let observation = submission
-            .observe_reconciliation(provider.as_ref())
-            .await
-            .map_err(|_| CommandFailure::DeliveryUncertain)?;
+        let observation = if user_prompt {
+            submission.observe_prompt_retry(provider.as_ref()).await
+        } else {
+            submission.observe_reconciliation(provider.as_ref()).await
+        }
+        .map_err(|_| CommandFailure::DeliveryUncertain)?;
         Ok(PreparedInput::Reconciled {
             input,
             submission,
@@ -194,7 +203,10 @@ pub(super) fn apply_input(
             let update = services
                 .input
                 .apply(operation)
-                .map_err(InputCommandFailure::Domain)?;
+                .map_err(|error| match error.downcast::<crate::input::InputRejection>() {
+                    Ok(rejection) => InputCommandFailure::Rejected(rejection.into()),
+                    Err(error) => InputCommandFailure::Domain(error),
+                })?;
             if update.error.is_none()
                 && let Some(question) = question
             {
@@ -228,13 +240,20 @@ pub(super) fn apply_input(
                     crate::input::InputRejection::RevisionChanged.into(),
                 ));
             }
-            let record = submission
-                .apply_reconciliation(*observation)
-                .map_err(InputCommandFailure::Domain)?;
+            let record = if matches!(message.purpose, InputPurpose::User) {
+                submission.apply_prompt_retry(*observation, &input.id)
+            } else {
+                submission.apply_reconciliation(*observation)
+            }
+            .map_err(InputCommandFailure::Domain)?;
             match &record.delivery {
                 SubmissionState::Accepted { .. } => services
                     .input
                     .acknowledge_retry(operation)
+                    .map_err(InputCommandFailure::Domain),
+                SubmissionState::Sending { .. } if record.allows_explicit_retry() => services
+                    .input
+                    .retry_reconciled(operation, &record)
                     .map_err(InputCommandFailure::Domain),
                 SubmissionState::Sending { .. } | SubmissionState::Discarded => Err(
                     InputCommandFailure::Rejected(CommandFailure::DeliveryUncertain),

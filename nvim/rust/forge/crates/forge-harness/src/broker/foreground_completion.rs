@@ -63,7 +63,7 @@ impl HarnessBroker {
                     },
                     now,
                 )?;
-                self.store.save_exchange(&candidate)?;
+                self.store.settle_interaction_question(&candidate, None, now)?;
                 events.push(self.event(
                     "question_answered",
                     json!({"exchange_id":candidate.id,

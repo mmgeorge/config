@@ -267,6 +267,18 @@ pub struct InputOperation {
     pub action: InputAction,
 }
 
+/// Match the admitted check evidence across owner-local queue revisions.
+fn check_admission_matches(original: &str, retry: &InputOperation) -> Result<bool> {
+    let admitted: InputOperation = serde_json::from_str(original)?;
+    let (InputAction::Submit { mut message }, InputAction::Submit { message: retry }) =
+        (admitted.action, &retry.action)
+    else {
+        return Ok(false);
+    };
+    message.revision = retry.revision;
+    Ok(serde_json::to_value(message)? == serde_json::to_value(retry)?)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct InputUpdate {
     pub snapshot: Option<InputSnapshot>,
@@ -447,11 +459,12 @@ impl SessionInputQueue {
                             message.set_delivery(InputDelivery::Accepted, None, None)?;
                         }
                         crate::provider::submission::SubmissionState::Sending { .. } => {
-                            message.set_delivery(
-                                InputDelivery::Unknown,
-                                None,
-                                Some("Delivery requires reconciliation before retry".into()),
-                            )?;
+                            let reason = if matches!(message.purpose, InputPurpose::User) {
+                                "Delivery unconfirmed. Retry may send this prompt again."
+                            } else {
+                                "Delivery requires reconciliation before retry"
+                            };
+                            message.set_delivery(InputDelivery::Unknown, None, Some(reason.into()))?;
                         }
                         crate::provider::submission::SubmissionState::Prepared => {
                             if channel == InputChannel::CheckResults {
@@ -542,11 +555,7 @@ impl SessionInputQueue {
             // Stop whose receipt retirement committed before its queue update, so the automatic
             // prompts take the place a Stop gives them.
             if channel == InputChannel::User {
-                let mut mutation = QueueMutation::new(&mut state.snapshot);
-                if let Some(order) = Self::order_behind_resends(mutation.messages(), &automatic) {
-                    mutation.reorder(order);
-                }
-                mutation.commit();
+                Self::restore_stop_order(&mut state.snapshot, &automatic);
             }
             state.snapshot.messages.retain(|message| {
                 message.delivery() != InputDelivery::Accepted && !cancelled.contains(&message.id)
@@ -556,7 +565,7 @@ impl SessionInputQueue {
                 state.snapshot.suspended = true;
             }
             // Publish recovered revisions only after the suspended state is durable.
-            journal.save(&state.snapshot, None, submitted.iter().map(String::as_str))?;
+            journal.save(&state.snapshot, None, submitted.iter().map(String::as_str), &Default::default())?;
         }
         Ok(Self {
             channel,
@@ -583,7 +592,7 @@ impl SessionInputQueue {
             journal
                 .lock()
                 .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))?
-                .save(mutation.snapshot(), receipt, submitted)?;
+                .save(mutation.snapshot(), receipt, submitted, &mutation.removed_ids())?;
         }
         mutation.commit();
         Ok(())
@@ -629,6 +638,30 @@ impl SessionInputQueue {
             .lock()
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
         Ok(state.operation.get(id).map(|(_, receipt)| receipt.replay(&state.snapshot)))
+    }
+
+    /// Check whether the current delivery control resumed the specified recovery hold.
+    pub(crate) fn resumed_recovery_hold(&self, hold: &str) -> Result<bool> {
+        let state = self.state.lock().map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
+        let snapshot = &state.snapshot;
+        if snapshot.suspended || snapshot.control_operation_id.as_deref() != Some(hold) {
+            return Ok(false);
+        }
+        // Resume advances the revision while preserving the Stop identity used by delayed Send.
+        for (request, receipt) in state.operation.values() {
+            if receipt.control_revision == snapshot.control_revision
+                && receipt.error.is_none()
+                && receipt.error_code.is_none()
+            {
+                let request: InputOperation = serde_json::from_str(request)?;
+                if matches!(request.action, InputAction::Resume)
+                    && request.control_revision.checked_add(1) == Some(snapshot.control_revision)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Get the immutable admission receipt without pairing an old delta with the current queue revision.
@@ -835,7 +868,7 @@ impl SessionInputQueue {
     }
 
     /// Publish an input reservation committed with its owning workflow transaction.
-    pub(crate) fn refresh_workflow_reservation(&self) -> Result<()> {
+    pub(crate) fn refresh_workflow_reservation(&self, input: &str) -> Result<()> {
         let mut retained = self
             .state
             .lock()
@@ -844,11 +877,22 @@ impl SessionInputQueue {
             .journal
             .as_ref()
             .context("workflow input requires durable storage")?;
-        let (state, _) = journal
+        let journal = journal
             .lock()
-            .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))?
-            .load()?;
-        *retained = state;
+            .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))?;
+        let revision = retained.snapshot.revision.checked_add(1).context("input revision exhausted")?;
+        let (indexed, reservation) = journal.workflow_reservation(input, revision)?;
+        if indexed {
+            if let Some(message) = reservation
+                && retained.submitted.insert(message.id.clone())
+            {
+                retained.snapshot.revision = revision;
+                retained.snapshot.messages.push(message);
+            }
+        } else {
+            let (state, _) = journal.load()?;
+            *retained = state;
+        }
         self.changed.notify_one();
         Ok(())
     }
@@ -857,7 +901,7 @@ impl SessionInputQueue {
         self.apply_with_retry_evidence(operation, None)
     }
 
-    /// Re-enable uncertain input only with retained proof of non-acceptance.
+    /// Re-enable uncertain input after retained non-acceptance or explicit prompt retry authorization.
     /// Validate revision and receipt identity again under the input commit lock.
     pub(crate) fn retry_reconciled(
         &self,
@@ -883,8 +927,24 @@ impl SessionInputQueue {
             .lock()
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
         if let Some((original, receipt)) = retained.operation.get(&operation.id) {
-            ensure!(original == &request, "input operation identity was reused");
+            let replay = original == &request
+                || crate::storage::database::EVENT_HISTORY_ACTIVE
+                    && self.channel == InputChannel::CheckResults
+                    && check_admission_matches(original, &operation)?;
+            ensure!(replay, "input operation identity was reused");
             return Ok(receipt.replay(&retained.snapshot));
+        }
+        if matches!(&operation.action, InputAction::Submit { .. } | InputAction::Remove { .. })
+            && let Some(journal) = &self.journal
+            && let Some(mut receipt) = journal
+                .lock()
+                .map_err(|_| anyhow::anyhow!("input journal lock poisoned"))?
+                .replay_prompt_action(&operation.id, &operation.action, &retained.snapshot)?
+        {
+            let snapshot = receipt.snapshot.take();
+            retained.operation.insert(operation.id, (request, receipt.clone()));
+            receipt.snapshot = snapshot;
+            return Ok(receipt);
         }
         let mut update = InputUpdate {
             operation_id: Some(operation.id.clone()),
@@ -964,7 +1024,7 @@ impl SessionInputQueue {
         Ok(update)
     }
 
-    /// Validate whether the retry can treat an uncertain delivery as known unsent.
+    /// Validate retained authority for retrying the exact queued delivery.
     fn validate_retry_evidence(
         snapshot: &InputSnapshot,
         operation: &InputOperation,
@@ -976,13 +1036,6 @@ impl SessionInputQueue {
         let InputAction::Retry { id, revision } = &operation.action else {
             return Err(InputRejection::DeliveryUnconfirmed);
         };
-        if !matches!(
-            evidence.delivery,
-            crate::provider::submission::SubmissionState::Prepared
-                | crate::provider::submission::SubmissionState::Cancelled
-        ) {
-            return Err(InputRejection::DeliveryUnconfirmed);
-        }
         let message = snapshot
             .messages
             .iter()
@@ -990,6 +1043,20 @@ impl SessionInputQueue {
             .ok_or(InputRejection::InputMissing)?;
         if message.revision != *revision || message.submission_id() != Some(evidence.id.as_str()) {
             return Err(InputRejection::RevisionChanged);
+        }
+        if evidence.allows_explicit_retry() {
+            if !matches!(message.purpose, InputPurpose::User)
+                || message.reservation().is_some()
+                || evidence.input_message_id.as_deref() != Some(id.as_str())
+            {
+                return Err(InputRejection::DeliveryUnconfirmed);
+            }
+        } else if !matches!(
+            evidence.delivery,
+            crate::provider::submission::SubmissionState::Prepared
+                | crate::provider::submission::SubmissionState::Cancelled
+        ) {
+            return Err(InputRejection::DeliveryUnconfirmed);
         }
         Ok(message.delivery() == InputDelivery::Unknown)
     }
@@ -1133,6 +1200,8 @@ impl SessionInputQueue {
             InputAction::Resume => Self::resume_held(mutation, update),
             InputAction::Submit { message } => {
                 let mut message = *message;
+                // The serialized operation carries the source draft into the admission transaction.
+                drop(message.take_authored_draft());
                 message.revision = 1;
                 message.queue();
                 let resume = message.intent == InputIntent::Auto
@@ -1552,6 +1621,17 @@ impl SessionInputQueue {
             .iter()
             .map(InputMessage::is_direct_prompt)
             .collect()
+    }
+
+    /// Apply live Stop ordering to a restored queue using each prompt's prior delivery intent.
+    pub(crate) fn restore_stop_order(snapshot: &mut InputSnapshot, automatic: &[bool]) -> bool {
+        let Some(order) = Self::order_behind_resends(&snapshot.messages, automatic) else {
+            return false;
+        };
+        let mut mutation = QueueMutation::new(snapshot);
+        mutation.reorder(order);
+        mutation.commit();
+        true
     }
 
     /// Place the automatic prompts a Stop holds behind the resend copies of earlier Stops.

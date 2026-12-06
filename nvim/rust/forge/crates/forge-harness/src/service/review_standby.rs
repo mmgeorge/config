@@ -364,8 +364,7 @@ async fn discard(
             let store = crate::storage::HistoryReader::current(Path::new(&registry.initialize.data_root))?;
             if let Some(saved) = store.load_session(&id)? {
                 ensure!(saved.purpose == crate::session::SessionPurpose::PlanReviewAnswer &&
-                    store.list_session_event(&id)?.iter().any(|event| matches!(&event.detail,
-                        crate::timeline::SessionEventKind::Forked { source_session_id, .. } if source_session_id == source))
+                    store.session_forked_from(&id, source)?
                     && store.latest_exchange(&id)?.is_none(), "marked fork is not an unused answer from this source");
                 true
             } else { false }

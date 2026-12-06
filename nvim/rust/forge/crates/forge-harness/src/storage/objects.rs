@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 #[derive(Clone)]
 pub struct ObjectStore {
     _lease: super::state::StateLease,
+    state_directory: Arc<PathBuf>,
     root: Arc<PathBuf>,
     cache: Arc<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), SourceCapture>>>,
     baseline: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -44,18 +45,28 @@ pub(crate) struct FileCapture {
 
 impl ObjectStore {
     pub fn open(data_root: &Path) -> Result<Self> {
-        let lease = super::state::StateLease::open(data_root)?;
-        let root = super::state::directory(data_root)
-            .join("objects")
-            .join("sha256");
+        Self::open_version(data_root, super::state::VERSION)
+    }
+
+    /// Open immutable objects in the history connection's validated state version.
+    pub(crate) fn open_version(data_root: &Path, version: u32) -> Result<Self> {
+        let lease = super::state::StateLease::open_version(data_root, version)?;
+        let state_directory = super::state::version_directory(data_root, version);
+        let root = state_directory.join("objects").join("sha256");
         fs::create_dir_all(&root)
             .with_context(|| format!("create Harness object directory {}", root.display()))?;
         Ok(Self {
             _lease: lease,
+            state_directory: Arc::new(state_directory),
             root: Arc::new(root),
             cache: Arc::default(),
             baseline: Arc::default(),
         })
+    }
+
+    /// Locate composer attachment metadata under this object store's version lease.
+    pub(crate) fn attachment_storage(&self) -> PathBuf {
+        self.state_directory.join("attachments")
     }
 
     /// Locate retained native objects inside the same leased state version.
@@ -273,22 +284,7 @@ impl ObjectStore {
     /// Load verified bytes from an immutable object, rejecting observed changes.
     pub fn get(&self, object_id: &str) -> Result<Vec<u8>> {
         let path = self.path(object_id)?;
-        let mut source = fs::File::open(&path)
-            .with_context(|| format!("open Harness object {}", path.display()))?;
-        let before = file_stamp(&source.metadata()?)?;
-        let length =
-            usize::try_from(before.length).context("object length exceeds address space")?;
-        let mut content = Vec::new();
-        content.try_reserve_exact(length)?;
-        ensure!(
-            copy_exact(&mut source, &mut content, before.length)?.eq_ignore_ascii_case(object_id),
-            "Harness object digest mismatch: {object_id}"
-        );
-        ensure!(
-            before == file_stamp(&source.metadata()?)?,
-            "Harness object changed during retrieval"
-        );
-        Ok(content)
+        read_immutable_file(&path, object_id, &mut || Ok(()))
     }
 
     /// Verifies bytes before atomically replacing the destination from a same-directory temporary file.
@@ -345,19 +341,51 @@ impl ObjectStore {
     /// Validates stored bytes without allocating an object-sized buffer or changing workspace files.
     pub fn verify(&self, object_id: &str) -> Result<()> {
         let path = self.path(object_id)?;
-        let mut file = fs::File::open(&path)?;
-        let before = file_stamp(&file.metadata()?)?;
-        ensure!(
-            copy_exact(&mut file, &mut std::io::sink(), before.length)?
-                .eq_ignore_ascii_case(object_id),
-            "Harness object digest mismatch: {object_id}"
-        );
-        ensure!(
-            before == file_stamp(&file.metadata()?)?,
-            "Harness object changed during verification"
-        );
-        Ok(())
+        verify_immutable_file(&path, object_id, &mut || Ok(()))
     }
+}
+
+/// Read verified bytes from a path protected by the caller's state lease.
+pub(super) fn read_immutable_file(
+    path: &Path,
+    object_id: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut source = fs::File::open(path)
+        .with_context(|| format!("open Harness object {}", path.display()))?;
+    let before = file_stamp(&source.metadata()?)?;
+    let length = usize::try_from(before.length).context("object length exceeds address space")?;
+    let mut content = Vec::new();
+    content.try_reserve_exact(length)?;
+    ensure!(
+        copy_checked(&mut source, &mut content, before.length, check)?.eq_ignore_ascii_case(object_id),
+        "Harness object digest mismatch: {object_id}"
+    );
+    ensure!(
+        before == file_stamp(&source.metadata()?)?,
+        "Harness object changed during retrieval"
+    );
+    Ok(content)
+}
+
+/// Verify a protected object's bytes without allocating its contents.
+pub(super) fn verify_immutable_file(
+    path: &Path,
+    object_id: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut file = fs::File::open(path)?;
+    let before = file_stamp(&file.metadata()?)?;
+    ensure!(
+        copy_checked(&mut file, &mut std::io::sink(), before.length, check)?
+            .eq_ignore_ascii_case(object_id),
+        "Harness object digest mismatch: {object_id}"
+    );
+    ensure!(
+        before == file_stamp(&file.metadata()?)?,
+        "Harness object changed during verification"
+    );
+    Ok(())
 }
 
 struct DigestWriter<Output> {

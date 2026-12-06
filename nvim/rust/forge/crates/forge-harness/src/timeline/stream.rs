@@ -228,7 +228,7 @@ impl TimelinePatch {
 
     /// Report whether this revision carries any visible timeline mutation.
     pub fn is_empty(&self) -> bool {
-        self.operation.is_empty()
+        self.revision == self.base_revision
     }
 }
 
@@ -243,6 +243,7 @@ pub struct TimelineStream {
     observed_agent_owner: HashMap<String, ObservedAgentLocation>,
     managed_agent_index: HashMap<String, Vec<(u64, String)>>,
     root_exchanges: BTreeSet<usize>,
+    latest_completed: Option<crate::exchange::Exchange>,
     root_responses: BTreeSet<usize>,
     agent_responses: HashMap<String, BTreeSet<(u64, String)>>,
     removed_exchange: std::collections::HashSet<String>,
@@ -1125,10 +1126,7 @@ impl TimelineStream {
         completed: &forge_provider_api::CompletedTurn,
         now_ms: i64,
     ) -> Result<Option<crate::exchange::TerminalTurn>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
-            return Ok(None);
-        };
-        let Some(exchange) = owner.exchange(&self.entry_list[owner.entry], exchange_id) else {
+        let Some(exchange) = self.retained_exchange(exchange_id) else {
             return Ok(None);
         };
         exchange.prepare_terminal_turn(address, completed, now_ms)
@@ -1141,6 +1139,11 @@ impl TimelineStream {
         live_root_status: Option<(&crate::session::state_machine::SessionPhase, bool)>,
     ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(exchange_id) else {
+            if let Some(exchange) = self.latest_completed.as_mut().filter(|exchange| exchange.id == exchange_id)
+                && exchange.can_apply_terminal_turn(terminal)
+            {
+                exchange.apply_terminal_turn(terminal);
+            }
             return Ok(None);
         };
         let index = owner.entry;
@@ -1254,9 +1257,7 @@ impl TimelineStream {
         address: &crate::provider::TurnAddress,
         report: &forge_provider_api::TurnUsageReport,
     ) -> Option<crate::exchange::RetainedUsage> {
-        let exchange_id = address.scope.exchange_id.as_str();
-        let owner = self.exchange_owner.get(exchange_id)?;
-        let exchange = owner.exchange(self.entry_list.get(owner.entry)?, exchange_id)?;
+        let exchange = self.retained_exchange(address.scope.exchange_id.as_str())?;
         let turn = exchange.turn_by_address(address)?;
         if turn.state() == crate::turn::TurnState::Running {
             return None;
@@ -1292,6 +1293,11 @@ impl TimelineStream {
         mutation: crate::exchange::UsageMutation,
     ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(exchange_id) else {
+            if let Some(exchange) = self.latest_completed.as_mut().filter(|exchange| exchange.id == exchange_id)
+                && exchange.turn.len() == turn_count
+            {
+                exchange.project_usage(mutation, elapsed_ms);
+            }
             return Ok(None);
         };
         let index = owner.entry;
@@ -3163,6 +3169,7 @@ impl TimelineStream {
             observed_agent_owner: HashMap::new(),
             managed_agent_index: HashMap::new(),
             root_exchanges: BTreeSet::new(),
+            latest_completed: None,
             root_responses: BTreeSet::new(),
             agent_responses: HashMap::new(),
             removed_exchange: Default::default(),
@@ -3200,7 +3207,24 @@ impl TimelineStream {
     }
 
     pub(crate) fn latest_root_exchange(&self) -> Option<&crate::exchange::Exchange> {
-        self.root_exchanges().next_back()
+        self.root_exchanges().next_back().or(self.latest_completed.as_ref())
+    }
+
+    pub(crate) fn latest_completed_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
+        self.latest_completed.as_ref().filter(|exchange| exchange.id == id)
+    }
+
+    pub(crate) fn discard_completed_exchange(&mut self, id: &str) {
+        if self.latest_completed_exchange(id).is_some() {
+            self.latest_completed = None;
+        }
+    }
+
+    fn retained_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
+        if let Some(owner) = self.exchange_owner.get(id) {
+            return owner.exchange(self.entry_list.get(owner.entry)?, id);
+        }
+        self.latest_completed_exchange(id)
     }
 
     pub(crate) fn root_exchanges(
@@ -3530,6 +3554,53 @@ impl TimelineStream {
             .map(Some)
     }
 
+    pub(crate) fn settle_indexed_exchange(
+        &mut self,
+        exchange: crate::exchange::Exchange,
+        status: crate::session::state_machine::SessionPhase,
+        status_thoughts: bool,
+    ) -> Result<TimelinePatch> {
+        ensure!(
+            exchange.is_finished() && exchange.session_id == self.session_id
+                && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(&self.session_id),
+            "indexed settlement requires a completed root exchange"
+        );
+        let position = self.entry_position(&exchange.id);
+        if let Some(index) = position {
+            ensure!(self.root_exchanges.contains(&index), "indexed settlement lost its root entry");
+        }
+        let mut patch = self.update_live_with_questions(None, status, status_thoughts, None)?;
+        if let Some(index) = position {
+            self.entry_list.remove(index);
+            self.value_list.remove(index);
+            self.reindex();
+            patch.operation.push(TimelineOperation::Remove {
+                index,
+                id: exchange.id.clone(),
+            });
+        }
+        self.latest_completed = Some(exchange);
+        if patch.is_empty() {
+            self.revision += 1;
+            patch.revision = self.revision;
+        }
+        Ok(patch)
+    }
+
+    pub(crate) fn indexed_document_change(&mut self, changed: bool) -> Result<TimelinePatch> {
+        let base_revision = self.revision;
+        if changed {
+            ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+            self.revision += 1;
+        }
+        Ok(TimelinePatch {
+            session_id: self.session_id.clone(),
+            base_revision,
+            revision: self.revision,
+            operation: Vec::new(),
+        })
+    }
+
     pub(crate) fn update_live_with_questions(
         &mut self,
         interaction: Option<crate::exchange::Exchange>,
@@ -3557,6 +3628,7 @@ impl TimelineStream {
         let base_revision = self.revision;
         let mut operation = Vec::new();
         if let Some(interaction) = interaction {
+            self.discard_completed_exchange(&interaction.id);
             if let Some(location) = self.exchange_owner.get(&interaction.id) {
                 let index = location.entry;
                 let exchange_id = interaction.id.clone();
@@ -3770,6 +3842,23 @@ impl TimelineStream {
         run: &crate::checks::CheckRun,
         activity: Option<crate::checks::CheckActivity>,
     ) -> Result<TimelinePatch> {
+        self.update_check_activity(run, activity, false)
+    }
+
+    pub(crate) fn update_checks_with_settled_owner(
+        &mut self,
+        run: &crate::checks::CheckRun,
+        activity: Option<crate::checks::CheckActivity>,
+    ) -> Result<TimelinePatch> {
+        self.update_check_activity(run, activity, true)
+    }
+
+    fn update_check_activity(
+        &mut self,
+        run: &crate::checks::CheckRun,
+        activity: Option<crate::checks::CheckActivity>,
+        settled_owner: bool,
+    ) -> Result<TimelinePatch> {
         ensure!(
             run.owner.session_id() == self.session_id,
             "check event crosses timeline sessions"
@@ -3792,7 +3881,7 @@ impl TimelineStream {
                         entry.changed_exchange = Some(owner.to_owned());
                         operation.push(TimelineOperation::Replace { index, entry });
                     }
-                } else if !self.removed_exchange.contains(owner) {
+                } else if !settled_owner && !self.removed_exchange.contains(owner) {
                     anyhow::bail!("check event owner is absent from the timeline: {}", run.id);
                 }
             } else {
@@ -3914,7 +4003,15 @@ impl TimelineStream {
         }
     }
 
-    pub fn reconcile(&mut self, mut next_entry_list: Vec<TimelineEntry>) -> Result<TimelinePatch> {
+    pub fn reconcile(&mut self, next_entry_list: Vec<TimelineEntry>) -> Result<TimelinePatch> {
+        self.reconcile_presentation(next_entry_list, false)
+    }
+
+    pub(crate) fn reconcile_presentation(
+        &mut self,
+        mut next_entry_list: Vec<TimelineEntry>,
+        document_changed: bool,
+    ) -> Result<TimelinePatch> {
         ensure!(
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
@@ -3996,8 +4093,10 @@ impl TimelineStream {
         // Install the recovered runtime state even when the visible revision is unchanged.
         self.value_list = next_value_list;
         self.entry_list = next_entry_list;
-        if !operation.is_empty() {
+        if document_changed || !operation.is_empty() {
             self.revision += 1;
+        }
+        if !operation.is_empty() {
             let old_owner = std::mem::take(&mut self.exchange_owner);
             self.reindex();
             self.removed_exchange.extend(
@@ -4005,6 +4104,9 @@ impl TimelineStream {
                     .into_keys()
                     .filter(|owner| !self.exchange_owner.contains_key(owner)),
             );
+        }
+        if self.latest_completed.as_ref().is_some_and(|exchange| self.exchange_owner.contains_key(&exchange.id)) {
+            self.latest_completed = None;
         }
         Ok(TimelinePatch {
             session_id: self.session_id.clone(),
@@ -4946,6 +5048,45 @@ mod test {
         assert_eq!(retained.id.as_ptr(), fresh_identity);
         assert_eq!(crate::codec::to_value(retained)?, expected);
         assert_eq!(stream.latest_root_exchange().unwrap().id, "fresh");
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_stream_keeps_active_source_and_only_the_latest_settlement() -> anyhow::Result<()> {
+        use crate::exchange::ExchangeOutcome;
+        use crate::session::state_machine::SessionPhase;
+
+        let mut stream = TimelineStream::new("session".into());
+        assert!(stream.latest_root_exchange().is_none());
+
+        let mut previous = crate::storage::test::running_exchange("previous");
+        stream.update_live_with_questions(
+            Some(crate::storage::test::running_exchange("previous")), SessionPhase::Idle, false, None,
+        )?;
+        previous.finish(ExchangeOutcome::Complete, 40)?;
+        let patch = stream.settle_indexed_exchange(previous, SessionPhase::Idle, false)?;
+        assert_eq!(patch.revision, patch.base_revision + 1);
+        assert!(matches!(patch.operation.as_slice(), [TimelineOperation::Remove { index: 0, id }] if id == "previous"));
+        assert!(stream.root_exchanges().next().is_none());
+        assert!(stream.latest_completed_exchange("previous").is_some());
+
+        let mut current = crate::storage::test::running_exchange("current");
+        current.ordinal = 2;
+        let mut live = crate::storage::test::running_exchange("current");
+        live.ordinal = current.ordinal;
+        stream.update_live_with_questions(Some(live), SessionPhase::Idle, false, None)?;
+        assert_eq!(stream.root_exchanges().map(|exchange| exchange.id.as_str()).collect::<Vec<_>>(), ["current"]);
+        assert!(stream.latest_completed_exchange("previous").is_some());
+
+        current.finish(ExchangeOutcome::Complete, 80)?;
+        stream.settle_indexed_exchange(current, SessionPhase::Idle, false)?;
+        assert!(stream.latest_completed_exchange("previous").is_none());
+        assert!(stream.latest_completed_exchange("current").is_some());
+        assert!(stream.root_exchanges().next().is_none());
+
+        let resumed = crate::storage::test::running_exchange("current");
+        stream.update_live_with_questions(Some(resumed), SessionPhase::Idle, false, None)?;
+        assert!(stream.latest_completed_exchange("current").is_none());
         Ok(())
     }
 

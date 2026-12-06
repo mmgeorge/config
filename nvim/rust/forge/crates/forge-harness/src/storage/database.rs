@@ -18,13 +18,54 @@ pub enum DatabaseError {
 /// Keep the state version alive until SQLite closes.
 pub(crate) struct HistoryConnection {
     connection: Connection,
+    version: u32,
     _lease: super::state::StateLease,
+}
+
+/// Select one schema contract for both writable and read-only history opens.
+#[derive(Clone, Copy)]
+pub(super) struct HistorySchema {
+    pub(super) version: u32,
+    pub(super) initialize: fn(&mut Connection) -> anyhow::Result<()>,
+    pub(super) validate: fn(&Connection) -> anyhow::Result<()>,
+}
+
+const LEGACY_SCHEMA: HistorySchema = HistorySchema {
+    version: 106,
+    initialize: initialize_legacy,
+    validate: validate_legacy,
+};
+
+const CURRENT_SCHEMA: HistorySchema = match super::state::VERSION {
+    106 => LEGACY_SCHEMA,
+    107 => super::event_store::HISTORY_SCHEMA,
+    _ => panic!("history version has no schema contract"),
+};
+
+pub(crate) const EVENT_HISTORY_ACTIVE: bool =
+    CURRENT_SCHEMA.version == super::event_store::HISTORY_SCHEMA.version;
+
+#[cfg(test)]
+pub(super) mod legacy_fixture {
+    use super::super::{SqliteStore, preferences};
+    use super::{HistoryConnection, LEGACY_SCHEMA, Path};
+
+    /// Open the original history schema for a test of its record and timing writes.
+    pub(in crate::storage) fn open(root: &Path) -> anyhow::Result<SqliteStore> {
+        let connection = HistoryConnection::open_attaching(root, LEGACY_SCHEMA, preferences::attach)?;
+        SqliteStore::from_history(root, connection)
+    }
+
+    pub(in crate::storage) fn read_only(root: &Path) -> anyhow::Result<SqliteStore> {
+        let connection = HistoryConnection::read_only_schema(root, LEGACY_SCHEMA)?;
+        SqliteStore::from_history(root, connection)
+    }
 }
 
 impl HistoryConnection {
     /// Open only this executable's history version, leaving older hosts undisturbed.
     pub(crate) fn open(root: &Path) -> Result<Self, DatabaseError> {
-        Self::open_attaching(root, super::preferences::attach)
+        Self::open_attaching(root, CURRENT_SCHEMA, super::preferences::attach)
     }
 
     /// Open history as the main database with settings attached writable after it.
@@ -32,65 +73,88 @@ impl HistoryConnection {
     /// Only the settings store writes both databases in one transaction; attachment order makes
     /// its transactions lock history before settings, as every history transaction does.
     pub(crate) fn open_settings_writer(root: &Path) -> Result<Self, DatabaseError> {
-        Self::open_attaching(root, super::preferences::attach_writable)
+        Self::open_attaching(root, CURRENT_SCHEMA, super::preferences::attach_writable)
     }
 
-    fn open_attaching(
+    /// Validate or initialize the selected history before attaching preferences.
+    pub(super) fn open_attaching(
         root: &Path,
+        schema: HistorySchema,
         attach: fn(&Connection, &Path) -> anyhow::Result<()>,
     ) -> Result<Self, DatabaseError> {
-        let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
-        let directory = super::state::directory(root);
-        let _bootstrap = super::schema::bootstrap_lock(&directory, "harness")
+        let lease = super::state::StateLease::open_version(root, schema.version)
             .map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(root, OpenFlags::default())?;
-        let version =
-            super::schema::validate(&connection).map_err(DatabaseError::Initialization)?;
-        if version == 0 {
-            let populated: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
-                [], |row| row.get(0),
-            )?;
-            if populated {
-                return Err(DatabaseError::Initialization(anyhow::anyhow!(
-                    "unversioned schema in {}; clear this state version with ForgeHistoryClear",
-                    directory.display()
-                )));
-            }
-            super::schema::initialize(&mut connection).map_err(DatabaseError::Initialization)?;
-        } else if version != super::schema::VERSION {
-            return Err(DatabaseError::Initialization(anyhow::anyhow!(
-                "unexpected schema {version} in {}; clear this state version with ForgeHistoryClear",
-                directory.display()
-            )));
-        }
+        let directory = super::state::version_directory(root, schema.version);
+        let _bootstrap = super::bootstrap_lock(&directory, "harness")
+            .map_err(DatabaseError::Initialization)?;
+        let mut connection = connection_open(&directory, OpenFlags::default())?;
+        (schema.initialize)(&mut connection).map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
+            version: schema.version,
             _lease: lease,
         })
     }
 
     /// Read current history without admitting schema writes.
     pub(crate) fn read_only(root: &Path) -> Result<Self, DatabaseError> {
-        let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
+        Self::read_only_schema(root, CURRENT_SCHEMA)
+    }
+
+    /// Open the selected schema without admitting database writes.
+    pub(super) fn read_only_schema(root: &Path, schema: HistorySchema) -> Result<Self, DatabaseError> {
+        let lease = super::state::StateLease::open_version(root, schema.version)
+            .map_err(DatabaseError::Initialization)?;
+        let directory = super::state::version_directory(root, schema.version);
         let connection = connection_open(
-            root,
+            &directory,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        if super::schema::validate(&connection).map_err(DatabaseError::Initialization)?
-            != super::schema::VERSION
-        {
-            return Err(DatabaseError::Initialization(anyhow::anyhow!(
-                "history requires initialization"
-            )));
-        }
+        (schema.validate)(&connection).map_err(DatabaseError::Initialization)?;
         super::preferences::attach(&connection, root).map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
+            version: schema.version,
             _lease: lease,
         })
     }
+
+    /// Get the schema version validated by this connection's opener.
+    pub(super) fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub(crate) fn uses_event_history(&self) -> bool {
+        self.version == super::event_store::HISTORY_SCHEMA.version
+    }
+}
+
+fn initialize_legacy(connection: &mut Connection) -> anyhow::Result<()> {
+    let version = super::schema::validate(connection)?;
+    let path = connection.path().unwrap_or("history database");
+    if version == 0 {
+        let populated: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+            [], |row| row.get(0),
+        )?;
+        anyhow::ensure!(!populated, "unversioned schema in {path}; clear this state version with ForgeHistoryClear");
+        super::schema::initialize(connection)?;
+        return Ok(());
+    }
+    anyhow::ensure!(
+        version == super::schema::VERSION,
+        "unexpected schema {version} in {path}; clear this state version with ForgeHistoryClear"
+    );
+    Ok(())
+}
+
+fn validate_legacy(connection: &Connection) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        super::schema::validate(connection)? == super::schema::VERSION,
+        "history requires initialization"
+    );
+    Ok(())
 }
 
 impl Deref for HistoryConnection {
@@ -175,12 +239,12 @@ pub(crate) fn retry_while_busy<Value>(
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply one contention and durability policy to every history handle.
-fn connection_open(root: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
+fn connection_open(directory: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place a history connection is opened"
     )]
-    let connection = Connection::open_with_flags(super::state::database(root), flags)?;
+    let connection = Connection::open_with_flags(directory.join("harness.sqlite3"), flags)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;

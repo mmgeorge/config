@@ -17,6 +17,8 @@ pub(crate) struct ExchangeControlView {
     pub(crate) selection: Option<ExchangeControlSelection>,
     /// Latest normalized invocation selected from the same accepted observation prefix.
     pub(crate) steering_scope: Option<crate::provider::InvocationScope>,
+    /// A parked exchange still owns a complete check result that can outlive this process.
+    pub(crate) parked_for_check_results: bool,
     /// Committed observation updates awaiting outbound publication.
     pub(crate) events: Vec<SessionEvent>,
 }
@@ -252,11 +254,18 @@ impl HarnessBroker {
     pub(crate) fn owner_control_view(&mut self) -> Result<ExchangeControlView> {
         let events = self.drain_session_events()?;
         let current = self.owner_current_exchange()?;
+        let parked_for_check_results = match &current {
+            Some(exchange) if exchange.is_parked() => !self.store
+                .pending_event_check_results(&exchange.session_id, &exchange.id)?.is_empty(),
+            _ => false,
+        };
         Ok(ExchangeControlView {
             steering_scope: current
                 .as_ref()
+                .filter(|_| !parked_for_check_results)
                 .and_then(|exchange| exchange.turn.last())
                 .map(|turn| turn.provider().scope.clone()),
+            parked_for_check_results,
             selection: current.map(|exchange| ExchangeControlSelection {
                 continuation: match exchange.activity() {
                     crate::exchange::ExchangeActivity::Paused
@@ -357,20 +366,30 @@ impl HarnessBroker {
                     crate::exchange::ExchangeOutcome::Cancelled,
                     self.clock.now_ms(),
                 )?;
-                self.store.save_exchange(&exchange)?;
+                if self.store.uses_event_history() {
+                    self.store.save_event_exchange_close(&exchange)?;
+                } else {
+                    self.store.save_exchange(&exchange)?;
+                }
                 self.save_session()?;
                 events.push(self.event(
                     "exchange_complete",
                     json!({"id":exchange.id,"state":exchange.state()}),
                 )?);
+                if self.store.uses_event_history() {
+                    self.publish_indexed_settlement(exchange, &mut events)?;
+                }
                 Ok((None, events))
             }
             ExchangeState::Running => {
-                exchange.begin_finalization(
-                    crate::exchange::ExchangeOutcome::Cancelled,
-                    self.clock.now_ms(),
-                )?;
-                self.store.save_exchange(&exchange)?;
+                let outcome = crate::exchange::ExchangeOutcome::Cancelled;
+                let now = self.clock.now_ms();
+                if self.store.uses_event_history() {
+                    self.persist_finalization_entry(&mut exchange, outcome, now)?;
+                } else {
+                    exchange.begin_finalization(outcome, now)?;
+                    self.store.save_exchange(&exchange)?;
+                }
                 Ok((self.begin_prior_finalization()?, events))
             }
             ExchangeState::Finalizing => Ok((self.begin_prior_finalization()?, events)),
@@ -483,13 +502,21 @@ impl HarnessBroker {
                     crate::exchange::ExchangeOutcome::Cancelled,
                     self.clock.now_ms(),
                 )?;
-                self.store.save_exchange(&exchange)?;
+                if self.store.uses_event_history() {
+                    self.store.save_event_stopped_exchange(&exchange)?;
+                } else {
+                    self.store.save_exchange(&exchange)?;
+                }
                 events.push(self.event(
                     "exchange_complete",
                     json!({"id":exchange.id,"state":exchange.state()}),
                 )?);
+                let exchange_id = exchange.id.clone();
+                if self.store.uses_event_history() {
+                    self.publish_indexed_settlement(exchange, &mut events)?;
+                }
                 CancellationOutcome::Cancelled {
-                    exchange: exchange.id.into(),
+                    exchange: exchange_id.into(),
                 }
             };
             self.save_session()?;
@@ -538,15 +565,21 @@ impl HarnessBroker {
         {
             if !runtime.exchange.is_finished() {
                 runtime.exchange.cancellation_requested = true;
-                runtime.exchange.pause(self.clock.now_ms());
-                self.store.save_paused_exchange_clock(&runtime.exchange)?;
+                let now_ms = self.clock.now_ms();
+                runtime.exchange.pause(now_ms);
+                self.store.save_paused_exchange_clock(&runtime.exchange, now_ms)?;
             }
         } else if let Some(mut exchange) = self.store.load_exchange(&task)?
             && !exchange.is_finished()
         {
             exchange.cancellation_requested = true;
-            exchange.pause(self.clock.now_ms());
-            self.store.save_exchange(&exchange)?;
+            let now_ms = self.clock.now_ms();
+            exchange.pause(now_ms);
+            if self.store.uses_event_history() {
+                self.store.save_paused_exchange_clock(&exchange, now_ms)?;
+            } else {
+                self.store.save_exchange(&exchange)?;
+            }
         }
         Ok(())
     }
@@ -607,6 +640,7 @@ impl HarnessBroker {
             command,
             &task.permit(),
             self.clock.now_ms(),
+            None,
         )?;
         if let crate::exchange::command::TaskCommandOutcome::Paused { task: selected } = &outcome {
             self.trace.record_info(&self.session.id, "task.paused", &json!({
@@ -684,7 +718,7 @@ impl HarnessBroker {
         mut exchange: Exchange,
         collection: Option<crate::exchange::ExchangeCollection>,
     ) -> Result<crate::timeline::stream::TimelinePatch> {
-        self.store.save_exchange_collection(&exchange, collection)?;
+        self.store.save_exchange_collection(&exchange, collection, self.clock.now_ms())?;
         exchange.collection = collection;
         let status = self.live_interaction_status(Some(&exchange))?;
         let status_thoughts = self.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed);
@@ -762,6 +796,12 @@ impl HarnessBroker {
                 json!({"id":exchange.id,"state":exchange.state()}),
             )?);
         }
+        if self.store.uses_event_history()
+            && disposition == super::ParkedDisposition::Closed
+            && exchange.is_finished()
+        {
+            self.publish_indexed_settlement(exchange, &mut events)?;
+        }
         let patch = self.reconcile_timeline()?;
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);
@@ -812,6 +852,16 @@ impl HarnessBroker {
             return Ok(Vec::new());
         }
         Ok(vec![self.event("document_changed", patch.notification())?])
+    }
+
+    /// Capture the unfinished exchange before collecting work for a task mutation.
+    pub(crate) fn owner_task_outcome_notice(&self) -> Result<Option<crate::timeline::TimelineOwner>> {
+        if !self.store.uses_event_history() {
+            return Ok(None);
+        }
+        Ok(self.owner_current_exchange()?
+            .as_ref()
+            .map(crate::timeline::TimelineOwner::exchange))
     }
 
     /// Select active exchange work ahead of a newer queued input awaiting delivery.

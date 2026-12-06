@@ -1171,6 +1171,62 @@ T["mode_restart"] = function()
   assert(#requests == 0 and #state.queue == 1 and not activity.busy(state))
 end
 
+T["indexed_admission_keeps_the_authored_draft_in_one_prompt"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local input = require("forge.views.harness.input_state")
+  local attachment = require("forge.views.harness.attachment")
+  local requests = mock_client.respond({
+    ["session.input.get"] = { revision = 0, control_revision = 0, suspended = false, messages = {} },
+  }, { unknown = "record" })
+  stub(controller, "render", function() end)
+  stub(controller, "refresh_winbar", function() end)
+  state.session = { id = "indexed-composer", provider = "mock", model = "old" }
+  state.capability = { model_selection = true, effort_selection = true }
+  state.prompt_recall = true
+  state.model_provider = "mock"
+  state.model_list = { { id = "chosen", reasoning = { "high" } } }
+  state.composer_buf = buffer.scratch()
+  state.composer_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
+  state.presentation = { capture_prompt = function()
+    return { document = "composer", buffer = state.composer_buf, is_current = function() return true end }
+  end }
+  attachment.attach(state.composer_buf, state.session.id)
+  input.attach(state, function() end)
+
+  local prefix, body = "/model chosen high ", "Inspect Report"
+  local selected = { id = "file", name = "report.txt", label = "Report", media_type = "text/plain",
+    start = #prefix + 8, ["end"] = #prefix + #body }
+  buffer.set(state.composer_buf, prefix .. body)
+  attachment.restore(state.composer_buf, { selected })
+  controller.queue_submit()
+  local queued = requests[2].spec.params.action.message
+  eq(queued.text, body)
+  eq(queued.authored, { text = prefix .. body, attachments = { selected } })
+  eq(queued.attachments, { vim.tbl_extend("force", selected, { start = 8, ["end"] = #body }) })
+
+  buffer.set(state.composer_buf, "Ordinary prompt")
+  controller.submit()
+  local prompt = requests[3].spec.params.action.message
+  eq(prompt.text, "Ordinary prompt")
+  eq(prompt.authored, nil)
+  buffer.set(state.composer_buf, "Steer")
+  controller.steer_submit()
+  eq(requests[4].spec.params.action.message.text, "Steer")
+  eq(vim.tbl_map(function(request) return request.spec.method end, requests), {
+    "session.input.get", "session.input.apply", "session.input.apply", "session.input.apply",
+  })
+  require("forge.views.harness.prompt_history").previous()
+  eq(#requests, 4)
+  for index = 4, 2, -1 do
+    requests[index].callback({ revision = index, snapshot = { revision = index, messages = {}, suspended = false } })
+  end
+  eq(requests[5].spec.method, "session.prompt.history.recall")
+  eq(requests[5].spec.params, {})
+end
+
 T["queued_model"] = function()
   local client = require("forge.client")
   local state = require("forge.session").harness
@@ -1953,6 +2009,46 @@ T["state_sync_keyed_by_session"] = function()
   stale.callback({ session = { id = "second" } })
   wait_until(function() return requests[#requests].spec.session_id == "third" end,
     "the shown session was never read after an in-place switch")
+end
+
+T["state_sync_rejects_a_snapshot_from_a_replaced_owner"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  quiet_state_read(controller)
+  local requests = mock_client.record()
+  state.session = { id = "same-session", name = "Before reconnect" }
+  state.runtime_epoch = "outgoing-owner"
+  controller.synchronize_state()
+  local stale = requests[#requests]
+  state.runtime_epoch, state.snapshot_revision = "current-owner", 1
+  state.session.name = "Current owner"
+  state.composer_buf = buffer.scratch()
+  vim.api.nvim_buf_set_lines(state.composer_buf, 0, -1, false, { "Unsent composer text" })
+  state.plan_question_open = true
+  state.presented_question_key = "settled-question"
+  local closed = 0
+  stub(require("forge.views.harness.plan_question"), "close", function() closed = closed + 1 end)
+  stale.callback({
+    session = { id = "same-session", name = "Outgoing owner" },
+    runtime_epoch = "outgoing-owner",
+    snapshot_revision = 99,
+    owner_publication = { receipt_id = "old-owner-page", through = 42 },
+  })
+  eq(state.session.name, "Current owner")
+  eq(state.runtime_epoch, "current-owner")
+  eq(state.publication_received, nil)
+  eq(closed, 0)
+  wait_until(function() return #requests == 2 end, "The current owner was never read")
+  requests[2].callback({
+    session = { id = "same-session", name = "Refreshed owner" },
+    runtime_epoch = "current-owner",
+    snapshot_revision = 2,
+  })
+  eq(state.session.name, "Refreshed owner")
+  eq(state.presented_question_key, nil)
+  eq(closed, 1)
+  eq(vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), { "Unsent composer text" })
 end
 
 T["state_sync_preserves_receipts_from_invalidated_snapshots"] = function()

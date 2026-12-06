@@ -194,7 +194,7 @@ function M.history_clear()
     detach_session(state)
     state.session, state.client, state.input = nil, nil, nil
     state.ready, state.timeline, state.queue = false, {}, {}
-    state.prompt_history, state.prompt_history_index = {}, 0
+    require("forge.views.harness.prompt_history").clear(state)
     state.host_error = "History cleared. Open ForgeHarness to start a new session."
     local buffer = state.transcript_buf
     if buffer and vim.api.nvim_buf_is_valid(buffer) then

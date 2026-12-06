@@ -27,6 +27,17 @@ pub struct ProviderForkPoint {
 pub enum ProviderForkState {
     #[default]
     Ready,
+    /// The child is pinned to a local turn whose finish has yet to commit.
+    WaitingForTurn {
+        source_session_id: String,
+        turn_id: String,
+    },
+    /// The selected turn settled without a usable native history boundary.
+    BoundaryUnavailable {
+        source_session_id: String,
+        turn_id: String,
+        message: String,
+    },
     Preparing {
         source_session_id: String,
         point: ProviderForkPoint,

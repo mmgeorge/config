@@ -2,7 +2,69 @@ use super::*;
 use crate::provider::ScopeOwner;
 use crate::provider::submission::SubmissionStore;
 use crate::provider::{PromptMode, ProviderInput, ServiceTier};
-use crate::session::ApprovalMode;
+use crate::session::{ApprovalMode, SessionStore};
+use crate::storage::SqliteStore;
+
+#[tokio::test]
+async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_primary_owner() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    crate::storage::layout::prepare(directory.path())?;
+    let (observed, scope) = tokio::sync::oneshot::channel();
+    let observed = std::sync::Mutex::new(Some(observed));
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().unwrap(),
+        )?,
+        move |request, _writer, start, _cancel| {
+            observed.lock().unwrap().take().unwrap().send(request.scope.clone()).unwrap();
+            async move {
+                start.observed(1).await?;
+                Ok(crate::provider::test_support::native_result(
+                    &request,
+                    forge_provider_api::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                ))
+            }
+        },
+    );
+    let RuntimeFixture {
+        mut runtime,
+        coordinator,
+        admitted,
+        cancel: _cancel,
+        owner_history,
+    } = RuntimeFixture::new(directory.path(), native, "child", None)?;
+    let assignment = admitted.owner().clone();
+    let child = ThreadOwner::root(assignment.agent_id().as_str());
+    if let Some(history) = &owner_history {
+        let exchange = history
+            .load_exchange(&admitted.task.id)?
+            .context("child assignment has no durable exchange")?;
+        assert_eq!(exchange.session_id, child.session_id().as_str());
+        assert_eq!(exchange.agent_id, child.agent_id().as_str());
+        assert_eq!(exchange.state(), crate::exchange::ExchangeState::Running);
+    } else {
+        runtime.request.harness_session_id = child.session_id().to_string();
+        runtime.request.execution_owner = Some(child.clone());
+    }
+    runtime.run().await?;
+    let scope = scope.await?;
+    assert_eq!(scope.owner(), child);
+    assert_eq!(scope.exchange_id.as_str(), admitted.task.id);
+    loop {
+        match coordinator.try_receive().context("child completion missing")? {
+            AgentCommand::Completed { owner, task_id, output, .. } => {
+                assert_eq!(owner, assignment);
+                assert_eq!(task_id, admitted.task.id);
+                (*output)?;
+                return Ok(());
+            }
+            AgentCommand::Event { owner, .. } => assert_eq!(owner, assignment),
+            AgentCommand::Request { .. } => anyhow::bail!("fixture requested unrelated work"),
+        }
+    }
+}
 
 /// Persist actual child mutation facts separately when the canonical native outcome is failure.
 #[tokio::test]
@@ -60,8 +122,10 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
         coordinator,
         admitted,
         cancel: _cancel,
+        owner_history: _owner_history,
     } = RuntimeFixture::new(directory.path(), native, "child", Some(context))?;
-    let owner = admitted.owner().clone();
+    let assignment_owner = admitted.owner().clone();
+    let native_owner = runtime.request.owner()?;
     runtime.run().await?;
     let (output, changes) = loop {
         match coordinator
@@ -69,17 +133,21 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
             .context("child completion missing")?
         {
             AgentCommand::Completed {
+                owner,
                 output,
                 host_file_changes,
                 ..
-            } => break (output, host_file_changes),
+            } => {
+                assert_eq!(owner, assignment_owner);
+                break (output, host_file_changes);
+            }
             AgentCommand::Event { .. } => {}
             AgentCommand::Request { .. } => anyhow::bail!("fixture requested unrelated work"),
         }
     };
     assert!(output.is_err());
     assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].scope.owner(), owner);
+    assert_eq!(changes[0].scope.owner(), native_owner);
     assert_eq!(changes[0].scope.exchange_id.as_str(), admitted.task.id);
     assert_eq!(changes[0].call_id.as_str(), "committed-call");
     assert!(changes[0].native_item_id.is_none());
@@ -99,6 +167,8 @@ struct RuntimeFixture {
     )]
     admitted: crate::agent::AgentWork,
     cancel: watch::Sender<bool>,
+    // The fixture keeps the admitted child's lease through native collection.
+    owner_history: Option<SqliteStore>,
 }
 
 /// Hold the services one broker shares across all of its child runtimes.
@@ -151,15 +221,51 @@ impl RuntimeFixture {
         context: Option<crate::tools::ControlTurnContext>,
         services: &RuntimeServices,
     ) -> Result<Self> {
-        let session = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-        let provider = session.provider_handle();
+        // Use one storage root for the runtime, provider, and retained assignment.
         let coordinator = services.coordinator.clone();
         let trace = services.trace.clone();
+        let provider = Arc::new(Provider::new(
+            native.registration(),
+            services.permission.clone(),
+            trace.clone(),
+            directory.to_owned(),
+        ));
         let (cancel, cancellation) = watch::channel(false);
         let admitted =
             crate::agent::coordinator_test::admit(&coordinator, &format!("{name}-operation"), name);
-        let owner = admitted.owner().clone();
+        let assignment_owner = admitted.owner().clone();
+        let owner_history = if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let mut history = SqliteStore::open(directory)?;
+            let root_id = assignment_owner.session_id().as_str();
+            if history.load_session(root_id)?.is_none() {
+                let workspace = directory.to_str().context("fixture workspace is UTF-8")?;
+                let mut root = crate::storage::test::session(root_id, workspace);
+                root.provider = provider.descriptor().kind.as_str().to_owned();
+                history.save_session(&root)?;
+            }
+            let parent = crate::storage::test::running_exchange(&admitted.task.parent_exchange_id);
+            history.admit_agent_task(&admitted.agent, &admitted.task, &parent, None)?;
+            history.acquire_session_lease(&admitted.agent.id, "fixture")?;
+            history.start_agent_inbox_task(&admitted.agent, &admitted.task.id, &[])?;
+            Some(history)
+        } else {
+            None
+        };
+        // Dispatch with the child's primary owner while retaining the assignment address.
+        let native_owner = if owner_history.is_some() {
+            ThreadOwner::root(admitted.agent.id.as_str())
+        } else {
+            assignment_owner.clone()
+        };
+        let native_session_id = native_owner.session_id().to_string();
+        let task = forge_provider_api::forge::AgentTask {
+            task_id: admitted.task.id.clone(),
+            from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+            text: admitted.task.message.clone(),
+            messages: Vec::new(),
+        };
         let runtime = AgentRuntime {
+            assignment_owner,
             coordinator: coordinator.clone(),
             execution_registry: Arc::new(
                 crate::provider::session_execution::SessionExecutionRegistry::new(
@@ -174,10 +280,10 @@ impl RuntimeFixture {
             permission: services.permission.clone(),
             request: ProviderRequest {
                 dispatch: Default::default(),
-                execution_owner: Some(owner),
-                harness_session_id: "session".into(),
+                execution_owner: Some(native_owner),
+                harness_session_id: native_session_id,
                 workspace: directory.to_string_lossy().into_owned(),
-                input: ProviderInput::from_user_text("change"),
+                input: ProviderInput::kind(forge_provider_api::forge::TurnKind::AgentTask { task }),
                 mode: PromptMode::Chat,
                 model: "fixture".into(),
                 effort: "low".into(),
@@ -202,6 +308,7 @@ impl RuntimeFixture {
             coordinator,
             admitted,
             cancel,
+            owner_history,
         })
     }
 }
@@ -298,6 +405,7 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
     let services = RuntimeServices::open(directory.path())?;
     let mut runs = tokio::task::JoinSet::new();
     let mut cancellation = Vec::new();
+    let mut owner_history = Vec::new();
     // Wait for each provider to start before admitting the next child.
     for (name, access) in [
         ("first-writer", crate::session::WriteScope::Workspace),
@@ -327,6 +435,7 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
         assert!(futures_util::poll!(arrival.as_mut()).is_pending());
         runs.spawn(fixture.runtime.run());
         cancellation.push(fixture.cancel);
+        owner_history.push(fixture.owner_history);
         tokio::time::timeout(std::time::Duration::from_secs(1), arrival)
             .await
             .with_context(|| format!("child {name} could not start alongside the first writer"))?;
@@ -336,6 +445,7 @@ async fn child_writers_and_readers_start_before_any_child_finishes() -> Result<(
         run??;
     }
     drop(cancellation);
+    drop(owner_history);
     Ok(())
 }
 
@@ -407,6 +517,7 @@ async fn cancel_after_repository_admission_reports_one_completion() -> Result<()
         coordinator,
         admitted: _admitted,
         cancel,
+        owner_history: _owner_history,
     } = RuntimeFixture::new(directory.path(), native, "racing-child", None)?;
     let arrival = arrived.notified();
     tokio::pin!(arrival);

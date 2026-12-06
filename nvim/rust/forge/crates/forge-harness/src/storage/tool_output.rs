@@ -10,6 +10,21 @@ use crate::exchange::{CommittedBackgroundTool, Exchange, ToolClock};
 pub(super) use timing::{encode_clock_with_cancellation, release_non_tool_blocker, resume_clock};
 mod timing;
 
+const INDEXED_DELEGATED_EXCHANGES: &str = "
+    FROM session AS child
+    JOIN exchange AS work ON work.session_id = child.id
+    JOIN delegation AS assignment ON assignment.child_exchange_id = work.id
+    JOIN exchange AS parent ON parent.id = assignment.parent_exchange_id
+    JOIN session AS parent_session ON parent_session.id = parent.session_id
+    JOIN session_event AS opened
+      ON opened.session_id = child.id AND opened.exchange_id = work.id AND opened.kind = 'exchange_opened'
+    WHERE json_extract(child.purpose, '$.kind') = 'managed_child'
+      AND json_extract(child.purpose, '$.root_session_id') = ?1
+      AND (parent_session.id = ?1 OR (json_extract(parent_session.purpose, '$.kind') = 'managed_child'
+          AND json_extract(parent_session.purpose, '$.root_session_id') = ?1))
+      AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
+          WHERE retracted.exchange_id = work.id AND retracted.kind = 'exchange_retracted')";
+
 /// Resolve a late append before falling through to exchange-level events.
 pub(crate) enum SettledToolAppend {
     Unresolved,
@@ -664,9 +679,16 @@ impl SqliteStore {
         replacement: &crate::exchange::ToolOutputReplacement,
         checklist: Option<&crate::exchange::ChecklistAttribution>,
     ) -> Result<()> {
+        ensure!(exchange.output_store.is_none(), "tool output replacement requires canonical bytes");
+        if self.uses_event_history() {
+            self.settle_write_behind();
+            if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+                return Err(failure.into());
+            }
+            return self.event_save_tool_replacement(exchange, replacement, checklist);
+        }
         let (turn_id, tool, _) = exchange.tool_history_record(&replacement.call)
             .context("accepted output replacement has no canonical tool")?;
-        ensure!(exchange.output_store.is_none(), "tool output replacement requires canonical bytes");
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -709,11 +731,14 @@ impl SqliteStore {
     }
 
     /// Persist a pause of an already committed exchange without rewriting its history.
-    pub(crate) fn save_paused_exchange_clock(&mut self, exchange: &Exchange) -> Result<()> {
+    pub(crate) fn save_paused_exchange_clock(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         ensure!(
             exchange.execution_started_at_ms().is_none(),
             "exchange clock is still running"
         );
+        if self.uses_event_history() {
+            return self.save_event_exchange_clock(exchange, now_ms);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -740,6 +765,9 @@ impl SqliteStore {
         previous_questions: &[String],
         previous_blockers: usize,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.save_event_question_waits(exchange, previous_clock, previous_questions, previous_blockers);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -786,6 +814,9 @@ impl SqliteStore {
         event: &crate::provider::PermissionApprovalEvent,
         previous: &crate::exchange::ApprovalObservationEdit,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.save_event_approval_wait(exchange, event, previous);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -848,6 +879,9 @@ impl SqliteStore {
         exchange: &Exchange,
         previous: crate::exchange::WaitBlockerState,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.save_event_agent_wait(exchange, previous);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -896,7 +930,11 @@ impl SqliteStore {
         &mut self,
         exchange: &Exchange,
         next: Option<crate::exchange::ExchangeCollection>,
+        now_ms: i64,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.save_event_exchange_collection(exchange, next, now_ms);
+        }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -961,6 +999,13 @@ impl SqliteStore {
             exchange.output_store.is_none(),
             "tool lifecycle requires canonical output"
         );
+        if self.uses_event_history() {
+            self.settle_write_behind();
+            if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
+                return Err(failure.into());
+            }
+            return self.event_save_existing_tool(exchange, call, metadata, checklist);
+        }
         let (turn_id, tool, execution) = exchange
             .tool_history_record(call)
             .context("accepted tool lifecycle has no canonical tool")?;
@@ -1056,6 +1101,13 @@ impl SqliteStore {
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
     ) -> Result<SettledToolUpdate> {
+        if self.uses_event_history() {
+            self.settle_write_behind();
+            if let Some(failure) = self.write_behind_failure(session_id) {
+                return Err(failure.into());
+            }
+            return self.event_update_settled_tool(session_id, call, event, now_ms);
+        }
         use crate::provider::ScopeOwner;
         let address = &call.turn;
         let owner = address.scope.owner();
@@ -1162,6 +1214,9 @@ impl SqliteStore {
         call: crate::turn::ToolAddress,
         delta: &str,
     ) -> Result<SettledToolAppend> {
+        if self.uses_event_history() {
+            return self.event_append_settled_tool(session_id, call, delta);
+        }
         use crate::provider::ScopeOwner;
         let address = &call.turn;
         let owner = address.scope.owner();
@@ -1239,6 +1294,9 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
         }
+        if self.uses_event_history() {
+            return self.event_replace_settled_tool(session_id, call, text);
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1268,6 +1326,30 @@ impl SqliteStore {
         session: &str,
         agents: &[crate::agent::Agent],
     ) -> Result<Vec<Exchange>> {
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.uses_event_history() {
+            return self.read_snapshot(|| {
+                let requested = agents.iter()
+                    .filter(|agent| agent.session_id == session && !agent.is_primary())
+                    .map(|agent| agent.id.as_str())
+                    .collect::<Vec<_>>();
+                let mut statement = self.connection.prepare_cached(&format!(
+                    "SELECT work.id {INDEXED_DELEGATED_EXCHANGES}
+                     AND child.deleted = 0 AND child.id IN (SELECT value FROM json_each(?2))
+                     ORDER BY child.id, opened.event_id",
+                ))?;
+                let ids = statement.query_map(
+                    params![session, serde_json::to_string(&requested)?],
+                    |row| row.get::<_, String>(0),
+                )?.collect::<rusqlite::Result<Vec<_>>>()?;
+                ids.into_iter().map(|id| {
+                    self.load_event_exchange_metadata(&id)?
+                        .context("managed assignment lost its exchange metadata")
+                }).collect()
+            });
+        }
         let mut exchange = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id IN (SELECT value FROM json_each(?2)) ORDER BY agent_id,ordinal",
             params![session,serde_json::to_string(&agents.iter().map(|agent|agent.id.as_str()).collect::<Vec<_>>())?],
@@ -1279,6 +1361,9 @@ impl SqliteStore {
     }
     /// Loads display metadata while leaving every tool-output chunk in SQLite.
     pub(crate) fn list_exchange_metadata(&self, session: &str) -> Result<Vec<Exchange>> {
+        if self.uses_event_history() {
+            return self.list_event_exchanges(session);
+        }
         let mut exchange = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal",
             params![session, crate::session::HarnessSession::primary_agent_id(session)],
@@ -1298,6 +1383,9 @@ impl SqliteStore {
         offset: u64,
         limit: u64,
     ) -> Result<(Vec<u8>, u64)> {
+        if self.uses_event_history() {
+            return self.event_tool_output_bytes(exchange, turn, tool, offset, limit);
+        }
         self.read_snapshot(|| {
             let total: i64 = self.connection.query_row(
                 "SELECT coalesce((SELECT byte_offset+length(cast(output AS BLOB)) FROM tool_output_chunk WHERE exchange_id=?1 AND turn_id=?2 AND tool_id=?3 ORDER BY byte_offset DESC LIMIT 1),0)",
@@ -1322,6 +1410,9 @@ impl SqliteStore {
 
     /// Reads timeline metadata without hydrating any stored tool output.
     pub(crate) fn load_exchange_metadata(&self, id: &str) -> Result<Option<Exchange>> {
+        if self.uses_event_history() {
+            return self.load_event_exchange_metadata(id);
+        }
         Ok(self
             .list_exchange_without_tool_output(
                 "SELECT payload FROM exchange_record WHERE id=?1",
@@ -1337,6 +1428,18 @@ impl SqliteStore {
         agent_id: &str,
         exchange_id: &str,
     ) -> Result<Option<Exchange>> {
+        if self.uses_event_history() {
+            return self.read_snapshot(|| {
+                let owned: bool = self.connection.prepare_cached(&format!(
+                    "SELECT EXISTS(SELECT 1 {INDEXED_DELEGATED_EXCHANGES}
+                     AND child.id = ?2 AND work.id = ?3)",
+                ))?.query_row(params![session_id, agent_id, exchange_id], |row| row.get(0))?;
+                if !owned {
+                    return Ok(None);
+                }
+                self.load_event_exchange_metadata(exchange_id)
+            });
+        }
         Ok(self
             .list_exchange_without_tool_output(
                 "SELECT payload FROM exchange_record WHERE id=?1 AND session_id=?2 AND agent_id=?3",
@@ -1351,6 +1454,9 @@ impl SqliteStore {
         session: &str,
         input: &str,
     ) -> Result<Option<Exchange>> {
+        if self.uses_event_history() {
+            return self.load_event_input_exchange(session, input);
+        }
         Ok(self
             .list_exchange_without_tool_output(
                 "SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 \
@@ -1376,6 +1482,9 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<ToolOutputPage> {
         ensure!(limit > 0, "output page must contain at least one character");
+        if self.uses_event_history() {
+            return self.event_tool_output_page(exchange, turn, tool, offset, limit);
+        }
         self.read_snapshot(|| {
             let total: i64 = self.connection.query_row("SELECT coalesce((SELECT characters FROM tool_output_summary WHERE exchange_id=?1 AND turn_id=?2 AND tool_id=?3),0)",params![exchange,turn,tool],|row|row.get(0))?;
             let total_chars = usize::try_from(total).context("invalid stored character count")?;
@@ -1408,6 +1517,26 @@ impl SqliteStore {
         exchange: &Exchange,
         output: &crate::exchange::ToolOutputAppend,
     ) -> Result<()> {
+        if self.uses_event_history() {
+            let session_id = exchange.session_id.clone();
+            let output = crate::exchange::ToolOutputAppend {
+                call: output.call.clone(),
+                turn_id: output.turn_id.clone(),
+                offset: output.offset,
+                bytes: output.bytes,
+                characters: output.characters,
+                delta: output.delta.clone(),
+                digest: output.digest.clone(),
+                hash_state: output.hash_state.clone(),
+            };
+            let now = crate::provider::retry::now_ms();
+            let ticket = self.connection.writer(&self.data_root)?.enqueue(
+                super::writer::WriteScope::Session(session_id.clone()),
+                move |transaction| Self::event_append_tool(transaction, &session_id, &output, now),
+            )?;
+            self.connection.retain(ticket);
+            return Ok(());
+        }
         // The ordered start save creates the output owner and its empty summary.
         let append = Self::tool_output_append(exchange, output);
         let ticket = self.connection.writer(&self.data_root)?.enqueue(
@@ -1430,6 +1559,9 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.event_append_checklist_tool(exchange, output, attribution);
         }
         let transaction = self.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1562,50 +1694,185 @@ mod tests {
     use forge_provider_api::{
         AgentMessageStart, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
         MessageClassification, MessageItemEvent, ProviderEvent, TextUpdate, ToolCompletion,
-        ToolDescriptor, ToolItemEvent, ToolOutcome,
+        ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent, turn::TurnStarted,
     };
+
+    /// Give each fixture a real owned turn before the operation under test.
+    fn open_fixture_turn(store: &mut SqliteStore, exchange: &mut Exchange) -> Result<crate::provider::TurnAddress> {
+        let address = crate::turn::test_support::address(exchange, "turn");
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(exchange)?;
+            start_indexed_fixture_turn(store, exchange, &address)?;
+        } else {
+            exchange.start_turn(address.clone(), 30)?;
+        }
+        Ok(address)
+    }
+
+    fn start_indexed_fixture_turn(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &crate::provider::TurnAddress,
+    ) -> Result<()> {
+        super::super::test::seed_event_turn_request(store, &address.scope, 20)?;
+        let event = ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted::new(30)),
+        };
+        let start = exchange.observe_provider_evidence(&address.scope.clone().into(), &event, 30, Vec::new())?
+            .turn_start.context("fixture native turn start")?;
+        assert!(store.save_native_turn_start(exchange, &start)?);
+        Ok(())
+    }
+
+    fn open_indexed_managed_fixture_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
+        use crate::agent::{Agent, AgentSelection, AgentTask};
+        use crate::exchange::ExchangeState;
+
+        let root = store.load_session("session")?.context("managed fixture parent")?;
+        let mut agent = Agent::pending(&root.id, "worker", "Produce output", 1);
+        agent.selection = Some(AgentSelection {
+            profile: "worker".into(),
+            instructions: "Produce output".into(),
+            provider: forge_providers::registry::nonselectable_id().context("fixture provider")?,
+            model: "mock".into(),
+            reasoning_effort: "low".into(),
+            context_window: None,
+            service_tier: Default::default(),
+            access: root.access,
+            approval_mode: root.approval_mode,
+        });
+        let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+        store.save_event_exchange_opening(&parent)?;
+        let task = AgentTask {
+            id: id.into(),
+            session_id: root.id,
+            agent_id: agent.id.clone(),
+            operation_id: format!("assign-{id}"),
+            ordinal: 1,
+            source: agent.source,
+            parent_exchange_id: parent.id.clone(),
+            message: "Produce output".into(),
+            state: ExchangeState::Queued,
+            final_response: None,
+            error: None,
+            parent_reported: false,
+            cancelled_by: None,
+            created_at_ms: 1,
+            last_activity_at_ms: None,
+            completed_at_ms: None,
+        };
+        store.admit_agent_task(&agent, &task, &parent, None)?;
+        store.start_agent_inbox_task(&agent, &task.id, &[])?;
+        store.load_exchange(id)?.context("indexed managed fixture exchange")
+    }
+
+    /// Commit the same native tool admission and activity observations as the foreground.
+    fn open_indexed_fixture_tool(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &crate::provider::TurnAddress,
+        item: &ItemId,
+        title: &str,
+        at: i64,
+    ) -> Result<()> {
+        let event = |event| ProviderEvent::Item {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: item.clone(),
+            event,
+        };
+        let scope = address.scope.clone().into();
+        let opened = exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                name: "exec".into(),
+                title: title.into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(Value::Null),
+            }))),
+            at,
+            Vec::new(),
+        )?.tool_lifecycle.context("fixture tool opening")?;
+        assert!(store.save_addressed_item_admission(exchange, None, Some(&opened))?);
+        let started = exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }),
+            at,
+            Vec::new(),
+        )?.tool_lifecycle.context("fixture tool activity")?;
+        store.save_tool_lifecycle(exchange, &started)
+    }
 
     #[test]
     fn historical_background_metadata_restores_the_tool_occupancy() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let mut exchange = super::super::test::running_exchange("managed");
-        let agent = crate::agent::Agent::pending(&exchange.session_id, "worker", "Produce output", 30);
-        exchange.agent_id.clone_from(&agent.id);
-        store.save_agent_run(&agent)?;
-        let address = crate::turn::test_support::address(&exchange, "managed-turn");
-        exchange.start_turn(address.clone(), 30)?;
-        let item_id = ItemId::new("background")?;
-        crate::turn::test_support::tool(
-            &mut exchange,
-            &address,
-            item_id.as_str(),
-            ItemStart::CommandExecution(ToolDescriptor {
-                name: "exec".into(),
-                title: "Produce output".into(),
-                semantics: Default::default(),
-                arguments: InspectableArguments::new(Value::Null),
-            }),
-            [
-                ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
-                ItemEvent::Tool { event: ToolItemEvent::Backgrounded },
-            ],
-            31,
-        )?;
-        let completed = crate::turn::test_support::completed_event(
-            &address,
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            36,
-        );
-        let crate::provider::events::HarnessEvent::Native { scope, event, .. } = completed else {
-            unreachable!("fixture carries a native completion");
+        let indexed = store.uses_event_history();
+        let mut exchange = if indexed {
+            open_indexed_managed_fixture_exchange(&mut store, "managed")?
+        } else {
+            let mut exchange = super::super::test::running_exchange("managed");
+            let agent = crate::agent::Agent::pending(&exchange.session_id, "worker", "Produce output", 30);
+            exchange.agent_id.clone_from(&agent.id);
+            store.save_agent_run(&agent)?;
+            exchange
         };
-        assert!(exchange.observe_provider_event(&scope, &event, 36)?);
+        let address = crate::turn::test_support::address(&exchange, "managed-turn");
+        let scope = address.scope.clone().into();
+        let item_id = ItemId::new("background")?;
+        let outcome = crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        };
+        if indexed {
+            start_indexed_fixture_turn(&mut store, &mut exchange, &address)?;
+            open_indexed_fixture_tool(&mut store, &mut exchange, &address, &item_id, "Produce output", 31)?;
+            let backgrounded = exchange.observe_provider_evidence(
+                &scope,
+                &ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
+                    item_id: item_id.clone(), event: ItemEvent::Tool { event: ToolItemEvent::Backgrounded },
+                },
+                31, Vec::new(),
+            )?.tool_lifecycle.context("fixture backgrounded tool")?;
+            store.save_tool_lifecycle(&exchange, &backgrounded)?;
+            let completed = crate::provider::test_support::completed_turn(
+                address.scope.clone(),
+                forge_provider_api::TurnResult::new(outcome, 36, None, Vec::new(), Vec::new(), None)?,
+            )?;
+            let terminal = exchange.prepare_terminal_turn(&address, &completed, 36)?.context("fixture finished turn")?;
+            store.save_terminal_turn(&exchange, &terminal)?;
+            exchange.apply_terminal_turn(&terminal);
+        } else {
+            exchange.start_turn(address.clone(), 30)?;
+            crate::turn::test_support::tool(
+                &mut exchange,
+                &address,
+                item_id.as_str(),
+                ItemStart::CommandExecution(ToolDescriptor {
+                    name: "exec".into(),
+                    title: "Produce output".into(),
+                    semantics: Default::default(),
+                    arguments: InspectableArguments::new(Value::Null),
+                }),
+                [
+                    ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+                    ItemEvent::Tool { event: ToolItemEvent::Backgrounded },
+                ],
+                31,
+            )?;
+            let completed = crate::turn::test_support::completed_event(&address, outcome, 36);
+            let crate::provider::events::HarnessEvent::Native { event, .. } = completed else {
+                unreachable!("fixture carries a native completion");
+            };
+            assert!(exchange.observe_provider_event(&scope, &event, 36)?);
+            store.save_exchange(&exchange)?;
+        }
         assert_eq!(exchange.metrics.activity_counts(), (0, 0));
-        store.save_exchange(&exchange)?;
+        let before_update = store.load_exchange(&exchange.id)?.context("managed exchange before background update")?;
+        let before_update_counts = before_update.metrics.activity_counts();
 
         let update = ProviderEvent::Item {
             thread_id: address.thread_id.clone(),
@@ -1619,12 +1886,28 @@ mod tests {
         let call = crate::turn::ToolAddress { turn: address, item_id };
         for now in [42, 50] {
             assert!(exchange.observe_provider_event(&scope, &update, now)?);
-            assert!(matches!(store.update_settled_tool("session", call.clone(), metadata, now)?,
+            assert!(matches!(store.update_settled_tool(&exchange.session_id, call.clone(), metadata, now)?,
                 SettledToolUpdate::Updated { .. }));
             let loaded = store.load_exchange(&exchange.id)?.context("managed exchange")?;
             assert_eq!(loaded.metrics.activity_counts(), (1, 1));
             assert_eq!(crate::codec::to_value(&loaded)?, crate::codec::to_value(&exchange)?);
         }
+        let completion = ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
+            outcome: ToolOutcome::Succeeded,
+            descriptor: None,
+            output: None,
+            changes: Default::default(),
+        }));
+        assert!(exchange.observe_provider_event(&scope, &ProviderEvent::Item {
+            thread_id: call.turn.thread_id.clone(), turn_id: call.turn.turn_id.clone(),
+            item_id: call.item_id.clone(), event: completion.clone(),
+        }, 60)?);
+        assert!(matches!(store.update_settled_tool(&exchange.session_id, call, &completion, 60)?,
+            SettledToolUpdate::Updated { .. }));
+        let completed = store.load_exchange(&exchange.id)?.context("managed exchange after background completion")?;
+        assert_eq!(completed.metrics.activity_counts(), (0, 0));
+        assert_eq!(crate::codec::to_value(&completed)?, crate::codec::to_value(&exchange)?);
+        assert_eq!(before_update_counts, (0, 0), "reopening before a late update restored settled occupancy");
         Ok(())
     }
 
@@ -1634,32 +1917,49 @@ mod tests {
             let root = tempfile::tempdir()?;
             let mut store = SqliteStore::open(root.path())?;
             store.save_session(&super::super::test::session("session", "D:/work"))?;
-            let mut exchange = super::super::test::running_exchange("active");
-            let agent = if managed {
-                crate::agent::Agent::pending(&exchange.session_id, "writer", "Write output", 30)
+            let indexed = store.uses_event_history();
+            let mut exchange = if indexed && managed {
+                open_indexed_managed_fixture_exchange(&mut store, "active")?
             } else {
-                crate::agent::Agent::primary(&exchange.session_id, 30)
+                super::super::test::running_exchange("active")
             };
-            exchange.agent_id.clone_from(&agent.id);
-            store.save_agent_run(&agent)?;
-            let address = crate::turn::test_support::address(&exchange, "turn");
-            exchange.start_turn(address.clone(), 30)?;
-            let scope = address.scope.clone().into();
             let item = ItemId::new("tool")?;
-            crate::turn::test_support::tool(
-                &mut exchange,
-                &address,
-                item.as_str(),
-                ItemStart::CommandExecution(ToolDescriptor {
-                    name: "exec".into(),
-                    title: "write output".into(),
-                    semantics: Default::default(),
-                    arguments: InspectableArguments::new(Value::Null),
-                }),
-                [ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }],
-                31,
-            )?;
-            store.save_exchange(&exchange)?;
+            let address = if indexed {
+                let address = if managed {
+                    let address = crate::turn::test_support::address(&exchange, "turn");
+                    start_indexed_fixture_turn(&mut store, &mut exchange, &address)?;
+                    address
+                } else {
+                    open_fixture_turn(&mut store, &mut exchange)?
+                };
+                open_indexed_fixture_tool(&mut store, &mut exchange, &address, &item, "write output", 31)?;
+                address
+            } else {
+                let agent = if managed {
+                    crate::agent::Agent::pending(&exchange.session_id, "writer", "Write output", 30)
+                } else {
+                    crate::agent::Agent::primary(&exchange.session_id, 30)
+                };
+                exchange.agent_id.clone_from(&agent.id);
+                store.save_agent_run(&agent)?;
+                let address = open_fixture_turn(&mut store, &mut exchange)?;
+                crate::turn::test_support::tool(
+                    &mut exchange,
+                    &address,
+                    item.as_str(),
+                    ItemStart::CommandExecution(ToolDescriptor {
+                        name: "exec".into(),
+                        title: "write output".into(),
+                        semantics: Default::default(),
+                        arguments: InspectableArguments::new(Value::Null),
+                    }),
+                    [ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }],
+                    31,
+                )?;
+                store.save_exchange(&exchange)?;
+                address
+            };
+            let scope = address.scope.clone().into();
             let observe = |exchange: &mut Exchange, update, now| {
                 exchange.observe_provider_evidence(
                     &scope,
@@ -1673,12 +1973,19 @@ mod tests {
                     Vec::new(),
                 )
             };
-            store.connection().execute_batch(
+            store.connection().execute_batch(if indexed {
+                "CREATE TEMP TRIGGER forbid_tool_history_rewrite BEFORE UPDATE ON session_event
+                 WHEN OLD.kind IN ('exchange_opened', 'tool_opened')
+                 BEGIN SELECT RAISE(ABORT, 'unexpected history rewrite'); END;
+                 CREATE TEMP TRIGGER block_replacement_timing BEFORE INSERT ON session_event
+                 WHEN NEW.kind = 'exchange_clock_changed'
+                 BEGIN SELECT RAISE(ABORT, 'replacement timing unavailable'); END"
+            } else {
                 "CREATE TEMP TRIGGER forbid_tool_history_rewrite BEFORE UPDATE ON exchange_record
                  BEGIN SELECT RAISE(ABORT, 'unexpected history rewrite'); END;
                  CREATE TEMP TRIGGER block_replacement_timing BEFORE UPDATE ON exchange_tool_timing
-                 BEGIN SELECT RAISE(ABORT, 'replacement timing unavailable'); END",
-            )?;
+                 BEGIN SELECT RAISE(ABORT, 'replacement timing unavailable'); END"
+            })?;
             let appended = observe(&mut exchange, TextUpdate::Append("old\n".into()), 40)?;
             store.save_tool_output_delta_behind(&exchange, &appended.tool_output.context("accepted append")?)?;
             let observed = observe(&mut exchange, TextUpdate::Replace("ν replacement\n".into()), 50)?;
@@ -1698,7 +2005,7 @@ mod tests {
                 preceding_digest: "wrong digest".into(),
             };
             assert!(store.save_tool_output_replacement(&exchange, &conflicting).unwrap_err().to_string()
-                .contains("conflicts with its committed prefix"));
+                .contains(if indexed { "disagrees with its committed prefix" } else { "conflicts with its committed prefix" }));
             store.save_tool_output_replacement(&exchange, &replacement)?;
             store.save_tool_output_replacement(&exchange, &replacement)?;
             let appended = observe(&mut exchange, TextUpdate::Append("after\n".into()), 51)?;
@@ -1721,10 +2028,19 @@ mod tests {
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("active");
         exchange.metrics.user_wait_resume = true;
-        store.save_exchange(&exchange)?;
+        let indexed = store.uses_event_history();
+        if indexed {
+            store.save_event_exchange_opening(&exchange)?;
+        } else {
+            store.save_exchange(&exchange)?;
+        }
 
         let headers: String = store.connection().query_row(
-            "SELECT payload FROM exchange_record WHERE id='active'",
+            if indexed {
+                "SELECT details FROM session_event WHERE exchange_id='active' AND kind='exchange_opened'"
+            } else {
+                "SELECT payload FROM exchange_record WHERE id='active'"
+            },
             [],
             |row| row.get(0),
         )?;
@@ -1733,13 +2049,17 @@ mod tests {
         assert!(headers.get("duration_ms").is_none());
         assert_eq!(store.load_exchange("active")?.context("active exchange")?
             .execution_started_at_ms(), Some(30));
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER forbid_history_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.kind = 'exchange_opened'
+             BEGIN SELECT RAISE(ABORT, 'unexpected exchange rewrite'); END"
+        } else {
             "CREATE TEMP TRIGGER forbid_history_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT, 'unexpected exchange rewrite'); END",
-        )?;
+             BEGIN SELECT RAISE(ABORT, 'unexpected exchange rewrite'); END"
+        })?;
         exchange.cancellation_requested = true;
         exchange.pause(530);
-        store.save_paused_exchange_clock(&exchange)?;
+        store.save_paused_exchange_clock(&exchange, 530)?;
         drop(store);
 
         let reopened = SqliteStore::read_only(root.path())?;
@@ -1748,6 +2068,31 @@ mod tests {
         assert_eq!(restored.duration_ms(), 520);
         assert!(restored.cancellation_requested);
         assert!(!restored.metrics.user_wait_resume);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_exchange_reopens_at_the_committed_pause() -> Result<()> {
+        use crate::exchange::ExchangeCollection;
+
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open_event_history(root.path())?;
+        store.save_session(&super::super::test::session("session", "D:/work"))?;
+        let mut exchange = super::super::test::running_exchange("active");
+        store.save_event_exchange_opening(&exchange)?;
+        exchange.cancellation_requested = true;
+        exchange.pause(530);
+        store.save_paused_exchange_clock(&exchange, 530)?;
+        store.save_exchange_collection(&exchange, Some(ExchangeCollection::Settling), 531)?;
+        assert!(store.save_exchange_collection(&exchange, None, 532).is_err());
+        drop(store);
+
+        let reopened = SqliteStore::open_event_history(root.path())?;
+        let retained = reopened.load_exchange("active")?.context("reopened exchange")?;
+        assert_eq!(retained.execution_started_at_ms(), None);
+        assert_eq!(retained.duration_ms(), exchange.duration_ms());
+        assert_eq!(retained.collection, Some(ExchangeCollection::Settling));
+        assert!(retained.cancellation_requested);
         Ok(())
     }
 
@@ -1763,18 +2108,24 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("approval-wait");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
         let owner = crate::provider::EventScope::from(address.scope.clone());
         let scope = ApprovalScope::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
         };
-        exchange.start_turn(address, 30)?;
-        store.save_exchange(&exchange)?;
-        store.connection().execute_batch(
+        let indexed = store.uses_event_history();
+        if !indexed {
+            store.save_exchange(&exchange)?;
+        }
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER freeze_approval_turn BEFORE UPDATE ON session_event
+             WHEN OLD.kind GLOB 'turn_*'
+             BEGIN SELECT RAISE(ABORT,'approval rewrote turn history'); END;"
+        } else {
             "CREATE TEMP TRIGGER freeze_approval_turn BEFORE UPDATE ON exchange_turn_header
-             BEGIN SELECT RAISE(ABORT,'approval rewrote turn history'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'approval rewrote turn history'); END;"
+        })?;
         let requested = |id: &str| -> Result<_> {
             Ok(PermissionApprovalEvent::Requested(PermissionApprovalRequest {
                 request_id: ApprovalRequestId::new(id)?,
@@ -1809,10 +2160,14 @@ mod tests {
         assert!(exchange.metrics.awaiting_answer());
         assert!(exchange.execution_started_at_ms().is_none());
 
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER refuse_approval_timing BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'approval timing refused'); END;"
+        } else {
             "CREATE TEMP TRIGGER refuse_approval_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'approval timing refused'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'approval timing refused'); END;"
+        })?;
         let resolution = resolved("second", 44)?;
         let error = apply(&mut exchange, &mut store, &resolution, 44)
             .err().context("approval timing must fail")?;
@@ -1858,16 +2213,23 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("child-wait");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        store.save_exchange(&exchange)?;
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
+        let indexed = store.uses_event_history();
+        if !indexed {
+            store.save_exchange(&exchange)?;
+        }
         let clock = exchange.clock;
-        store.connection().execute_batch(
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER freeze_turn BEFORE UPDATE ON session_event WHEN OLD.kind GLOB 'turn_*'
+             BEGIN SELECT RAISE(ABORT,'child wait rewrote terminal history'); END;
+             CREATE TEMP TRIGGER refuse_wait_timing BEFORE INSERT ON session_event WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'child wait timing refused'); END;"
+        } else {
             "CREATE TEMP TRIGGER freeze_turn BEFORE UPDATE ON exchange_turn_header
              BEGIN SELECT RAISE(ABORT,'child wait rewrote terminal history'); END;
              CREATE TEMP TRIGGER refuse_wait_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'child wait timing refused'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'child wait timing refused'); END;"
+        })?;
         let error = exchange.commit_agent_wait(true, 40, |staged, previous| {
             store.save_agent_wait(staged, previous)
         }).err().context("expected a timing rejection")?;
@@ -1910,18 +2272,27 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("question-wait");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        exchange.observe_blocker("agent_wait".into(), true, 40);
-        store.save_exchange(&exchange)?;
-        store.connection().execute_batch(
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
+        let indexed = store.uses_event_history();
+        if indexed {
+            exchange.commit_agent_wait(true, 40, |staged, previous| store.save_agent_wait(staged, previous))?;
+        } else {
+            exchange.observe_blocker("agent_wait".into(), true, 40);
+            store.save_exchange(&exchange)?;
+        }
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER guard_wait_header BEFORE UPDATE ON session_event WHEN OLD.kind = 'exchange_opened'
+             BEGIN SELECT RAISE(ABORT,'wait changed unrelated metadata'); END;
+             CREATE TEMP TRIGGER refuse_wait_timing BEFORE INSERT ON session_event WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'wait timing failure'); END;"
+        } else {
             "CREATE TEMP TRIGGER guard_wait_header BEFORE UPDATE ON exchange_record
              WHEN json_remove(NEW.payload,'$.metrics.blocker')
                <>json_remove(OLD.payload,'$.metrics.blocker')
              BEGIN SELECT RAISE(ABORT,'wait changed unrelated metadata'); END;
              CREATE TEMP TRIGGER refuse_wait_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'wait timing failure'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'wait timing failure'); END;"
+        })?;
         let waiting = BTreeSet::from(["question-id".to_owned()]);
         let before = exchange.clock;
         let elapsed_before = exchange.metrics.observed_elapsed_ms;
@@ -1967,18 +2338,26 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("collection");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
         exchange.collection = Some(ExchangeCollection::TimedOut);
         exchange.cancellation_requested = true;
         exchange.pause(45);
-        store.save_exchange(&exchange)?;
-        store.connection().execute_batch(
+        let indexed = store.uses_event_history();
+        if indexed {
+            store.save_paused_exchange_clock(&exchange, 45)?;
+        } else {
+            store.save_exchange(&exchange)?;
+        }
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.kind = 'exchange_opened'
+             BEGIN SELECT RAISE(ABORT,'collection rewrote history'); END;"
+        } else {
             "CREATE TEMP TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'collection rewrote history'); END;",
-        )?;
-        store.save_exchange_collection(&exchange, None)?;
-        assert!(store.save_exchange_collection(&exchange, Some(ExchangeCollection::Settling)).is_err());
+             BEGIN SELECT RAISE(ABORT,'collection rewrote history'); END;"
+        })?;
+        store.save_exchange_collection(&exchange, None, 50)?;
+        assert!(store.save_exchange_collection(&exchange, Some(ExchangeCollection::Settling), 51).is_err());
         let restored = store.load_exchange(&exchange.id)?.context("retained collection owner")?;
         assert!(restored.collection.is_none());
         assert_eq!(restored.clock, exchange.clock);
@@ -1993,28 +2372,48 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let target = super::super::test::running_exchange("target");
+        let indexed = store.uses_event_history();
+        let target = if indexed {
+            open_indexed_managed_fixture_exchange(&mut store, "target")?
+        } else {
+            super::super::test::running_exchange("target")
+        };
         let mut sibling = super::super::test::running_exchange("sibling");
         sibling.ordinal = target.ordinal + 1;
-        let sibling_turn = crate::turn::test_support::address(&sibling, "latest");
-        sibling.start_turn(sibling_turn.clone(), 30)?;
-        store.save_exchange(&target)?;
-        store.save_exchange(&sibling)?;
-        store.connection().execute(
-            "DELETE FROM exchange_source_order WHERE exchange_id=?1", [&sibling.id],
-        )?;
-        assert!(store.list_agent_exchange(&target.agent_id).is_err());
+        let sibling_turn = if indexed {
+            sibling.session_id.clone_from(&target.session_id);
+            sibling.agent_id.clone_from(&target.agent_id);
+            let turn = open_fixture_turn(&mut store, &mut sibling)?;
+            assert!(store.connection().execute(
+                "UPDATE content_chunk SET bytes = x'FF' WHERE stream_id = (
+                     SELECT stream_id FROM session_event WHERE exchange_id = ?1 AND kind = 'exchange_opened'
+                 )",
+                [&sibling.id],
+            )? > 0);
+            assert!(store.list_exchange(&target.session_id).is_err());
+            turn
+        } else {
+            let turn = crate::turn::test_support::address(&sibling, "latest");
+            sibling.start_turn(turn.clone(), 30)?;
+            store.save_exchange(&target)?;
+            store.save_exchange(&sibling)?;
+            store.connection().execute(
+                "DELETE FROM exchange_source_order WHERE exchange_id=?1", [&sibling.id],
+            )?;
+            assert!(store.list_agent_exchange(&target.agent_id).is_err());
+            turn
+        };
         let frontier = store.latest_exchange_frontier(&target.session_id)?
             .context("latest root exchange")?;
         assert_eq!(frontier.id, sibling.id);
         assert_eq!(frontier.turn_count, 1);
         assert_eq!(frontier.last_turn.as_ref(), Some(&sibling_turn));
-        let retained = store.load_delegated_exchange_metadata(
-            &target.session_id, &target.agent_id, &target.id,
-        )?.context("original delegated exchange")?;
+        let delegated_agent = if indexed { &target.session_id } else { &target.agent_id };
+        let retained = store.load_delegated_exchange_metadata("session", delegated_agent, &target.id)?
+            .context("original delegated exchange")?;
         assert_eq!(retained.id, target.id);
         assert!(store.load_delegated_exchange_metadata(
-            &target.session_id, "wrong-agent", &target.id,
+            "session", "wrong-agent", &target.id,
         )?.is_none());
         Ok(())
     }
@@ -2031,21 +2430,37 @@ mod tests {
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("tool-metadata");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        crate::turn::test_support::tool(
-            &mut exchange, &address, "active",
-            ItemStart::CommandExecution(ToolDescriptor {
-                name: "exec".into(), title: "before".into(),
-                semantics: Default::default(), arguments: InspectableArguments::new(Value::Null),
-            }),
-            [
-                ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
-                ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append("retained output".into())) },
-            ],
-            40,
-        )?;
-        store.save_exchange(&exchange)?;
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
+        let item = ItemId::new("active")?;
+        let indexed = store.uses_event_history();
+        if indexed {
+            open_indexed_fixture_tool(&mut store, &mut exchange, &address, &item, "before", 40)?;
+            let appended = exchange.observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
+                    item_id: item.clone(),
+                    event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append("retained output".into())) },
+                },
+                40, Vec::new(),
+            )?.tool_output.context("fixture tool output")?;
+            store.save_tool_output_delta_behind(&exchange, &appended)?;
+            store.settle_write_behind();
+        } else {
+            crate::turn::test_support::tool(
+                &mut exchange, &address, item.as_str(),
+                ItemStart::CommandExecution(ToolDescriptor {
+                    name: "exec".into(), title: "before".into(),
+                    semantics: Default::default(), arguments: InspectableArguments::new(Value::Null),
+                }),
+                [
+                    ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+                    ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append("retained output".into())) },
+                ],
+                40,
+            )?;
+            store.save_exchange(&exchange)?;
+        }
         let call = crate::turn::ToolAddress { turn: address.clone(), item_id: ItemId::new("active")? };
         let update = |exchange: &mut Exchange, event, now_ms| {
             exchange.observe_provider_evidence(
@@ -2058,12 +2473,25 @@ mod tests {
             )?.tool_metadata.context("accepted tool metadata")
         };
         let before = crate::codec::to_value(&exchange)?;
-        store.connection().execute_batch(
+        let durable_before = crate::codec::to_value(
+            &store.load_exchange(&exchange.id)?.context("durable tool fixture")?,
+        )?;
+        if !indexed {
+            assert_eq!(durable_before, before);
+        }
+        store.connection().execute_batch(if indexed {
+            "CREATE TEMP TRIGGER forbid_tool_metadata_header_rewrite BEFORE UPDATE ON session_event
+             WHEN OLD.kind IN ('exchange_opened', 'tool_opened')
+             BEGIN SELECT RAISE(ABORT,'tool metadata rewrote exchange header'); END;
+             CREATE TEMP TRIGGER reject_tool_metadata_timing BEFORE INSERT ON session_event
+             WHEN NEW.kind = 'exchange_clock_changed'
+             BEGIN SELECT RAISE(ABORT,'tool metadata timing unavailable'); END;"
+        } else {
             "CREATE TEMP TRIGGER forbid_tool_metadata_header_rewrite BEFORE UPDATE ON exchange_record
              BEGIN SELECT RAISE(ABORT,'tool metadata rewrote exchange header'); END;
              CREATE TEMP TRIGGER reject_tool_metadata_timing BEFORE UPDATE ON exchange_tool_timing
-             BEGIN SELECT RAISE(ABORT,'tool metadata timing unavailable'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'tool metadata timing unavailable'); END;"
+        })?;
         let title = update(&mut exchange, ToolItemEvent::TitleChanged("after".into()), 50)?;
         let error = store.save_tool_metadata(&exchange, &title, None).unwrap_err();
         assert!(format!("{error:#}").contains("tool metadata timing unavailable"));
@@ -2071,7 +2499,7 @@ mod tests {
         assert_eq!(crate::codec::to_value(&exchange)?, before);
         assert_eq!(exchange.running_tool_label().as_deref(), Some("before"));
         let loaded = store.load_exchange(&exchange.id)?.context("durable tool predecessor")?;
-        assert_eq!(crate::codec::to_value(&loaded)?, before);
+        assert_eq!(crate::codec::to_value(&loaded)?, durable_before);
 
         store.connection().execute_batch("DROP TRIGGER reject_tool_metadata_timing")?;
         let title = update(&mut exchange, ToolItemEvent::TitleChanged("after".into()), 50)?;
@@ -2101,8 +2529,8 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("active");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
+        let address = open_fixture_turn(&mut store, &mut exchange)?;
+        let indexed = store.uses_event_history();
         let scope = address.scope.clone().into();
         let first = ItemId::new("first")?;
         let second = ItemId::new("second")?;
@@ -2121,7 +2549,7 @@ mod tests {
             )
         };
         for item in [&first, &second] {
-            apply(
+            let opened = apply(
                 &mut exchange,
                 item,
                 ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
@@ -2132,8 +2560,11 @@ mod tests {
                 })),
                 31,
             )?;
+            if indexed {
+                assert!(store.save_addressed_item_admission(&exchange, None, opened.tool_lifecycle.as_ref())?);
+            }
         }
-        apply(
+        let opened = apply(
             &mut exchange,
             &message,
             ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
@@ -2142,11 +2573,31 @@ mod tests {
             })),
             32,
         )?;
-        exchange.observe_blocker("approval:pending".into(), true, 33);
-        store.save_exchange(&exchange)?;
+        if indexed {
+            use crate::provider::{ApprovalRequestId, ApprovalScope, PermissionApprovalEvent, PermissionApprovalRequest};
+
+            assert!(store.save_addressed_item_admission(&exchange, opened.message.as_ref(), None)?);
+            let approval = PermissionApprovalEvent::Requested(PermissionApprovalRequest {
+                request_id: ApprovalRequestId::new("pending")?,
+                scope: ApprovalScope::Turn { thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone() },
+                reason: None,
+                targets: Vec::new(),
+                deadline: None,
+            });
+            exchange.commit_approval_observation(&scope, &approval, 33, |staged, previous| {
+                store.save_approval_observation(staged, &approval, previous)
+            })?;
+        } else {
+            exchange.observe_blocker("approval:pending".into(), true, 33);
+            store.save_exchange(&exchange)?;
+        }
         let saved_header = |store: &SqliteStore| -> Result<String> {
             Ok(store.connection().query_row(
-                "SELECT payload FROM exchange_record WHERE id='active'",
+                if indexed {
+                    "SELECT details FROM session_event WHERE exchange_id='active' AND kind='exchange_opened'"
+                } else {
+                    "SELECT payload FROM exchange_record WHERE id='active'"
+                },
                 [],
                 |row| row.get(0),
             )?)
@@ -2199,14 +2650,15 @@ mod tests {
             .load_provider_exchange("session", &address)?
             .context("owner")?;
         let turn = loaded.turn[0].id();
-        assert_eq!(
-            loaded
-                .tool(turn, &first)
-                .context("first tool")?
-                .output
-                .len(),
-            6
-        );
+        let tool = loaded.tool(turn, &first).context("first tool")?;
+        if indexed {
+            assert!(tool.output.is_empty());
+            let page = store.tool_output_page(&exchange.id, turn, first.as_str(), 0, 6)?;
+            assert_eq!(page.output, "prefix");
+            assert_eq!(page.total_chars, 6);
+        } else {
+            assert_eq!(tool.output.len(), 6);
+        }
         assert_eq!(
             serde_json::to_value(&loaded.metrics)?,
             serde_json::to_value(&exchange.metrics)?
@@ -2244,10 +2696,7 @@ mod tests {
             .load_provider_exchange("session", &address)?
             .context("owner")?;
         let turn = loaded.turn[0].id();
-        assert_eq!(
-            read(reader.connection(), &exchange.id, turn, first.as_str())?,
-            "final"
-        );
+        assert_eq!(reader.tool_output_page(&exchange.id, turn, first.as_str(), 0, 32)?.output, "final");
         assert_eq!(
             loaded.tool(turn, &first).context("first tool")?.state(),
             crate::turn::ToolState::Completed
@@ -2261,10 +2710,13 @@ mod tests {
             serde_json::to_value(&exchange.metrics)?
         );
 
-        store.save_exchange(&exchange)?;
-        assert_ne!(saved_header(&store)?, header);
+        if !indexed {
+            store.save_exchange(&exchange)?;
+            assert_ne!(saved_header(&store)?, header);
+        }
         let remaining: i64 = reader.connection().query_row(
-            "SELECT count(*) FROM exchange_tool_timing",
+            if indexed { "SELECT count(*) FROM exchange WHERE id='active'" }
+            else { "SELECT count(*) FROM exchange_tool_timing" },
             [],
             |row| row.get(0),
         )?;

@@ -144,14 +144,7 @@ impl PendingPlanAcceptance {
         if matches!(self.planning, PlanningSettlement::Unsealed) {
             return Ok(());
         }
-        crate::storage::writer::HistoryWriter::lease_for(&services.root)?.reject_terminal_request(
-            services.observer.session_id(),
-            &format!(
-                "plan_acceptance:{}",
-                self.run.command.record.request.id.as_str()
-            ),
-            reason,
-        )
+        self.run.reject_recorded_acceptance(services, reason)
     }
 }
 
@@ -279,8 +272,8 @@ impl ExchangeDriver {
                 let _entered = span.enter();
                 super::reconnect::capture(
                     || match capture_broker.try_lock() {
-                        Ok(broker) => broker.snapshot(),
-                        Err(_) => capture_services.observer.snapshot(),
+                        Ok(broker) => capture_services.observer.publish_client_snapshot(&broker),
+                        Err(_) => capture_services.observer.client_snapshot(),
                     },
                     &capture_services,
                     cursor,
@@ -811,6 +804,11 @@ impl ExchangeDriver {
         // Install root or captured steering admission without lending permits to the readiness observer.
         match services.execution.clone().try_acquire_owned() {
             Ok(execution) => {
+                if matches!(message.purpose, crate::input::InputPurpose::User)
+                    && broker.exchange_waits_for_check_results().map_err(InputOfferError::Queue)?
+                {
+                    return Ok(CandidateAdmission::Waiting);
+                }
                 return Ok(CandidateAdmission::Foreground(InputDeliveryOffer {
                     input,
                     execution,
@@ -1170,30 +1168,35 @@ fn publish_task_snapshot(
 
 /// Publish the committed session snapshot with any timeline presentation patch it implies.
 fn publish_session_snapshot(services: &OwnerServices, session: &str) -> Result<()> {
-    let snapshot = services.observer.snapshot()?;
-    let mut events = vec![forge_protocol::message::SessionEvent {
-        session_id: session.into(),
-        event: "session_changed".into(),
-        payload: serde_json::json!({"snapshot":&snapshot}),
-    }];
-    let patch = services
-        .presentation
-        .lock()
+    let retained = services.presentation.lock()
         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-        .reconcile_with_status_thoughts(
-            snapshot.timeline,
-            services
-                .observer
-                .status_thoughts
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )?;
-    if !patch.is_empty() {
-        events.push(forge_protocol::message::SessionEvent {
+        .live_root_exchange_ids();
+    let events = services.observer.owned_snapshot(&retained, |store, snapshot| {
+        let mut events = vec![forge_protocol::message::SessionEvent {
             session_id: session.into(),
-            event: "document_changed".into(),
-            payload: patch.notification(),
-        });
-    }
+            event: "session_changed".into(),
+            payload: serde_json::json!({"snapshot":&snapshot}),
+        }];
+        let patch = services.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .reconcile_with_status_thoughts(
+                store,
+                snapshot.timeline,
+                services
+                    .observer
+                    .status_thoughts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                snapshot.retired_task_notices,
+            )?;
+        if !patch.is_empty() {
+            events.push(forge_protocol::message::SessionEvent {
+                session_id: session.into(),
+                event: "document_changed".into(),
+                payload: patch.notification(),
+            });
+        }
+        Ok(events)
+    })?;
     services.publications.publish_batch(events)?;
     Ok(())
 }

@@ -10,6 +10,24 @@ This chapter follows a plan from authoring through acceptance and completion. [P
 
 ## Plan documents
 
+On indexed history, the session's task slot identifies the active workflow and any pending entry input. The task mutation gate checks the previous revision before artifact preparation and again inside the SQLite transaction. Harness commits the task slot, plan metadata, lifecycle events, and terminal receipt together, then publishes the new revision to the live owner. Recovery keeps the task and its entry identity while renewing the revision that authorizes work.
+
+The plan row records the draft, submitted, and accepted revisions. A submitted revision points to the existing immutable plan files, and the review reads that revision only after its frozen-revision event commits. The accepted revision continues to authorize implementation during review of an amendment.
+
+Deletion checks submitted revisions against every surviving fork's cutoff. When a fork still holds the source session, cleanup preserves the revisions those forks can read and the submitted and accepted revisions named by retained plan rows. It can reclaim the other submitted files with a committed frozen-revision event. An artifact journal keeps its revisions available for recovery. An interrupted sweep retries from the deletion marker and any remaining files.
+
+An indexed submission commits its lifecycle event and transcript source with the frozen revision. That event identifies the submitting turn and retains the submitted diff and any resolved review comments in a content stream. The indexed transcript preserves the submission's position and stable action references in the exchange. Expansion reads the saved details.
+
+An implementation amendment commits its artifact diff and review row under the submitting turn in the transaction that updates execution and freezes the amended revision. The artifact retains the reason and declaration delta from submission.
+
+When a change request starts a revision, indexed history commits the new exchange and a review anchor in one transaction. The anchor refers to the original decision and places it in the new exchange. A second admission for the same decision fails and rolls back its opening.
+
+Indexed history stores deviations, audits, and terminal resolutions as typed
+session events under the session that owns the plan. A record keeps its plan
+and execution identity across updates. Repeating the current record adds no
+event. Session reads present the latest record for each identity in its
+original admission order.
+
 Periodic execution scans report progress while a turn is live. Harness suspends
 these scans while completion is pending or the turn is settling. At Info level,
 `execution.phase_committed` records completion and `execution.scan.discarded`
@@ -106,6 +124,12 @@ the live exchange. The task transaction borrows the staged exchange. A rejected
 commit removes the new rows and restores the prior report at its original
 position and entry identity.
 
+Indexed history records the implementation report at that exchange tail in the
+same transaction as the execution update and terminal receipt. The report
+entry retains the same immutable body as the execution record. Transcript
+pages read its summary, and expansion loads the body at the visible source
+entry. A fork uses the most recent report placement through its cutoff.
+
 On execution amendment, the committed lifecycle record carries the source
 boundary after the new artifact. The live projection verifies the preceding
 source boundary and appends the artifact and review event to their retained
@@ -149,6 +173,8 @@ A change request with no comment and no review edit is refused at admission (`Ta
 Plan and Implement share the same filesystem authoring layout. During Plan, the capture ledger records workspace sources and submission checks that the captures still match. During Implement, an amendment has a separate directory and capture ledger tied to its accepted revision. New captures use the implementation baseline. Submission validates the authored changes against that revision and requires a nonblank reason, which travels with the submitted diff. The sealed review remains available if the agent edits the draft again. Amendments have the same reviewer authority as initial plans. A rejection or request for changes leaves the last accepted revision binding.
 
 Manual and automatic amendment acceptance share a task transition. In one commit the task adopts the accepted revision, clears its previous conformance progress and findings, and revokes the submitting turn's authority over the task. If execution should resume, the transition also records a pending task entry. The exchange driver delivers that entry as a new turn after the submitting turn settles.
+
+When an amendment decision resumes execution in the latest completed exchange, the indexed store checks the pending task entry, the accepted revision, and the provider thread before starting another cycle of that exchange. The previous close and its workspace checkpoint stay in history. A fork taken through that close still sees the original boundary, while the continued exchange records its own closing checkpoint when the resumed work settles.
 
 The provider receives a standing `<task kind="implement">` with the accepted design, revision, editable amendment directory, reviewer-selected checks and suite scopes, planned cases, manual actions, and outstanding findings. Review decisions carry their edits separately from turn instructions. Continuations keep the same task and use the shared turn and no-progress budgets. Pausing stops automatic continuation. A pending review or required answer holds further work until the decision arrives.
 

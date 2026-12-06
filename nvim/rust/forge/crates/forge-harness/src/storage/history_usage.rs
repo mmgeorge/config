@@ -104,6 +104,9 @@ impl SqliteStore {
         session_id: &str,
         exchange_id: &str,
     ) -> Result<ExchangeMetrics> {
+        if self.uses_event_history() {
+            return self.event_following_exchange_metrics(session_id, exchange_id);
+        }
         self.read_snapshot(|| {
             let accounting: Value = self
                 .load_payload(
@@ -142,6 +145,9 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.save_event_settled_usage(session_id, address, report);
         }
         let transaction = self
             .connection
@@ -215,6 +221,9 @@ impl SqliteStore {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
+        }
+        if self.uses_event_history() {
+            return self.save_event_usage_report(exchange, mutation);
         }
         let address = mutation.address();
         let turn = exchange
@@ -591,36 +600,111 @@ mod tests {
     use forge_provider_api::usage::TokenUsage;
     use forge_provider_api::{ProviderEvent, TurnEvent, UsageReportId};
 
+    fn usage_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
+        store.save_session(&super::super::test::session("session", "D:/work"))?;
+        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+        let exchange = super::super::test::running_exchange(id);
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(&exchange)?;
+        }
+        Ok(exchange)
+    }
+
+    fn start_usage_turn(store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress, at: i64) -> Result<()> {
+        if !store.uses_event_history() {
+            return exchange.start_turn(address.clone(), at);
+        }
+        super::super::test::seed_event_turn_request(store, &address.scope, at)?;
+        let start = exchange.observe_provider_evidence(
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
+            },
+            at,
+            Vec::new(),
+        )?.turn_start.context("missing usage owner start")?;
+        assert!(store.save_native_turn_start(exchange, &start)?);
+        Ok(())
+    }
+
+    fn finish_indexed_usage_turn(
+        store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress,
+        outcome: crate::turn::TurnOutcome, at: i64,
+    ) -> Result<()> {
+        let receipt = crate::provider::test_support::completed_turn(
+            address.scope.clone(), forge_provider_api::TurnResult::new(outcome, at, None, vec![], vec![], None)?,
+        )?;
+        let terminal = exchange.prepare_terminal_turn(address, &receipt, at)?.context("missing usage owner finish")?;
+        store.save_terminal_turn(exchange, &terminal)?;
+        exchange.apply_terminal_turn(&terminal);
+        Ok(())
+    }
+
+    fn close_usage_exchange(store: &mut SqliteStore, exchange: &mut Exchange) -> Result<()> {
+        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 45)?;
+        if store.uses_event_history() {
+            store.save_event_exchange_close(exchange)?;
+            *exchange = store.load_exchange(&exchange.id)?.context("missing durable usage owner")?;
+        } else {
+            store.save_exchange(exchange)?;
+        }
+        Ok(())
+    }
+
+    fn break_source_history(store: &SqliteStore, connection: &Connection, exchange_id: &str) -> Result<()> {
+        if store.uses_event_history() {
+            connection.execute(
+                "UPDATE session_event SET details = '{}' WHERE exchange_id = ?1 AND kind = 'exchange_opened'",
+                [exchange_id],
+            )?;
+        } else {
+            connection.execute("DELETE FROM exchange_source_order WHERE exchange_id = ?1", [exchange_id])?;
+        }
+        assert!(store.load_exchange(exchange_id).is_err());
+        Ok(())
+    }
+
+    fn forbid_usage_history_rewrite(store: &SqliteStore) -> Result<()> {
+        let trigger = if store.uses_event_history() {
+            "CREATE TEMP TRIGGER forbid_usage_history_rewrite BEFORE UPDATE ON exchange
+             BEGIN SELECT RAISE(ABORT,'usage rewrote exchange history'); END;
+             CREATE TEMP TRIGGER forbid_usage_unrelated_append BEFORE INSERT ON session_event
+             WHEN NEW.kind != 'turn_usage' BEGIN SELECT RAISE(ABORT,'usage appended unrelated history'); END;"
+        } else {
+            "CREATE TEMP TRIGGER forbid_usage_history_rewrite BEFORE UPDATE ON exchange_record
+             BEGIN SELECT RAISE(ABORT,'usage rewrote exchange history'); END;"
+        };
+        store.connection().execute_batch(trigger)?;
+        Ok(())
+    }
+
     #[test]
     fn settled_usage_applies_without_source_history() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("settled-usage");
+        let mut exchange = usage_exchange(&mut store, "settled-usage")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        store.save_exchange(&exchange)?;
+        start_usage_turn(&mut store, &mut exchange, &address, 30)?;
+        if !store.uses_event_history() {
+            store.save_exchange(&exchange)?;
+        }
         let report = TurnUsageReport::timing(UsageReportId::new("first")?, 48, 7);
         assert!(matches!(
             store.save_settled_usage(&exchange.session_id, &address, &report, 50, None)?,
             SettledUsage::Unresolved
         ));
 
-        let completed = crate::turn::test_support::completed_event(
-            &address,
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            44,
-        );
-        assert!(exchange.observe_event(&completed, 44)?);
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 45)?;
-        store.save_exchange(&exchange)?;
-        store.connection().execute_batch(
-            "CREATE TEMP TRIGGER forbid_settled_usage_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'usage rewrote exchange history'); END;",
-        )?;
+        let outcome = crate::turn::TurnOutcome::Completed { stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal };
+        if store.uses_event_history() {
+            finish_indexed_usage_turn(&mut store, &mut exchange, &address, outcome, 44)?;
+        } else {
+            let completed = crate::turn::test_support::completed_event(&address, outcome, 44);
+            assert!(exchange.observe_event(&completed, 44)?);
+        }
+        close_usage_exchange(&mut store, &mut exchange)?;
+        forbid_usage_history_rewrite(&store)?;
         let SettledUsage::Committed {
             exchange_id,
             elapsed_ms,
@@ -647,11 +731,7 @@ mod tests {
             Some(7)
         );
 
-        store.connection().execute(
-            "DELETE FROM exchange_source_order WHERE exchange_id=?1",
-            [&exchange.id],
-        )?;
-        assert!(store.load_exchange(&exchange.id).is_err());
+        break_source_history(&store, store.connection(), &exchange.id)?;
         assert!(matches!(
             store.save_settled_usage(&exchange.session_id, &address, &report, 55, None)?,
             SettledUsage::Duplicate
@@ -668,20 +748,25 @@ mod tests {
     fn retained_settled_usage_checks_the_durable_ledger_without_hydration() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("retained-usage");
+        let mut exchange = usage_exchange(&mut store, "retained-usage")?;
         let outcome = crate::turn::TurnOutcome::Completed {
             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
         };
         let first = crate::turn::test_support::address(&exchange, "first");
-        exchange.start_turn(first.clone(), 30)?;
-        exchange.turn[0].finish(outcome, 35)?;
+        start_usage_turn(&mut store, &mut exchange, &first, 30)?;
+        if store.uses_event_history() {
+            finish_indexed_usage_turn(&mut store, &mut exchange, &first, outcome, 35)?;
+        } else {
+            exchange.turn[0].finish(outcome, 35)?;
+        }
         let target = crate::turn::test_support::address(&exchange, "target");
-        exchange.start_turn(target.clone(), 36)?;
-        exchange.turn[1].finish(outcome, 42)?;
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 45)?;
-        store.save_exchange(&exchange)?;
+        start_usage_turn(&mut store, &mut exchange, &target, 36)?;
+        if store.uses_event_history() {
+            finish_indexed_usage_turn(&mut store, &mut exchange, &target, outcome, 42)?;
+        } else {
+            exchange.turn[1].finish(outcome, 42)?;
+        }
+        close_usage_exchange(&mut store, &mut exchange)?;
 
         let prior_id = UsageReportId::new("prior")?;
         let prior = TurnUsageReport::timing(prior_id.clone(), 43, 7);
@@ -719,12 +804,21 @@ mod tests {
         let mut exchange = store.load_exchange(&exchange.id)?.context("usage owner")?;
         assert_eq!(exchange.usage().output, Some(17));
 
-        // The target and its accounting certificate survive a missing unrelated turn header.
-        store.connection().execute(
-            "DELETE FROM exchange_turn_header WHERE exchange_id=?1 AND turn_id=?2",
-            params![exchange.id, exchange.turn[0].id()],
-        )?;
-        assert!(load_metrics(store.connection(), &exchange.id).is_err());
+        // The target remains addressable when an unrelated turn cannot hydrate.
+        if store.uses_event_history() {
+            store.connection().execute(
+                "UPDATE session_event SET details = json_set(details, '$.access_label', 7)
+                 WHERE exchange_id = ?1 AND turn_id = ?2 AND kind = 'turn_timing'",
+                params![exchange.id, first.scope.turn_id.as_str()],
+            )?;
+            assert!(store.load_exchange(&exchange.id).is_err());
+        } else {
+            store.connection().execute(
+                "DELETE FROM exchange_turn_header WHERE exchange_id=?1 AND turn_id=?2",
+                params![exchange.id, exchange.turn[0].id()],
+            )?;
+            assert!(load_metrics(store.connection(), &exchange.id).is_err());
+        }
         let next = TurnUsageReport::timing(UsageReportId::new("next")?, 54, 3);
         let retained = candidate(&exchange, &next)?;
         let SettledUsage::Committed { elapsed_ms, mutation, .. } =
@@ -733,10 +827,20 @@ mod tests {
             anyhow::bail!("certified usage was not committed");
         };
         assert!(exchange.project_usage(*mutation, elapsed_ms));
-        assert_eq!(
-            load_fingerprint(store.connection(), &exchange.id)?.0,
-            exchange.metrics.accounting_fingerprint(),
-        );
+        if store.uses_event_history() {
+            let details: String = store.connection().query_row(
+                "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+                 AND turn_id = ?3 AND item_id = ?4 AND kind = 'turn_usage'",
+                params![exchange.session_id, exchange.id, target.scope.turn_id.as_str(), next.report_id().as_str()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&details)?["report"], serde_json::to_value(&next)?);
+        } else {
+            assert_eq!(
+                load_fingerprint(store.connection(), &exchange.id)?.0,
+                exchange.metrics.accounting_fingerprint(),
+            );
+        }
         assert!(matches!(
             store.save_settled_usage(&exchange.session_id, &target, &next, 56,
                 Some(candidate(&exchange, &next)?))?,
@@ -749,24 +853,27 @@ mod tests {
     fn usage_commits_by_address_and_reopens_without_rewriting_history() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("usage");
+        let mut exchange = usage_exchange(&mut store, "usage")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 30)?;
-        store.save_exchange(&exchange)?;
-        let header: String = store.connection().query_row(
-            "SELECT payload FROM exchange_record WHERE id=?1",
-            [&exchange.id],
-            |row| row.get(0),
-        )?;
-        let header: Value = super::super::decode(&header)?;
-        assert!(header["metrics"].get("reports").is_none());
-        assert!(header["turn"][0].get("usage_reports").is_none());
-        store.connection().execute_batch(
-            "CREATE TEMP TRIGGER forbid_usage_history_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'usage rewrote exchange history'); END;",
-        )?;
+        start_usage_turn(&mut store, &mut exchange, &address, 30)?;
+        if store.uses_event_history() {
+            let reports: i64 = store.connection().query_row(
+                "SELECT count(*) FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'turn_usage'",
+                params![exchange.session_id, exchange.id], |row| row.get(0),
+            )?;
+            assert_eq!(reports, 0, "turn admission should not create accounting evidence");
+        } else {
+            store.save_exchange(&exchange)?;
+            let header: String = store.connection().query_row(
+                "SELECT payload FROM exchange_record WHERE id=?1",
+                [&exchange.id],
+                |row| row.get(0),
+            )?;
+            let header: Value = super::super::decode(&header)?;
+            assert!(header["metrics"].get("reports").is_none());
+            assert!(header["turn"][0].get("usage_reports").is_none());
+        }
+        forbid_usage_history_rewrite(&store)?;
         let scope = address.scope.clone().into();
         let observe = |exchange: &mut Exchange, report| -> Result<UsageMutation> {
             let event = ProviderEvent::Turn {
@@ -799,15 +906,14 @@ mod tests {
         )?;
         let amendment = observe(&mut exchange, TurnUsageReport::timing(id, 42, 7))?;
         let error = store.save_usage_report(&exchange, &amendment).unwrap_err();
-        assert!(error.to_string().contains("no predecessor"), "{error:#}");
+        let missing_predecessor = if store.uses_event_history() { "durable predecessor" } else { "no predecessor" };
+        assert!(error.to_string().contains(missing_predecessor), "{error:#}");
         store.save_usage_report(&exchange, &first)?;
         store.save_usage_report(&exchange, &amendment)?;
         store.save_usage_report(&exchange, &amendment)?;
         let error = store.save_usage_report(&exchange, &first).unwrap_err();
-        assert!(
-            error.to_string().contains("conflicting predecessor"),
-            "{error:#}"
-        );
+        let conflicting_predecessor = if store.uses_event_history() { "durable predecessor" } else { "conflicting predecessor" };
+        assert!(error.to_string().contains(conflicting_predecessor), "{error:#}");
         drop(store);
 
         let reopened = SqliteStore::read_only(root.path())?;
@@ -832,11 +938,8 @@ mod tests {
             serde_json::to_value(&baseline)?,
         );
         // An unrelated missing source chain must not affect accounting handoff.
-        super::super::test::raw_connection(root.path())?.execute(
-            "DELETE FROM exchange_source_order WHERE exchange_id=?1",
-            [&exchange.id],
-        )?;
-        assert!(reopened.load_exchange(&exchange.id).is_err());
+        let connection = super::super::test::raw_connection(root.path())?;
+        break_source_history(&reopened, &connection, &exchange.id)?;
         assert_eq!(
             serde_json::to_value(
                 reopened.following_exchange_metrics(&exchange.session_id, &exchange.id)?

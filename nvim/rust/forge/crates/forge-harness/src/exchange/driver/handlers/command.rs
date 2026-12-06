@@ -380,8 +380,8 @@ impl ExchangeDriver {
                             let broker = broker.lock().await;
                             match foreground.as_ref() {
                                 Some(runtime) => broker
-                                    .seal_plan_acceptance(&runtime.transaction, || {
-                                        run.record_plan_acceptance(services)
+                                    .seal_plan_acceptance(&runtime.transaction, |owner| {
+                                        run.record_plan_acceptance(owner, services)
                                     }),
                                 None => Err(anyhow::anyhow!(
                                     "planning invocation disappeared before acceptance"

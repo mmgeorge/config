@@ -4,8 +4,12 @@ use super::super::{
     ProviderEvent, ProviderInput, Request, TurnTransaction, publication,
 };
 use super::test_support::{completed_message, planning_question_broker, repository};
+use crate::input::{
+    InputAction, InputMessage, InputOperation, InputPurpose, InputRoute, SessionInputQueue,
+};
 use crate::provider::ScopeOwner;
-use anyhow::Result;
+use crate::provider::test_support::host_fixture_provider;
+use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -193,6 +197,43 @@ async fn await_boundary_barrier(semaphore: &tokio::sync::Semaphore) -> Result<()
     Ok(())
 }
 
+fn admit_steering(
+    queue: &SessionInputQueue,
+    id: &str,
+    input: &ProviderInput,
+    purpose: InputPurpose,
+) -> Result<()> {
+    let mut message: InputMessage =
+        serde_json::from_value(json!({"id": id, "text": input.text(), "intent": "auto"}))?;
+    if !matches!(purpose, InputPurpose::User) {
+        message = message.with_turn(input.turn().clone());
+    }
+    message.purpose = purpose;
+    let update = queue.apply(InputOperation {
+        id: format!("submit-{id}"),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(message),
+        },
+    })?;
+    ensure!(
+        update.error.is_none(),
+        "steering admission failed: {:?}",
+        update.error
+    );
+    let message = queue
+        .snapshot()?
+        .messages
+        .into_iter()
+        .find(|message| message.id == id)
+        .context("steer is missing from the queue")?;
+    queue
+        .claim(id, message.revision, InputRoute::Steering)?
+        .context("steer could not claim delivery")?;
+    Ok(())
+}
+
 impl BoundarySteeringProvider {
     fn fixture(self: &Arc<Self>) -> Arc<crate::provider::test_support::EventFixtureProvider> {
         let mut capability = self.capability.clone();
@@ -352,19 +393,31 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     fixture.capability.native_steer = false;
     fixture.fail_response.store(true, Ordering::Release);
     let provider = Arc::new(fixture);
-    let session =
-        crate::provider::test_support::ProviderTestSession::from_native(provider.fixture())?;
-    broker.provider = session.provider_handle();
+    broker.provider = host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator.clone(),
+        broker.trace.clone(),
+        provider.fixture(),
+    );
     let lane = broker.parent_input.clone();
     let catalog = broker.provider_catalog_request()?;
     broker.turn_cancellation().arm();
+    let input = ProviderInput::from_user_text("Retain café 東京");
+    if broker.store.uses_event_history() {
+        admit_steering(
+            &broker.observer.input,
+            "cancelled-followup",
+            &input,
+            InputPurpose::User,
+        )?;
+    }
     let submission = broker.submission_store.prepare_input(
         &catalog,
-        ProviderInput::from_user_text("Retain café 東京"),
+        input,
         broker.provider.descriptor().kind.clone(),
         Some("cancelled-followup".into()),
     )?;
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         let result = broker
             .run_interaction(
                 "initial request".into(),
@@ -374,7 +427,13 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
             .await;
         (broker, result)
     });
-    await_boundary_barrier(&provider.initial_started).await?;
+    tokio::select! {
+        started = await_boundary_barrier(&provider.initial_started) => started?,
+        finished = &mut running => {
+            let (_, result) = finished?;
+            anyhow::bail!("foreground ended before initial native start: {result:?}");
+        }
+    }
     let pending = lane.steer(crate::provider::SteeringInput::User {
         text: "Retain café 東京".into(),
         attachments: Vec::new(),
@@ -410,11 +469,18 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let data = tempfile::tempdir()?;
         let mut broker = planning_question_broker(repository.path(), data.path(), false);
         let provider = Arc::new(BoundarySteeringProvider::new());
-        let session = crate::provider::test_support::ProviderTestSession::from_native(provider.fixture())?;
-        broker.provider = session.provider_handle();
+        broker.provider = host_fixture_provider(
+            &broker.data_root,
+            broker.permission_coordinator.clone(),
+            broker.trace.clone(),
+            provider.fixture(),
+        );
         let provider_id = broker.provider.descriptor().kind.clone();
         let lane = broker.parent_input.clone();
         let catalog = broker.provider_catalog_request()?;
+        let observer = broker.observer();
+        let session_id = broker.session.id.clone();
+        let store = crate::storage::SqliteStore::open(data.path())?;
         let journal = crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
         let mut running = tokio::spawn(async move {
             let result = broker.run_interaction("initial request".into(), PromptMode::Chat,
@@ -428,6 +494,24 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                 anyhow::bail!("boundary foreground ended before initial native start: {result:?}");
             }
         }
+        let mut input = input;
+        if store.uses_event_history() {
+            let check = input.turn().check_results().next().cloned();
+            if let Some(mut result) = check {
+                let exchange = store
+                    .latest_exchange(&session_id)?
+                    .context("check has no open exchange")?;
+                result.exchange_id = exchange.id.clone();
+                let purpose = InputPurpose::CheckResult {
+                    exchange_id: exchange.id,
+                    run_id: result.run_id.clone(),
+                };
+                input = ProviderInput::kind(forge_provider_api::forge::TurnKind::CheckResult { result });
+                admit_steering(&observer.check_inbox, "boundary-message", &input, purpose)?;
+            } else {
+                admit_steering(&observer.input, "boundary-message", &input, InputPurpose::User)?;
+            }
+        }
         let label = input.text();
         let wire_input = crate::provider::test_support::input_text(input.turn());
         let submission = journal.prepare_input(&catalog, input, provider_id, Some("boundary-message".into()))?;
@@ -435,7 +519,10 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             text: label.clone(), attachments: Vec::new(), submission: Some(submission.clone()),
         }));
         assert!(futures_util::poll!(steering.as_mut()).is_pending());
-        await_boundary_barrier(&provider.steering_deferred).await?;
+        tokio::select! {
+            deferred = await_boundary_barrier(&provider.steering_deferred) => deferred?,
+            settled = &mut steering => anyhow::bail!("steering settled before native deferral: {settled:?}"),
+        }
         provider.initial_release.add_permits(1);
         tokio::select! {
             prepared = await_boundary_barrier(&provider.continuation_started) => prepared?,
@@ -511,32 +598,47 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let indexed = broker.store.uses_event_history();
     // Once the turn observation commits, native readiness must only fence that saved prefix.
-    crate::storage::test::raw_connection(data.path())?.execute_batch(
-        "CREATE TRIGGER reject_repeated_native_ready_save BEFORE UPDATE OF payload ON exchange_record
-         WHEN OLD.payload=NEW.payload
-              AND json_extract(OLD.payload,'$.state')='running'
-              AND (SELECT json_extract(payload,'$.state.kind') FROM exchange_turn_header
-                   WHERE exchange_id=OLD.id ORDER BY ordinal DESC LIMIT 1)='finished'
-              AND EXISTS(SELECT 1 FROM exchange_tool_timing WHERE exchange_id=OLD.id
-                         AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL)
-         BEGIN SELECT RAISE(ABORT,'native readiness rewrote committed history'); END",
-    )?;
+    if indexed {
+        super::execute_owner_fixture_sql(
+            &broker,
+            "CREATE TEMP TRIGGER reject_repeated_native_ready_save BEFORE UPDATE ON main.session_event
+             WHEN OLD.kind = 'turn_finished'
+             BEGIN SELECT RAISE(ABORT,'native readiness rewrote the committed turn finish'); END",
+        )?;
+    } else {
+        crate::storage::test::raw_connection(data.path())?.execute_batch(
+            "CREATE TRIGGER reject_repeated_native_ready_save BEFORE UPDATE OF payload ON exchange_record
+             WHEN OLD.payload=NEW.payload
+                  AND json_extract(OLD.payload,'$.state')='running'
+                  AND (SELECT json_extract(payload,'$.state.kind') FROM exchange_turn_header
+                       WHERE exchange_id=OLD.id ORDER BY ordinal DESC LIMIT 1)='finished'
+                  AND EXISTS(SELECT 1 FROM exchange_tool_timing WHERE exchange_id=OLD.id
+                             AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT,'native readiness rewrote committed history'); END",
+        )?;
+    }
     let provider = Arc::new(BoundarySteeringProvider::new());
-    let session =
-        crate::provider::test_support::ProviderTestSession::from_native(provider.fixture())?;
-    broker.provider = session.provider_handle();
+    broker.provider = host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator.clone(),
+        broker.trace.clone(),
+        provider.fixture(),
+    );
     let (sink, mut stream) = publication::channel();
     broker.event_sink = Some(sink);
     let snapshots = tokio::spawn(async move {
         let mut snapshots = Vec::new();
-        let mut clock_pause = false;
+        let mut clock_pause = None;
         while let Ok(Some(update)) = stream.recv().await {
             let publication::SessionUpdate::DocumentChanged { patch } = update else {
                 continue;
             };
             for operation in patch.operation {
-                clock_pause |= matches!(&operation, crate::timeline::stream::TimelineOperation::ClockPaused { .. });
+                if matches!(&operation, crate::timeline::stream::TimelineOperation::ClockPaused { .. }) {
+                    clock_pause = Some(patch.revision);
+                }
                 if let crate::timeline::stream::TimelineOperation::Insert { entry, .. }
                 | crate::timeline::stream::TimelineOperation::Replace { entry, .. }
                 | crate::timeline::stream::TimelineOperation::ClockPaused { entry, .. } = operation
@@ -548,7 +650,7 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
         }
         (snapshots, clock_pause)
     });
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         let result = broker
             .run_interaction(
                 "initial request".into(),
@@ -558,17 +660,59 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
             .await;
         (broker, result)
     });
-    await_boundary_barrier(&provider.initial_started).await?;
+    tokio::select! {
+        started = await_boundary_barrier(&provider.initial_started) => started?,
+        finished = &mut running => {
+            let (_, result) = finished?;
+            anyhow::bail!("foreground ended before initial native start: {result:?}");
+        }
+    }
     provider.initial_release.add_permits(1);
     let (broker, result) = running.await?;
-    result?;
+    let (response, events) = result?;
+    let indexed_close = if indexed {
+        let history = crate::storage::test::raw_connection(data.path())?;
+        let mut statement = history.prepare(
+            "SELECT kind FROM session_event WHERE session_id = ?1
+             AND kind IN ('turn_finished', 'exchange_finalizing', 'exchange_closed')
+             ORDER BY event_id",
+        )?;
+        let lifecycle: Vec<String> = statement
+            .query_map([&broker.session.id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            lifecycle,
+            ["turn_finished", "exchange_finalizing", "exchange_closed"]
+        );
+        let id = response["exchange"]["id"].as_str().context("exchange response ID")?;
+        let exchange = broker.store.load_exchange(id)?.context("closed exchange")?;
+        let close = events
+            .iter()
+            .position(|event| event.event == "exchange_complete" && event.payload["id"] == id)
+            .context("the settled exchange was published")?;
+        assert_eq!(events[close].payload["state"], "complete");
+        let revision = events[close + 1..]
+            .iter()
+            .find(|event| event.event == "document_changed")
+            .and_then(|event| event.payload["revision"].as_u64())
+            .context("the close published a document revision")?;
+        Some((revision, exchange.duration_ms()))
+    } else {
+        None
+    };
     drop(broker);
     let (snapshots, clock_pause) = snapshots.await?;
-    assert!(clock_pause, "finalization did not publish a clock update");
-    let settled = snapshots
-        .iter()
-        .position(|(finished, _)| *finished)
-        .expect("the settled exchange was published");
+    let clock_pause = clock_pause.context("finalization did not publish a clock update")?;
+    let (settled, settled_ms) = if let Some((revision, elapsed_ms)) = indexed_close {
+        assert!(clock_pause < revision, "the exchange closed before the clock pause");
+        (snapshots.len(), elapsed_ms)
+    } else {
+        let settled = snapshots
+            .iter()
+            .position(|(finished, _)| *finished)
+            .context("the settled exchange was published")?;
+        (settled, snapshots[settled].1.elapsed_ms)
+    };
     let before = &snapshots[..settled];
     let (_, last) = before.last().expect("the running exchange was published");
     assert!(
@@ -579,7 +723,6 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
             .map(|(_, activity)| activity)
             .collect::<Vec<_>>()
     );
-    let settled_ms = snapshots[settled].1.elapsed_ms;
     assert_eq!(last.elapsed_ms, settled_ms);
     assert!(
         before
@@ -754,11 +897,17 @@ async fn steered_publications(
             }
         }
     });
-    let session = crate::provider::test_support::ProviderTestSession::from_native(provider)?;
-    broker.provider = session.provider_handle();
+    broker.provider = host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator.clone(),
+        broker.trace.clone(),
+        provider,
+    );
     let provider_id = broker.provider.descriptor().kind.clone();
     let lane = broker.parent_input.clone();
     let catalog = broker.provider_catalog_request()?;
+    let observer = broker.observer();
+    let indexed = broker.store.uses_event_history();
     let journal =
         crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
     let (sink, mut stream) = publication::channel();
@@ -779,7 +928,7 @@ async fn steered_publications(
         }
         (prompts, acknowledgements)
     });
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         let result = broker
             .run_interaction(
                 "initial request".into(),
@@ -790,10 +939,20 @@ async fn steered_publications(
         broker.event_sink = None;
         (broker, result)
     });
-    await_boundary_barrier(&started).await?;
+    tokio::select! {
+        started = await_boundary_barrier(&started) => started?,
+        finished = &mut running => {
+            let (_, result) = finished?;
+            anyhow::bail!("foreground ended before initial native start: {result:?}");
+        }
+    }
+    let input = ProviderInput::from_user_text("prefer the short form");
+    if indexed {
+        admit_steering(&observer.input, "steer-message", &input, InputPurpose::User)?;
+    }
     let submission = journal.prepare_input(
         &catalog,
-        ProviderInput::from_user_text("prefer the short form"),
+        input,
         provider_id,
         Some("steer-message".into()),
     )?;

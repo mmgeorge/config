@@ -748,27 +748,7 @@ impl HarnessBroker {
         effective.plan_compact = Some(self.session.plan_compact);
         effective.approval_timeout = Some(self.session.approval_timeout);
         effective.tool_timeout = Some(self.session.tool_timeout);
-        settings.confirm_application(&self.session.id, operation, revision, effective)?;
-        let fields: Vec<String> = action
-            .pointer("/config/setting_fields")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        self.store
-            .save_session_event(&crate::timeline::SessionEventRecord {
-                id: format!("{}:configuration:{operation}", self.session.id),
-                session_id: self.session.id.clone(),
-                owner: crate::timeline::TimelineOwner::session(&self.session.id),
-                created_at_ms: self.clock.now_ms(),
-                detail: crate::timeline::SessionEventKind::Configuration {
-                    operation_id: operation.to_owned(),
-                    state: "completed".into(),
-                    field: fields,
-                    reason: None,
-                },
-            })?;
-        Ok(())
+        settings.confirm_application(&self.session.id, operation, revision, effective)
     }
 
     /// Stage diagnostics for unavailable MCP resources in their original order.
@@ -2283,8 +2263,13 @@ mod owned_tests {
                     }
                 }
             });
-            let fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-            broker.set_provider_for_test(fixture.provider_handle());
+            let provider = crate::provider::test_support::host_fixture_provider(
+                &broker.data_root,
+                broker.permission_coordinator(),
+                broker.trace.clone(),
+                native,
+            );
+            broker.set_provider_for_test(provider);
             let registry = broker.execution_registry();
             let engine = registry.owner(owner.clone()).await?;
             broker
@@ -2335,19 +2320,20 @@ mod owned_tests {
                         "unchanged rejection replaced its binding"
                     );
                 }
-                let scope =
-                    crate::provider::InvocationScope::new(owner, "after-rejected-configuration");
-                let (sink, _events) = crate::provider::events::channel(scope);
-                engine
-                    .run_once(
-                        broker.provider_request(
-                            ProviderInput::from_user_text("Prompt after rejected configuration"),
-                            PromptMode::Chat,
-                        )?,
-                        sink,
-                        &broker.submission_store,
+                let prompt = "Prompt after rejected configuration";
+                broker
+                    .run_interaction(
+                        ProviderInput::from_user_text(prompt),
+                        PromptMode::Chat,
+                        Some(ExchangeAdmission::chat(prompt.into())),
                     )
                     .await?;
+                let exchange = broker
+                    .store
+                    .latest_exchange(&broker.session.id)?
+                    .context("post-rejection prompt did not retain an exchange")?;
+                assert_eq!(exchange.state(), ExchangeState::Complete);
+                assert_eq!(exchange.turn.len(), 1);
                 engine.close().await?;
             } else {
                 assert!(!ConfigurationReconcileJob::unchanged_failure(native_error));

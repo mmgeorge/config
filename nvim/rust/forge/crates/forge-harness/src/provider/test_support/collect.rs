@@ -48,11 +48,25 @@ impl ProviderTestSession {
         Self::from_registered(native.registration())
     }
 
+    /// Share fixture history and provider receipts with the bridge for addressed dispatch tests.
+    pub(crate) fn from_native_in(
+        native: Arc<super::fixture::EventFixtureProvider>,
+        directory: Arc<tempfile::TempDir>,
+    ) -> anyhow::Result<Self> {
+        Self::from_registered_in(native.registration(), directory)
+    }
+
     /// Attach an adapter and explicit immutable metadata without reconstructing its descriptor.
     pub fn from_registered(
         registration: forge_providers::registry::RegisteredProvider,
     ) -> anyhow::Result<Self> {
-        let directory = Arc::new(tempfile::tempdir()?);
+        Self::from_registered_in(registration, Arc::new(tempfile::tempdir()?))
+    }
+
+    fn from_registered_in(
+        registration: forge_providers::registry::RegisteredProvider,
+        directory: Arc<tempfile::TempDir>,
+    ) -> anyhow::Result<Self> {
         harness::storage::layout::prepare(directory.path())?;
         let permission_store = Arc::new(std::sync::RwLock::new(
             harness::permissions::store::PermissionStore::load(

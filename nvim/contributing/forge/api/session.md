@@ -242,19 +242,19 @@ The owner publishes committed session state and owns collection, preparation, an
 
 ## `session.command.operation.get`
 
-Read a durable command operation's recorded outcome.
+Read a command operation's outcome from the live session owner.
 
 - **Context:** Explicit existing session.
 - **Input:** operation_id.
 - **Result and effects:** Returns the stored operation view when present, including id, state, revision, action, and error.
-- **Boundary:** Use the durable operation identity for recovery, not the transport request ID or task revision. A recorded task command can be complete while its provider entry is still pending.
+- **Boundary:** Use the operation ID while its owner remains live. After owner replacement, refresh the affected domain state. A task command can be complete while its provider entry is still pending.
 - **Inspected source:** [service.rs](../../../rust/forge/crates/forge-harness/src/service.rs).
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
 
 ### Contract
 
-Requires `operation_id` (string). Returns the retained operation view when available, or JSON null if none exists for this session. New owner commands use the same immutable identity for `operation_id` and `_command.id`; older receipts can have separate identities. It reads local storage without running or replaying the command and emits no progress. Use `session.command.status.get` for the owner journal and its original response before deciding whether a retry is safe.
+Requires `operation_id` (string). Returns the retained operation view when the live owner recognizes it, or JSON null otherwise. New owner commands use the same immutable identity for `operation_id` and `_command.id`. Older receipts can have separate identities. The lookup emits no progress and never runs the command.
 
 ## `session.command.status.get`
 
@@ -361,10 +361,11 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 
 | Operation | Result and completion boundary |
 | --- | --- |
-| `open` | [PresentationOpen](runtime-schemas.md#presentationopen): separate status/transcript snapshots, syntax readiness, and startup timings. |
+| `open` | [PresentationOpen](runtime-schemas.md#presentationopen): separate status/transcript snapshots, syntax readiness, and startup timings. The indexed transcript opens with all local exchange summaries collapsed, plus live content and any applicable standalone rows. |
 | `sync` | [PresentationSync](runtime-schemas.md#presentationsync): status snapshot, syntax readiness, patches, and optional replacement snapshot. A stale replica can require the complete snapshot. |
+| `history_older` | Compatibility request that returns an ordinary `PresentationSync`. The indexed transcript already includes its collapsed history. |
 | `snapshot` | Complete [BufferSnapshot](repository-schemas.md#buffersnapshot) for the selected retained document. |
-| `open_view`, `node`, `select_agent` | Empty object after the local selection/expansion state is committed. Changes are consumed through subsequent document synchronization. |
+| `open_view`, `node`, `select_agent` | Empty object after committing the local selection or expansion. An indexed transcript fold reads its addressed content and supplies all direct children through document synchronization. Nested folds load on expansion. |
 | `resize` | `{ "updated": true }` after view width and resulting projection are retained. |
 | `close`, `close_view` | `{ "closed": true }` after the corresponding local document/view lifecycle ends. |
 | `staging` | `{ "updated": true }` after newer composer queue/steering state is retained. This projects pending text; it does not submit it to the provider. |
@@ -418,22 +419,6 @@ Read the current root exchange opened by an input submitted to this session.
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
-## `session.exchange.comment.save`
-
-Persist an exchange review comment.
-
-- **Context:** Explicit existing session; coordinator handles control methods.
-- **Input:** The target exchange/comment payload.
-- **Result and effects:** Returns the saved comment result.
-- **Boundary:** This saves review text rather than submitting a provider prompt.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
-
-### Contract
-
-Accepts [ExchangeComment](runtime-schemas.md#exchangecomment): required string `id`, `exchange_id`, `file_path`, and `body`, optional/null integer `old_line` and `new_line`, and integer `created_at_ms`. The timestamp field is decoded but replaced with server time. The exchange must belong to the explicit session. Returns the saved comment. Local persistence upserts by comment ID, so another save with that ID replaces its payload. It emits no provider prompt or progress.
-
 ## `session.exchange.list`
 
 List exchanges available for review.
@@ -457,7 +442,7 @@ List exchanges available for review.
 
 ### Contract
 
-No parameter fields. Returns the selected session's saved exchange metadata as an array, including saved comments. A current, finished exchange that a conversation rollback cannot rewind to also carries `rollback_unavailable`, the refusal text a rollback to it would return: the provider cannot rewind at all, an earlier retained interaction ran provider turns that reported no checkpoint, or the provider rewinds only to a recorded checkpoint and nothing before the exchange recorded one. A parked exchange, which a paused task holds open with no turn running, keeps `state: "running"` and also carries `paused: true`. Empty history returns `[]`. This call does not load full tool-output bodies, resume exchanges, mutate task selection, or invoke a provider. No progress is emitted. Timeline presentation remains owned by `session.document`.
+No parameter fields. Returns the selected session's saved exchange metadata as an array. A current, finished exchange that a conversation rollback cannot rewind to also carries `rollback_unavailable`, the refusal text a rollback to it would return: the provider cannot rewind at all, an earlier retained interaction ran provider turns that reported no checkpoint, or the provider rewinds only to a recorded checkpoint and nothing before the exchange recorded one. A parked exchange, which a paused task holds open with no turn running, keeps `state: "running"` and also carries `paused: true`. Empty history returns `[]`. This call does not load full tool-output bodies, resume exchanges, mutate task selection, or invoke a provider. No progress is emitted. Timeline presentation remains owned by `session.document`.
 
 ## `session.exchange.recovery`
 
@@ -489,7 +474,7 @@ Apply a prepared rollback.
 
 ### Contract
 
-Accepts `scope`, defaulting to `workspace`. Workspace mode requires the captured `preview_id`, revalidates workspace identity, Git HEAD, current file content, and exchange history, then applies the restore and finalizes conversation rollback. Returns `{ "restored": true }`. Conversation mode requires `exchange_id` and captured `latest_exchange_id`, changes conversation history without restoring files, and returns `{ "restored": true, "scope": "conversation" }`. Both modes collect active execution first and leave a surviving task paused. Both modes rewind the provider conversation natively; a provider without `native_conversation_rewind`, a retained exchange with provider turns that reported no checkpoint, or a provider declaring `conversation_rewind_requires_checkpoint` with no retained checkpoint, or a provider declaring `conversation_rewind_stops_at_compaction` whose retained checkpoint precedes a recorded compaction, rejects the rollback before any change, and `session.exchange.list` names the same refusal in `rollback_unavailable`. A task whose start exchange is rolled back is cleared without a finish row; a task started before the retained history ends is kept and paused. Session rows recorded since the first rolled-back exchange began, except renames and fork origins, move to that exchange and leave the timeline with it. Both require settled exchange trees and no active children. A partial filesystem restore retains a journal and requires recovery before new workspace work. Stale previews, conflicts, unavailable checkpoints, and I/O failures remain errors.
+Accepts `scope`, defaulting to `workspace`. Workspace mode requires the captured `preview_id`, revalidates workspace identity, Git HEAD, current file content, and exchange history, then applies the restore and finalizes conversation rollback. Returns `{ "restored": true }`. Conversation mode requires `exchange_id` and captured `latest_exchange_id`, changes conversation history without restoring files, and returns `{ "restored": true, "scope": "conversation" }`. Both modes collect active execution first and leave a surviving task paused. Both modes rewind the provider conversation natively; a provider without `native_conversation_rewind`, a retained exchange with provider turns that reported no checkpoint, or a provider declaring `conversation_rewind_requires_checkpoint` with no retained checkpoint, or a provider declaring `conversation_rewind_stops_at_compaction` whose retained checkpoint precedes a recorded compaction, rejects the rollback before any change, and `session.exchange.list` names the same refusal in `rollback_unavailable`. A task whose start exchange is rolled back is cleared without a finish row; a task started before the retained history ends is kept and paused. Task and compaction notices owned by a rolled-back exchange leave the transcript with that exchange. Both require settled exchange trees and no active children. A partial filesystem restore retains a journal and requires recovery before new workspace work. Stale previews, conflicts, unavailable checkpoints, and I/O failures remain errors.
 
 ## `session.exchange.rollback.prepare`
 
@@ -537,17 +522,18 @@ Create a new session from an explicitly selected source session.
 
 ### Contract
 
-Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. `aside: true` marks the child as an aside of the source: its snapshot's `session.aside` names the origin, and its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The child and inherited timeline are durably created before the provider-native fork finishes. A `session_created` event identifies the child; later fork events resolve its readiness gate. Child provider work must wait for that gate and can fail independently of the initial response. Live task selection is not inherited. This operation uses the same provider, not a cross-provider replay.
+Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. With `aside: true`, the child's snapshot includes `session.aside`, its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The host durably creates the child with its origin and fork state before the provider-native fork finishes. A `session_created` event identifies the child. Later provider-fork events resolve its readiness gate. Child provider work waits for that gate and can fail independently of the initial response. The child starts with an empty task slot and uses the source provider.
 
-A source whose turn is running forks at its last finished exchange: the child omits the unfinished exchange, and its `forked` timeline event carries `unfinished_exchange_omitted: true`. `provider_pending` is `false` when the source has neither run nor inherited a provider turn, as before its first prompt or during its first turn, because the child then starts on a fresh provider conversation and is ready at once. The request fails, and creates no session, when the source's child agents are running, when its last finished exchange recorded no provider checkpoint, or when it is a fork that inherited provider turns and is inside its first turn. A child whose native fork failed is retried by its next provider-bound request, so `provider_fork_failed` does not end the child's life.
+With indexed history (v107), a tip fork from a running source pins the selected turn and returns before it finishes. The child response has `fork_performance.provider_pending: true` and `session.provider_fork_state` with `state: "waiting_for_turn"`, `source_session_id`, and `turn_id`. The source keeps running. When that exact turn finishes with a usable native checkpoint, the host pins its cutoff and prepares the provider conversation. The child transcript and preview begin with a derived “Forked from …” row, followed by child-local history. The ancestor cutoff remains available to provider lineage and explicit history inspection. An aside follows the same rule and its question waits for native fork readiness. If the selected turn finishes without a usable checkpoint, the child reports `boundary_unavailable`. A source with no turn to inherit can start a child on a fresh provider conversation with `provider_pending: false`.
+
+With v106 history, a running source forks at its last finished exchange. The child can start while the source is running, and its `forked` timeline event records `unfinished_exchange_omitted: true`. A source that has neither finished nor inherited a turn starts the child on a fresh provider conversation. A missing checkpoint at the last finished exchange prevents a fork, as does a source running its first turn after inheriting history. Both versions refuse the request before creating a session when the source's child agents are running. The next provider-bound request retries a failed native fork.
 
 Pass optional `retained_exchange_id` from `session.exchange.list` to fork through
 that exchange instead. The host checks that it is still a current, finished
 exchange with a usable checkpoint. An unknown ID, an inherited row, or an internal
-boundary in a split exchange fails before creating a child. The `forked` event
-includes `retained_ordinal` for the selected row. The first provider attempt and
-any retry use the same checkpoint. The source conversation and workspace do not
-change.
+boundary in a split exchange fails before creating a child. The first provider
+attempt and any retry use the same checkpoint. The source conversation and
+workspace stay intact.
 
 ## `session.goal.clear`
 
@@ -685,11 +671,13 @@ receipt survive retries. Delivery revalidates the captured question revision.
 Review clarification preserves answers and approval evidence and never executes
 the plan; execution requires a later explicit execute or continue command.
 
-For a submitted message, the submitting connection receives `input_received` after Forge journals the command and hands it to the exchange driver. The receipt contains the operation ID, input ID, and durable command sequence. The driver can apply the input later, including reporting a rejection.
+For a submitted message, the submitting connection receives `input_received` after the owner admits the command and hands it to the exchange driver. The receipt contains the operation ID, input ID, and sequence within that owner. The driver can apply the input later, including reporting a rejection.
 
 Returns [InputUpdate](runtime-schemas.md#inputupdate). Inspect its optional `error` even when the transport succeeded. Validation failures can be recorded as unsuccessful updates without changing messages. Successful admission publishes `input_changed` before the final response and wakes the input worker afterward. The worker may later publish delivering, accepted, failed, or unknown delivery state. Admission acknowledgement is not provider acceptance.
 
 Reusing an operation ID with identical data returns its receipt and current snapshot. Different data with that ID fails. An uncertain submission is reconciled before retry. Confirmed acceptance removes it without resending, and confirmed non-delivery is reported before another explicit retry. Queue ownership ends when the session runtime is replaced. Retain the user draft and original operation/submission identities across a lost response.
+
+With indexed history, repeating an ordinary `submit` with the original message ID and submission fields acknowledges the saved prompt even after the queue owner changes. The acknowledgement includes the current queue snapshot and preserves the prompt's delivery state. Reusing the message ID with another session or different submission fields is rejected. Repeating `remove` for a prompt whose removal already committed in this session also succeeds and returns the current queue snapshot.
 
 ## `session.input.get`
 
@@ -1033,7 +1021,7 @@ Requires `plan_id`, current review `digest`, `expected_version`, and a nonempty 
 
 ## `session.preview`
 
-Read the tail of a saved session's timeline.
+Read a compact preview of a saved session's timeline.
 
 - **Context:** Shared host services. No calling session is needed.
 - **Input:** `params.session_id` identifies the saved timeline.
@@ -1045,7 +1033,7 @@ Read the tail of a saved session's timeline.
 
 ### Contract
 
-The host reads the last 20 timeline entries and returns up to their final 200 display rows in `lines`. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
+The indexed preview uses collapsed local summaries and eligible standalone rows. For a fork, the first row derives from the saved parent and identifies the source session. Preview display limits are separate from the open document, which includes all collapsed local exchanges. A missing target fails the request. The editor aligns the final row with the bottom of the area the session picker leaves uncovered.
 
 ## `session.prompt.history.record`
 

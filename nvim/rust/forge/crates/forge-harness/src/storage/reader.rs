@@ -112,27 +112,31 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "D:/work"))?;
+        let (rename, lookup) = if store.uses_event_history() {
+            (
+                "UPDATE session SET workspace_path='D:/renamed' WHERE id='session'",
+                "SELECT workspace_path FROM session WHERE id='session'",
+            )
+        } else {
+            (
+                "UPDATE session_record SET workspace='D:/renamed' WHERE id='session'",
+                "SELECT workspace FROM session_record WHERE id='session'",
+            )
+        };
         drop(store);
         assert!(HistoryReader::for_root(root.path()).writer.is_none());
 
         let writer = HistoryWriter::for_root(root.path())?;
         let renamed = writer.enqueue(
             crate::storage::writer::WriteScope::Session("session".into()),
-            |transaction| {
-                transaction.execute(
-                    "UPDATE session_record SET workspace='D:/renamed' WHERE id='session'",
-                    [],
-                )?;
+            move |transaction| {
+                transaction.execute(rename, [])?;
                 Ok(())
             },
         )?;
         let workspace: Option<String> = HistoryReader::current(root.path())?
             .connection()
-            .query_row(
-                "SELECT workspace FROM session_record WHERE id='session'",
-                [],
-                |row| row.get(0),
-            )?;
+            .query_row(lookup, [], |row| row.get(0))?;
         assert!(writer.wait_committed(&renamed).is_ok());
         assert_eq!(workspace.as_deref(), Some("D:/renamed"));
         assert_eq!(writer.readers().lock().unwrap().len(), 1);

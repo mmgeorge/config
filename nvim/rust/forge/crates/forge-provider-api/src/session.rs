@@ -127,6 +127,15 @@ pub struct SessionForkRequest {
 pub enum ForkSource {
     /// Read the exact settled live generation.
     Binding(BindingId),
+    /// Read a positively resolved checkpoint from this exact live generation.
+    BindingCheckpoint {
+        /// Preserve the binding that established the checkpoint's membership.
+        binding: BindingId,
+        /// Require the native history the binding exposed during lookup.
+        provider_session_id: ProviderSessionId,
+        /// Fork through the verified position in that history.
+        checkpoint: CheckpointId,
+    },
     /// Read an immutable history position independently of a live binding.
     Checkpoint {
         /// Durable provider-issued history which owns the immutable position.

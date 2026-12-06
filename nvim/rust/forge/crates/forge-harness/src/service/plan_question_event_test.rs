@@ -1,8 +1,11 @@
 use super::*;
+use forge_protocol::outbound::MessageReceiver;
+
+const OWNER_TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Install normalized plan questions without depending on a provider's question protocol.
 async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, Value)> {
-    let (root, controller, _) = super::question_event_test::fixture().await?;
+    let (root, controller) = super::question_event_test::controller_fixture().await?;
     let session = controller.observer.session_id();
     let questions =
         crate::plan::PlanQuestionSet::freeform("Which scope should be implemented?".into())
@@ -31,12 +34,51 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, Value)>
     Ok((root, controller, request))
 }
 
+async fn question_output(controller: &SessionController) -> Result<(MessageSender, MessageReceiver)> {
+    let (sink, output) = forge_protocol::outbound::channel();
+    tokio::time::timeout(OWNER_TEST_BOUND, controller.exchange_owner.reconcile_task_input(sink.clone()))
+        .await.context("the plan question owner did not attach outbound delivery")??;
+    Ok((sink, output))
+}
+
+async fn published_answers(
+    controller: &SessionController,
+    sink: &MessageSender,
+    mut output: MessageReceiver,
+) -> Result<Vec<Value>> {
+    let boundary = "plan-answer publication boundary";
+    controller.publications.publish(
+        forge_protocol::message::SessionEvent {
+            session_id: controller.observer.session_id().into(),
+            event: "provider_event".into(),
+            payload: json!({"kind":"error","text":boundary,"data":{"kind":"unknown"}}),
+        },
+        Some(sink),
+    )?;
+    let mut updates = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(OWNER_TEST_BOUND, output.recv())
+            .await.context("the plan answer publication boundary did not reach the wire")??
+            .context("the owner closed its plan answer output")?;
+        let event: forge_protocol::message::SessionEvent = serde_json::from_slice(frame.bytes())?;
+        if event.event == "provider_event" && event.payload["text"] == boundary {
+            return Ok(updates);
+        }
+        if event.event == "question_updated" {
+            let mut payload = event.payload;
+            let fields = payload.as_object_mut().context("the plan answer notification has no fields")?;
+            fields.remove("_publication");
+            fields.remove("_live_publication");
+            updates.push(payload);
+        }
+    }
+}
+
 /// Answers must commit headlessly while compatibility execution/control/broker lanes are occupied.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Result<()> {
     let (_root, controller, request) = fixture().await?;
-    let session = controller.observer.session_id();
-    let publications = crate::exchange::SessionPublications::open(&controller.data_root, session)?;
+    let (sink, output) = question_output(&controller).await?;
     let execution = controller.coordinator.execution.acquire().await?;
     let control = controller
         .coordinator
@@ -46,24 +88,26 @@ async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Re
         .await?;
     let broker = controller.broker.lock().await;
     let events = controller.exchange_owner.question_events();
-    let first = events
+    let first = tokio::time::timeout(OWNER_TEST_BOUND, events
         .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
         )?)
-        .await?;
+        ).await.context("the owner did not commit the first plan answer")??;
+    let first_update = first.notification_payload()?;
     let first = serde_json::to_value(first)?;
     let mut newer = request.clone();
     newer["operation_id"] = json!("newer-plan-answer");
     newer["answer_order"] = json!(["view", 2]);
     newer["response"] = json!({"kind":"other","text":"Extend the public API"});
-    events
+    let second_update = tokio::time::timeout(OWNER_TEST_BOUND, events
         .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?)
-        .await?;
-    let replay = events
+        ).await.context("the owner did not commit the newer plan answer")??
+        .notification_payload()?;
+    let replay = tokio::time::timeout(OWNER_TEST_BOUND, events
         .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
         )?)
-        .await?;
+        ).await.context("the owner did not replay the original plan answer")??;
     assert_eq!(serde_json::to_value(replay)?, first);
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
@@ -73,14 +117,6 @@ async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Re
     assert_eq!(
         serde_json::to_value(&answers.answer[0].response)?,
         json!({"kind":"other","text":"Extend the public API"})
-    );
-    let updates = publications.after(None, std::num::NonZeroU16::new(64).unwrap())?;
-    assert_eq!(
-        updates
-            .iter()
-            .filter(|event| event.event().event == "question_updated")
-            .count(),
-        2
     );
     let mut conflict = request;
     conflict["response"] = json!({"kind":"other","text":"Different retry content"});
@@ -95,26 +131,48 @@ async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Re
     drop(broker);
     drop(control);
     drop(execution);
-    controller.finish_exchange_owner().await?;
+    assert_eq!(published_answers(&controller, &sink, output).await?, [first_update, second_update]);
+    tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
+        .await.context("the plan question owner did not finish shutdown")??;
     Ok(())
 }
 
-/// Failure retaining the notification must roll back the answer, task update, and receipt together.
-#[tokio::test]
+/// Failure at the retained publication or receipt boundary rolls back the answer and task update.
+#[tokio::test(start_paused = true)]
 async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Result<()> {
     let (_root, controller, request) = fixture().await?;
+    let (sink, output) = question_output(&controller).await?;
     let session = controller.observer.session_id();
+    let indexed = SqliteStore::read_only(&controller.data_root)?.uses_event_history();
     let database = crate::storage::test::raw_connection(&controller.data_root)?;
-    database.execute_batch("CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON owner_publication WHEN json_extract(NEW.event,'$.event')='question_updated' BEGIN SELECT RAISE(ABORT,'publication failed'); END;")?;
+    let (reject, receipts) = if indexed {
+        (
+            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON session_event
+             WHEN NEW.kind='plan_question_answered' AND NEW.item_id='plan-answer'
+             BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
+            "SELECT COUNT(*) FROM session_event WHERE session_id=?1 AND item_id='plan-answer' AND kind='plan_question_answered'",
+        )
+    } else {
+        (
+            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON owner_publication
+             WHEN json_extract(NEW.event,'$.event')='question_updated'
+             BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
+            "SELECT COUNT(*) FROM command_receipt WHERE session_id=?1 AND id='plan-answer'",
+        )
+    };
+    database.execute_batch(reject)?;
     let events = controller.exchange_owner.question_events();
-    let error = events
+    let error = tokio::time::timeout(OWNER_TEST_BOUND, events
         .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
         )?)
-        .await
+        ).await.context("the owner did not report the injected plan answer failure")?
         .err()
-        .context("answer committed without its required notification")?;
+        .context("answer committed despite rejecting its final retained fact")?;
+    database.execute_batch("DROP TRIGGER fail_plan_answer_publication")?;
     assert_eq!(error.code(), "question_answer_state_unavailable");
+    let error = anyhow::Error::new(error);
+    assert!(format!("{error:#}").contains("answer receipt rejected"), "{error:#}");
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
@@ -132,28 +190,21 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
             .is_empty()
     );
     let receipt_count: i64 = database.query_row(
-        "SELECT COUNT(*) FROM command_receipt WHERE session_id=?1 AND id='plan-answer'",
+        receipts,
         [session],
         |row| row.get(0),
     )?;
     assert_eq!(receipt_count, 0);
-    database.execute_batch("DROP TRIGGER fail_plan_answer_publication")?;
-    events
+    let update = tokio::time::timeout(OWNER_TEST_BOUND, events
         .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(request)?)
-        .await?;
+        ).await.context("the owner did not retry the failed plan answer")??
+        .notification_payload()?;
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
     assert_eq!(plan.elicitation.unwrap().answer_revision, 1);
-    controller.finish_exchange_owner().await?;
-    let retained = crate::exchange::SessionPublications::open(&controller.data_root, session)?;
-    assert_eq!(
-        retained
-            .after(None, std::num::NonZeroU16::new(64).unwrap())?
-            .iter()
-            .filter(|event| event.event().event == "question_updated")
-            .count(),
-        1
-    );
+    assert_eq!(published_answers(&controller, &sink, output).await?, [update]);
+    tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
+        .await.context("the plan question owner did not finish shutdown")??;
     Ok(())
 }

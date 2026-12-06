@@ -1,8 +1,5 @@
 use super::decode::*;
 use anyhow::Result;
-use forge_provider_api::agent::{
-    AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentLifecycleEvent,
-};
 use forge_provider_api::compaction::CompactionResult;
 
 use forge_provider_api::*;
@@ -80,8 +77,6 @@ pub struct CodexNormalization {
     threads: HashMap<String, ThreadId>,
     turns: HashMap<(String, String), TurnAddress>,
     items: HashMap<(TurnId, String, ItemPart), NativeItem>,
-    pending_child: HashMap<String, Vec<Value>>,
-    observed_starts: Vec<(TurnAddress, String, String, i64)>,
     /// Native `(thread, turn)` cycles that carried a host session operation, such as
     /// manual compaction. They own no host invocation, so late notifications for them
     /// contribute only thread-level facts.
@@ -94,9 +89,6 @@ pub struct CodexNormalization {
     thread_usage: HashMap<String, (TurnId, String)>,
     models: HashMap<TurnId, ModelId>,
     unresolved_sessions: std::collections::HashSet<TurnId>,
-    agents: HashMap<String, forge_provider_api::AgentId>,
-    pending_agents: HashMap<(TurnId, String), forge_provider_api::AgentId>,
-    delegations: HashMap<String, AgentDelegation>,
     /// Host answers that refused approvals, by host turn and native item. Codex reports an
     /// item as declined whether the host denied or cancelled its approval, and its decline
     /// reply has no reason field, so the declined item reports the answer retained here.
@@ -139,12 +131,6 @@ enum NativeItemLifetime {
     Background,
     NativeExited,
     UnobservableProcess,
-}
-
-/// Retain exact callback routing without substituting the active root for a native child.
-pub(super) enum NativeCallbackOwner {
-    Root,
-    ObservedChild(TurnAddress),
 }
 
 struct NativeItem {
@@ -271,22 +257,13 @@ impl CodexNormalization {
         pointer_string(params, &["/item/id"]).ok_or_else(protocol_error)
     }
 
-    /// Transfer positively observed child starts to their common retained lifecycle owner.
-    pub(super) fn take_observed_starts(&mut self) -> Vec<(TurnAddress, String, String, i64)> {
-        std::mem::take(&mut self.observed_starts)
-    }
 
-    /// Check a native child thread against its retained trusted registration.
-    pub(super) fn owns_child_thread(&self, native: &str) -> bool {
-        self.agents.contains_key(native) && self.threads.contains_key(native)
-    }
-
-    /// Resolve explicit native callback identities through their original admitted ancestry.
-    pub(super) fn callback_owner(
+    /// Require a live callback to name the exact admitted invocation.
+    pub(super) fn validate_callback(
         &self,
         params: &Value,
-        parent: &InvocationScope,
-    ) -> std::result::Result<NativeCallbackOwner, ProviderError> {
+        scope: &InvocationScope,
+    ) -> std::result::Result<(), ProviderError> {
         let thread = error_identity(
             params,
             &[
@@ -303,37 +280,10 @@ impl CodexNormalization {
             .turns
             .get(&(thread.clone(), turn))
             .ok_or_else(protocol_error)?;
-        if self.terminal.contains_key(&address.turn_id) {
+        if &address.scope != scope || self.terminal.contains_key(&address.turn_id) {
             return Err(protocol_error());
         }
-        if &address.scope == parent {
-            return Ok(NativeCallbackOwner::Root);
-        }
-        let mut ancestor_thread = thread;
-        let mut visited = std::collections::HashSet::new();
-        loop {
-            let delegation = self
-                .delegations
-                .get(&ancestor_thread)
-                .ok_or_else(protocol_error)?;
-            let ((native_thread, _), ancestor) = self
-                .turns
-                .iter()
-                .find(|(_, candidate)| {
-                    candidate.thread_id == delegation.parent_thread_id
-                        && candidate.turn_id == delegation.parent_turn_id
-                })
-                .ok_or_else(protocol_error)?;
-            if &ancestor.scope == parent {
-                return Ok(NativeCallbackOwner::ObservedChild(address.clone()));
-            }
-            if ancestor.scope.thread_id == parent.thread_id
-                || !visited.insert(ancestor.turn_id.clone())
-            {
-                return Err(protocol_error());
-            }
-            ancestor_thread = native_thread.clone();
-        }
+        Ok(())
     }
 
     /// Get the native terminal outcome retained before any provider collection waits.
@@ -491,6 +441,14 @@ impl CodexNormalization {
         workspace: &str,
     ) -> Result<Option<Vec<AdapterActivity>>> {
         let params = message.get("params").unwrap_or(&Value::Null);
+        if pointer_string(
+            params,
+            &["/threadId", "/thread_id", "/turn/threadId", "/turn/thread_id"],
+        )
+        .is_some_and(|thread| !self.threads.contains_key(&thread))
+        {
+            return Ok(None);
+        }
         if message["method"]
             .as_str()
             .is_some_and(|method| method.eq_ignore_ascii_case("error"))
@@ -507,40 +465,15 @@ impl CodexNormalization {
             {
                 return self.activities(message, workspace).map(Some);
             }
-            self.defer_child(message);
             return Ok(None);
         }
         if message["method"] == "turn/started"
-            && let Some(thread) = pointer_string(params, &["/threadId", "/thread_id"])
+            && pointer_string(params, &["/threadId", "/thread_id"]).is_some()
+            && self.address(params).is_none()
         {
-            if self.address(params).is_none()
-                && self.threads.contains_key(&thread)
-                && !self.agents.contains_key(&thread)
-            {
-                return Err(protocol_error().into());
-            }
-            if !self.threads.contains_key(&thread) {
-                self.pending_child
-                    .entry(thread)
-                    .or_default()
-                    .push(message.clone());
-                return Ok(None);
-            }
+            return Err(protocol_error().into());
         }
         self.activities(message, workspace).map(Some)
-    }
-
-    /// Retain early child observations privately until native delegation establishes a trusted relationship.
-    pub(super) fn defer_child(&mut self, message: &Value) {
-        if let Some(thread) = pointer_string(
-            message.get("params").unwrap_or(&Value::Null),
-            &["/threadId", "/thread_id"],
-        ) {
-            self.pending_child
-                .entry(thread)
-                .or_default()
-                .push(message.clone());
-        }
     }
 
     /// Observe output for positively established independent background work.
@@ -798,10 +731,7 @@ impl CodexNormalization {
                 self.operation_turns.insert((thread.clone(), turn));
                 return Ok(events);
             }
-            let scope = InvocationScope::new(owner, uuid::Uuid::new_v4().to_string());
-            let address = self.admit_turn(thread, &turn, &scope)?;
-            self.observed_starts
-                .push((address, thread.clone(), turn, timestamp()));
+            return Err(protocol_error().into());
         }
         if self.operation_turn(params) {
             return Ok(events);
@@ -1397,129 +1327,6 @@ impl CodexNormalization {
                 turn_id: address.turn_id.clone(),
                 event: TurnMetadataEvent::ChecklistUpdated(update),
             });
-        }
-        for native in normalize_agent_lifecycle(method, params).map_err(|_| protocol_error())? {
-            let Some(parent) = native
-                .parent_thread_id
-                .as_ref()
-                .and_then(|parent| self.threads.get(parent))
-                .cloned()
-            else {
-                return Err(protocol_error().into());
-            };
-            let pending_key = (
-                address.turn_id.clone(),
-                pointer_string(params, &["/itemId", "/item_id", "/item/id"])
-                    .ok_or_else(protocol_error)?,
-            );
-            let parent_agent_id = native
-                .parent_thread_id
-                .as_ref()
-                .and_then(|thread| self.agents.get(thread))
-                .cloned();
-            let delegation = AgentDelegation {
-                parent_thread_id: address.thread_id.clone(),
-                parent_turn_id: address.turn_id.clone(),
-                parent_item_id: self
-                    .items
-                    .get(&(
-                        address.turn_id.clone(),
-                        pending_key.1.clone(),
-                        ItemPart::Tool,
-                    ))
-                    .map(|item| item.id.clone()),
-            };
-            let Some(thread) = native.provider_thread_id else {
-                if !native.starts_child {
-                    return Err(protocol_error().into());
-                }
-                if let Entry::Vacant(e) = self.pending_agents.entry(pending_key) {
-                    let agent_id =
-                        forge_provider_api::AgentId::new(uuid::Uuid::new_v4().to_string())
-                            .expect("UUID is nonempty");
-                    e.insert(agent_id.clone());
-                    events.push(AdapterActivity::Agent {
-                        agent_id,
-                        event: AgentEvent::Lifecycle {
-                            event: AgentLifecycleEvent::Started {
-                                agent: AgentDescription {
-                                    parent_agent_id,
-                                    delegation: Some(delegation),
-                                    thread_id: None,
-                                    definition: None,
-                                    nickname: None,
-                                    task: native.task,
-                                }.into(),
-                                state: AgentActiveState::Starting,
-                            },
-                        },
-                    });
-                }
-                continue;
-            };
-            let pending = self.pending_agents.remove(&pending_key);
-            let first = !self.agents.contains_key(&thread);
-            let first_lifecycle = first && pending.is_none();
-            if first && !native.starts_child {
-                return Err(protocol_error().into());
-            }
-            let agent_id = self
-                .agents
-                .entry(thread.clone())
-                .or_insert_with(|| {
-                    pending.unwrap_or_else(|| {
-                        forge_provider_api::AgentId::new(uuid::Uuid::new_v4().to_string())
-                            .expect("UUID is nonempty")
-                    })
-                })
-                .clone();
-            let child_owner = parent.child(&agent_id).map_err(|_| protocol_error())?;
-            self.admit_thread(&thread, &child_owner)?;
-            let pending_child = self.pending_child.remove(&thread).unwrap_or_default();
-            let delegation = self
-                .delegations
-                .entry(thread.clone())
-                .or_insert(delegation)
-                .clone();
-            let description = AgentDescription {
-                parent_agent_id,
-                delegation: Some(delegation),
-                thread_id: Some(child_owner.clone()),
-                definition: None,
-                nickname: None,
-                task: native.task,
-            };
-            let lifecycle = match native.status {
-                NativeAgentStatus::Active(state) if first_lifecycle => {
-                    AgentLifecycleEvent::Started {
-                        agent: description.into(),
-                        state,
-                    }
-                }
-                NativeAgentStatus::Active(state) => AgentLifecycleEvent::Updated {
-                    agent: description.into(),
-                    state,
-                },
-                NativeAgentStatus::Finished(outcome) => AgentLifecycleEvent::Finished {
-                    agent: description.into(),
-                    outcome,
-                },
-            };
-            events.push(AdapterActivity::Agent {
-                agent_id: agent_id.clone(),
-                event: AgentEvent::Lifecycle { event: lifecycle },
-            });
-            if first {
-                events.push(AdapterActivity::Agent {
-                    agent_id,
-                    event: AgentEvent::ConversationResolved {
-                        thread_id: child_owner.clone(),
-                    },
-                });
-            }
-            for pending in pending_child {
-                events.extend(self.activities(&pending, workspace)?);
-            }
         }
         Ok(events)
     }

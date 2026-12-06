@@ -32,6 +32,7 @@ pub(super) fn completed_message(
 
 /// Create native input with independently controlled checkpoint, execution, and cleanup barriers.
 pub(super) fn checkpoint_fixture(
+    broker: &HarnessBroker,
     workspace: PathBuf,
     preparation: Option<Arc<PreparationProbe>>,
     started: Arc<tokio::sync::Notify>,
@@ -39,7 +40,7 @@ pub(super) fn checkpoint_fixture(
     active: Arc<std::sync::atomic::AtomicUsize>,
     native_rejection: Option<Arc<PreparationProbe>>,
     cleanup_error: bool,
-) -> Result<crate::provider::test_support::ProviderTestSession> {
+) -> Arc<crate::provider::Provider> {
     struct ActiveProbe(Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for ActiveProbe {
         fn drop(&mut self) {
@@ -156,7 +157,7 @@ pub(super) fn checkpoint_fixture(
     } else {
         fixture
     };
-    crate::provider::test_support::ProviderTestSession::from_native(fixture)
+    super::workflow_fixture_bridge(broker, fixture)
 }
 
 /// Drain managed child commands through the coordinator completion notification.
@@ -302,14 +303,37 @@ pub(crate) async fn save_host_interrupted_exchange(
         )
         .await
         .unwrap();
-    broker.store.save_checkpoint(&baseline).unwrap();
     let mut exchange = super::completed_interaction(id, &broker.session.id, Vec::new());
     exchange.phase = crate::exchange::ExchangePhase::Running;
-    exchange.checkpoint_before = Some(baseline.id);
     exchange.resume(50).unwrap();
     let address = crate::turn::test_support::address(&exchange, "turn");
-    exchange.start_turn(address, 60).unwrap();
-    broker.store.save_exchange(&exchange).unwrap();
+    if broker.store.uses_event_history() {
+        use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
+
+        broker.store.save_event_exchange_opening(&exchange).unwrap();
+        let check_owner = format!("{id}:check");
+        exchange.checkpoint_before = Some(
+            broker.store.save_initial_checkpoint(&baseline, &exchange, &check_owner).unwrap(),
+        );
+        exchange.check_owner = Some(check_owner);
+        crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 50).unwrap();
+        let start = exchange.observe_provider_evidence(
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id,
+                turn_id: address.turn_id,
+                event: TurnEvent::Started(TurnStarted::new(60)),
+            },
+            60,
+            Vec::new(),
+        ).unwrap().turn_start.unwrap();
+        assert!(broker.store.save_native_turn_start(&exchange, &start).unwrap());
+    } else {
+        broker.store.save_checkpoint(&baseline).unwrap();
+        exchange.checkpoint_before = Some(baseline.id);
+        exchange.start_turn(address, 60).unwrap();
+        broker.store.save_exchange(&exchange).unwrap();
+    }
     exchange
 }
 
@@ -364,13 +388,14 @@ pub(super) fn admit_child_fixture(
     Ok(admission)
 }
 
-/// Admit one fixture's original child owner and invocation before producing native facts.
+/// Address the fixture invocation to the child's provider owner.
 pub(super) fn child_address(
+    broker: &HarnessBroker,
     owner: &crate::provider::ThreadOwner,
     task_id: &str,
 ) -> crate::provider::TurnAddress {
     crate::provider::test_support::address(&crate::provider::InvocationScope {
-        thread_id: forge_provider_api::ThreadId::from(owner.clone()),
+        thread_id: broker.managed_execution_owner(owner).thread_id(),
         exchange_id: task_id.into(),
         turn_id: forge_provider_api::TurnId::new(format!("fixture:{task_id}")).unwrap(),
     })
@@ -409,6 +434,78 @@ pub(super) fn child_completed(
 }
 
 impl HarnessBroker {
+    /// Retain the indexed assignment and dispatch before fixtures send native observations.
+    pub(super) async fn prepare_child_fixture(
+        &mut self,
+        owner: &crate::provider::ThreadOwner,
+        scope: &crate::provider::InvocationScope,
+    ) -> Result<()> {
+        use crate::provider::{ProviderInput, ScopeOwner};
+
+        if !self.store.uses_event_history() {
+            return Ok(());
+        }
+        let agent_id = owner.agent_id().as_str();
+        let task_id = scope.exchange_id.as_str();
+        let mut task = self.agent_coordinator.task(task_id).context("fixture task was not admitted")?;
+        if task.completed_at_ms.is_some() || self.child_exchange_runtime_by_agent.contains_key(agent_id) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            task.agent_id == agent_id && scope.owner() == self.managed_execution_owner(owner),
+            "fixture turn belongs to another assignment",
+        );
+        let mut agent = self.agent_coordinator.resolve(agent_id)?;
+        let provider = agent.selection.as_ref().context("fixture child has no provider")?.provider.clone();
+        let child = self.store.acquire_session_lease(agent_id, &self.client_id)?;
+        let mut input = forge_provider_api::forge::AgentTask {
+            task_id: task.id.clone(),
+            from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+            text: task.message.clone(),
+            messages: Vec::new(),
+        };
+        let mut attached = Vec::new();
+        for message in agent.inbox.iter_mut().filter(|message| message.delivery == crate::agent::MessageDelivery::Queued) {
+            input.messages.push(super::super::parent_message(Arc::clone(&message.message)));
+            message.delivery = crate::agent::MessageDelivery::Attached;
+            message.task_id = Some(task.id.clone());
+            attached.push(message.id.clone());
+        }
+        let mut request = self.provider_request(
+            ProviderInput::kind(forge_provider_api::forge::TurnKind::AgentTask { task: input }),
+            self.child_access_mode()?,
+        )?;
+        request.harness_session_id = child.id;
+        request.execution_owner = Some(scope.owner());
+        request.workspace = child.workspace;
+        request.model = child.model;
+        request.effort = child.effort;
+        request.context_window = child.context_window;
+        request.service_tier = child.service_tier;
+        request.provider_session_id = child.provider_session_id.map(TryInto::try_into).transpose()?;
+        let submission = self.submission_store.prepare(&request, provider)?;
+        let attempt_id = submission.record()?.attempt_id;
+        let now = self.clock.now_ms();
+
+        agent.updated_at_ms = now;
+        self.store.start_agent_inbox_task(&agent, task_id, &attached)?;
+        crate::storage::SqliteStore::persist_provider_turn_request(
+            &self.data_root, scope.clone(), submission, attempt_id, now,
+        ).await?;
+        let mut exchange = self.store.load_exchange(task_id)?.context("fixture child exchange was not started")?;
+        exchange.resume(now)?;
+        let checklist = exchange.checklist.as_ref().cloned()
+            .map(crate::exchange::ChecklistTracker::from_snapshot).unwrap_or_default();
+        self.child_exchange_runtime_by_agent.insert(agent.id.clone(), super::super::ChildExchangeRuntime {
+            exchange,
+            checklist,
+        });
+        task.state = crate::exchange::ExchangeState::Running;
+        self.agent_registry.insert(agent.clone());
+        self.agent_coordinator.retain(agent, task)?;
+        Ok(())
+    }
+
     /// Bind normalized fixture content to the admitted child before applying its observations.
     pub(super) async fn observe_child_fixture(
         &mut self,
@@ -418,11 +515,8 @@ impl HarnessBroker {
         event: &mut Vec<SessionEvent>,
     ) -> Result<()> {
         use crate::provider::test_support::FixtureBatch;
-        let scope = crate::provider::InvocationScope {
-            thread_id: forge_provider_api::ThreadId::from(owner.clone()),
-            exchange_id: task_id.into(),
-            turn_id: forge_provider_api::TurnId::new(format!("fixture:{task_id}")).unwrap(),
-        };
+        use crate::provider::session_execution::OwnerObservation;
+        let scope = child_address(self, &owner, task_id).scope;
         let updates = match batch.into() {
             FixtureBatch::Event(event) => {
                 vec![crate::provider::session_execution::OwnerObservation::Event(
@@ -441,6 +535,16 @@ impl HarnessBroker {
             FixtureBatch::Observations(events) => events,
         };
         for update in updates {
+            if let OwnerObservation::Event(crate::provider::HarnessEvent::Native {
+                scope: event_scope, event, ..
+            }) = &update
+                && event_scope.invocation() == Some(&scope)
+                && matches!(event.as_ref(), ProviderEvent::Turn {
+                    thread_id, turn_id, event: crate::provider::TurnEvent::Started(_),
+                } if *thread_id == scope.thread_id && *turn_id == scope.turn_id)
+            {
+                self.prepare_child_fixture(&owner, &scope).await?;
+            }
             self.observe_managed_agent(owner.clone(), task_id, None, update, event)
                 .await?;
         }

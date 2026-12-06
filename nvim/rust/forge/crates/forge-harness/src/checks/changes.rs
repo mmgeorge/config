@@ -171,3 +171,9 @@ struct CheckBaseline {
     owner: String,
     checkpoint: CheckpointRecord,
 }
+
+/// Read the checkpoint that the saved check baseline keeps independently of history.
+pub(crate) fn read_baseline_checkpoint(reader: impl std::io::Read) -> Result<CheckpointRecord> {
+    let baseline: CheckBaseline = serde_json::from_reader(reader)?;
+    Ok(baseline.checkpoint)
+}

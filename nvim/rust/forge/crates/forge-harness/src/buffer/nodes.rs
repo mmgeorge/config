@@ -57,6 +57,7 @@ pub(super) struct NodeMap {
     pub tool: HashMap<super::identity::DisplayId, super::tool::ToolOutputView>,
     /// Formatted source byte windows retained for explicitly opened tools.
     pub tool_limit: HashMap<String, usize>,
+    settling_choice: HashSet<String>,
     state: HashMap<String, NodeState>,
     text: HashMap<String, forge_buffer::text::BufferText>,
     generation: u64,
@@ -69,7 +70,13 @@ impl NodeMap {
     pub fn retire(&mut self, id: &str) {
         self.choice.remove(id);
         self.intent_sequence.remove(id);
+        self.release_source(id);
+    }
+
+    /// Drop materialized node state while retaining the reader's explicit fold choice.
+    pub(super) fn release_source(&mut self, id: &str) {
         self.tool_limit.remove(id);
+        self.settling_choice.remove(id);
         if let Some(state) = self.state.remove(id)
             && let Some(parent) = state.parent
             && let Some(children) = self.child.get_mut(&parent.0)
@@ -79,6 +86,13 @@ impl NodeMap {
         self.child.remove(id);
         self.text.remove(id);
         self.anchor.remove(id);
+    }
+
+    pub(super) fn keep_expansion_on_settlement(&mut self, id: String) {
+        if self.lifecycle(&id) == Some(forge_buffer::node::NodeLifecycle::Live) {
+            self.settling_choice.insert(id.clone());
+        }
+        self.choice.insert(id, true);
     }
 
     /// Advances only the source node whose content changed.
@@ -102,10 +116,11 @@ impl NodeMap {
         };
         self.anchor.insert(source.id.0.clone(), block.id.clone());
         let previous = self.state.get(&source.id.0);
-        // Live activity opens by default and folds when it settles, so a choice made while it
-        // ran gives way to that fold. A Tools group is folded whether live or settled, so its
-        // only open state is the reader's own choice, which settling must not undo.
-        if matches!(
+        // Activity folds at settlement by default. Adopting an indexed entry can carry a
+        // reader's explicit expansion across that boundary. Tools use the reader's choice
+        // throughout their lifecycle.
+        let keep_expansion = self.settling_choice.remove(&source.id.0);
+        if !keep_expansion && matches!(
             source.kind,
             forge_buffer::node::NodeKind::Exchange
                 | forge_buffer::node::NodeKind::Message

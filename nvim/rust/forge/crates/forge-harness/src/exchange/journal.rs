@@ -1,27 +1,31 @@
-//! Commit owner admission and outcomes beside the domain records they authorize.
+//! Retain live commands and commit their core evidence beside domain changes.
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::command::{
     Command, CommandFailure, CommandId, CommandOutcome, CommandRequest, CommandResult, InputChange,
     InputCommand, InputId, InputRevision,
 };
 use super::core_log::{CoreCommandKind, CoreOutcome, CoreRecord, CoreTransitionKind};
+use crate::storage::database::EVENT_HISTORY_ACTIVE;
 
-/// Retain one command's durable progress without process-local resolver handles.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Retain one live command's progress without resolver handles.
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum CommandState {
-    /// Admission is durable; no effect has started.
+    /// The owner accepted the request and has not started an effect.
     Queued { revision: u64 },
     /// The owner started the command and retains its asynchronous stage.
     Active {
         revision: u64,
         /// Task state already committed while journaled input preparation remains outstanding.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         task_commit: Option<super::command::TaskCommandCheckpoint>,
     },
     /// The result or typed failure committed before notifying observers.
@@ -32,7 +36,7 @@ pub(crate) enum CommandState {
 }
 
 impl CommandState {
-    /// Get the persisted record revision used to correlate repeated observations.
+    /// Get the live record revision used to correlate repeated observations.
     pub(crate) fn revision(&self) -> u64 {
         match self {
             Self::Queued { revision }
@@ -47,15 +51,15 @@ impl CommandState {
 pub(crate) struct CommandRecord {
     /// Request whose normalized payload defines idempotency.
     pub(crate) request: CommandRequest,
-    /// Session-local admission order retained across host restarts.
+    /// Admission order within the live owner.
     pub(crate) sequence: u64,
-    /// Durable progress and result.
+    /// Progress and result retained by the live owner.
     pub(crate) state: CommandState,
 }
 
 /// Identify an admitted command without copying its intent or outcome.
 pub(super) struct CommandAdmissionReceipt {
-    /// Durable FIFO sequence, shared by duplicate admissions.
+    /// FIFO sequence shared by duplicate admissions.
     pub(super) sequence: u64,
     /// Whether a terminal result was already committed when admission ran.
     pub(super) completed: bool,
@@ -110,25 +114,54 @@ pub(crate) enum CommandJournalError {
     CoreUnavailable,
 }
 
-/// Own the session's admission journal; domain commits can use the same SQL tables.
+type OwnerRecords = Arc<Mutex<CommandRecords>>;
+type OwnerKey = (PathBuf, String);
+
+type OwnerRegistry = Mutex<HashMap<OwnerKey, Weak<Mutex<CommandRecords>>>>;
+
+static OWNER_RECORDS: OnceLock<OwnerRegistry> = OnceLock::new();
+
+#[derive(Default)]
+struct CommandRecords {
+    sequence: u64,
+    records: HashMap<CommandId, CommandRecord>,
+}
+
+/// Own live command state and write required core observations through the history writer.
 pub(crate) struct CommandJournal {
-    /// The state root's history writer; every journal statement runs on its connection.
     writer: crate::storage::writer::HistoryWriter,
-    session: String,
+    key: OwnerKey,
+    records: Option<OwnerRecords>,
 }
 
 impl CommandJournal {
-    /// Open an already-bootstrapped shared database without starting provider work.
+    /// Open the current owner epoch or establish the first one for command admission.
     pub(crate) fn open(root: &Path, session: &str) -> Result<Self, CommandJournalError> {
-        if session.trim().is_empty() {
-            return Err(CommandJournalError::InvalidSession);
-        }
-        let writer = crate::storage::writer::HistoryWriter::for_root(root)
-            .map_err(crate::storage::database::DatabaseError::Initialization)?;
-        Ok(Self {
-            writer,
-            session: session.into(),
-        })
+        Self::open_epoch(root, session, false)
+    }
+
+    /// Establish a new owner epoch with no inherited requests or outcomes.
+    pub(super) fn begin_owner(root: &Path, session: &str) -> Result<Self, CommandJournalError> {
+        Self::open_epoch(root, session, true)
+    }
+
+    fn open_epoch(root: &Path, session: &str, replace: bool) -> Result<Self, CommandJournalError> {
+        let mut journal = Self::open_metadata(root, session)?;
+        let key = journal.key.clone();
+        let mut owners = owners().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        owners.retain(|_, records| records.strong_count() != 0);
+        let records = if replace { None } else { owners.get(&key).and_then(Weak::upgrade) };
+        let records = records.unwrap_or_else(|| {
+            let records = OwnerRecords::default();
+            owners.insert(key, Arc::downgrade(&records));
+            records
+        });
+        journal.records = Some(records);
+        Ok(journal)
+    }
+
+    fn records(&self) -> Result<&Mutex<CommandRecords>, CommandJournalError> {
+        self.records.as_deref().ok_or(CommandJournalError::NotActive)
     }
 
     /// Borrow the history writer's connection for one journal operation.
@@ -139,23 +172,34 @@ impl CommandJournal {
             .map_err(crate::storage::database::DatabaseError::Initialization)?)
     }
 
-    /// Open metadata-only ownership with foreign-key enforcement against concurrent session deletion.
-    pub(crate) fn open_metadata(root: &Path, session: &str) -> Result<Self, CommandJournalError> {
-        let journal = Self::open(root, session)?;
-        journal
-            .history()?
-            .pragma_update(None, "foreign_keys", "ON")?;
-        Ok(journal)
+    fn core_history(&self) -> Result<Option<crate::storage::writer::ConnectionLease>, CommandJournalError> {
+        if EVENT_HISTORY_ACTIVE {
+            return Ok(None);
+        }
+        self.history().map(Some)
     }
 
-    /// Append required lifecycle evidence through this owner's existing durable connection.
-    /// Failure is observable by the owner; no optional trace queue or filesystem writer is involved.
-    pub(crate) fn append_core(&mut self, record: CoreRecord) -> Result<u64, CommandJournalError> {
-        let session = self.session.clone();
+    /// Open core evidence access without keeping a command epoch alive.
+    pub(crate) fn open_metadata(root: &Path, session: &str) -> Result<Self, CommandJournalError> {
+        if session.trim().is_empty() {
+            return Err(CommandJournalError::InvalidSession);
+        }
+        let writer = crate::storage::writer::HistoryWriter::for_root(root)
+            .map_err(crate::storage::database::DatabaseError::Initialization)?;
+        Ok(Self { writer, key: owner_key(root, session)?, records: None })
+    }
+
+    /// Record owner diagnostics using the active history format's evidence sink.
+    pub(crate) fn append_core(&mut self, record: CoreRecord) -> Result<Option<u64>, CommandJournalError> {
+        let session = self.key.1.clone();
+        if EVENT_HISTORY_ACTIVE {
+            record.trace(&session);
+            return Ok(None);
+        }
         // The record joins whatever batch the writer commits next, so a burst of lifecycle
         // events shares one sync. The caller still waits for that commit.
         self.writer
-            .commit(move |transaction| Ok(append_core_record(transaction, &session, &record)?))
+            .commit(move |transaction| Ok(append_core_record(Some(transaction), &session, &record)?))
             .map_err(|error| {
                 error
                     .downcast::<CommandJournalError>()
@@ -168,110 +212,19 @@ impl CommandJournal {
         let connection = self.history()?;
         Ok(connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_record WHERE id=?1)",
-            [&self.session],
+            [&self.key.1],
             |row| row.get(0),
         )?)
     }
 
-    /// Recover unfinished intent as an explicit failure, never as implicit native replay.
-    pub(crate) fn recover(&mut self) -> Result<(), CommandJournalError> {
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let records = {
-            let mut query = transaction.prepare(
-                "SELECT id,state,request FROM owner_command WHERE session_id=?1 AND json_extract(state,'$.state') IN ('queued','active') ORDER BY sequence",
-            )?;
-            query
-                .query_map([&self.session], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
+    /// Read progress retained by this owner.
+    pub(crate) fn lookup(&self, id: &CommandId) -> Result<Option<CommandRecord>, CommandJournalError> {
+        let records = self.records.clone().or_else(|| owner_records(&self.key));
+        let Some(records) = records else {
+            return Ok(None);
         };
-        for (id, state, request) in records {
-            let previous: CommandState = serde_json::from_str(&state)?;
-            let was_active = matches!(&previous, CommandState::Active { .. });
-            let next = CommandState::Finished {
-                revision: previous
-                    .revision()
-                    .checked_add(1)
-                    .ok_or(CommandJournalError::RevisionExhausted)?,
-                outcome: Err(match previous {
-                    CommandState::Active {
-                        task_commit: Some(committed),
-                        ..
-                    } => CommandFailure::TaskSynchronization {
-                        committed,
-                        failure: super::command::TaskSynchronizationFailure::Interrupted,
-                    },
-                    CommandState::Active {
-                        task_commit: None, ..
-                    }
-                    | CommandState::Queued { .. }
-                    | CommandState::Finished { .. } => CommandFailure::Interrupted,
-                }),
-            };
-            transaction.execute(
-                "UPDATE owner_command SET state=?3 WHERE session_id=?1 AND id=?2",
-                params![self.session, id, serde_json::to_string(&next)?],
-            )?;
-            let CommandState::Finished { revision, outcome } = &next else {
-                unreachable!("restart recovery always records a finished command")
-            };
-            append_core_record(
-                &transaction,
-                &self.session,
-                &CoreRecord::CommandFinished {
-                    command: CommandId::new(id.clone())
-                        .map_err(|_| CommandJournalError::IdentityConflict)?,
-                    revision: *revision,
-                    outcome: CoreOutcome::command(outcome.as_ref()),
-                },
-            )?;
-            if was_active {
-                let request: CommandRequest = serde_json::from_str(&request)?;
-                append_core_record(
-                    &transaction,
-                    &self.session,
-                    &CoreRecord::OperationCompleted {
-                        operation: super::core_log::CoreOperation::Command {
-                            command: request.id,
-                            kind: CoreCommandKind::from(&request.command),
-                        },
-                        outcome: CoreOutcome::Interrupted,
-                    },
-                )?;
-            }
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Read the authoritative result after a dropped waiter or transport reconnect.
-    pub(crate) fn lookup(
-        &self,
-        id: &CommandId,
-    ) -> Result<Option<CommandRecord>, CommandJournalError> {
-        let connection = self.history()?;
-        read_record(&connection, &self.session, id.as_str())
-    }
-
-    /// Find a failed creation checkpoint for this exact task input, including interruption on host restart.
-    pub(super) fn failed_task_input(
-        &self,
-        input: &crate::task::TaskInputId,
-    ) -> Result<Option<CommandRecord>, CommandJournalError> {
-        let connection = self.history()?;
-        let id: Option<String> = connection.query_row(
-            "SELECT id FROM owner_command WHERE session_id=?1 AND json_extract(state,'$.state')='finished' AND json_extract(state,'$.outcome.Err.failure')='task_synchronization' AND json_extract(state,'$.outcome.Err.reason.committed.stage')='input_pending' AND json_extract(state,'$.outcome.Err.reason.committed.input')=?2 ORDER BY sequence DESC LIMIT 1",
-            params![self.session, input.as_str()], |row| row.get(0),
-        ).optional()?;
-        id.map(|id| read_record(&connection, &self.session, &id))
-            .transpose()
-            .map(Option::flatten)
+        Ok(records.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records.get(id).cloned())
     }
 
     /// Commit a FIFO admission or certify an identical already-admitted request.
@@ -279,21 +232,25 @@ impl CommandJournal {
         &mut self,
         request: &CommandRequest,
     ) -> Result<CommandAdmissionReceipt, CommandJournalError> {
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.core_history()?;
+        let transaction = connection
+            .as_mut()
+            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
+            .transpose()?;
         append_core_record(
-            &transaction,
-            &self.session,
+            transaction.as_deref(),
+            &self.key.1,
             &CoreRecord::CommandReceived {
                 command: request.id.clone(),
                 kind: CoreCommandKind::from(&request.command),
             },
         )?;
-        if let Some(previous) = read_record(&transaction, &self.session, request.id.as_str())? {
+        let mut records = self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = records.records.get(&request.id) {
             if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
                 append_core_record(
-                    &transaction,
-                    &self.session,
+                    transaction.as_deref(),
+                    &self.key.1,
                     &CoreRecord::CommandResponded {
                         command: request.id.clone(),
                         outcome: CoreOutcome::response(&Err(
@@ -301,40 +258,29 @@ impl CommandJournal {
                         )),
                     },
                 )?;
-                transaction.commit()?;
+                transaction.map(rusqlite::Transaction::commit).transpose()?;
                 return Err(CommandJournalError::IdentityConflict);
             }
-            transaction.commit()?;
+            transaction.map(rusqlite::Transaction::commit).transpose()?;
             return Ok(CommandAdmissionReceipt {
                 sequence: previous.sequence,
                 completed: matches!(previous.state, CommandState::Finished { .. }),
             });
         }
-        let previous: i64 = transaction.query_row(
-            "SELECT COALESCE(MAX(sequence),0) FROM owner_command WHERE session_id=?1",
-            [&self.session],
-            |row| row.get(0),
-        )?;
-        let sequence = previous
-            .checked_add(1)
-            .ok_or(CommandJournalError::RevisionExhausted)?;
-        let receipt = CommandAdmissionReceipt {
-            sequence: u64::try_from(sequence)
-                .map_err(|_| CommandJournalError::RevisionExhausted)?,
-            completed: false,
-        };
+        let sequence = records.sequence.checked_add(1).ok_or(CommandJournalError::RevisionExhausted)?;
+        let receipt = CommandAdmissionReceipt { sequence, completed: false };
         let state = CommandState::Queued { revision: 1 };
-        transaction.execute("INSERT INTO owner_command(session_id,id,sequence,request,state) VALUES(?1,?2,?3,?4,?5)",
-            params![self.session,request.id.as_str(),sequence,serde_json::to_string(request)?,serde_json::to_string(&state)?])?;
         append_core_record(
-            &transaction,
-            &self.session,
+            transaction.as_deref(),
+            &self.key.1,
             &CoreRecord::CommandAdmitted {
                 command: request.id.clone(),
                 kind: CoreCommandKind::from(&request.command),
             },
         )?;
-        transaction.commit()?;
+        transaction.map(rusqlite::Transaction::commit).transpose()?;
+        records.sequence = sequence;
+        records.records.insert(request.id.clone(), CommandRecord { request: request.clone(), sequence, state });
         Ok(receipt)
     }
 
@@ -343,19 +289,8 @@ impl CommandJournal {
         &self,
         id: &CommandId,
     ) -> Result<(u64, CommandState), CommandJournalError> {
-        let (sequence, state): (i64, String) = self
-            .history()?
-            .query_row(
-                "SELECT sequence,state FROM owner_command WHERE session_id=?1 AND id=?2",
-                params![self.session, id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(CommandJournalError::NotActive)?;
-        Ok((
-            u64::try_from(sequence).map_err(|_| CommandJournalError::RevisionExhausted)?,
-            serde_json::from_str(&state)?,
-        ))
+        let record = self.lookup(id)?.ok_or(CommandJournalError::NotActive)?;
+        Ok((record.sequence, record.state))
     }
 
     /// Commit active status before launching the command's first effect.
@@ -364,7 +299,7 @@ impl CommandJournal {
         &mut self,
         record: &mut CommandRecord,
     ) -> Result<(), CommandJournalError> {
-        let mut connection = self.history()?;
+        let mut connection = self.core_history()?;
         if !matches!(record.state, CommandState::Queued { .. }) {
             return Err(CommandJournalError::NotActive);
         }
@@ -377,25 +312,22 @@ impl CommandJournal {
             revision,
             task_commit: None,
         };
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE owner_command SET state=?3 WHERE session_id=?1 AND id=?2",
-            params![
-                self.session,
-                record.request.id.as_str(),
-                serde_json::to_string(&state)?
-            ],
-        )?;
+        let transaction = connection
+            .as_mut()
+            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
+            .transpose()?;
         append_core_record(
-            &transaction,
-            &self.session,
+            transaction.as_deref(),
+            &self.key.1,
             &CoreRecord::CommandStarted {
                 command: record.request.id.clone(),
                 revision,
             },
         )?;
-        transaction.commit()?;
+        transaction.map(rusqlite::Transaction::commit).transpose()?;
         record.state = state;
+        self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records.insert(record.request.id.clone(), record.clone());
         Ok(())
     }
 
@@ -405,15 +337,20 @@ impl CommandJournal {
         id: &CommandId,
         outcome: Result<CommandOutcome, CommandFailure>,
     ) -> Result<CommandRecord, CommandJournalError> {
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut record = read_record(&transaction, &self.session, id.as_str())?
+        let mut connection = self.core_history()?;
+        let transaction = connection
+            .as_mut()
+            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
+            .transpose()?;
+        let mut record = self.lookup(id)?
             .ok_or(CommandJournalError::NotActive)?;
         if record.completion().is_some() {
             return Ok(record);
         }
-        finish_record(&transaction, &self.session, &mut record, outcome)?;
-        transaction.commit()?;
+        finish_record(transaction.as_deref(), &self.key.1, &mut record, outcome)?;
+        transaction.map(rusqlite::Transaction::commit).transpose()?;
+        self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records.insert(record.request.id.clone(), record.clone());
         Ok(record)
     }
 }
@@ -447,200 +384,129 @@ pub(crate) enum TaskCommandCommit {
     },
 }
 
-/// Couple a task mutation to its result or input checkpoint in the same SQL transaction.
-pub(crate) fn commit_task_command(
-    transaction: &rusqlite::Transaction<'_>,
-    session: &str,
-    commit: TaskCommandCommit,
-) -> Result<(), CommandJournalError> {
-    if let TaskCommandCommit::WorkflowInput {
-        command,
-        task,
-        message,
-    } = &commit
-    {
-        let record = read_record(transaction, session, command.as_str())?
-            .ok_or(CommandJournalError::NotActive)?;
-        if !matches!(
-            record.state,
-            CommandState::Active {
-                task_commit: None,
-                ..
-            }
-        ) {
-            return Err(CommandJournalError::NotActive);
-        }
-        if !matches!(&record.request.command, Command::ContinueWorkflow(_)) {
-            return Err(CommandJournalError::IdentityConflict);
-        }
-        crate::input::reserve_workflow_input(transaction, session, message)
-            .map_err(|_| CommandJournalError::InputCommit)?;
-        return checkpoint_task_command(
-            transaction,
-            session,
-            &record,
-            super::command::TaskCommandCheckpoint::WorkflowInputPending {
-                task: task.clone(),
-                input: super::command::InputId::new(message.id.clone())
-                    .map_err(|_| CommandJournalError::IdentityConflict)?,
-            },
-        );
-    }
-    if let TaskCommandCommit::Attachment {
-        command,
-        task,
-        source,
-    } = &commit
-    {
-        let mut record = read_record(transaction, session, command.as_str())?
-            .ok_or(CommandJournalError::NotActive)?;
-        if !matches!(
-            record.state,
-            CommandState::Active {
-                task_commit: None,
-                ..
-            }
-        ) {
-            return Err(CommandJournalError::NotActive);
-        }
-        let Command::Task(super::command::TaskCommand::AttachPlan(expected)) =
-            &record.request.command
-        else {
-            return Err(CommandJournalError::IdentityConflict);
-        };
-        if expected != source {
-            return Err(CommandJournalError::IdentityConflict);
-        }
-        let outcome = super::command::TaskCommandOutcome::Attached {
-            task: task.clone(),
-            plan: source.id().clone(),
-        };
-        return finish_record(
-            transaction,
-            session,
-            &mut record,
-            Ok(CommandOutcome::Task(outcome)),
-        );
-    }
-    if let TaskCommandCommit::AwaitInput {
-        command,
-        task,
-        input,
-        kind,
-        source,
-    } = &commit
-    {
-        let record = read_record(transaction, session, command.as_str())?
-            .ok_or(CommandJournalError::NotActive)?;
-        if !matches!(
-            record.state,
-            CommandState::Active {
-                task_commit: None,
-                ..
-            }
-        ) {
-            return Err(CommandJournalError::NotActive);
-        }
-        let accepted = match &record.request.command {
-            Command::Task(intent) => intent.accepts_installation(*kind, source.as_ref()),
-            Command::ContinueWorkflow(request) => request.execution().is_some_and(|selection| {
-                matches!(
-                    kind,
-                    crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
-                ) && source.as_ref()
-                    == Some(&super::command::PlanSourceGuard::Working(
-                        selection.source().clone(),
-                    ))
-            }),
-            _ => false,
-        };
-        if !accepted {
-            return Err(CommandJournalError::IdentityConflict);
-        }
-        return checkpoint_task_command(
-            transaction,
-            session,
-            &record,
-            super::command::TaskCommandCheckpoint::InputPending {
-                task: task.clone(),
-                input: input.clone(),
-            },
-        );
-    }
-    let (id, outcome) = match commit {
-        TaskCommandCommit::Complete { command, outcome } => (command, outcome),
-        TaskCommandCommit::AwaitInput { .. } => {
-            unreachable!("input checkpoints were committed above")
-        }
-        TaskCommandCommit::Attachment { .. } => {
-            unreachable!("attachment authority was committed above")
-        }
-        TaskCommandCommit::WorkflowInput { .. } => {
-            unreachable!("workflow reservation was committed above")
-        }
-    };
-    let mut record =
-        read_record(transaction, session, id.as_str())?.ok_or(CommandJournalError::NotActive)?;
-    if !matches!(
-        record.state,
-        CommandState::Active {
-            task_commit: None,
-            ..
-        }
-    ) {
-        return Err(CommandJournalError::NotActive);
-    }
-    let accepted = match &record.request.command {
-        Command::Task(intent) => intent.accepts_outcome(&outcome),
-        Command::ContinueWorkflow(request) => match &outcome {
-            super::command::TaskCommandOutcome::AwaitingInput { source, .. }
-            | super::command::TaskCommandOutcome::ExecutionUpdated { source, .. } => request
-                .execution()
-                .is_some_and(|selection| selection.source().id() == source.id()),
-            super::command::TaskCommandOutcome::Continued { .. }
-            | super::command::TaskCommandOutcome::ContinuationReserved { .. }
-            | super::command::TaskCommandOutcome::WorkflowAwaitingInput { .. } => true,
-            _ => false,
-        },
-        _ => false,
-    };
-    if !accepted {
-        return Err(CommandJournalError::IdentityConflict);
-    }
-    finish_record(
-        transaction,
-        session,
-        &mut record,
-        Ok(CommandOutcome::Task(outcome)),
-    )
+/// Install a command revision only after the enclosing SQL transaction commits.
+pub(crate) struct PendingCommandState {
+    owner: OwnerRecords,
+    record: CommandRecord,
 }
 
-/// Persist an active task checkpoint without changing its immutable request or completing native work.
+impl PendingCommandState {
+    /// Make the committed revision visible to lookups and waiting observers.
+    pub(crate) fn publish(self) {
+        self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records.insert(self.record.request.id.clone(), self.record);
+    }
+}
+
+fn owners() -> &'static OwnerRegistry {
+    OWNER_RECORDS.get_or_init(Mutex::default)
+}
+
+fn owner_key(root: &Path, session: &str) -> Result<OwnerKey, CommandJournalError> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|error| crate::storage::database::DatabaseError::Initialization(error.into()))?;
+    Ok((root, session.into()))
+}
+
+fn live_records(root: &Path, session: &str) -> Result<Option<OwnerRecords>, CommandJournalError> {
+    let key = owner_key(root, session)?;
+    Ok(owner_records(&key))
+}
+
+fn owner_records(key: &OwnerKey) -> Option<OwnerRecords> {
+    owners().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key).and_then(Weak::upgrade)
+}
+
+fn active_record(owner: &OwnerRecords, id: &CommandId) -> Result<CommandRecord, CommandJournalError> {
+    let records = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let record = records.records.get(id).ok_or(CommandJournalError::NotActive)?;
+    if !matches!(record.state, CommandState::Active { task_commit: None, .. }) {
+        return Err(CommandJournalError::NotActive);
+    }
+    Ok(record.clone())
+}
+
+/// Validate the active command and stage its progress beside the domain commit.
+pub(crate) fn commit_task_command(
+    transaction: &rusqlite::Transaction<'_>,
+    root: &Path,
+    session: &str,
+    commit: TaskCommandCommit,
+) -> Result<PendingCommandState, CommandJournalError> {
+    use super::command::{PlanSourceGuard, TaskCommand, TaskCommandCheckpoint, TaskCommandOutcome};
+    let owner = live_records(root, session)?.ok_or(CommandJournalError::NotActive)?;
+    let id = match &commit {
+        TaskCommandCommit::WorkflowInput { command, .. }
+        | TaskCommandCommit::Attachment { command, .. }
+        | TaskCommandCommit::AwaitInput { command, .. }
+        | TaskCommandCommit::Complete { command, .. } => command,
+    };
+    let mut record = active_record(&owner, id)?;
+    match commit {
+        TaskCommandCommit::WorkflowInput { task, message, .. } => {
+            if !matches!(record.request.command, Command::ContinueWorkflow(_)) {
+                return Err(CommandJournalError::IdentityConflict);
+            }
+            let input = InputId::new(message.id.clone()).map_err(|_| CommandJournalError::IdentityConflict)?;
+            crate::input::reserve_workflow_input(transaction, session, &message)
+                .map_err(|_| CommandJournalError::InputCommit)?;
+            checkpoint_task_command(transaction, session, &mut record, TaskCommandCheckpoint::WorkflowInputPending { task, input })?;
+        }
+        TaskCommandCommit::Attachment { task, source, .. } => {
+            if !matches!(&record.request.command, Command::Task(TaskCommand::AttachPlan(expected)) if expected == &source) {
+                return Err(CommandJournalError::IdentityConflict);
+            }
+            let outcome = TaskCommandOutcome::Attached { task, plan: source.id().clone() };
+            finish_record(core_transaction(transaction), session, &mut record, Ok(CommandOutcome::Task(outcome)))?;
+        }
+        TaskCommandCommit::AwaitInput { task, input, kind, source, .. } => {
+            let accepted = match &record.request.command {
+                Command::Task(intent) => intent.accepts_installation(kind, source.as_ref()),
+                Command::ContinueWorkflow(request) => request.execution().is_some_and(|selection| {
+                    matches!(kind, crate::task::TaskKind::Plan | crate::task::TaskKind::Implement)
+                        && source.as_ref() == Some(&PlanSourceGuard::Working(selection.source().clone()))
+                }),
+                _ => false,
+            };
+            if !accepted {
+                return Err(CommandJournalError::IdentityConflict);
+            }
+            checkpoint_task_command(transaction, session, &mut record, TaskCommandCheckpoint::InputPending { task, input })?;
+        }
+        TaskCommandCommit::Complete { outcome, .. } => {
+            let accepted = match &record.request.command {
+                Command::Task(intent) => intent.accepts_outcome(&outcome),
+                Command::ContinueWorkflow(request) => match &outcome {
+                    TaskCommandOutcome::AwaitingInput { source, .. }
+                    | TaskCommandOutcome::ExecutionUpdated { source, .. } => request
+                        .execution().is_some_and(|selection| selection.source().id() == source.id()),
+                    TaskCommandOutcome::Continued { .. }
+                    | TaskCommandOutcome::ContinuationReserved { .. }
+                    | TaskCommandOutcome::WorkflowAwaitingInput { .. } => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !accepted {
+                return Err(CommandJournalError::IdentityConflict);
+            }
+            finish_record(core_transaction(transaction), session, &mut record, Ok(CommandOutcome::Task(outcome)))?;
+        }
+    }
+    Ok(PendingCommandState { owner, record })
+}
+
 fn checkpoint_task_command(
     transaction: &rusqlite::Transaction<'_>,
     session: &str,
-    record: &CommandRecord,
+    record: &mut CommandRecord,
     checkpoint: super::command::TaskCommandCheckpoint,
 ) -> Result<(), CommandJournalError> {
-    let revision = record
-        .state
-        .revision()
-        .checked_add(1)
+    let revision = record.state.revision().checked_add(1)
         .ok_or(CommandJournalError::RevisionExhausted)?;
-    let state = CommandState::Active {
-        revision,
-        task_commit: Some(checkpoint),
-    };
-    transaction.execute(
-        "UPDATE owner_command SET state=?3 WHERE session_id=?1 AND id=?2",
-        params![
-            session,
-            record.request.id.as_str(),
-            serde_json::to_string(&state)?
-        ],
-    )?;
     append_core_record(
-        transaction,
+        core_transaction(transaction),
         session,
         &CoreRecord::TransitionCommitted {
             command: Some(record.request.id.clone()),
@@ -649,19 +515,24 @@ fn checkpoint_task_command(
             outcome: CoreOutcome::Pending,
         },
     )?;
+    record.state = CommandState::Active { revision, task_commit: Some(checkpoint) };
     Ok(())
 }
 
-/// Couple input-state/receipt persistence to its owner-command result in one transaction.
-/// Host-generated input without a caller command keeps its existing domain receipt.
+/// Stage progress beside input state. Host-generated input needs only its domain receipt.
 pub(crate) fn commit_input_command(
     transaction: &rusqlite::Transaction<'_>,
+    root: &Path,
     session: &str,
     id: &str,
     update: &crate::input::InputUpdate,
-) -> Result<(), CommandJournalError> {
-    let Some(mut record) = read_record(transaction, session, id)? else {
-        return Ok(());
+) -> Result<Option<PendingCommandState>, CommandJournalError> {
+    let Some(owner) = live_records(root, session)? else { return Ok(None) };
+    let id = CommandId::new(id.to_owned()).map_err(|_| CommandJournalError::IdentityConflict)?;
+    let mut record = {
+        let records = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = records.records.get(&id) else { return Ok(None) };
+        record.clone()
     };
     if !matches!(record.state, CommandState::Active { .. }) {
         return Err(CommandJournalError::NotActive);
@@ -670,7 +541,8 @@ pub(crate) fn commit_input_command(
         return Err(CommandJournalError::IdentityConflict);
     }
     let outcome = input_outcome(&record.request, update);
-    finish_record(transaction, session, &mut record, outcome)
+    finish_record(core_transaction(transaction), session, &mut record, outcome)?;
+    Ok(Some(PendingCommandState { owner, record }))
 }
 
 /// Normalize legacy input receipts without parsing diagnostic strings.
@@ -708,9 +580,18 @@ pub(crate) fn input_outcome(
         }
     };
     let change = match command {
-        InputCommand::Submit(input) => InputChange::Submitted {
-            input: changed(&input.id),
-        },
+        InputCommand::Submit(input) => {
+            let input = if update.upsert.is_empty() && let Some(snapshot) = &update.snapshot {
+                // A replay observes the committed admission at the current queue revision.
+                let revision = snapshot.messages.iter()
+                    .find(|message| message.id == input.id.as_str())
+                    .map_or(snapshot.revision, |message| message.revision);
+                InputRevision { id: input.id.clone(), revision }
+            } else {
+                changed(&input.id)
+            };
+            InputChange::Submitted { input }
+        }
         InputCommand::Retry(input) if update.removed.iter().any(|id| id == input.id.as_str()) => {
             InputChange::DeliveryReconciled {
                 input: input.id.clone(),
@@ -751,33 +632,9 @@ pub(crate) fn input_outcome(
     })
 }
 
-/// Read one typed record from a connection or its active transaction.
-fn read_record(
-    connection: &Connection,
-    session: &str,
-    id: &str,
-) -> Result<Option<CommandRecord>, CommandJournalError> {
-    let row: Option<(i64, String, String)> = connection
-        .query_row(
-            "SELECT sequence,request,state FROM owner_command WHERE session_id=?1 AND id=?2",
-            params![session, id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    row.map(|(sequence, request, state)| {
-        Ok(CommandRecord {
-            sequence: u64::try_from(sequence)
-                .map_err(|_| CommandJournalError::RevisionExhausted)?,
-            request: serde_json::from_str(&request)?,
-            state: serde_json::from_str(&state)?,
-        })
-    })
-    .transpose()
-}
-
 /// Persist terminal progress before publishing any result or consuming its resolver.
 fn finish_record(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: Option<&Connection>,
     session: &str,
     record: &mut CommandRecord,
     outcome: Result<CommandOutcome, CommandFailure>,
@@ -788,14 +645,6 @@ fn finish_record(
         .checked_add(1)
         .ok_or(CommandJournalError::RevisionExhausted)?;
     let state = CommandState::Finished { revision, outcome };
-    transaction.execute(
-        "UPDATE owner_command SET state=?3 WHERE session_id=?1 AND id=?2",
-        params![
-            session,
-            record.request.id.as_str(),
-            serde_json::to_string(&state)?
-        ],
-    )?;
     let CommandState::Finished { revision, outcome } = &state else {
         unreachable!("command completion always constructs a finished state")
     };
@@ -826,12 +675,19 @@ fn finish_record(
     Ok(())
 }
 
-/// Append one safe core fact atomically with any domain mutation on this transaction.
+fn core_transaction(transaction: &Connection) -> Option<&Connection> {
+    (!EVENT_HISTORY_ACTIVE).then_some(transaction)
+}
+
+/// Append legacy core evidence while the caller owns its write transaction.
 fn append_core_record(
-    transaction: &Connection,
+    transaction: Option<&Connection>,
     session: &str,
     record: &CoreRecord,
-) -> Result<u64, CommandJournalError> {
+) -> Result<Option<u64>, CommandJournalError> {
+    let Some(transaction) = transaction else {
+        return Ok(None);
+    };
     let encoded = serde_json::to_string(record)?;
     let previous: i64 = transaction.query_row(
         "SELECT COALESCE(MAX(sequence),0) FROM owner_core_log WHERE session_id=?1",
@@ -845,7 +701,7 @@ fn append_core_record(
         "INSERT INTO owner_core_log(session_id,sequence,record) VALUES(?1,?2,?3)",
         params![session, sequence, encoded],
     )?;
-    u64::try_from(sequence).map_err(|_| CommandJournalError::RevisionExhausted)
+    u64::try_from(sequence).map(Some).map_err(|_| CommandJournalError::RevisionExhausted)
 }
 
 #[cfg(test)]
@@ -862,14 +718,17 @@ mod tests {
             "SELECT sequence,record FROM owner_core_log WHERE session_id=?1 ORDER BY sequence",
         )?;
         Ok(statement
-            .query_map([&journal.session], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([&journal.key.1], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Required core persistence shares command transactions and cannot leave admitted or finished state ahead of evidence.
+    /// Legacy core persistence gates each command transition on its retained evidence.
     #[test]
     fn core_write_failure_rolls_back_command_admission_start_and_completion() -> anyhow::Result<()>
     {
+        if EVENT_HISTORY_ACTIVE {
+            return Ok(());
+        }
         let root = tempfile::tempdir()?;
         let _input = input_queue(root.path())?;
         let mut journal = CommandJournal::open(root.path(), "session")?;
@@ -1020,6 +879,24 @@ mod tests {
         ));
         let mut queued = journal.lookup(&request.id)?.unwrap();
         journal.start(&mut queued)?;
+
+        let database = crate::storage::test::raw_connection(root.path())?;
+        database.execute_batch(if EVENT_HISTORY_ACTIVE {
+            "CREATE TRIGGER refuse_input_commit BEFORE INSERT ON prompt WHEN NEW.id = 'input'
+             BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
+        } else {
+            "CREATE TRIGGER refuse_input_commit BEFORE INSERT ON input_operation WHEN NEW.id = 'submit-command'
+             BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
+        })?;
+        let error = input.apply(operation.clone()).expect_err("input commit should be refused");
+        assert!(format!("{error:#}").contains("fixture input commit refused"));
+        assert!(matches!(
+            journal.lookup(&request.id)?.unwrap().state,
+            CommandState::Active { revision: 2, .. }
+        ));
+        assert!(input.snapshot()?.messages.is_empty());
+        assert!(input_queue(root.path())?.snapshot()?.messages.is_empty());
+        database.execute_batch("DROP TRIGGER refuse_input_commit")?;
         input.apply(operation)?;
         let record = journal.lookup(&request.id)?.unwrap();
         let completed = record.completion().unwrap().unwrap();
@@ -1039,25 +916,48 @@ mod tests {
         Ok(())
     }
 
-    /// Fail interrupted durable intent explicitly instead of replaying effects on restart.
+    /// A replacement owner never inherits a previous command's identity or result.
     #[test]
     fn restart_recovery_never_replays_an_active_command() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let _input = input_queue(root.path())?;
         let request = CommandRequest::from_input(operation())?;
-        {
-            let mut journal = CommandJournal::open(root.path(), "session")?;
-            journal.admit(&request)?;
-            let mut queued = journal.lookup(&request.id)?.unwrap();
-            journal.start(&mut queued)?;
-        }
-        let mut journal = CommandJournal::open(root.path(), "session")?;
-        journal.recover()?;
-        assert!(matches!(
-            journal.lookup(&request.id)?.unwrap().completion(),
-            Some(Err(CommandFailure::Interrupted))
-        ));
-        assert!(journal.admit(&request)?.completed);
+        let mut previous = CommandJournal::begin_owner(root.path(), "session")?;
+        previous.admit(&request)?;
+        let mut queued = previous.lookup(&request.id)?.unwrap();
+        previous.start(&mut queued)?;
+        let mut journal = CommandJournal::begin_owner(root.path(), "session")?;
+        assert!(journal.lookup(&request.id)?.is_none());
+        previous.finish(&request.id, Err(CommandFailure::Interrupted))?;
+        assert!(journal.lookup(&request.id)?.is_none());
+        assert!(!journal.admit(&request)?.completed);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_keeps_committed_input_but_expires_its_command_result() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let input = input_queue(root.path())?;
+        let operation = operation();
+        let request = CommandRequest::from_input(operation.clone())?;
+        let mut previous = CommandJournal::begin_owner(root.path(), "session")?;
+        previous.admit(&request)?;
+        let mut admitted = previous.lookup(&request.id)?.unwrap();
+        previous.start(&mut admitted)?;
+        input.apply(operation.clone())?;
+        assert!(previous.lookup(&request.id)?.unwrap().completion().is_some());
+        drop(input);
+        drop(previous);
+
+        let mut replacement = CommandJournal::begin_owner(root.path(), "session")?;
+        assert!(replacement.lookup(&request.id)?.is_none());
+        let input = input_queue(root.path())?;
+        assert!(!replacement.admit(&request)?.completed);
+        let mut admitted = replacement.lookup(&request.id)?.unwrap();
+        replacement.start(&mut admitted)?;
+        let replay = input.apply(operation)?;
+        assert!(replay.error.is_none());
+        assert_eq!(input.snapshot()?.messages.len(), 1);
         Ok(())
     }
 }

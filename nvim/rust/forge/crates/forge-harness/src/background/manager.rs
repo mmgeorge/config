@@ -323,17 +323,6 @@ impl BackgroundManager {
             tracing::error!(target: "forge::provider", event_name = "background.generation.failed",
                 error = %format_args!("{error:#}"));
         }
-        if let Err(error) = &result
-            && let Err(storage) =
-                broker.background_failure("background_generation", format!("{error:#}"))
-        {
-            report(
-                &request.delivery,
-                &session_id,
-                format!("Could not retain Background failure: {storage:#}"),
-            )
-            .await;
-        }
         let succeeded = result.is_ok();
         let _ = sender.send(result.map(|text| BackgroundResult {
             text,
@@ -428,16 +417,6 @@ impl BackgroundManager {
                 if let Ok(Err(error)) = &observed {
                     observation = ObservationContinuity::Lost;
                     let failure = format!("Background session observation failed: {error:#}");
-                    if let Err(storage) =
-                        broker.background_failure("observation_loss", failure.clone())
-                    {
-                        report(
-                            &request.delivery,
-                            &session_id,
-                            format!("Could not retain Background observation loss: {storage:#}"),
-                        )
-                        .await;
-                    }
                     report(&request.delivery, &session_id, failure).await;
                 }
                 match observed {
@@ -470,10 +449,6 @@ impl BackgroundManager {
                             }
                             if let Err(error) = broker.observe_session_event(event) {
                                 observation = ObservationContinuity::Lost;
-                                let _ = broker.background_failure(
-                                    "observation_application",
-                                    format!("{error:#}"),
-                                );
                                 report(
                                     &request.delivery,
                                     &session_id,
@@ -510,7 +485,6 @@ impl BackgroundManager {
             && !native_compaction_observed
             && let Err(error) = broker.auto_compact().await
         {
-            let _ = broker.background_failure("auto_compaction", format!("{error:#}"));
             report(
                 &request.delivery,
                 &session_id,
@@ -524,7 +498,6 @@ impl BackgroundManager {
             if let Some(removed) = removed
                 && let Err(error) = self.retire(removed).await
             {
-                let _ = broker.background_failure("provider_cleanup", format!("{error:#}"));
                 report(
                     &request.delivery,
                     &session_id,
@@ -691,8 +664,11 @@ impl BackgroundManager {
                                 }
                             }
                             Err(error) => {
-                                broker
-                                    .background_failure("observation_loss", format!("{error:#}"))?;
+                                tracing::error!(
+                                    target: "forge::provider",
+                                    event_name = "background.observation.lost",
+                                    error = %format_args!("{error:#}")
+                                );
                                 break;
                             }
                         }
@@ -1009,6 +985,7 @@ impl BackgroundManager {
                 query.data_root,
                 self.diff.clone(),
                 self.syntax.clone(),
+                self.repositories.clone(),
             )
             .await?
             {

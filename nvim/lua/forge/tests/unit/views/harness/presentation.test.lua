@@ -12,6 +12,7 @@ T["harness_file_paging"] = function()
   local expanded, loaded, revision = false, 0, 0
   local requests, notices, pending = {}, {}, {}
   local total, hold = 300, false
+  local unchanged_page = false
   local owner
   local transcript = buffer.scratch()
   local composer = buffer.scratch()
@@ -61,7 +62,10 @@ T["harness_file_paging"] = function()
       eq(params.rows, 2 * vim.api.nvim_win_get_height(window))
       assert(params.width.columns > 0)
       expanded = params.expanded
-      if expanded then loaded = math.min(total, (params.action == "load_more") and loaded + params.rows or math.max(loaded, params.rows)) end
+      if expanded and not unchanged_page then
+        loaded = math.min(total, (params.action == "load_more") and loaded + params.rows or math.max(loaded, params.rows))
+      end
+      unchanged_page = false
       revision = revision + 1
       callback({})
     elseif params.operation == "sync" then callback({ snapshot = snapshot(params.document) })
@@ -127,12 +131,19 @@ T["harness_file_paging"] = function()
   local cursor = vim.api.nvim_win_get_cursor(window)
   local top = vim.fn.line("w0")
   local delivery = table.remove(pending, 1)
+  unchanged_page = true
+  deliver(delivery.params, delivery.callback)
+  wait_until(settled, "metadata-only page did not settle the presentation")
+  eq(loaded, initial)
+  owner.observe_sections()
+  eq(#pending, 1)
+  delivery = table.remove(pending, 1)
   deliver(delivery.params, delivery.callback)
   wait_until(settled, "page delivery did not settle the presentation")
   eq(loaded, initial + 2 * vim.api.nvim_win_get_height(window))
   assert(vim.deep_equal(cursor, vim.api.nvim_win_get_cursor(window)), "page delivery moved cursor")
   assert(top == vim.fn.line("w0"), "page delivery moved viewport")
-  assert(page_count() == 1, "publication fetched another page away from the boundary")
+  assert(page_count() == 2, "publication fetched another page away from the boundary")
 
   vim.api.nvim_win_set_cursor(window, { loaded - math.floor(initial / 2) + 4, 0 })
   vim.cmd("normal! zt")
@@ -296,6 +307,7 @@ T["presentation"] = function()
     loaded_rows = 3, loaded_bytes = #table.concat(history.block[1].text, "\n"),
   }
   requests[1].callback({ transcript = history })
+  wait_until(function() return owner.ready end, "presentation did not finish applying its opening snapshot")
   assert(attached == owner and owner.ready)
   eq(buffer.line(transcript, 1), "native transcript")
   assert(vim.bo[composer].modifiable and not vim.bo[transcript].modifiable)
@@ -788,25 +800,29 @@ end
 T["sections"] = function()
   local client = require("forge.client")
   local expanded, revision, generation = false, 0, 1
+  local section_id = "tools"
   local requests, notices = {}, {}
   local held, deferred = {}, false
   local owner
   local transcript = buffer.scratch()
   local composer = buffer.scratch()
   local window = vim.api.nvim_get_current_win()
+  local tool_lines = {}
+  for index = 1, 65 do tool_lines[index] = "Tool call " .. index end
   vim.api.nvim_win_set_buf(window, transcript)
   local function snapshot(document)
     local value = { document = document, revision = revision, block = {
       { id = "heading", text = { "Tools" }, metadata = {
-        node = { id = "tools", kind = "tool_group", lifecycle = "settled", generation = generation, order = 0, more = false,
-          content_revision = revision, loaded_rows = expanded and 1 or 0, loaded_bytes = 0,
+        node = { id = section_id, kind = "tool_group", lifecycle = "settled", generation = generation, order = 0, more = false,
+          content_revision = revision, loaded_rows = expanded and #tool_lines or 0, loaded_bytes = 0,
           display = expanded and "full" or "heading", default_display = "heading", expansion = expanded },
         target = {}, decoration = {}, editable_region = {},
-        section = { { id = "tools", revision = revision, open = expanded, more = false } },
-        fold = { { id = "tools", start = { row = 0, column = 0 },
-          ["end"] = { block = expanded and "body" or "heading", position = { row = 1, column = 0 } }, closed = not expanded } },
+        section = { { id = section_id, revision = revision, open = expanded, more = false } },
+        fold = { { id = section_id, start = { row = 0, column = 0 },
+          ["end"] = { block = expanded and "body" or "heading",
+            position = { row = expanded and #tool_lines or 1, column = 0 } }, closed = not expanded } },
       } },
-      { id = "body", text = { expanded and "loaded only on demand" or "" },
+      { id = "body", text = tool_lines,
         metadata = { target = {}, decoration = {}, editable_region = {} } },
     } }
     if not expanded then table.remove(value.block) end
@@ -843,7 +859,7 @@ T["sections"] = function()
     return pending.params.operation
   end
   local function body_loaded()
-    return buffer.text(transcript):find("loaded only", 1, true) ~= nil
+    return buffer.line(transcript, 2) == tool_lines[1]
   end
   MiniTest.finally(function() if owner then pcall(owner.close) end end)
   owner = require("forge.views.harness.presentation").open({
@@ -853,7 +869,7 @@ T["sections"] = function()
   }, function() end)
   wait_until(function() return owner.ready end, "section presentation did not become ready")
   eq(owner.transcript.block.heading.metadata.node.display, "heading")
-  assert(not buffer.text(transcript):find("loaded only", 1, true))
+  eq(buffer.lines(transcript), { "Tools" })
   local loading_namespace = vim.api.nvim_get_namespaces()["ForgeHarnessLoading" .. transcript]
   local collapsed_lines = buffer.lines(transcript)
   deferred = true
@@ -875,6 +891,7 @@ T["sections"] = function()
   wait_until(function()
     return body_loaded() and owner.transcript.block.heading.metadata.node.display == "full"
   end, "opening the native fold did not demand its body")
+  eq(vim.api.nvim_buf_get_lines(transcript, 1, -1, false), tool_lines)
   assert(not owner.transcript.fold_loading[window], "loaded fold retained loading state")
   assert(vim.api.nvim_win_get_cursor(window)[1] == 1,
     "section expansion followed the tail instead of retaining its heading")
@@ -884,6 +901,7 @@ T["sections"] = function()
   wait_until(function()
     return not body_loaded()
   end, "closing the native fold retained its body")
+  eq(buffer.lines(transcript), { "Tools" })
   deferred = true
   assert(owner.toggle_heading(window))
   assert(owner.toggle_heading(window))
@@ -921,6 +939,26 @@ T["sections"] = function()
   wait_until(function() return #held > 0 end, "replacement node generation did not request a sync")
   eq(respond(), "sync")
   assert(body_loaded() and not owner.section_failure.tools, "generation replacement became a section failure")
+
+  deferred = false
+  owner.set_section(section_id, false, false)
+  wait_until(function() return not body_loaded() and not owner.syncing end, "closing the replacement fold did not settle")
+  deferred = true
+  for _, next_section in ipairs({ "tools", "settled-tools" }) do
+    owner.sync()
+    wait_until(function() return #held > 0 end, "the snapshot request was not held")
+    assert(owner.toggle_heading(window))
+    local previous_section = section_id
+    section_id, generation, revision = next_section, generation + 1, revision + 1
+    eq(respond(), "sync")
+    wait_until(function() return #held > 0 end, "the stale node request was not delivered")
+    eq(held[1].params.node, previous_section)
+    eq(respond("obsolete section request"), "node")
+    eq(owner.section_failure[previous_section], nil)
+    eq(owner.transcript.fold_loading[window], nil)
+    eq(owner.failure, nil)
+  end
+  eq(notices, {})
   local sequence = 0
   for _, request in ipairs(requests) do
     if request.operation == "node" then
@@ -1104,6 +1142,29 @@ T["open_failure_keeps_composer"] = function()
   assert(fixture.opened[1].failure:find("status fixture failure", 1, true), vim.inspect(fixture.opened))
   wait_until(function() return fixture.owner.closed end, "failed open did not close the presentation")
   assert(vim.api.nvim_buf_is_valid(fixture.composer), "failed open deleted the caller's composer")
+  eq(buffer.line(fixture.composer, 1), "unsent draft")
+end
+
+T["transcript_scroll_keeps_loaded_history"] = function()
+  local fixture = pending_presentation({ ready = false })
+  local opening = fixture.take("open")
+  local transcript = fixture.snapshot(opening.params.document, 0)
+  for index = 1, 65 do
+    transcript.block[index] = {
+      id = "exchange-" .. index, text = { "exchange " .. index },
+      metadata = { target = {}, decoration = {}, editable_region = {} },
+    }
+  end
+  opening.callback({ transcript = transcript, history_has_older = true })
+  wait_until(function() return fixture.owner.ready end, "transcript did not open")
+  vim.api.nvim_win_set_cursor(fixture.window, { 1, 0 })
+  vim.api.nvim_exec_autocmds("WinScrolled", { group = fixture.owner.group })
+  local scrolled = false
+  vim.schedule(function() scrolled = true end)
+  wait_until(function() return scrolled end, "scroll observer did not settle")
+  eq(fixture.pending, {})
+  eq(buffer.line(fixture.transcript, 1), "exchange 1")
+  eq(buffer.line(fixture.transcript, 65), "exchange 65")
   eq(buffer.line(fixture.composer, 1), "unsent draft")
 end
 

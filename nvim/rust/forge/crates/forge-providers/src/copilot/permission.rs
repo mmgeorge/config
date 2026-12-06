@@ -153,29 +153,28 @@ struct Callback {
 
 #[async_trait]
 impl SessionHooks for Callback {
-    /// Route a pre-tool hook to the barrier of the agent that issued the tool.
-    ///
-    /// The hook names no tool call. A subagent's hook names the subagent in its actor metadata
-    /// and reports the subagent's own session ID; a root hook reports the root session.
+    /// Apply the root barrier only to a hook from this binding's native root session.
     async fn on_hook_with_actor(&self, event: HookEvent, actor: HookActor) -> HookOutput {
         let HookEvent::PreToolUse { input, ctx } = event else {
             return self.on_hook(event).await;
         };
-        let child_session =
-            (input.session_id != ctx.session_id.as_str()).then_some(input.session_id.as_str());
-        let tool = match actor.agent_id().or(child_session) {
-            Some(native_agent) => NativeToolIdentity::ChildHook(native_agent),
-            None => NativeToolIdentity::RootHook,
-        };
-        match self.context.before_tool_native(tool).await {
-            Ok(()) => HookOutput::None,
-            Err(_) => HookOutput::PreToolUse(PreToolUseOutput {
+        if actor.agent_id().is_some()
+            || input.session_id != ctx.session_id.as_str()
+            || self
+                .context
+                .before_tool_native(NativeToolIdentity::RootHook)
+                .await
+                .is_err()
+        {
+            HookOutput::PreToolUse(PreToolUseOutput {
                 permission_decision: Some("deny".into()),
                 permission_decision_reason: Some(HOST_BARRIER_DENIAL.into()),
                 modified_args: None,
                 additional_context: None,
                 suppress_output: None,
-            }),
+            })
+        } else {
+            HookOutput::None
         }
     }
 }

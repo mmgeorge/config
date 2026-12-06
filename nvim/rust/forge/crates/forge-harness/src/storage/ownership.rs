@@ -5,12 +5,24 @@ use std::collections::{HashMap, HashSet};
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
 pub(crate) struct PreparedRollback {
+    legacy: Option<LegacyRollback>,
+    indexed: Option<IndexedRollback>,
+}
+
+struct LegacyRollback {
     session: crate::session::HarnessSession,
     expected_session: String,
     expected_exchanges: Vec<(String, String, Option<i64>)>,
     updates: Vec<Exchange>,
     /// Session rows recorded during the rolled-back interactions, as stored and as re-owned.
     retired_events: Vec<RetiredSessionEvent>,
+}
+
+/// Carry the indexed provider, history, and task boundary until rollback commits.
+pub(in crate::storage) struct IndexedRollback {
+    pub(in crate::storage) replacement: crate::session::HarnessSession,
+    pub(in crate::storage) evidence: String,
+    pub(in crate::storage) roots: Vec<String>,
 }
 
 /// Move one session row into the rolled-back history it was recorded during.
@@ -21,7 +33,25 @@ struct RetiredSessionEvent {
 }
 
 impl PreparedRollback {
+    pub(super) fn validate_owner(&self, store: &SqliteStore, session_id: &str) -> Result<()> {
+        if let Some(indexed) = &self.indexed {
+            ensure!(indexed.replacement.id == session_id, "rollback belongs to another session");
+            let owner = indexed.replacement.lease_owner.as_deref().context("rollback has no session lease")?;
+            store.session_owner(session_id, owner)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        if let Some(indexed) = &self.indexed {
+            return SqliteStore::apply_indexed_rollback(transaction, indexed);
+        }
+        self.legacy.as_ref().context("rollback has no history boundary")?.apply(transaction)
+    }
+}
+
+impl LegacyRollback {
+    fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
         use rusqlite::params;
         let payload: String = transaction.query_row(
             "SELECT payload FROM session_record WHERE id=?1",
@@ -127,6 +157,9 @@ impl SqliteStore {
         session_id: &str,
         roots: &[String],
     ) -> Result<()> {
+        if self.uses_event_history() {
+            return self.read_snapshot(|| Self::indexed_rollback_scope(&self.connection, session_id, roots).map(|_| ()));
+        }
         self.require_settled_from(
             session_id,
             roots.iter().map(|id| (id.clone(), None, None)).collect(),
@@ -137,6 +170,9 @@ impl SqliteStore {
     ///
     /// The parent itself may still be finalizing; this is the precondition for committing it.
     pub(crate) fn require_settled_descendants(&self, parent: &Exchange) -> Result<()> {
+        if self.uses_event_history() {
+            return self.require_event_descendants(&parent.session_id, &parent.id);
+        }
         self.require_settled_from(
             &parent.session_id,
             parent
@@ -152,6 +188,67 @@ impl SqliteStore {
                 })
                 .collect(),
         )
+    }
+
+    fn require_event_descendants(&self, session_id: &str, parent_id: &str) -> Result<()> {
+        use rusqlite::{OptionalExtension, params};
+        let pending = self.connection.query_row(
+            "WITH RECURSIVE descendants(parent_id, exchange_id) AS (
+                 SELECT edge.parent_exchange_id, edge.child_exchange_id
+                 FROM exchange AS parent JOIN delegation AS edge ON edge.parent_exchange_id = parent.id
+                 WHERE parent.id = ?1 AND parent.session_id = ?2 AND edge.report_state <> 'retired'
+                 UNION
+                 SELECT edge.parent_exchange_id, edge.child_exchange_id
+                 FROM descendants JOIN delegation AS edge ON edge.parent_exchange_id = descendants.exchange_id
+                 WHERE edge.report_state <> 'retired'
+             )
+             SELECT descendants.parent_id,
+                 COALESCE(child.session_id, (
+                     SELECT json_extract(admitted.details, '$.child_session_id')
+                     FROM exchange AS assigning
+                     JOIN session_event AS admitted ON admitted.session_id = assigning.session_id
+                         AND admitted.exchange_id = assigning.id AND admitted.kind = 'delegation'
+                     WHERE assigning.id = descendants.parent_id
+                         AND admitted.item_id = descendants.exchange_id
+                 )),
+                 descendants.exchange_id, child.state,
+                 EXISTS (
+                     SELECT 1 FROM session_event AS requested
+                     WHERE requested.exchange_id = child.id AND requested.kind = 'turn_requested'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM session_event AS finished
+                           WHERE finished.turn_id = requested.turn_id AND finished.kind = 'turn_finished'
+                       )
+                 ) AS has_open_turn
+             FROM descendants LEFT JOIN exchange AS child ON child.id = descendants.exchange_id
+             WHERE child.id IS NULL OR child.state IN ('queued', 'running', 'finalizing') OR has_open_turn
+             LIMIT 1",
+            params![parent_id, session_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?)),
+        ).optional()?;
+        if let Some((parent_id, child_session, exchange_id, state, has_open_turn)) = pending {
+            let child_session = child_session.with_context(|| {
+                format!("delegation for exchange {exchange_id} has no retained child identity")
+            })?;
+            let (agent_id, obligation) = if state.is_none() {
+                (child_session, DescendantObligation::Missing)
+            } else {
+                let obligation = if has_open_turn {
+                    DescendantObligation::RunningTurn
+                } else {
+                    DescendantObligation::Unfinished
+                };
+                (crate::session::HarnessSession::primary_agent_id(&child_session), obligation)
+            };
+            return Err(DescendantUnsettled {
+                parent_exchange_id: Some(parent_id),
+                agent_id,
+                exchange_id,
+                state: state.map(|value| serde_json::from_value(serde_json::Value::String(value))).transpose()?,
+                obligation,
+            }.into());
+        }
+        Ok(())
     }
 
     /// Walk a delegation tree from exchange identities with their known referencing parent.
@@ -221,6 +318,14 @@ impl SqliteStore {
         session: &crate::session::HarnessSession,
         roots: &[String],
     ) -> Result<PreparedRollback> {
+        if self.uses_event_history() {
+            let owner = self.session_lock.get(&session.id).context("rollback requires the session lock")?;
+            ensure!(session.lease_owner.as_deref() == Some(owner.client_id.as_str()), "Harness session lease ownership changed");
+            return Ok(PreparedRollback {
+                legacy: None,
+                indexed: Some(self.prepare_indexed_rollback(session, roots)?),
+            });
+        }
         use crate::exchange::HistoryDisposition;
         let session_id = &session.id;
         let expected_session: String = self.connection.query_row(
@@ -281,11 +386,14 @@ impl SqliteStore {
             None => Vec::new(),
         };
         Ok(PreparedRollback {
-            session: session.clone(),
-            expected_session,
-            expected_exchanges,
-            updates,
-            retired_events,
+            indexed: None,
+            legacy: Some(LegacyRollback {
+                session: session.clone(),
+                expected_session,
+                expected_exchanges,
+                updates,
+                retired_events,
+            }),
         })
     }
 
@@ -336,6 +444,7 @@ impl SqliteStore {
         roots: &[String],
     ) -> Result<()> {
         let prepared = self.prepare_rollback(session, roots)?;
+        prepared.validate_owner(self, &session.id)?;
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -346,6 +455,9 @@ impl SqliteStore {
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     pub(crate) fn checkpoint_owner(&self, session_id: &str, exchange_id: &str) -> Result<String> {
+        if self.uses_event_history() {
+            return self.indexed_checkpoint_owner(session_id, exchange_id);
+        }
         let records = self.list_exchange_without_tool_output(
             "SELECT payload FROM exchange_record WHERE session_id=?1",
             [session_id],
@@ -409,10 +521,12 @@ impl SqliteStore {
             !owner.session_id().is_empty(),
             "timeline owner requires a session identity"
         );
-        if let Some(exchange_id) = owner.exchange_id() {
-            let exchange = self
-                .load_exchange_metadata(exchange_id)?
-                .context("timeline event owner does not exist")?;
+        if let crate::timeline::TimelineOwner::Exchange { exchange_id, node_count, .. } = owner {
+            let exchange = if self.uses_event_history() && *node_count != 0 {
+                self.load_event_exchange_with_message_nodes(exchange_id)?
+            } else {
+                self.load_exchange_metadata(exchange_id)?
+            }.context("timeline event owner does not exist")?;
             owner.validate_exchange(&exchange)?;
         }
         Ok(())
@@ -432,9 +546,11 @@ mod tests {
     fn unsettled_descendant_is_identified_until_it_finishes() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let mut store = super::SqliteStore::open(temporary.path())?;
-        store.save_session(&super::super::test::session("session", "workspace"))?;
+        let root = super::super::test::session("session", "workspace");
+        store.save_session(&root)?;
         store.save_agent_run(&Agent::primary("session", 0))?;
-        let agent = Agent::pending("session", "explorer", "explorer", 1);
+        let mut agent = Agent::pending("session", "explorer", "explorer", 1);
+        agent.selection = Some(super::super::test::managed_child_selection(&root, "explorer")?);
         let mut parent =
             crate::exchange::Exchange::agent_admission("session", 1, "delegate".into(), 1);
         let task = AgentTask {
@@ -455,15 +571,24 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        store.save_exchange(&parent)?;
-        parent.append_agent_task(&task)?;
-        store.connection().execute_batch(
+        let triggers = if store.uses_event_history() {
+            store.save_event_exchange_opening(&parent)?;
+            "CREATE TEMP TRIGGER forbid_delegation_parent_rewrite BEFORE UPDATE ON exchange
+             WHEN OLD.session_id='session'
+             BEGIN SELECT RAISE(ABORT,'delegation rewrote the parent'); END;
+             CREATE TEMP TRIGGER refuse_admitted_task BEFORE INSERT ON session_event
+             WHEN NEW.kind='assignment_opened'
+             BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;"
+        } else {
+            store.save_exchange(&parent)?;
             "CREATE TEMP TRIGGER forbid_delegation_parent_rewrite BEFORE UPDATE ON exchange_record
              WHEN OLD.agent_id='session:agent:primary'
              BEGIN SELECT RAISE(ABORT,'delegation rewrote the parent'); END;
              CREATE TEMP TRIGGER refuse_admitted_task BEFORE INSERT ON agent_task_record
-             BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;"
+        };
+        parent.append_agent_task(&task)?;
+        store.connection().execute_batch(triggers)?;
         let failed = store.admit_agent_task(&agent, &task, &parent, None).unwrap_err();
         assert!(format!("{failed:#}").contains("child task unavailable"));
         assert!(store.load_exchange(&task.id)?.is_none());
@@ -475,19 +600,22 @@ mod tests {
         let saved = store.load_exchange(&parent.id)?.context("committed parent")?;
         assert_eq!(saved.source_node_count(), 1);
         assert_eq!(saved.source_node(0).map(crate::exchange::ExchangeNode::id), parent.source_node(0).map(crate::exchange::ExchangeNode::id));
+        let mut child = store.load_exchange(&task.id)?.context("child admitted")?;
+        if store.uses_event_history() {
+            assert_eq!(child.session_id, agent.id);
+        }
         let error = store.require_settled_descendants(&parent).unwrap_err();
         let unsettled = error
             .downcast_ref::<DescendantUnsettled>()
             .context("the guard reports a typed descendant")?;
         assert_eq!(unsettled.exchange_id, task.id);
-        assert_eq!(unsettled.agent_id, agent.id);
+        assert_eq!(unsettled.agent_id, child.agent_id);
         assert_eq!(
             unsettled.parent_exchange_id.as_deref(),
             Some(parent.id.as_str())
         );
         assert_eq!(unsettled.obligation, DescendantObligation::Unfinished);
         assert!(!format!("{error:#}").contains("rollback"));
-        let mut child = store.load_exchange(&task.id)?.context("child admitted")?;
         child.finish(crate::exchange::ExchangeOutcome::Cancelled, 2)?;
         let mut cancelled = task.clone();
         cancelled.state = crate::exchange::ExchangeState::Cancelled;

@@ -878,9 +878,9 @@ async fn unregistered_child_work_preserves_root_authority() {
     assert_eq!(permission.observed.lock().unwrap().len(), 1);
 }
 
-/// A child tool update or request cannot affect the successor root after the child completes.
+/// An announced native child never acquires a turn or permission authority.
 #[tokio::test]
-async fn retired_child_work_preserves_successor_root() {
+async fn announced_native_child_work_preserves_root_authority() {
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     send_child_update(
         &state,
@@ -888,7 +888,7 @@ async fn retired_child_work_preserves_successor_root() {
         json!({"sessionUpdate":"subagent_spawned","subagentSessionId":"child"}),
     )
     .await;
-    assert!(state.address("child").await.is_some());
+    assert!(state.address("child").await.is_none());
     send_child_update(
         &state,
         "child",
@@ -902,24 +902,6 @@ async fn retired_child_work_preserves_successor_root() {
     )
     .await;
     assert!(state.address("child").await.is_none());
-    assert!(!drain(&mut stream).is_empty());
-    state
-        .finish(forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        })
-        .await
-        .unwrap();
-
-    let scope = InvocationScope::new(
-        forge_provider_api::testing::root_thread("fixture"),
-        "successor-exchange",
-    );
-    let binding = forge_provider_api::BindingId::new("fixture-binding").unwrap();
-    let (sink, mut successor_stream) = events::channel(binding, scope);
-    state
-        .begin_native("root", sink, permission.clone())
-        .await
-        .unwrap();
     send_child_update(
         &state,
         "child",
@@ -931,7 +913,7 @@ async fn retired_child_work_preserves_successor_root() {
         "cancelled"
     );
     assert!(!state.execution_started().await);
-    assert!(drain(&mut successor_stream).is_empty());
+    assert!(drain(&mut stream).is_empty());
     assert!(permission.observed.lock().unwrap().is_empty());
 
     assert_eq!(

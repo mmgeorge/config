@@ -170,6 +170,7 @@ mod tests {
     #[tokio::test]
     async fn calls_fail_without_an_origin_or_a_message_route() {
         let invocation = || ControlToolInvocation {
+            item_id: None,
             call_id: None,
             name: NAME.into(),
             arguments: json!({"message": "The cache key is wrong."}).into(),

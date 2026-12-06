@@ -1080,6 +1080,7 @@ pub struct PlanFileStore {
     >,
     _lease: crate::storage::state::StateLease,
     root: PathBuf,
+    state_root: PathBuf,
     workspace: PathBuf,
 }
 
@@ -1230,11 +1231,23 @@ impl PlanFileStore {
     pub fn new(root: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let lease = crate::storage::state::StateLease::open(&root)?;
+        let state_root = crate::storage::state::directory(&root);
+        Self::with_state(root, workspace.into(), state_root, lease)
+    }
+
+    /// Use the disposable directory and lease selected by a validated history store.
+    pub(crate) fn with_state(
+        root: PathBuf,
+        workspace: PathBuf,
+        state_root: PathBuf,
+        lease: crate::storage::state::StateLease,
+    ) -> Result<Self> {
         let root = dunce::canonicalize(root)?;
         Ok(Self {
             _lease: lease,
             root,
-            workspace: workspace.into(),
+            state_root: dunce::canonicalize(state_root)?,
+            workspace,
             implementation_report_cache: Default::default(),
             review_cache: Default::default(),
         })
@@ -2041,7 +2054,7 @@ impl PlanFileStore {
                 && component.next().is_none(),
             "invalid Harness session identifier"
         );
-        let directory = crate::storage::state::directory(&self.root)
+        let directory = self.state_root
             .join("plans")
             .join(session_id);
         if directory.exists() {
@@ -2049,7 +2062,7 @@ impl PlanFileStore {
                 format!("delete session plan directory {}", directory.display())
             })?;
         }
-        let directory = crate::storage::state::directory(&self.root)
+        let directory = self.state_root
             .join(authoring::AUTHORING_ROOT)
             .join(session_id);
         if directory.exists() {
@@ -2117,7 +2130,7 @@ impl PlanFileStore {
     }
 
     fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
-        crate::storage::state::directory(&self.root)
+        self.state_root
             .join("plans")
             .join(session_id)
             .join(plan_id)

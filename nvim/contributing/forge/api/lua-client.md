@@ -146,7 +146,7 @@ Ensure the runtime and requested initial-session workflow. `callback` is optiona
 
 `services_only = true` returns `{ initialized = true }` without a session. Otherwise the callback receives a session snapshot. An explicit `session_id` resumes that ID, including when another session is already initialized. An explicit new-session choice creates a new session. Concurrent callers retain their own choices. No explicit-target failure selects another session.
 
-An interactive session snapshot can arrive before provider startup completes. Startup attaches provider observation asynchronously and opens no native conversation, so a new chat has no provider thread identity until its first input opens one. The resolved identity then reaches the client in the next session snapshot. Startup failures arrive as session `backend_event` errors and are also returned by MCP inspection. Service-only initialization does not start a provider conversation either.
+An interactive session snapshot can arrive before provider startup completes. Startup attaches provider observation and opens or resumes the conversation asynchronously. The provider thread identity appears in a subsequent session snapshot. The first input uses the established conversation and starts its first turn. Startup failures arrive as session `provider_event` errors and are also returned by MCP inspection. Service-only initialization prepares shared services without selecting a provider conversation.
 
 The first interactive initialization with no options uses the configured initial-session workflow. This convenience belongs to opening the Harness UI. General requests use service-only initialization and cannot invoke it as a side effect.
 

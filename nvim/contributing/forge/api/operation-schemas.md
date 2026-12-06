@@ -852,6 +852,16 @@ Select `operation = "sync"`. The native declaration is in [PresentationRequest](
 
 Producer: [nvim/lua/forge/views/harness/presentation.lua:540](../../../../nvim/lua/forge/views/harness/presentation.lua).
 
+## session.document / PresentationRequest / history_older
+
+Use the applied transcript revision. The summary-backed transcript responds to this compatibility operation as an ordinary synchronization.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"history_older"` | Required discriminator |
+| `document` | `DocumentId` | Required |
+| `revision` | `DocumentRevision` | Required |
+
 ## session.document / PresentationRequest / staging
 
 Select `operation = "staging"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).

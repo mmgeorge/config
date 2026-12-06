@@ -20,12 +20,19 @@ async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result
     let (opening, _, _) = broker
         .test_stage_interaction_for_turn("Fresh opening", true, 1)
         .await?;
-    broker.store.save_exchange(&opening)?;
+    if broker.store.uses_event_history() {
+        broker.store.save_event_exchange_opening(&opening)?;
+    } else {
+        broker.store.save_exchange(&opening)?;
+    }
     let live = broker.observer.publish_opening_state(&broker, &opening)?;
     let full = broker.snapshot()?;
     assert!(live.timeline.is_empty());
     assert!(live.continuation_source.is_empty());
-    assert!(!full.timeline.is_empty());
+    assert!(full.timeline.iter().any(|entry| matches!(
+        entry,
+        crate::timeline::TimelineEntry::Exchange { exchange, .. } if exchange.id == opening.id
+    )));
     let mut expected = serde_json::to_value(&full)?;
     expected["snapshot_revision"] = json!(live.snapshot_revision);
     expected["agent"]["revision"] = json!(live.agent.revision);
@@ -48,8 +55,14 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         let (mut original, _, _) = broker
             .test_stage_interaction_for_turn("Choose a format then produce a sample", true, 1)
             .await?;
+        let indexed = broker.store.uses_event_history();
+        if indexed {
+            broker.store.save_event_exchange_opening(&original)?;
+        }
         broker.begin_exchange_runtime(&mut original, 1)?;
-        broker.store.save_exchange(&original)?;
+        if !indexed {
+            broker.store.save_exchange(&original)?;
+        }
         let question_id = broker
             .questions
             .ask(
@@ -135,6 +148,26 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         assert_eq!(exchanges[0].id, original.id);
         assert_eq!(exchanges[0].state(), ExchangeState::Complete);
         assert_eq!(exchanges[0].turn.len(), 2);
+        if indexed {
+            let connection = crate::storage::test::raw_connection(data.path())?;
+            let mut statement = connection.prepare(
+                "SELECT kind FROM session_event
+                 WHERE session_id = ?1 AND exchange_id = ?2
+                   AND kind IN ('turn_requested', 'exchange_closed')
+                 ORDER BY event_id",
+            )?;
+            let phase: Vec<String> = statement
+                .query_map(rusqlite::params![broker.session.id, original.id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if answer_before_completion {
+                assert_eq!(
+                    phase,
+                    ["turn_requested", "exchange_closed", "turn_requested", "exchange_closed"]
+                );
+            } else {
+                assert_eq!(phase, ["turn_requested", "turn_requested", "exchange_closed"]);
+            }
+        }
         assert!(
             !broker.question_discussion,
             "required continuation used the temporary Ask model"
@@ -156,7 +189,8 @@ async fn admission_precedes_preparation_and_settles_success_failure_and_cancella
             fail: outcome == "fail",
         });
         let tool_ran = Arc::new(AtomicBool::new(false));
-        let provider_fixture = checkpoint_fixture(
+        broker.provider = checkpoint_fixture(
+            &broker,
             repository.path().to_owned(),
             Some(preparation.clone()),
             Arc::new(Notify::new()),
@@ -164,8 +198,7 @@ async fn admission_precedes_preparation_and_settles_success_failure_and_cancella
             Default::default(),
             None,
             false,
-        )?;
-        broker.provider = provider_fixture.provider_handle();
+        );
         let (sink, mut stream) = publication::channel();
         broker.event_sink = Some(sink);
         let session_id = broker.session.id.clone();
@@ -238,7 +271,12 @@ async fn admission_precedes_preparation_and_settles_success_failure_and_cancella
             )
         }
         .await;
-        observed?;
+        observed.with_context(|| match &result {
+            Ok(_) => format!("{outcome} fixture completed before the preparation probe settled"),
+            Err(error) => {
+                format!("{outcome} fixture failed before the preparation probe settled: {error:#}")
+            }
+        })?;
         match outcome {
             "complete" => {
                 result?;
@@ -293,6 +331,7 @@ async fn usage_exchange(
     now_ms: i64,
 ) -> Result<forge_provider_api::usage::TokenUsage> {
     use crate::provider::{ProviderEvent, TurnEvent};
+    use forge_provider_api::{TurnResult, turn::TurnOutcome};
     let (mut exchange, _, _) = broker
         .test_stage_interaction_for_turn(prompt, true, now_ms)
         .await?;
@@ -301,23 +340,58 @@ async fn usage_exchange(
         exchange.id.clone(),
     );
     let address = crate::provider::test_support::address(&scope);
-    let started = TurnEvent::Started(forge_provider_api::turn::TurnStarted {
-        started_at_ms: now_ms,
-    });
+    let indexed = broker.store.uses_event_history();
+    if indexed {
+        broker.store.save_event_exchange_opening(&exchange)?;
+        crate::storage::test::seed_event_turn_request(&broker.store, &scope, now_ms)?;
+    }
+    let started = TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms));
     let usage = report_list.iter().cloned().map(TurnEvent::Usage);
+    let event_scope = address.scope.clone().into();
     for event in std::iter::once(started).chain(usage) {
-        exchange.observe_provider_event(
-            &address.scope.clone().into(),
+        let observation = exchange.observe_provider_evidence(
+            &event_scope,
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
                 event,
             },
             now_ms,
+            Vec::new(),
         )?;
+        if indexed {
+            if let Some(start) = &observation.turn_start {
+                assert!(broker.store.save_native_turn_start(&exchange, start)?);
+            }
+            if let Some(usage) = &observation.usage {
+                broker.store.save_usage_report(&exchange, usage)?;
+            }
+        }
+    }
+    if indexed {
+        let receipt = crate::provider::test_support::completed_turn(
+            scope,
+            TurnResult::new(
+                TurnOutcome::Interrupted,
+                now_ms,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )?,
+        )?;
+        let terminal = exchange
+            .prepare_terminal_turn(&address, &receipt, now_ms)?
+            .context("usage fixture has no terminal turn")?;
+        broker.store.save_terminal_turn(&exchange, &terminal)?;
+        exchange.apply_terminal_turn(&terminal);
     }
     exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, now_ms)?;
-    broker.store.save_exchange(&exchange)?;
+    if indexed {
+        broker.store.save_event_exchange_close(&exchange)?;
+    } else {
+        broker.store.save_exchange(&exchange)?;
+    }
     Ok(broker
         .store
         .load_exchange(&exchange.id)?

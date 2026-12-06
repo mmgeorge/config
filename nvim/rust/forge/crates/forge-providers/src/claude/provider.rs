@@ -237,6 +237,41 @@ impl ClaudeBinding {
         }
         Ok(())
     }
+
+    /// Inspect the persisted transcript while the caller holds this idle binding's operation.
+    async fn contains_history_checkpoint(
+        &self,
+        context: &OperationContext,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+        operation: ProviderOperation,
+    ) -> Result<bool, ProviderError> {
+        context.check_admission(operation)?;
+        self.state.ensure_admission(operation)?;
+        self.sink.check()?;
+        if self.binding.provider_session_id.as_ref() != Some(history) {
+            return Ok(false);
+        }
+        let Some(journal) = self.repair.clone() else {
+            return Ok(false);
+        };
+        self.require_idle(operation).await?;
+        let live_checkpoint = self
+            .fork_point
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let checkpoint = checkpoint.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            journal.contains_checkpoint(checkpoint.as_str(), live_checkpoint.as_deref())
+        })
+        .await
+        .map_err(|error| super::recovery::failure(operation, error.into()))?
+        .map_err(|error| super::recovery::failure(operation, error))?;
+        context.check_admission(operation)?;
+        self.state.ensure_admission(operation)?;
+        Ok(found)
+    }
 }
 
 /// Retain one operation's immutable completion across dropped and repeated awaits.
@@ -538,7 +573,8 @@ impl ClaudeProvider {
         let provider = self.clone();
         let binding = match source {
             forge_provider_api::ForkSource::Binding(binding) => Some(binding),
-            forge_provider_api::ForkSource::Checkpoint { .. } => None,
+            forge_provider_api::ForkSource::Checkpoint { .. }
+            | forge_provider_api::ForkSource::BindingCheckpoint { .. } => None,
         };
         let disposition = if binding.is_some() {
             FailureDisposition::Invalidated
@@ -1192,6 +1228,45 @@ impl ClaudeProvider {
             ProviderOperation::ThreadFork,
             &request.target.configuration.resources.mcp,
         )?;
+        let checkpoint_source = match &request.source {
+            forge_provider_api::ForkSource::BindingCheckpoint {
+                binding,
+                provider_session_id,
+                checkpoint,
+            } => Some((
+                self.binding(binding, ProviderOperation::ThreadFork)?,
+                provider_session_id,
+                checkpoint,
+            )),
+            forge_provider_api::ForkSource::Binding(_)
+            | forge_provider_api::ForkSource::Checkpoint { .. } => None,
+        };
+        let checkpoint_admission = if let Some((source, history, checkpoint)) = &checkpoint_source {
+            if request.target.thread_id == source.owner {
+                return Err(failure(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::WrongInvocation,
+                ));
+            }
+            let operation = source.operation.lock().await;
+            if !source
+                .contains_history_checkpoint(
+                    &context,
+                    history,
+                    checkpoint,
+                    ProviderOperation::ThreadFork,
+                )
+                .await?
+            {
+                return Err(failure(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::Rejected,
+                ));
+            }
+            Some(operation)
+        } else {
+            None
+        };
         let cleanup = self.cleanup.scope();
         let profile = cleanup.retain_profile(super::profile::create(
             &self.runtime_root,
@@ -1236,6 +1311,20 @@ impl ClaudeProvider {
                     .fork(&target_id, fork_point, options, &cleanup)
                     .await
             }
+            forge_provider_api::ForkSource::BindingCheckpoint { checkpoint, .. } => {
+                let (source, _, _) = checkpoint_source
+                    .as_ref()
+                    .expect("a binding checkpoint has a validated source");
+                source
+                    .conversation
+                    .fork(
+                        &target_id,
+                        Some(checkpoint.as_str().to_owned()),
+                        options,
+                        &cleanup,
+                    )
+                    .await
+            }
             forge_provider_api::ForkSource::Checkpoint {
                 provider_session_id,
                 checkpoint,
@@ -1264,6 +1353,7 @@ impl ClaudeProvider {
                 .await
             }
         };
+        drop(checkpoint_admission);
         let collected = cleanup.shutdown().await;
         let result = match (result, collected) {
             (Ok(()), Ok(())) => Ok(()),
@@ -2451,6 +2541,22 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 async move { provider.fork_session(worker_context, request).await },
                 move |interruption| cleanup_provider.interrupt_fork(source, interruption),
             )
+            .await
+    }
+
+    async fn thread_contains_checkpoint(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+    ) -> Result<bool, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        let session = self.binding(binding, OPERATION)?;
+        let _operation = session.operation.lock().await;
+        session
+            .contains_history_checkpoint(&context, history, checkpoint, OPERATION)
             .await
     }
 

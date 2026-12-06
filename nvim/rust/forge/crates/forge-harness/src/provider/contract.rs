@@ -316,6 +316,8 @@ pub struct ProviderForkRequest {
     pub source: ProviderRequest,
     pub target_harness_session_id: String,
     pub checkpoint_id: Option<String>,
+    /// Supplements an inherited checkpoint with the exact binding that proved membership.
+    pub(crate) checkpoint_binding: Option<forge_provider_api::BindingId>,
     /// Distinguishes native attempts for one target. The bridge retains the first request and
     /// outcome under each operation identity, so a later attempt needs an identity of its own.
     pub attempt_id: String,

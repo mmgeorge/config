@@ -506,7 +506,8 @@ impl AcpProvider {
         let provider = self.clone();
         let binding = match source {
             forge_provider_api::ForkSource::Binding(binding) => Some(binding),
-            forge_provider_api::ForkSource::Checkpoint { .. } => None,
+            forge_provider_api::ForkSource::Checkpoint { .. }
+            | forge_provider_api::ForkSource::BindingCheckpoint { .. } => None,
         };
         let disposition = if binding.is_some() {
             FailureDisposition::Invalidated

@@ -64,6 +64,20 @@ fn observation_provider(
     )
 }
 
+fn install_observation_provider(
+    broker: &mut HarnessBroker,
+    native: &Arc<crate::provider::test_support::EventFixtureProvider>,
+) -> Arc<crate::provider::Provider> {
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native.clone(),
+    );
+    broker.set_provider_for_test(provider.clone());
+    provider
+}
+
 /// Open the root native binding through the owner's first prompt and wait for it to settle.
 ///
 /// Interactive sessions open their native binding lazily at the first prompt, so a fixture
@@ -96,7 +110,9 @@ async fn open_root_binding_through_prompt(
     }
     .await;
     controller.attach_input(message_sink).await?;
-    let prior_exchange_count = controller.broker.lock().await.snapshot()?.root_exchanges().count();
+    let store = SqliteStore::read_only(&controller.data_root)?;
+    let session = controller.observer.session_id();
+    let prior_exchange_count = store.list_exchange_metadata(session)?.len();
     prompt::apply(
         controller,
         Request {
@@ -112,9 +128,10 @@ async fn open_root_binding_through_prompt(
             let settled = {
                 let broker = controller.broker.lock().await;
                 let snapshot = broker.snapshot()?;
+                let exchanges = store.list_exchange_metadata(session)?;
                 matches!(snapshot.status, SessionPhase::Idle)
-                    && snapshot.root_exchanges().count() == prior_exchange_count + 1
-                    && snapshot.root_exchanges().next_back().is_some_and(|exchange| {
+                    && exchanges.len() == prior_exchange_count + 1
+                    && exchanges.last().is_some_and(|exchange| {
                         exchange.state() == crate::exchange::ExchangeState::Complete
                     })
             };
@@ -161,9 +178,7 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     let foreground = Arc::new(ForegroundObservationLoss::default());
     let owner = ThreadOwner::root(&session_id);
     let provider = observation_provider(Some(foreground.clone()));
-    let _provider_fixture =
-        crate::provider::test_support::ProviderTestSession::from_native(provider.clone())?;
-    broker.set_provider_for_test(_provider_fixture.provider_handle());
+    install_observation_provider(&mut broker, &provider);
     let presentation = broker.presentation();
     let document = DocumentId("transcript:observation-loss".into());
     let opened = presentation.lock().unwrap().open(
@@ -288,9 +303,10 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     );
     let snapshot = broker.snapshot()?;
     assert!(matches!(snapshot.status, SessionPhase::Idle));
-    assert_eq!(snapshot.root_exchanges().count(), 1, "accepted input was replayed");
+    let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
+    assert_eq!(exchanges.len(), 1, "accepted input must retain exactly one exchange");
     assert_eq!(
-        snapshot.root_exchanges().next().expect("accepted exchange").state(),
+        exchanges[0].state(),
         crate::exchange::ExchangeState::Failed
     );
     drop(broker);
@@ -389,9 +405,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
             .expect("fixture operation identity is nonempty"),
     };
     let provider = observation_provider(None);
-    let _provider_fixture =
-        crate::provider::test_support::ProviderTestSession::from_native(provider.clone())?;
-    broker.set_provider_for_test(_provider_fixture.provider_handle());
+    install_observation_provider(&mut broker, &provider);
     let controller = SessionController::new(broker).await?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     controller.attach_session_events(&message_sink).await?;
@@ -506,25 +520,16 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     }
     .await?;
     let store = SqliteStore::read_only(&controller.data_root)?;
-    let stored = store.list_session_event(&session_id)?;
-    let compaction = stored
-        .iter()
-        .find_map(|record| match &record.detail {
-            crate::timeline::SessionEventKind::Compaction { compaction }
-                if compaction.id == "durable-observation" =>
-            {
-                Some(compaction)
-            }
-            _ => None,
-        })
+    let thread_id = owner.thread_id();
+    let persisted = store.load_session_compaction(&session_id, thread_id.as_str(), "durable-observation")?
         .context("session observation was not persisted")?;
+    let crate::timeline::SessionEventKind::Compaction { compaction } = persisted.detail else {
+        anyhow::bail!("durable observation did not retain a compaction");
+    };
     assert_eq!(compaction.state, CompactionState::Completed);
     assert_eq!(compaction.result.context_tokens_before, Some(100));
     assert_eq!(compaction.result.context_tokens_after, Some(25));
-    assert!(!stored.iter().any(|record| matches!(
-        &record.detail, crate::timeline::SessionEventKind::Compaction { compaction }
-        if compaction.id == "late-turn-compaction"
-    )));
+    assert!(store.load_session_compaction(&session_id, thread_id.as_str(), "late-turn-compaction")?.is_none());
     let exchange = store
         .load_exchange(&exchange.id)?
         .context("compaction owner missing")?;
@@ -578,14 +583,18 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
     let session = broker.snapshot()?.session.id;
     let owner = ThreadOwner::root(&session);
     let native = observation_provider(None);
-    let provider_fixture =
-        crate::provider::test_support::ProviderTestSession::from_native(native.clone())?;
-    let provider = provider_fixture.provider_handle();
-    broker.set_provider_for_test(provider.clone());
+    let provider = install_observation_provider(&mut broker, &native);
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let observed = delivered.clone();
     let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
+        while let Some(frame) = output.recv().await? {
+            let event: Value = serde_json::from_slice(frame.bytes())?;
+            if event["event"] == "provider_event" {
+                observed.lock().unwrap().push(event["payload"].clone());
+            }
+        }
         Ok::<_, anyhow::Error>(())
     });
     controller.attach_session_events(&sink).await?;
@@ -606,23 +615,24 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
         })
         .await?;
     let bound = std::time::Duration::from_secs(2);
-    let terminal_changes = || -> Result<Vec<serde_json::Value>> {
-        Ok(controller
-            .publications
-            .after(None, std::num::NonZeroU16::new(100).unwrap())?
-            .iter()
-            .map(|publication| publication.event().payload.clone())
-            .filter(|payload| payload["kind"] == "terminals_changed")
-            .collect())
+    let retains_terminal = |payload: &Value| {
+        payload["data"]["terminal"].as_array().is_some_and(|terminal| {
+            terminal.iter().any(|entry| entry["id"] == "held-terminal")
+        })
     };
-    tokio::time::timeout(bound, async {
-        while terminal_changes()?.is_empty() {
+    let inventory = tokio::time::timeout(bound, async {
+        loop {
+            let observed = delivered.lock().unwrap().iter().position(|payload| {
+                payload["kind"] == "terminals_changed" && retains_terminal(payload)
+            });
+            if let Some(position) = observed {
+                break position;
+            }
             tokio::task::yield_now().await;
         }
-        Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("terminal inventory never reached the owner")??;
+    .context("terminal inventory never reached the client")?;
 
     let result = tokio::time::timeout(
         bound,
@@ -637,10 +647,20 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
         CommandOutcome::Cancelled(CancellationOutcome::NoWork)
     ));
     assert_eq!(provider.ready_binding(&owner).as_ref(), Some(&old_binding));
+    let barrier = "Idle Stop kept the observation stream open";
+    native_events.send_wait(session_test_diagnostic(barrier)).await?;
+    tokio::time::timeout(bound, async {
+        while !delivered.lock().unwrap().iter().any(|payload| payload["text"] == barrier) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the observation stream did not publish after idle Stop")?;
     assert!(
-        terminal_changes()?
+        delivered.lock().unwrap()[inventory..]
             .iter()
-            .all(|payload| payload["data"]["terminal"] != json!([])),
+            .filter(|payload| payload["kind"] == "terminals_changed")
+            .all(retains_terminal),
         "the Stop cleared the terminal inventory"
     );
     controller.finish_exchange_owner().await?;
@@ -746,9 +766,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
             Ok(())
         }
     });
-    let provider_fixture =
-        crate::provider::test_support::ProviderTestSession::from_native(provider.clone())?;
-    broker.set_provider_for_test(provider_fixture.provider_handle());
+    install_observation_provider(&mut broker, &provider);
     let execution = broker.execution_registry();
     let controller = SessionController::new(broker).await?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
@@ -823,13 +841,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
         let outcome = shutdown.await.context("shutdown worker failed")?;
         anyhow::bail!("shutdown released its owner before queued evidence drained: {outcome:?}");
     }
-    assert!(
-        SqliteStore::read_only(&data_root)?
-            .load_session(&session_id)?
-            .unwrap()
-            .lease_owner
-            .is_some()
-    );
+    assert!(SqliteStore::read_only(&data_root)?.session_owner_live(&session_id)?);
     drop(broker_guard);
     shutdown.await??;
 
@@ -840,12 +852,6 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     assert_eq!(tool.output, "BEGIN\nSTOPPED\n");
     assert_eq!(saved.state(), crate::exchange::ExchangeState::Complete);
     reader.abort();
-    assert!(
-        store
-            .load_session(&session_id)?
-            .unwrap()
-            .lease_owner
-            .is_none()
-    );
+    assert!(!store.session_owner_live(&session_id)?);
     Ok(())
 }

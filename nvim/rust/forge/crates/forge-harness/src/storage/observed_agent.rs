@@ -565,6 +565,9 @@ impl SqliteStore {
 
     /// Load observed children in first-association order for one retained host session.
     pub(crate) fn list_observed_agents(&self, session_id: &str) -> Result<Vec<ObservedAgent>> {
+        if self.uses_event_history() {
+            return Ok(Vec::new());
+        }
         self.read_snapshot(|| select(
             &self.connection,
             "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
@@ -577,6 +580,9 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<ObservedAgentHead>> {
+        if self.uses_event_history() {
+            return Ok(Vec::new());
+        }
         select_heads(&self.connection,
             "SELECT binding_id,agent_id,session_id,payload,pending_file_revision FROM observed_agent_record WHERE session_id=?1 ORDER BY rowid",
             [session_id],
@@ -907,6 +913,10 @@ mod tests {
     fn observed_child_updates_commit_only_the_addressed_record() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
+        if store.uses_event_history() {
+            // Addressed native-child rows belong to the legacy observation store.
+            return Ok(());
+        }
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         let parent = InvocationScope::new(ThreadOwner::root("session"), "exchange");
         let binding = BindingId::new("binding")?;
@@ -1010,6 +1020,10 @@ mod tests {
         };
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
+        if store.uses_event_history() {
+            // Native-child timeline streaming belongs to the legacy observation store.
+            return Ok(());
+        }
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         let parent = InvocationScope::new(ThreadOwner::root("session"), "exchange");
         let child = AgentId::new("child")?;
@@ -1069,7 +1083,7 @@ mod tests {
             ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted { started_at_ms: 1 }),
+                event: TurnEvent::Started(TurnStarted::new(1)),
             },
         )?;
         let pending = crate::tools::lsp::HostFileChange {
@@ -1849,7 +1863,7 @@ mod tests {
             &ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted { started_at_ms: 1 }),
+                event: TurnEvent::Started(TurnStarted::new(1)),
             },
             1,
         )?;
@@ -2028,7 +2042,7 @@ mod tests {
         )?;
         assert!(load(store.connection(), &independent, &independent_child).is_err());
         let replay_start =
-            |started_at_ms| turn_event(TurnEvent::Started(TurnStarted { started_at_ms }));
+            |started_at_ms| turn_event(TurnEvent::Started(TurnStarted::new(started_at_ms)));
         let conflict = apply_independent(&mut store, 7, replay_start(2))
             .err()
             .context("changed observed start timestamp must fail")?;

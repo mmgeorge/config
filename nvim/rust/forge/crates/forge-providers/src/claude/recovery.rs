@@ -5,10 +5,12 @@ use forge_provider_api::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(super) struct RepairJournal {
     record: PathBuf,
     projects: PathBuf,
@@ -42,6 +44,14 @@ struct Entry {
     #[serde(default)]
     is_sidechain: bool,
     message: Option<serde_json::Value>,
+}
+
+struct TranscriptBranch {
+    entries: HashMap<Uuid, Entry>,
+    /// Main-branch IDs in leaf-to-root order.
+    chain: Vec<Uuid>,
+    seen: HashSet<Uuid>,
+    cut: Option<Uuid>,
 }
 
 impl RepairJournal {
@@ -90,15 +100,58 @@ impl RepairJournal {
 
     /// Inspect the persisted branch without treating an absent live target as a successful cut.
     pub(super) fn status(&self, intent: &RepairIntent) -> anyhow::Result<RepairStatus> {
+        let transcript = self
+            .transcript()?
+            .ok_or_else(|| anyhow::anyhow!("Claude transcript is missing"))?;
+        read_branch(BufReader::new(transcript), intent)
+    }
+
+    /// Verify membership in the persisted main branch through the live checkpoint, when known.
+    ///
+    /// Pending repair withholds proof until the binding establishes its kept branch.
+    pub(super) fn contains_checkpoint(
+        &self,
+        checkpoint: &str,
+        live_checkpoint: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let Ok(checkpoint) = Uuid::parse_str(checkpoint) else {
+            return Ok(false);
+        };
+        if self.load()?.is_some() {
+            return Ok(false);
+        }
+        let Some(transcript) = self.transcript()? else {
+            return Ok(false);
+        };
+        let branch = TranscriptBranch::read(BufReader::new(transcript))?;
+        let kept = if let Some(live_checkpoint) = live_checkpoint {
+            let live_checkpoint = Uuid::parse_str(live_checkpoint)?;
+            let Some(position) = branch.chain.iter().position(|id| *id == live_checkpoint) else {
+                return Ok(false);
+            };
+            &branch.chain[position..]
+        } else {
+            &branch.chain
+        };
+        Ok(kept.contains(&checkpoint))
+    }
+
+    /// Open the sole transcript for this native conversation.
+    fn transcript(&self) -> anyhow::Result<Option<File>> {
+        let projects = match std::fs::read_dir(&self.projects) {
+            Ok(projects) => projects,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let mut transcript = None;
         let filename = format!("{}.jsonl", self.session);
-        for project in std::fs::read_dir(&self.projects)? {
+        for project in projects {
             let project = project?;
             if !project.file_type()?.is_dir() {
                 continue;
             }
             let path = project.path().join(&filename);
-            match std::fs::File::open(path) {
+            match File::open(path) {
                 Ok(file) => {
                     anyhow::ensure!(transcript.is_none(), "duplicate Claude transcript");
                     transcript = Some(file);
@@ -107,58 +160,74 @@ impl RepairJournal {
                 Err(error) => return Err(error.into()),
             }
         }
-        let transcript =
-            transcript.ok_or_else(|| anyhow::anyhow!("Claude transcript is missing"))?;
-        read_branch(std::io::BufReader::new(transcript), intent)
+        Ok(transcript)
     }
 }
 
-/// Resolve the published main-branch leaf and admit only a cut of an unanswered owned suffix.
-fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<RepairStatus> {
-    let mut entries = HashMap::new();
-    let mut tip = None;
-    let mut published_tip = None;
-    let mut confirmed_cut = false;
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let entry: Entry = serde_json::from_str(&line)?;
-        if entry.kind == "last-prompt" {
-            published_tip = Some(entry.leaf_uuid);
-            if entry.rewound {
-                confirmed_cut = entry
-                    .cut_uuid
-                    .is_some_and(|cut| intent.inputs.contains(&cut));
+impl TranscriptBranch {
+    /// Follow the published main-branch leaf while retaining other entries for repair checks.
+    fn read(reader: impl BufRead) -> anyhow::Result<Self> {
+        let mut entries = HashMap::new();
+        let mut tip = None;
+        let mut published_tip = None;
+        let mut cut = None;
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
             }
-        } else if let Some(id) = entry.uuid
-            && !entry.is_sidechain
-            && matches!(
-                entry.kind.as_str(),
-                "user" | "assistant" | "attachment" | "system"
-            )
-        {
-            tip = Some(id);
-            published_tip = None;
-            entries.insert(id, entry);
+            let entry: Entry = serde_json::from_str(&line)?;
+            if entry.kind == "last-prompt" {
+                published_tip = Some(entry.leaf_uuid);
+                if entry.rewound {
+                    cut = entry.cut_uuid;
+                }
+            } else if let Some(id) = entry.uuid
+                && !entry.is_sidechain
+                && matches!(
+                    entry.kind.as_str(),
+                    "user" | "assistant" | "attachment" | "system"
+                )
+            {
+                tip = Some(id);
+                published_tip = None;
+                entries.insert(id, entry);
+            }
         }
+        let mut cursor = published_tip.unwrap_or(tip);
+        let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        while let Some(id) = cursor {
+            anyhow::ensure!(seen.insert(id), "cycle in Claude transcript");
+            let entry = entries
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("missing Claude transcript parent"))?;
+            chain.push(id);
+            cursor = entry.parent_uuid;
+        }
+        Ok(Self {
+            entries,
+            chain,
+            seen,
+            cut,
+        })
     }
-    let mut cursor = published_tip.unwrap_or(tip);
-    let mut seen = HashSet::new();
-    let mut chain = Vec::new();
-    while let Some(id) = cursor {
-        anyhow::ensure!(seen.insert(id), "cycle in Claude transcript");
-        let entry = entries
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("missing Claude transcript parent"))?;
-        chain.push((id, entry));
-        cursor = entry.parent_uuid;
-    }
+}
+
+/// Admit only a cut of an unanswered owned suffix on the published branch.
+fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<RepairStatus> {
+    let TranscriptBranch {
+        entries,
+        chain,
+        seen,
+        cut,
+    } = TranscriptBranch::read(reader)?;
+    let confirmed_cut = cut.is_some_and(|cut| intent.inputs.contains(&cut));
     let mut candidate = None;
     let mut last_input = None;
     let mut retained_precedes_cut = intent.retained.is_none();
-    for (id, entry) in chain.into_iter().rev() {
+    for id in chain.into_iter().rev() {
+        let entry = &entries[&id];
         if intent.retained == Some(id) {
             retained_precedes_cut = true;
         }

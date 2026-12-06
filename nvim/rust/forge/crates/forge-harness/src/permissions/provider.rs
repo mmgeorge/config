@@ -30,17 +30,6 @@ enum PermissionOrigin {
     SessionStorage,
 }
 
-/// Resolve independently admitted native-child callbacks through the binding's trusted registry.
-#[async_trait]
-pub(crate) trait ObservedChildAuthority: Send + Sync {
-    /// Get the retained child context only after validating binding, parent relation, and original turn.
-    async fn context(
-        &self,
-        parent: &crate::provider::InvocationScope,
-        child: &crate::provider::TurnAddress,
-    ) -> std::result::Result<Arc<ProviderPermissionContext>, ProviderError>;
-}
-
 /// Own the authorization and checkpoint context used by native provider callbacks.
 pub(crate) struct ProviderPermissionContext {
     coordinator: Arc<PermissionCoordinator>,
@@ -49,7 +38,6 @@ pub(crate) struct ProviderPermissionContext {
     retired: tokio::sync::watch::Sender<bool>,
     approval_authority: Arc<ApprovalAuthority>,
     tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
-    observed_authority: StandardMutex<Option<Arc<dyn ObservedChildAuthority>>>,
     inherited_lease: StandardMutex<Option<crate::provider::approval::InheritedPermissionLease>>,
 }
 
@@ -78,7 +66,6 @@ impl ProviderPermissionContext {
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
             tool_watchdog: None,
-            observed_authority: StandardMutex::new(None),
             inherited_lease: StandardMutex::new(None),
             state: StandardMutex::new(PermissionState {
                 task_authority: None,
@@ -120,23 +107,6 @@ impl ProviderPermissionContext {
         self.provider_fence
             .set(fence)
             .map_err(|_| anyhow::anyhow!("provider permission fence already installed"))
-    }
-
-    /// Install the binding-owned native-child authority without replacing an existing owner.
-    pub(crate) fn bind_observed_authority(
-        &self,
-        authority: Arc<dyn ObservedChildAuthority>,
-    ) -> Result<()> {
-        let mut current = self
-            .observed_authority
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native child authority lock poisoned"))?;
-        anyhow::ensure!(
-            current.is_none(),
-            "native child authority already installed"
-        );
-        *current = Some(authority);
-        Ok(())
     }
 
     /// Create a distinct child policy context after the binding registry proves its original owner.
@@ -191,12 +161,6 @@ impl ProviderPermissionContext {
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
             tool_watchdog: None,
-            observed_authority: StandardMutex::new(
-                self.observed_authority
-                    .lock()
-                    .map_err(|_| rejected())?
-                    .clone(),
-            ),
             inherited_lease: StandardMutex::new(Some(inherited)),
         }))
     }
@@ -212,21 +176,6 @@ impl ProviderPermissionContext {
             .map_err(|_| ProviderError::Cancelled)?
             .as_ref()
             .and_then(crate::provider::approval::InheritedPermissionLease::skill_observer))
-    }
-
-    /// Get the host-proven original child context while keeping root matching exact.
-    async fn observed_context(
-        &self,
-        parent: &crate::provider::InvocationScope,
-        child: &crate::provider::TurnAddress,
-    ) -> std::result::Result<Arc<Self>, ProviderError> {
-        let authority = self
-            .observed_authority
-            .lock()
-            .map_err(|_| ProviderError::Cancelled)?
-            .clone()
-            .ok_or(ProviderError::Cancelled)?;
-        authority.context(parent, child).await
     }
 
     /// Bind callbacks to the current invocation while retaining its native session directory.
@@ -301,37 +250,7 @@ impl ProviderPermissionContext {
 
 #[async_trait]
 impl ProviderPermissions for ProviderPermissionContext {
-    /// Resolve permission only through the binding-proven independent child context.
-    async fn authorize_observed_child(
-        &self,
-        parent: &crate::provider::InvocationScope,
-        child: &crate::provider::TurnAddress,
-        request: PermissionRequest,
-    ) -> PermissionResponse {
-        match self.observed_context(parent, child).await {
-            Ok(context) => {
-                context
-                    .authorize_request(&child.scope, request, PermissionOrigin::Ordinary)
-                    .await
-            }
-            Err(_) => {
-                Denial::unavailable("Native child permission ownership is unavailable or retired.")
-                    .response(None)
-            }
-        }
-    }
 
-    /// Apply the captured execution barrier under the child's original authority.
-    async fn before_observed_child(
-        &self,
-        parent: &crate::provider::InvocationScope,
-        child: &crate::provider::TurnAddress,
-    ) -> std::result::Result<(), ProviderError> {
-        self.observed_context(parent, child)
-            .await?
-            .before_tool(&child.scope)
-            .await
-    }
 
     async fn before_tool(
         &self,

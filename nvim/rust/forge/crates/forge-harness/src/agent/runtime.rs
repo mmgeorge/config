@@ -22,6 +22,8 @@ pub struct AgentRuntime {
     /// Shares timeout feedback without crossing child conversation ownership.
     pub permission: Arc<crate::provider::approval::PermissionCoordinator>,
     pub request: ProviderRequest,
+    /// Owner of the assigning coordinator's task and workspace reservation.
+    pub(crate) assignment_owner: ThreadOwner,
     pub task_id: String,
     pub cancellation: watch::Receiver<bool>,
     pub(crate) coordinator: Arc<crate::agent::AgentCoordinator>,
@@ -40,14 +42,16 @@ impl AgentRuntime {
     pub async fn run(mut self) -> Result<()> {
         let owner = self.request.owner()?;
         anyhow::ensure!(
-            !owner.is_root(),
-            "child runtime cannot own the root conversation"
+            !self.assignment_owner.is_root()
+                && (owner == self.assignment_owner
+                    || owner == ThreadOwner::root(self.assignment_owner.agent_id().as_str())),
+            "child runtime crosses assignment ownership"
         );
         let access = super::repository_access(&self.request.access);
         let repository = match self
             .sender
             .repository_admit(
-                &owner,
+                &self.assignment_owner,
                 &self.task_id,
                 self.trace.root(),
                 std::path::Path::new(&self.request.workspace),
@@ -68,7 +72,7 @@ impl AgentRuntime {
                 return self
                     .sender
                     .send(AgentCommand::Completed {
-                        owner,
+                        owner: self.assignment_owner.clone(),
                         task_id: self.task_id.clone(),
                         output: Box::new(output),
                         host_file_changes: Vec::new(),
@@ -127,7 +131,7 @@ impl AgentRuntime {
             loop {
                 request.access.write_access = self
                     .permission
-                    .limit_write_scope(owner.session_id().as_str(), selected_write_scope);
+                    .limit_write_scope(self.assignment_owner.session_id().as_str(), selected_write_scope);
                 self.request.access.write_access = request.access.write_access;
                 if request.submission.is_none() {
                     request.submission = Some(
@@ -177,7 +181,7 @@ impl AgentRuntime {
                         if *self.cancellation.borrow_and_update() {
                             cancelled = true;
                             retry_admission.close();
-                            if self.coordinator.interruption(owner.agent_id().as_str(), &self.task_id)
+                            if self.coordinator.interruption(self.assignment_owner.agent_id().as_str(), &self.task_id)
                                 == Some(crate::agent::AgentSource::User)
                             {
                                 engine.begin_forced_stop();
@@ -305,7 +309,7 @@ impl AgentRuntime {
         let delivered = self
             .sender
             .send(AgentCommand::Completed {
-                owner,
+                owner: self.assignment_owner.clone(),
                 task_id: self.task_id.clone(),
                 output: Box::new(output),
                 host_file_changes: physical_changes
@@ -338,7 +342,7 @@ impl AgentRuntime {
         );
         self.sender
             .send(AgentCommand::Event {
-                owner: owner.clone(),
+                owner: self.assignment_owner.clone(),
                 task_id: self.task_id.clone(),
                 access_label: Some(self.request.access.abbreviation()),
                 event: Box::new(event),

@@ -195,6 +195,34 @@ fn always_printable_ascii(text: &str) -> bool {
 /// Marks long prompts and final responses with the source boundary after three display rows.
 pub(super) fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
     prepare_preview(block, width)?;
+    if let Some(node) = &block.metadata.node
+        && node.kind == NodeKind::Message
+        && node.more
+        && block.metadata.fold.is_empty()
+    {
+        if block.text.row_count() == 0 {
+            block.text = BufferText::from_rows([""])?;
+        }
+        let rows = block.text.row_count();
+        block.metadata.fold.push(FoldRange {
+            id: node.id.clone(),
+            start: TextPosition { row: rows - 1, column: block.text.row(rows - 1).unwrap_or_default().len() },
+            end: BlockAnchor {
+                block: block.id.clone(),
+                position: TextPosition { row: rows, column: 0 },
+            },
+            closed: node.default_display == NodeDisplay::Preview,
+            heading_start: Some(BlockAnchor {
+                block: block.id.clone(),
+                position: TextPosition { row: 0, column: 0 },
+            }),
+            collapsed_suffix: None,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+        });
+        super::transcript::TranscriptRenderer::fold_marker(block);
+    }
     Ok(())
 }
 
@@ -203,7 +231,9 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
         return Ok(None);
     };
     if node.kind != NodeKind::Message
-        || (node.default_display != NodeDisplay::Preview && node.lifecycle != NodeLifecycle::Live)
+        || (node.default_display != NodeDisplay::Preview
+            && node.lifecycle != NodeLifecycle::Live
+            && !node.more)
     {
         return Ok(None);
     }

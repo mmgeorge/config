@@ -715,6 +715,7 @@ mod test {
         assert!(!failure.contains("expected_version"));
         assert!(failure.contains("planning directory"));
         let invocation = |arguments: serde_json::Value| ControlToolInvocation {
+            item_id: None,
             call_id: None,
             name: "plan_capture_file".into(),
             arguments: arguments.into(),
@@ -857,6 +858,7 @@ mod test {
         context.bind_test_task_controller(controller.clone());
         let mut runtime = ControlToolRuntime::new(context);
         let invocation = |name: &str| ControlToolInvocation {
+            item_id: None,
             call_id: None,
             name: name.into(),
             arguments: json!({"summary":"Finished the requested work"}).into(),
@@ -969,6 +971,7 @@ mod test {
         let mut runtime = ControlToolRuntime::new(context);
         let submission = runtime
             .invoke(ControlToolInvocation {
+                item_id: None,
                 call_id: None,
                 task_permit: None,
                 name: "plan_submit".into(),
@@ -1013,6 +1016,7 @@ mod test {
             Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
         let mut runtime = ControlToolRuntime::new(context);
         let invoke = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
+            item_id: None,
             call_id: None,
             task_permit: None,
             name: name.into(),
@@ -1035,7 +1039,14 @@ mod test {
     #[tokio::test]
     async fn completion_names_the_pending_amendment_review() {
         use crate::task::{Task, TaskChange};
-        let (_root, mut store, controller) = crate::task::SessionTaskController::test_goal();
+        let (root, mut store, controller) = crate::task::SessionTaskController::test_goal();
+        let mut context = planning_context();
+        let workspace = context.workspace_root.clone().unwrap();
+        let plan = crate::plan::PlanFileStore::new(root.path(), &workspace)
+            .unwrap()
+            .prepare_entry("session", "Initial".into(), context.plan_document.clone(), 1)
+            .unwrap();
+        store.save_plan(&plan.record).unwrap();
         let previous = controller.current().unwrap().unwrap();
         let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
             "id":"execution", "session_id":"session", "plan_id":"plan",
@@ -1059,10 +1070,8 @@ mod test {
             )
             .unwrap()
             .unwrap();
-        let mut context = planning_context();
         context.mode = PromptMode::ExecutePlan;
         context.plan_state = Some(PlanState::AwaitingReview);
-        let workspace = context.workspace_root.clone().unwrap();
         std::fs::write(workspace.join("Foo.rs"), "pub struct Foo;\n").unwrap();
         context.plan_document.as_mut().unwrap().design =
             Some(crate::plan::DeclarationDesign::open(&workspace).unwrap());
@@ -1097,6 +1106,7 @@ mod test {
             .unwrap();
         let mut runtime = ControlToolRuntime::new(context);
         let invoke = |name: &str, arguments: serde_json::Value| ControlToolInvocation {
+            item_id: None,
             call_id: None,
             task_permit: None,
             name: name.into(),

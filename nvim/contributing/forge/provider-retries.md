@@ -14,6 +14,8 @@ The first attempt has no delay. Five retries then wait 1, 5, 30, 60, and 300 sec
 
 The host publishes `RetryEvent::{Scheduled, Cleared}` for retry presentation, and `SessionPhase::RetryingProvider` shows it, for example `Working · retry 2/5 · retrying in 5s`. Cancellation drops the runner's wait, so no background timer can send a later retry.
 
+Indexed history records each schedule change under the original attempt. The schedule and observed elapsed time commit together before the host publishes status. A running exchange reads the latest change through its history cutoff. Starting another attempt still requires the retained runner's authorization.
+
 ## Allowlist
 
 Provider metadata was checked against the sources below on 2026-10-20.

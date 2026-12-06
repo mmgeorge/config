@@ -215,28 +215,6 @@ fn receipts(root: &std::path::Path) -> anyhow::Result<Vec<CheckToolReceipt>> {
     Ok(receipts)
 }
 
-/// List the tool runs whose result authority an explicit Stop retired, oldest first.
-///
-/// Harness delivers no `<check_result>` for these runs. A model that started one before the
-/// Stop still holds its run id and once waited for a result that could not arrive, so the
-/// check tools name these runs in their replies.
-pub(crate) fn retired_runs(root: &std::path::Path) -> anyhow::Result<Vec<String>> {
-    let generation = result_generation(root)?;
-    if generation == 0 {
-        return Ok(Vec::new());
-    }
-    let mut retired = receipts(root)?
-        .into_iter()
-        .filter(|receipt| {
-            matches!(receipt.state, CheckToolReceiptState::Admitted)
-                && receipt.result_generation < generation
-        })
-        .map(|receipt| receipt.run_id)
-        .collect::<Vec<_>>();
-    retired.sort();
-    Ok(retired)
-}
-
 /// Preserve native admission evidence across a host restart without replaying a reserved operation.
 #[derive(Deserialize, Serialize)]
 struct CheckToolReceipt {
@@ -312,6 +290,7 @@ impl CheckSupervisor {
     /// Capture result dependencies before admitting an assistant message or its final role.
     pub(crate) fn pending_response_checks(
         &self,
+        store: &crate::storage::SqliteStore,
         exchange: &crate::exchange::Exchange,
         event: &forge_provider_api::ProviderEvent,
     ) -> anyhow::Result<Vec<String>> {
@@ -333,14 +312,18 @@ impl CheckSupervisor {
         ) {
             return Ok(Vec::new());
         }
-        self.pending_exchange_checks(exchange)
+        self.pending_exchange_checks(store, exchange)
     }
 
     /// Get admitted checks whose complete results have not reached their exchange.
     pub(crate) fn pending_exchange_checks(
         &self,
+        store: &crate::storage::SqliteStore,
         exchange: &crate::exchange::Exchange,
     ) -> anyhow::Result<Vec<String>> {
+        if store.uses_event_history() {
+            return store.pending_event_check_results(&exchange.session_id, &exchange.id);
+        }
         self.read_result_sources(|source| {
             source
                 .runs_by_exchange
@@ -365,7 +348,7 @@ impl CheckSupervisor {
         if sources.is_none() {
             let generation = result_generation(&self.root)?;
             let mut runs_by_exchange = BTreeMap::<String, BTreeSet<String>>::new();
-            for receipt in receipts(&self.root)? {
+            for receipt in self.result_receipts()? {
                 if matches!(receipt.state, CheckToolReceiptState::Admitted)
                     && receipt.result_generation == generation
                 {
@@ -378,6 +361,56 @@ impl CheckSupervisor {
             *sources = Some(CheckResultSourceIndex { generation, runs_by_exchange });
         }
         Ok(read(sources.as_ref().expect("loaded check result sources")))
+    }
+
+    /// List admitted runs whose result authority Stop retired, ordered by run ID.
+    pub(super) fn retired_runs(&self) -> anyhow::Result<Vec<String>> {
+        if crate::storage::database::EVENT_HISTORY_ACTIVE
+            && crate::storage::state::database(&self.data_root).exists()
+        {
+            return crate::storage::HistoryReader::current(&self.data_root)?
+                .retired_event_check_results(&self.session_id);
+        }
+        let generation = result_generation(&self.root)?;
+        if generation == 0 {
+            return Ok(Vec::new());
+        }
+        let mut retired: Vec<_> = self
+            .result_receipts()?
+            .into_iter()
+            .filter(|receipt| {
+                matches!(receipt.state, CheckToolReceiptState::Admitted)
+                    && receipt.result_generation < generation
+            })
+            .map(|receipt| receipt.run_id)
+            .collect();
+        retired.sort();
+        Ok(retired)
+    }
+
+    fn result_receipts(&self) -> anyhow::Result<Vec<CheckToolReceipt>> {
+        match self.indexed_tool_receipts(None)? {
+            Some(receipts) => Ok(receipts),
+            None => receipts(&self.root),
+        }
+    }
+
+    /// Read only committed admissions when the session uses indexed history.
+    fn indexed_tool_receipts(
+        &self,
+        exchange_id: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<CheckToolReceipt>>> {
+        if !crate::storage::state::database(&self.data_root).exists() {
+            return Ok(None);
+        }
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        store.event_check_tool_receipts(&self.session_id, exchange_id)?
+            .map(|receipts| {
+                receipts.into_iter()
+                    .map(|bytes| Ok(crate::codec::from_slice(&bytes)?))
+                    .collect()
+            })
+            .transpose()
     }
 
     /// Index a newly admitted receipt without rereading previous admissions.
@@ -428,26 +461,18 @@ impl CheckOwnerRuns {
         if inbox.snapshot()?.messages.is_empty() {
             return Ok(());
         }
-        let generation = result_generation(&self.runner.root)?;
-        if generation == 0 {
-            return Ok(());
-        }
-        let retired = self
-            .receipts()?
-            .into_iter()
-            .filter(|receipt| receipt.result_generation < generation)
-            .map(|receipt| receipt.run_id)
-            .collect();
+        let retired = self.runner.retired_runs()?.into_iter().collect();
         inbox.retire_stopped_check_inputs(Some(&retired))
-    }
-
-    fn receipts(&self) -> anyhow::Result<Vec<CheckToolReceipt>> {
-        receipts(&self.runner.root)
     }
 
     /// Retire the result authority of every tool check admitted before an explicit Stop.
     pub(crate) fn retire_results(&self) -> anyhow::Result<()> {
-        if !self.runner.root.join("owner-receipts").try_exists()? {
+        let no_results = if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            self.runner.read_result_sources(|sources| sources.runs_by_exchange.is_empty())?
+        } else {
+            !self.runner.root.join("owner-receipts").try_exists()?
+        };
+        if no_results {
             return Ok(());
         }
         let generation = result_generation(&self.runner.root)?
@@ -538,13 +563,25 @@ impl CheckOwnerRuns {
             return Ok(());
         }
         let receipt_path = self.receipt_path(&scope, &call_id)?;
+        let indexed = self.runner.indexed_tool_receipts(Some(scope.exchange_id.as_str()))
+            .map_err(CheckOwnerFailure::Worker)?;
+        if let Some(receipt) = indexed.as_ref().and_then(|receipts| {
+            receipts.iter().find(|receipt| receipt.scope == scope && receipt.call_id == call_id)
+        }) {
+            let _ = reply.send(receipt.replay(&scope, &call_id, &request));
+            return Ok(());
+        }
         if receipt_path.exists() {
             let receipt: CheckToolReceipt = crate::codec::from_slice(
                 &std::fs::read(&receipt_path)
                     .map_err(|error| CheckOwnerFailure::Worker(error.into()))?,
             )
             .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
-            let result = receipt.replay(&scope, &call_id, &request);
+            let result = if indexed.is_some() {
+                Err(CheckOwnerFailure::Unavailable)
+            } else {
+                receipt.replay(&scope, &call_id, &request)
+            };
             let _ = reply.send(result);
             return Ok(());
         }
@@ -575,7 +612,10 @@ impl CheckOwnerRuns {
                 .map_err(CheckOwnerFailure::Worker)?,
         };
         write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
-        let (run_id, receiver) = match self.runner.launch_owned(run, sink, Some(cancelled)) {
+        receipt.state = CheckToolReceiptState::Admitted;
+        let encoded = crate::codec::to_vec(&receipt)
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
+        let (run_id, receiver) = match self.runner.launch_tool(run, sink, cancelled, &encoded) {
             Ok(owned) => owned,
             Err(error) => {
                 receipt.state = CheckToolReceiptState::Rejected;
@@ -584,8 +624,15 @@ impl CheckOwnerRuns {
                 return Ok(());
             }
         };
-        receipt.state = CheckToolReceiptState::Admitted;
-        let receipt_commit = write_receipt(&receipt_path, &receipt);
+        let receipt_commit = if indexed.is_some() {
+            if let Err(error) = write_receipt(&receipt_path, &receipt) {
+                tracing::warn!(target: "forge::checks", run_id = %run_id, error = %format!("{error:#}"),
+                    "could not refresh check receipt file after indexed admission");
+            }
+            Ok(())
+        } else {
+            write_receipt(&receipt_path, &receipt)
+        };
         if receipt_commit.is_ok() {
             self.runner.retain_result_source(&receipt);
         }
@@ -719,6 +766,7 @@ fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     /// A saved terminal result cannot become a notification before its worker is collected.
     #[test]
@@ -732,10 +780,11 @@ mod tests {
             }),
         )?)?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
-        let scope = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
+        let thread = crate::provider::ThreadOwner::root(&owner.runner.session_id);
+        let scope = InvocationScope::new(thread.clone(), "exchange");
         let call = ToolCallId::new("call")?;
-        write_receipt(
-            &owner.receipt_path(&scope, &call)?,
+        retain_fixture_receipt(
+            &owner,
             &CheckToolReceipt {
                 scope: scope.clone(),
                 call_id: call,
@@ -763,7 +812,7 @@ mod tests {
             owner.result_sources()?,
             vec![("run".into(), "exchange".into())]
         );
-        let other = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "other");
+        let other = InvocationScope::new(thread, "other");
         let other_call = ToolCallId::new("other-call")?;
         let receipt = CheckToolReceipt {
             scope: other.clone(),
@@ -773,26 +822,71 @@ mod tests {
             state: CheckToolReceiptState::Admitted,
             result_generation: 0,
         };
-        write_receipt(&owner.receipt_path(&other, &other_call)?, &receipt)?;
+        retain_fixture_receipt(&owner, &receipt)?;
         owner.runner.retain_result_source(&receipt);
         owner.runner.retain_result_source(&receipt);
 
-        let unreadable = owner.runner.root.join("owner-receipts").join("unrelated.json");
-        std::fs::write(&unreadable, b"invalid receipt")?;
+        let receipt_directory = owner.runner.root.join("owner-receipts");
+        let unreadable = receipt_directory.join("unrelated.json");
+        if receipt_directory.is_dir() {
+            std::fs::write(&unreadable, b"invalid receipt")?;
+        }
+        let store = crate::storage::HistoryReader::current(&owner.runner.data_root)?;
         for (exchange, expected) in [("exchange", "run"), ("other", "other-run")] {
-            let exchange = crate::storage::test::running_exchange(exchange);
-            assert_eq!(owner.runner.pending_exchange_checks(&exchange)?, [expected.to_owned()]);
+            let mut exchange = crate::storage::test::running_exchange(exchange);
+            exchange.session_id.clone_from(&owner.runner.session_id);
+            assert_eq!(owner.runner.pending_exchange_checks(&store, &exchange)?, [expected.to_owned()]);
         }
         assert_eq!(owner.result_sources()?, [
             ("run".to_owned(), "exchange".to_owned()),
             ("other-run".to_owned(), "other".to_owned()),
         ]);
-        std::fs::remove_file(unreadable)?;
-        assert!(retired_runs(&owner.runner.root)?.is_empty());
-        owner.retire_results()?;
-        assert!(owner.result_sources()?.is_empty());
+        if unreadable.is_file() {
+            std::fs::remove_file(unreadable)?;
+        }
+        assert!(owner.runner.retired_runs()?.is_empty());
+        if store.uses_event_history() {
+            let mut writer = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
+            for exchange in ["exchange", "other"] {
+                let mut exchange = store.load_exchange(exchange)?.context("check owner")?;
+                exchange.cancellation_requested = true;
+                exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, 5)?;
+                writer.save_event_stopped_exchange(&exchange)?;
+            }
+        } else {
+            owner.retire_results()?;
+            assert!(owner.result_sources()?.is_empty());
+        }
         // The Stop retired the run, so the check tools can tell the model not to wait for it.
-        assert_eq!(retired_runs(&owner.runner.root)?, ["other-run", "run"]);
+        assert_eq!(owner.runner.retired_runs()?, ["other-run", "run"]);
+        Ok(())
+    }
+
+    /// Commit an admission through the active backend without starting a check process.
+    fn retain_fixture_receipt(owner: &CheckOwnerRuns, receipt: &CheckToolReceipt) -> anyhow::Result<()> {
+        let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
+        if !store.uses_event_history() {
+            return write_receipt(
+                &owner.receipt_path(&receipt.scope, &receipt.call_id)?,
+                receipt,
+            );
+        }
+        let session = &owner.runner.session_id;
+        let exchange_id = receipt.scope.exchange_id.as_str();
+        let mut exchange = crate::storage::test::running_exchange(exchange_id);
+        exchange.session_id.clone_from(session);
+        exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+        exchange.ordinal = store.next_exchange_ordinal(session)?;
+        store.save_event_exchange_opening(&exchange)?;
+        let run: super::super::CheckRun = serde_json::from_value(serde_json::json!({
+            "id": receipt.run_id,
+            "owner": {"kind": "exchange", "session_id": session, "exchange_id": exchange_id, "node_count": 0},
+            "revision": 0, "shell": "system", "executable": null, "workspace": ".",
+            "environment_digest": "test", "started_at_ms": 1, "completed_at_ms": null,
+            "state": "running", "progress": crate::plan::execution::SemanticProgress::default(),
+            "workspace_identity": null, "workspace_digest": {}, "commands": []
+        }))?;
+        assert!(store.event_check_write(&run, Some(&crate::codec::to_vec(receipt)?))?);
         Ok(())
     }
 

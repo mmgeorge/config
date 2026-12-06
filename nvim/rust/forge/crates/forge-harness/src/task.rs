@@ -214,6 +214,8 @@ pub enum TaskKind {
 
 #[cfg(test)]
 mod integration_test;
+#[cfg(test)]
+pub(crate) use integration_test::accepted_execution_fixture;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

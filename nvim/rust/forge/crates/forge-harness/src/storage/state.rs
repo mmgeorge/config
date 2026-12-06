@@ -1,12 +1,64 @@
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
 pub const VERSION: u32 = 106;
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Serializes bootstrap pragmas across processes before SQLite can acquire its own write lock.
+pub(crate) fn bootstrap_lock(root: &Path, name: &str) -> Result<File> {
+    exclusive_file_lock(
+        &root.join(format!("{name}-schema.lock")),
+        "database schema initialization",
+    )
+}
+
+/// Hold an exclusive advisory lock on `path` across processes, waiting at most five seconds.
+///
+/// The returned file releases the lock when dropped. `purpose` names the protected operation in
+/// errors so a busy lock reports what another process was doing.
+pub(crate) fn exclusive_file_lock(path: &Path, purpose: &str) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {purpose} lock {}", path.display()))?;
+    wait_for_lock(&lock, File::try_lock, Instant::now())
+        .with_context(|| format!("acquire {purpose} lock {}", path.display()))?;
+    Ok(lock)
+}
+
+fn wait_for_lock(
+    lock: &File,
+    try_lock: fn(&File) -> std::result::Result<(), std::fs::TryLockError>,
+    started: Instant,
+) -> Result<()> {
+    loop {
+        match try_lock(lock) {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_TIMEOUT => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a file held by another process offers no wake signal"
+                )]
+                std::thread::sleep(LOCK_POLL_INTERVAL);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("lock remained busy after 5 seconds")
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
 
 /// Pin one executable's state version until its final storage user releases it.
 #[derive(Clone, Debug)]
@@ -17,23 +69,131 @@ pub(crate) struct StateLease {
 impl StateLease {
     /// Acquire the current version while excluding directory cleanup.
     pub(crate) fn open(root: &Path) -> Result<Self> {
+        Self::open_version(root, VERSION)
+    }
+
+    /// Acquire the selected schema's version lease before touching its directory.
+    pub(super) fn open_version(root: &Path, version: u32) -> Result<Self> {
         super::layout::prepare(root)?;
         fs::create_dir_all(root)?;
+        let started = Instant::now();
         let _admission = super::bootstrap_lock(root, "state")?;
-        let lease = version_lock(root, VERSION)?;
-        lease
-            .try_lock_shared()
-            .context("Forge state is being cleared")?;
-        fs::create_dir_all(directory(root))?;
+        let lease = version_lock(root, version)?;
+        if version == super::event_store::HISTORY_SCHEMA.version {
+            // Clear holds admission during its exclusive lease. An exclusive owner that
+            // overlaps this admission is maintenance, which yields to the held gate.
+            wait_for_lock(&lease, File::try_lock_shared, started)
+                .context("acquire Forge state after object maintenance")?;
+        } else {
+            lease
+                .try_lock_shared()
+                .context("Forge state is being cleared")?;
+        }
+        fs::create_dir_all(version_directory(root, version))?;
         Ok(Self {
             _file: std::sync::Arc::new(lease),
         })
     }
 }
 
+/// Own an idle version for storage maintenance without admitting new storage handles.
+pub(super) struct IdleVersion {
+    directory: PathBuf,
+    _lease: File,
+    admission: File,
+}
+
+impl IdleVersion {
+    /// Try to exclude existing owners and fresh admission without waiting for either.
+    pub(super) fn try_open(root: &Path, version: u32) -> Result<Option<Self>> {
+        let directory = version_directory(root, version);
+        let state = root.join("state");
+        let locks = root.join("locks");
+        for path in [root, state.as_path(), directory.as_path(), locks.as_path()] {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => ensure!(
+                    metadata.is_dir() && !super::layout::is_link(path)?,
+                    "state maintenance requires a plain directory: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspect {}", path.display()));
+                }
+            }
+        }
+        let admission = root.join("state-schema.lock");
+        let lease = locks.join(format!("v{version}.lock"));
+        for path in [&admission, &lease] {
+            let metadata = fs::symlink_metadata(path)
+                .with_context(|| format!("inspect maintenance lock {}", path.display()))?;
+            ensure!(
+                metadata.is_file() && !super::layout::is_link(path)?,
+                "state maintenance requires a plain lock file: {}",
+                path.display()
+            );
+        }
+        let Some(admission) = try_exclusive_existing(&admission)? else {
+            return Ok(None);
+        };
+        // A retired host can still own a version through its previous lock directory.
+        if root
+            .join("state-locks")
+            .join(format!("v{version}.lock"))
+            .try_exists()?
+        {
+            return Ok(None);
+        }
+        let Some(lease) = try_exclusive_existing(&lease)? else {
+            return Ok(None);
+        };
+        admission
+            .unlock()
+            .context("release state maintenance admission gate")?;
+        Ok(Some(Self {
+            directory,
+            _lease: lease,
+            admission,
+        }))
+    }
+
+    /// Locate files within the version protected by this lease.
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Check for waiting admission without waiting under the exclusive version lease.
+    pub(super) fn admission_available(&self) -> Result<bool> {
+        match self.admission.try_lock() {
+            Ok(()) => {
+                self.admission
+                    .unlock()
+                    .context("release state maintenance admission probe")?;
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(error) => Err(error).context("probe state maintenance admission gate"),
+        }
+    }
+}
+
+fn try_exclusive_existing(path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
 /// Locate this executable's disposable files without consulting another host's version.
 pub fn directory(root: &Path) -> PathBuf {
-    root.join("state").join(format!("v{VERSION}"))
+    version_directory(root, VERSION)
+}
+
+/// Locate the directory owned by one schema version.
+pub(super) fn version_directory(root: &Path, version: u32) -> PathBuf {
+    root.join("state").join(format!("v{version}"))
 }
 
 /// Locate this executable's history database.
@@ -107,10 +267,7 @@ pub fn clear(root: &Path) -> Result<ClearReport> {
                 entry.file_type()?.is_dir() && !super::layout::is_link(&path)?,
                 "state version is not a directory"
             );
-            let lease = version_lock(root, version)?;
-            lease
-                .try_lock()
-                .context("state version is locked by a running Forge host")?;
+            let _lease = clear_version_lock(root, version)?;
             let legacy_path = root.join("state-locks").join(format!("v{version}.lock"));
             let legacy_lease = if legacy_path.try_exists()? {
                 let legacy = OpenOptions::new()
@@ -163,6 +320,28 @@ fn version_lock(root: &Path, version: u32) -> Result<File> {
         .read(true)
         .write(true)
         .open(locks.join(format!("v{version}.lock")))?)
+}
+
+fn clear_version_lock(root: &Path, version: u32) -> Result<File> {
+    let lease = version_lock(root, version)?;
+    let Err(error) = lease.try_lock() else {
+        return Ok(lease);
+    };
+    if version == super::event_store::HISTORY_SCHEMA.version
+        && matches!(error, std::fs::TryLockError::WouldBlock)
+    {
+        // Under admission, a shared probe distinguishes maintenance from live owners.
+        match lease.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                wait_for_lock(&lease, File::try_lock, Instant::now())
+                    .context("acquire version for clear after object maintenance")?;
+                return Ok(lease);
+            }
+            Ok(()) => {}
+            Err(error) => return Err(error).context("inspect state version lease"),
+        }
+    }
+    Err(error).context("state version is locked by a running Forge host")
 }
 
 #[cfg(test)]

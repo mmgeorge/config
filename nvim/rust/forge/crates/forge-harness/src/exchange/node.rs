@@ -105,12 +105,14 @@ impl ExchangeNode {
         now_ms: i64,
     ) -> Self {
         Self::Compaction {
-            id: format!(
-                "{exchange_id}:compaction:{}:{}",
-                compaction.thread_id, compaction.id
-            ),
+            id: Self::compaction_id(exchange_id, &compaction),
             compaction: Box::new(compaction.observed(now_ms)),
         }
+    }
+
+    /// Name the first committed compaction row in its exchange.
+    pub(crate) fn compaction_id(exchange_id: &str, compaction: &crate::provider::Compaction) -> String {
+        format!("{exchange_id}:compaction:{}:{}", compaction.thread_id, compaction.id)
     }
 
     pub(super) fn question_replies(&self) -> &[crate::input::QuestionReplyContent] {
@@ -218,6 +220,22 @@ pub struct ArtifactChange {
     pub revision_request: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclarationRevision>,
+}
+
+/// Source nodes produced together by a submitted Plan revision.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PlanSubmissionNodes {
+    pub(crate) resolution: Option<PlanCommentResolution>,
+    pub(crate) artifact: ArtifactChange,
+}
+
+impl PlanSubmissionNodes {
+    pub(crate) fn append_to(self, exchange: &mut super::Exchange) {
+        if let Some(resolution) = self.resolution {
+            exchange.append_content_node(ExchangeNode::PlanCommentResolution { resolution });
+        }
+        exchange.append_content_node(ExchangeNode::ArtifactChange { change: self.artifact });
+    }
 }
 
 /// Owns published verification evidence independently of the current execution task.

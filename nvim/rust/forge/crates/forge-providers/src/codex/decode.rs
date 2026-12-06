@@ -23,6 +23,7 @@ pub(super) fn dynamic_tool_call(
 ) -> Result<forge_provider_api::control::ToolCall, serde_json::Error> {
     let call: DynamicToolCall = serde_json::from_value(value)?;
     Ok(forge_provider_api::control::ToolCall {
+        item_id: None,
         id: call.id,
         name: call.tool,
         arguments: call.arguments.into(),

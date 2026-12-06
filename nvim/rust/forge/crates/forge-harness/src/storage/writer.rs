@@ -225,6 +225,8 @@ struct WriterShared {
     progress: Condvar,
     /// Counts failed scopes, so a watcher that subscribes late still observes a failure.
     failed: tokio::sync::watch::Sender<u64>,
+    /// Advance after a batch changes durable history.
+    committed: tokio::sync::watch::Sender<u64>,
 }
 
 impl WriterShared {
@@ -285,9 +287,17 @@ pub(crate) struct HistoryWriter {
 impl HistoryWriter {
     /// Get the writer for a state root, starting its thread on first use.
     pub(crate) fn for_root(root: &Path) -> Result<Self> {
+        Self::for_version(root, super::state::VERSION)
+    }
+
+    fn for_version(root: &Path, version: u32) -> Result<Self> {
+        anyhow::ensure!(
+            version == super::state::VERSION || version == super::event_store::HISTORY_SCHEMA.version,
+            "no writer for history version {version}"
+        );
         std::fs::create_dir_all(root)
             .with_context(|| format!("create Harness data directory {}", root.display()))?;
-        let key = std::fs::canonicalize(root)?;
+        let key = super::state::version_directory(&std::fs::canonicalize(root)?, version);
         let mut registry = registry()
             .lock()
             .map_err(|_| anyhow::anyhow!("history writer registry lock poisoned"))?;
@@ -302,6 +312,7 @@ impl HistoryWriter {
             work: Condvar::new(),
             progress: Condvar::new(),
             failed: tokio::sync::watch::Sender::new(0),
+            committed: tokio::sync::watch::Sender::new(0),
         });
         let (opened, open_result) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -314,7 +325,12 @@ impl HistoryWriter {
                     clippy::disallowed_methods,
                     reason = "the writer thread opens the store that every lease borrows"
                 )]
-                let store = match SqliteStore::open(&thread_root) {
+                let opened_store = if version == super::state::VERSION {
+                    SqliteStore::open(&thread_root)
+                } else {
+                    SqliteStore::open_event_history(&thread_root)
+                };
+                let store = match opened_store {
                     Ok(store) => {
                         let _ = opened.send(Ok(()));
                         store
@@ -343,7 +359,7 @@ impl HistoryWriter {
 
     /// Get the writer for a root only if some owner has already started it.
     pub(super) fn started(root: &Path) -> Option<Self> {
-        let key = std::fs::canonicalize(root).ok()?;
+        let key = super::state::directory(&std::fs::canonicalize(root).ok()?);
         let thread = registry().lock().ok()?.get(&key).and_then(Weak::upgrade)?;
         let open = !thread.shared.lock().closing;
         open.then_some(Self { thread })
@@ -555,6 +571,19 @@ impl HistoryWriter {
     pub(crate) fn failed(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared().failed.subscribe()
     }
+
+    /// Watch durable changes made through queued transactions on this writer.
+    ///
+    /// Subscribe before the first read. The revision wakes readers to probe
+    /// durable state and can coalesce several successful writes.
+    pub(crate) fn commits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared().committed.subscribe()
+    }
+
+    /// Wake commit subscribers after a direct transaction returned success.
+    pub(super) fn publish_commit(&self) {
+        self.shared().committed.send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
 }
 
 /// Run blocking work without holding a runtime worker that other tasks queue behind.
@@ -671,6 +700,7 @@ fn run_batch(
     let mut failures: Vec<(WriteScope, String)> = Vec::new();
     let mut committed_scopes = Vec::new();
     let mut awaiting = Vec::new();
+    let mut changed = false;
     for command in batch {
         match command {
             QueuedCommand::WriteBehind { ticket, work } => {
@@ -679,9 +709,13 @@ fn run_batch(
                 if fenced.contains(&ticket.scope) {
                     continue;
                 }
+                let before = connection.total_changes();
                 let result = in_savepoint(connection, || work(&transaction));
                 match result {
-                    Ok(()) => committed_scopes.push(ticket.scope),
+                    Ok(()) => {
+                        changed |= connection.total_changes() != before;
+                        committed_scopes.push(ticket.scope);
+                    }
                     Err(error) => {
                         fenced.insert(ticket.scope.clone());
                         failures.push((ticket.scope, format!("{error:#}")));
@@ -689,8 +723,12 @@ fn run_batch(
                 }
             }
             QueuedCommand::Awaited { run, settle } => {
+                let before = connection.total_changes();
                 match in_savepoint(connection, || run(&transaction)) {
-                    Ok(()) => awaiting.push(settle),
+                    Ok(()) => {
+                        changed |= connection.total_changes() != before;
+                        awaiting.push(settle);
+                    }
                     Err(error) => settle(Err(error)),
                 }
             }
@@ -714,6 +752,9 @@ fn run_batch(
                 .map(|scope| (scope, reason.clone())),
         );
     } else {
+        if changed {
+            shared.committed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
         for settle in awaiting {
             settle(Ok(()));
         }
@@ -811,12 +852,17 @@ impl OrderedConnection {
         }
     }
 
+    /// Get the attached history schema version without querying SQLite.
+    pub(super) fn version(&self) -> u32 {
+        self.connection.version()
+    }
+
     /// Get this root's writer, starting it on the first write-behind save.
     pub(super) fn writer(&self, root: &Path) -> Result<&HistoryWriter> {
         if let Some(writer) = self.writer.get() {
             return Ok(writer);
         }
-        let writer = HistoryWriter::for_root(root)?;
+        let writer = HistoryWriter::for_version(root, self.version())?;
         Ok(self.writer.get_or_init(|| writer))
     }
 
@@ -872,22 +918,19 @@ impl std::ops::DerefMut for OrderedConnection {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
+    use crate::storage::database::EVENT_HISTORY_ACTIVE;
     use crate::storage::test::session;
-    use rusqlite::params;
+    use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
-    /// Open a root with one session, scratch tables, and a second connection for observation.
+    /// Open two session owners and a second connection for observing committed batches.
     fn fixture() -> Result<(tempfile::TempDir, HistoryWriter, Connection)> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+        for id in ["session", "other"] {
+            store.save_session(&session(id, "D:/work"))?;
+        }
         drop(store);
         let observer = crate::storage::test::raw_connection(root.path())?;
-        observer.execute_batch(
-            "CREATE TABLE note(scope TEXT NOT NULL, body TEXT NOT NULL);
-             CREATE TABLE topic(id INTEGER PRIMARY KEY);
-             CREATE TABLE reply(topic INTEGER NOT NULL REFERENCES topic(id) DEFERRABLE INITIALLY DEFERRED);",
-        )?;
         let writer = HistoryWriter::for_root(root.path())?;
         Ok((root, writer, observer))
     }
@@ -896,26 +939,71 @@ mod tests {
         WriteScope::Session(session.into())
     }
 
-    fn note(
+    fn enqueue_notice(
         writer: &HistoryWriter,
         session: &'static str,
-        body: &'static str,
+        message: &'static str,
     ) -> Result<WriteTicket, WriteBehindFailure> {
         writer.enqueue(scope(session), move |transaction| {
-            transaction.execute("INSERT INTO note VALUES(?1,?2)", params![session, body])?;
-            Ok(())
+            insert_notice(transaction, session, message)
         })
     }
 
-    fn notes(observer: &Connection) -> Vec<String> {
-        let mut statement = observer
-            .prepare("SELECT body FROM note ORDER BY rowid")
-            .unwrap();
-        statement
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+    fn insert_notice(connection: &Connection, session: &str, message: &str) -> Result<()> {
+        let event = SessionEventRecord {
+            id: format!("{session}:{message}"),
+            session_id: session.into(),
+            owner: TimelineOwner::session(session),
+            created_at_ms: 0,
+            detail: SessionEventKind::TaskAdvancement {
+                message: message.into(),
+            },
+        };
+        if EVENT_HISTORY_ACTIVE {
+            SqliteStore::event_task_timeline(connection, &event)
+        } else {
+            SqliteStore::write_session_event(connection, &event)
+        }
+    }
+
+    fn notices(observer: &Connection) -> Result<Vec<String>> {
+        let sql = if EVENT_HISTORY_ACTIVE {
+            "SELECT json_extract(details, '$.message') FROM session_event
+             WHERE kind = 'task_timeline' ORDER BY event_id"
+        } else {
+            "SELECT json_extract(payload, '$.message') FROM session_event_record ORDER BY rowid"
+        };
+        let mut statement = observer.prepare(sql)?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Insert a notice whose missing owner SQLite verifies at the batch commit.
+    fn defer_missing_owner(transaction: &HistoryTransaction<'_>) -> Result<()> {
+        transaction.pragma_update(None, "defer_foreign_keys", "ON")?;
+        insert_notice(transaction, "missing", "orphan")
+    }
+
+    #[test]
+    fn commit_watch_only_wakes_after_the_batch_persists() -> Result<()> {
+        let (_root, writer, observer) = fixture()?;
+        let mut commits = writer.commits();
+
+        let error = writer.commit(defer_missing_owner).unwrap_err();
+        assert!(error.to_string().contains("commit history batch"));
+        assert!(!commits.has_changed()?);
+
+        writer.commit(|transaction| {
+            assert!(notices(transaction)?.is_empty());
+            Ok(())
+        })?;
+        assert!(!commits.has_changed()?);
+
+        writer.commit(|transaction| insert_notice(transaction, "session", "committed"))?;
+        assert!(commits.has_changed()?);
+        assert_eq!(*commits.borrow_and_update(), 1);
+        assert_eq!(notices(&observer)?, ["committed"]);
+        Ok(())
     }
 
     /// Hold the writer inside an exclusive command so later commands queue deterministically.
@@ -943,14 +1031,14 @@ mod tests {
                 .unwrap()
         };
         let (release, holder) = park(&writer);
-        note(&writer, "session", "one")?;
-        note(&writer, "session", "two")?;
-        let last = note(&writer, "other", "three")?;
+        enqueue_notice(&writer, "session", "one")?;
+        enqueue_notice(&writer, "session", "two")?;
+        let last = enqueue_notice(&writer, "other", "three")?;
         let before = version(&observer);
         release.send(()).unwrap();
         holder.join().unwrap()?;
         writer.wait_committed(&last)?;
-        assert_eq!(notes(&observer), ["one", "two", "three"]);
+        assert_eq!(notices(&observer)?, ["one", "two", "three"]);
         assert_eq!(
             version(&observer),
             before + 1,
@@ -964,11 +1052,11 @@ mod tests {
     fn failed_command_rolls_back_alone() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let (release, holder) = park(&writer);
-        let kept = note(&writer, "session", "kept")?;
+        let kept = enqueue_notice(&writer, "session", "kept")?;
         let failing = writer.clone();
         let awaited = std::thread::spawn(move || {
             failing.commit(|transaction| {
-                transaction.execute("INSERT INTO note VALUES('session','discarded')", [])?;
+                insert_notice(transaction, "session", "discarded")?;
                 anyhow::ensure!(transaction.is_autocommit(), "refused");
                 Ok(())
             })
@@ -981,7 +1069,7 @@ mod tests {
         holder.join().unwrap()?;
         assert!(awaited.join().unwrap().is_err());
         writer.wait_committed(&kept)?;
-        assert_eq!(notes(&observer), ["kept"]);
+        assert_eq!(notices(&observer)?, ["kept"]);
         assert_eq!(writer.commit(|_| Ok(7))?, 7);
         Ok(())
     }
@@ -991,30 +1079,36 @@ mod tests {
     fn failed_write_behind_fences_only_its_scope() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let failures = writer.failed();
-        observer.execute_batch(
-            "CREATE TRIGGER refuse_note BEFORE INSERT ON note WHEN NEW.body='refused'
-             BEGIN SELECT RAISE(ABORT,'note refused'); END;",
-        )?;
+        let trigger = if EVENT_HISTORY_ACTIVE {
+            "CREATE TEMP TRIGGER refuse_notice BEFORE INSERT ON main.session_event
+             WHEN NEW.kind = 'task_timeline' AND json_extract(NEW.details, '$.message') = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'notice refused'); END;"
+        } else {
+            "CREATE TEMP TRIGGER refuse_notice BEFORE INSERT ON main.session_event_record
+             WHEN json_extract(NEW.payload, '$.message') = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'notice refused'); END;"
+        };
+        writer.exclusive(|store| store.connection().execute_batch(trigger))??;
         let (release, holder) = park(&writer);
-        note(&writer, "session", "before")?;
-        let refused = note(&writer, "session", "refused")?;
-        let skipped = note(&writer, "session", "after")?;
-        let other = note(&writer, "other", "unrelated")?;
+        enqueue_notice(&writer, "session", "before")?;
+        let refused = enqueue_notice(&writer, "session", "refused")?;
+        let skipped = enqueue_notice(&writer, "session", "after")?;
+        let other = enqueue_notice(&writer, "other", "unrelated")?;
         release.send(()).unwrap();
         holder.join().unwrap()?;
 
         writer.wait_committed(&other)?;
         assert!(writer.wait_committed(&refused).is_err());
         assert!(writer.wait_committed(&skipped).is_err());
-        assert_eq!(notes(&observer), ["before", "unrelated"]);
+        assert_eq!(notices(&observer)?, ["before", "unrelated"]);
         assert!(
             writer
                 .failure(&scope("session"))
-                .is_some_and(|failure| failure.to_string().contains("note refused"))
+                .is_some_and(|failure| failure.to_string().contains("notice refused"))
         );
         assert!(writer.failure(&scope("other")).is_none());
         assert!(failures.has_changed().unwrap());
-        assert!(note(&writer, "session", "later").is_err());
+        assert!(enqueue_notice(&writer, "session", "later").is_err());
         Ok(())
     }
 
@@ -1023,18 +1117,16 @@ mod tests {
     fn failed_commit_fences_every_scope_in_the_batch() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let (release, holder) = park(&writer);
-        let first = note(&writer, "session", "lost")?;
-        let orphan = writer.enqueue(scope("other"), |transaction| {
-            // The deferred foreign key is checked at COMMIT, not at this statement.
-            transaction.execute("INSERT INTO reply VALUES(99)", [])?;
-            Ok(())
-        })?;
+        let first = enqueue_notice(&writer, "session", "lost")?;
+        let orphan = writer.enqueue(scope("other"), defer_missing_owner)?;
         release.send(()).unwrap();
         holder.join().unwrap()?;
 
-        assert!(writer.wait_committed(&orphan).is_err());
-        assert!(writer.wait_committed(&first).is_err());
-        assert!(notes(&observer).is_empty());
+        for ticket in [&orphan, &first] {
+            let error = writer.wait_committed(ticket).unwrap_err();
+            assert!(error.to_string().contains("commit history batch"));
+        }
+        assert!(notices(&observer)?.is_empty());
         writer.barrier();
         assert_eq!(
             writer.commit(|_| Ok(1))?,

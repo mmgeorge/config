@@ -271,7 +271,7 @@ impl Outcome {
 /// One host generation: the owner, its provider bridge, and the editor's connection to it.
 struct Host {
     controller: Arc<SessionController>,
-    bridge: crate::provider::test_support::ProviderTestSession,
+    provider: Arc<crate::provider::Provider>,
     sink: MessageSender,
     frames: Arc<std::sync::Mutex<Vec<Value>>>,
     reader: tokio::task::JoinHandle<()>,
@@ -284,7 +284,6 @@ impl Host {
         session: Option<&str>,
         script: &Arc<ScriptedProvider>,
     ) -> Result<Self> {
-        let bridge = script.native()?;
         let mut initialize = json!({
             "workspace":root,
             "data_root":root.join("data"),
@@ -295,7 +294,13 @@ impl Host {
             initialize["session_id"] = json!(session);
         }
         let mut broker = HarnessBroker::initialize(serde_json::from_value(initialize)?)?;
-        broker.set_provider_for_test(bridge.provider_handle());
+        let provider = crate::provider::test_support::host_fixture_provider(
+            &broker.data_root,
+            broker.permission_coordinator(),
+            broker.trace.clone(),
+            script.native()?,
+        );
+        broker.set_provider_for_test(provider.clone());
         let controller = SessionController::new(broker).await?;
         let (sink, mut output) = forge_protocol::outbound::channel();
         let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -314,7 +319,7 @@ impl Host {
         controller.attach_input(&sink).await?;
         Ok(Self {
             controller,
-            bridge,
+            provider,
             sink,
             frames,
             reader,
@@ -328,7 +333,7 @@ impl Host {
             .store(true, Ordering::Release);
         self.controller.coordinator.submissions.changed.notify_one();
         self.controller.finish_exchange_owner().await?;
-        self.bridge.provider_handle().shutdown().await?;
+        self.provider.shutdown().await?;
         self.controller.finish_session_events().await
     }
 }

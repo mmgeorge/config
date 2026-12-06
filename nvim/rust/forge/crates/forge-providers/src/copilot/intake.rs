@@ -144,6 +144,9 @@ impl SessionIntake {
                         },
                         event = stream.recv() => {
                             let event = event.map_err(|error| error.downcast::<ProviderError>().unwrap_or_else(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)))?;
+                            if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
+                                continue;
+                            }
                             if event.agent_id.is_none() && matches!(event.event_type.as_str(),
                                 "session.mcp_servers_loaded" | "session.mcp_server_status_changed" | "session.mcp_server_removed" | "session.mcp_server_needs_reconnect") {
                                 statuses.lock().expect("MCP status lock poisoned").observe(&event.event_type, &event.data);
@@ -214,12 +217,6 @@ impl SessionIntake {
                         forge_provider_api::events::EventDeliveryError::Observation(reason),
                     );
                 }
-            }
-            if let Some(context) = current {
-                context.lock().await.decoder.close_children().await;
-            }
-            for context in retired {
-                context.lock().await.decoder.close_children().await;
             }
             if let Some(reply) = closing {
                 let _ = reply.send(());

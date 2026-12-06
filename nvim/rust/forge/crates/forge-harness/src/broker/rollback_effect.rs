@@ -194,33 +194,33 @@ impl HarnessBroker {
                         .rewind_provider()
                         .map_err(|_| RollbackFailure::PreparationFailed)?,
                 )?;
-                let expected_id = history
+                use crate::storage::ExchangeCheckpointRole;
+                let (expected_exchange, expected_role) = history
                     .iter()
                     .rev()
                     .find_map(|exchange| match exchange.disposition() {
                         crate::exchange::HistoryDisposition::Current => {
-                            exchange.checkpoint_after.as_deref()
+                            exchange.checkpoint_after.as_ref().map(|_| (exchange, ExchangeCheckpointRole::Closing))
                         }
                         crate::exchange::HistoryDisposition::RolledBack => {
-                            exchange.checkpoint_before.as_deref()
+                            exchange.checkpoint_before.as_ref().map(|_| (exchange, ExchangeCheckpointRole::Initial))
                         }
                         crate::exchange::HistoryDisposition::Superseded => None,
                     })
                     .ok_or(RollbackFailure::PreparationFailed)?;
-                let target_id = history[position]
-                    .checkpoint_before
-                    .as_deref()
-                    .ok_or(RollbackFailure::PreparationFailed)?;
                 let expected = self
                     .store
-                    .load_checkpoint(expected_id)
+                    .load_exchange_checkpoint(expected_exchange, expected_role)
                     .map_err(|_| RollbackFailure::PreparationFailed)?
                     .ok_or(RollbackFailure::PreparationFailed)?;
                 let target = self
                     .store
-                    .load_checkpoint(target_id)
+                    .load_exchange_checkpoint(&history[position], ExchangeCheckpointRole::Initial)
                     .map_err(|_| RollbackFailure::PreparationFailed)?
                     .ok_or(RollbackFailure::PreparationFailed)?;
+                if expected.session_id != self.session.id || target.session_id != self.session.id {
+                    return Err(RollbackFailure::StaleAuthority);
+                }
                 let WorkspaceKind::Git(workspace) = &self.workspace_kind else {
                     return Err(RollbackFailure::PreparationFailed);
                 };

@@ -827,18 +827,26 @@ mod tests {
         _engine: Arc<super::super::SessionExecution>,
         provider: Arc<crate::provider::Provider>,
         scope: crate::provider::InvocationScope,
-        turn: crate::provider::TurnAddress,
         result: tokio::task::JoinHandle<
             std::result::Result<crate::provider::ProviderCompletion, ProviderError>,
         >,
         // Declared last: fields drop in order, and Windows cannot delete files still open.
-        _directory: tempfile::TempDir,
+        _directory: Arc<tempfile::TempDir>,
     }
 
     impl AdmittedWork {
         /// Admit a cancellable invocation and await its real native Started boundary.
         async fn start() -> Result<Self> {
-            let directory = tempfile::tempdir()?;
+            use crate::session::SessionStore;
+            use crate::storage::{SqliteStore, test};
+
+            let directory = Arc::new(tempfile::tempdir()?);
+            let workspace = directory.path().to_string_lossy().into_owned();
+            if crate::storage::database::EVENT_HISTORY_ACTIVE {
+                let mut history = SqliteStore::open(directory.path())?;
+                history.save_session(&test::session("session", &workspace))?;
+                history.save_event_exchange_opening(&test::running_exchange("exchange"))?;
+            }
             let trace = Arc::new(crate::trace::TraceStore::open(directory.path())?);
             let store = crate::provider::submission::SubmissionStore::open(
                 directory.path(),
@@ -873,7 +881,10 @@ mod tests {
                     }
                 },
             );
-            let session = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+            let session = crate::provider::test_support::ProviderTestSession::from_native_in(
+                native,
+                directory.clone(),
+            )?;
             let provider = session.provider_handle();
             let registry = super::super::SessionExecutionRegistry::new(provider.clone(), trace);
             let scope = crate::provider::InvocationScope::new(
@@ -885,7 +896,7 @@ mod tests {
                 dispatch: forge_provider_api::submission::DispatchTracker::default(),
                 execution_owner: Some(scope.owner().clone()),
                 harness_session_id: scope.owner().session_id().to_string(),
-                workspace: directory.path().to_string_lossy().into_owned(),
+                workspace,
                 input: crate::provider::ProviderInput::from_user_text("timeout fixture"),
                 mode: crate::provider::PromptMode::Chat,
                 model: "default".into(),
@@ -901,15 +912,13 @@ mod tests {
                 control_context: None,
                 child_agent: None,
             };
-            let turn = crate::provider::TurnAddress {
-                scope: scope.clone(),
-                thread_id: scope.owner().thread_id(),
-                turn_id: scope.turn_id()?,
-            };
             let (sink, _events) = crate::provider::events::channel(scope.clone());
             let running = engine.clone();
-            let result = tokio::spawn(async move { running.run_once(input, sink, &store).await });
-            crate::provider::test_support::wait_gate(&started).await?;
+            let mut result = tokio::spawn(async move { running.run_once(input, sink, &store).await });
+            tokio::select! {
+                started = crate::provider::test_support::wait_gate(&started) => started?,
+                outcome = &mut result => anyhow::bail!("timeout fixture settled before native start: {:?}", outcome?),
+            }
             Ok(Self {
                 _directory: directory,
                 _session: session,
@@ -917,7 +926,6 @@ mod tests {
                 _engine: engine,
                 provider,
                 scope,
-                turn,
                 result,
             })
         }
@@ -1037,46 +1045,28 @@ mod tests {
     }
 
     /// Preserve typed loss and still cancel native work when timeout publication meets a full inbox.
-    ///
-    /// The paused clock auto-advances to the watchdog deadline once the stalled fixture idles.
     #[tokio::test(start_paused = true)]
     async fn timeout_cancels_native_work_even_when_publication_is_full() -> Result<()> {
         let work = AdmittedWork::start().await?;
         let scope = work.scope.clone();
         let inbox = Arc::new(SessionObservationInbox::default());
-        let watchdog = Arc::new(crate::provider::tool_timeout::ToolWatchdog::new(
-            crate::session::InputTimeout {
-                amount: 1,
-                unit: crate::session::TimeoutUnit::S,
-            },
-        )?);
+        let watchdog = one_second_watchdog()?;
         inbox.watch_tools(&scope, &watchdog)?;
-        inbox.push(tool_observation(
-            crate::provider::ToolAddress {
-                turn: work.turn.clone(),
-                item_id: forge_provider_api::ItemId::new("stalled").unwrap(),
-            },
-            forge_provider_api::message::ItemEvent::Tool {
-                event: forge_provider_api::tool::ToolItemEvent::ExecutionStarted,
-            },
-        ))?;
+        inbox.push(tool_started(&scope, "stalled")?)?;
         let event_count = forge_protocol::MAX_PENDING_FRAMES;
-        for _ in 1..event_count {
-            inbox.push(notice(
-                scope.clone().into(),
-                forge_provider_api::SanitizedMessage::new("accepted output")
-                    .expect("fixture diagnostic is nonempty")
-                    .to_string(),
-            ))?;
-        }
+        // Seed the accepted prefix directly so only the watchdog's publication exercises overflow.
+        inbox.pending.lock().unwrap().resize_with(event_count, || {
+            OwnerObservation::Event(notice(scope.clone().into(), "accepted output"))
+        });
         inbox.start_tool_monitor(scope, watchdog, work.provider.clone())?;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
         let cancellation = work.result.await?;
         assert!(
             matches!(cancellation, Err(ProviderError::Interrupted)),
             "{cancellation:?}"
         );
         wait_for_close(&inbox.closed, &inbox.monitor_closed).await;
-        assert_eq!(inbox.drain()?.len(), forge_protocol::MAX_PENDING_FRAMES);
+        assert_eq!(inbox.drain()?.len(), event_count);
         let failure = inbox.drain().unwrap_err();
         assert!(
             matches!(

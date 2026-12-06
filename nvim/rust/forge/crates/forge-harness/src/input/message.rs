@@ -28,6 +28,10 @@ pub struct InputMessage {
     pub attachments: Vec<Value>,
     pub config: Option<Value>,
     pub intent: InputIntent,
+    /// Original composer content carried only until the owner admits the prompt.
+    authored: Option<crate::attachment::PromptDraft>,
+    /// Original prompt retained by the canonical queue for a host-created copy.
+    source_prompt: Option<String>,
     resend_of: Option<SubmissionId>,
     /// Whether the Stop that queued this resend copy still waits for its interrupt to settle.
     ///
@@ -73,6 +77,7 @@ pub(super) struct DeliveryUndo {
     id: String,
     revision: u64,
     intent: InputIntent,
+    source_prompt: Option<String>,
     resend_of: Option<SubmissionId>,
     resend_unsettled: bool,
     state: DeliveryState,
@@ -102,6 +107,8 @@ struct InputRecord {
     #[serde(default)]
     intent: InputIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    authored: Option<crate::attachment::PromptDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resend_of: Option<SubmissionId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     resend_unsettled: bool,
@@ -130,9 +137,28 @@ pub enum InputMessageError {
     InvalidReservation,
     #[error("input delivery contains fields belonging to another phase")]
     InvalidPhase,
+    #[error("only a new user input can carry an authored draft")]
+    InvalidAuthoredDraft,
 }
 
 impl InputMessage {
+    /// Restore a user prompt with a fresh owner revision and validated durable delivery evidence.
+    pub(crate) fn restore_prompt(
+        draft: InputDraft,
+        revision: u64,
+        turn: Option<Box<forge_provider_api::forge::TurnInput>>,
+        delivery: InputDelivery,
+        route: Option<InputRoute>,
+        receipt: Option<SubmissionId>,
+        error: Option<String>,
+    ) -> Result<Self, InputMessageError> {
+        let mut message = Self::queued(draft);
+        message.revision = revision;
+        message.turn = turn;
+        message.state = DeliveryState::validate(delivery, route, None, receipt, error)?;
+        Ok(message)
+    }
+
     /// Create new unsent content without accepting caller-supplied delivery metadata.
     pub(crate) fn queued(draft: InputDraft) -> Self {
         let InputDraft {
@@ -151,11 +177,29 @@ impl InputMessage {
             attachments,
             config,
             intent,
+            authored: None,
+            source_prompt: None,
             resend_of: None,
             resend_unsettled: false,
             turn: None,
             state: DeliveryState::Queued { reservation: None },
         }
+    }
+
+    /// Attach the original composer draft to a new user input request.
+    pub(crate) fn with_authored_draft(mut self, draft: Option<crate::attachment::PromptDraft>) -> Self {
+        self.authored = draft;
+        self
+    }
+
+    /// Borrow the original composer draft carried by the admission request.
+    pub(crate) fn authored_draft(&self) -> Option<&crate::attachment::PromptDraft> {
+        self.authored.as_ref()
+    }
+
+    /// Remove request-only composer content before publishing live queue state.
+    pub(crate) fn take_authored_draft(&mut self) -> Option<crate::attachment::PromptDraft> {
+        self.authored.take()
     }
 
     /// Attach the typed Harness input that this message's text labels.
@@ -210,6 +254,7 @@ impl InputMessage {
             id: self.id.clone(),
             revision: self.revision,
             intent: self.intent.clone(),
+            source_prompt: self.source_prompt.clone(),
             resend_of: self.resend_of.clone(),
             resend_unsettled: self.resend_unsettled,
             state: self.state.clone(),
@@ -220,6 +265,7 @@ impl InputMessage {
         self.id = prior.id;
         self.revision = prior.revision;
         self.intent = prior.intent;
+        self.source_prompt = prior.source_prompt;
         self.resend_of = prior.resend_of;
         self.resend_unsettled = prior.resend_unsettled;
         self.state = prior.state;
@@ -279,7 +325,7 @@ impl InputMessage {
     /// the user retries, edits, or removes it. It becomes a follow-up whatever the prompt's
     /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
     /// instead of steering active work, and a newer prompt must not wait behind it.
-    pub(super) fn retracted_copy(&self, id: String) -> Self {
+    pub(crate) fn retracted_copy(&self, id: String) -> Self {
         let Self {
             id: _,
             revision: _,
@@ -288,6 +334,8 @@ impl InputMessage {
             attachments,
             config,
             intent: _,
+            authored: _,
+            source_prompt,
             resend_of: _,
             resend_unsettled: _,
             turn,
@@ -301,6 +349,8 @@ impl InputMessage {
             attachments: attachments.clone(),
             config: config.clone(),
             intent: InputIntent::Queue,
+            authored: None,
+            source_prompt: Some(source_prompt.clone().unwrap_or_else(|| self.id.clone())),
             resend_of: None,
             resend_unsettled: false,
             turn: turn.clone(),
@@ -317,12 +367,31 @@ impl InputMessage {
     ///
     /// `unsettled` marks a copy whose Stop keeps the provider and still waits for its
     /// interrupt, which decides whether the copy stays. See [`Self::resend_unsettled`].
-    pub(super) fn queue_resend(&mut self, previous: SubmissionId, unsettled: bool) {
+    pub(crate) fn queue_resend(&mut self, previous: SubmissionId, unsettled: bool) {
+        if self.source_prompt.is_none() {
+            self.source_prompt = Some(self.id.clone());
+        }
         self.id = format!("resend:{}", previous.as_str());
         self.intent = InputIntent::Queue;
         self.resend_of = Some(previous);
         self.queue();
         self.resend_unsettled = unsettled;
+    }
+
+    /// Access canonical source attribution for a copy made during Stop.
+    pub(crate) fn source_prompt(&self) -> Option<&str> {
+        self.source_prompt.as_deref()
+    }
+
+    /// Get the former provider receipt while this entry represents an uncertain resend.
+    pub(crate) fn resend_receipt(&self) -> Option<&SubmissionId> {
+        self.resend_of.as_ref()
+    }
+
+    /// Restore committed copy attribution without reviving a previous owner's interrupt wait.
+    pub(crate) fn restore_copy_source(&mut self, prompt: String, receipt: Option<SubmissionId>) {
+        self.source_prompt = Some(prompt);
+        self.resend_of = receipt;
     }
 
     /// Get whether this entry is the unsent copy a Stop queued for a prompt of unknown delivery.
@@ -355,6 +424,8 @@ impl InputMessage {
             attachments,
             config,
             intent,
+            authored: _,
+            source_prompt: _,
             resend_of: _,
             resend_unsettled: _,
             turn: _,
@@ -507,6 +578,7 @@ impl TryFrom<InputRecord> for InputMessage {
             attachments,
             config,
             intent,
+            authored,
             resend_of,
             resend_unsettled,
             turn,
@@ -518,6 +590,9 @@ impl TryFrom<InputRecord> for InputMessage {
         } = record;
         if reservation.as_ref().is_some_and(String::is_empty) {
             return Err(InputMessageError::InvalidReservation);
+        }
+        if authored.is_some() && (!matches!(purpose, InputPurpose::User) || delivery != InputDelivery::Queued) {
+            return Err(InputMessageError::InvalidAuthoredDraft);
         }
         let submission = submission_id
             .map(SubmissionId::try_from)
@@ -532,6 +607,8 @@ impl TryFrom<InputRecord> for InputMessage {
             attachments,
             config,
             intent,
+            authored,
+            source_prompt: None,
             resend_of,
             resend_unsettled,
             turn,
@@ -598,6 +675,7 @@ impl Serialize for InputMessage {
         use serde::ser::SerializeStruct;
 
         let field_count = 12
+            + usize::from(self.authored.is_some())
             + usize::from(self.resend_of.is_some())
             + usize::from(self.resend_unsettled)
             + usize::from(self.turn.is_some());
@@ -609,6 +687,9 @@ impl Serialize for InputMessage {
         record.serialize_field("attachments", &self.attachments)?;
         record.serialize_field("config", &self.config)?;
         record.serialize_field("intent", &self.intent)?;
+        if let Some(authored) = &self.authored {
+            record.serialize_field("authored", authored)?;
+        }
         if let Some(resend_of) = &self.resend_of {
             record.serialize_field("resend_of", resend_of)?;
         }

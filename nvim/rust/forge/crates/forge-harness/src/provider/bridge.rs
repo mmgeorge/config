@@ -21,8 +21,6 @@ use super::{
     ProviderInput, ProviderRequest, approval::PermissionCoordinator, operation::OperationControl,
 };
 
-mod observed_permissions;
-pub(super) use observed_permissions::ObservedPermissionAuthority;
 
 mod history_operation;
 
@@ -121,8 +119,6 @@ struct HostSession {
     forced_termination: OnceCell<Option<BindingId>>,
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
-    observed_authorities:
-        std::sync::Mutex<HashMap<forge_provider_api::TurnId, Arc<ObservedPermissionAuthority>>>,
     observed_contexts: std::sync::Mutex<
         HashMap<
             forge_provider_api::TurnId,
@@ -425,6 +421,11 @@ struct ObservationState {
     /// that no consumer will ever see.
     published: forge_provider_api::EventSequence,
     forwarded: forge_provider_api::EventSequence,
+    /// End of a discarded child-event range and the last published position before it.
+    discarded_children: std::collections::BTreeMap<
+        forge_provider_api::EventSequence,
+        forge_provider_api::EventSequence,
+    >,
     /// Highest native position the owner refused without consuming, such as an event that
     /// arrived after its execution was fenced. A refused position applies no metadata and ends
     /// every watermark wait through it as abandoned rather than leaving it unsatisfiable.
@@ -645,10 +646,10 @@ impl ProviderBridge {
                     thread_id: (owner.clone()).thread_id(),
                     mode: if request.mode == super::PromptMode::Background {
                         SessionMode::Background
-                    } else if owner.is_root() {
-                        SessionMode::Interactive
-                    } else {
+                    } else if request.child_agent.is_some() || !owner.is_root() {
                         SessionMode::Child
+                    } else {
+                        SessionMode::Interactive
                     },
                     workspace: request.workspace.clone(),
                     history: forge_provider_api::SessionHistory::Durable {
@@ -872,12 +873,21 @@ impl ProviderBridge {
             request,
             context,
             flight: _flight,
-        } = prepared.admit(submission)?;
+        } = prepared.admit(submission.clone())?;
         let expected = request.submission_id.clone();
         let delivered_context = request.context.clone();
         drop(_preparation);
         drop(_admission);
         let native_scope = request.scope.clone();
+        crate::storage::SqliteStore::persist_provider_turn_request(
+            &self.root,
+            native_scope.clone(),
+            submission,
+            request.attempt_id.clone(),
+            super::retry::now_ms(),
+        ).await.map_err(|error| {
+            ProviderError::PreparationFailed(Box::new(super::submission::journal_failure(error)))
+        })?;
         let result = super::operation::observe(
             self.trace.clone(),
             &self.core_events,
@@ -894,13 +904,38 @@ impl ProviderBridge {
             Err(primary @ (ProviderError::NotConsumed | ProviderError::PreparationFailed(_))) => {
                 drop(_flight);
                 // Negative delivery evidence does not prove an allocated native scope has collected.
-                return match self
+                let collected = self
                     .collect_unconsumed_invocation(
                         &native_scope,
                         OperationControl::cancellation_collection()?,
                     )
-                    .await
-                {
+                    .await;
+                let collected = match collected {
+                    Ok(()) => {
+                        let rejected = ProviderFailure::new(
+                            ProviderOperation::TurnStart,
+                            ProviderFailureKind::Rejected,
+                        );
+                        let failure = match &primary {
+                            ProviderError::PreparationFailed(cause) => match cause.as_ref() {
+                                ProviderError::Failure(failure) => *failure,
+                                _ => rejected,
+                            },
+                            _ => rejected.at_phase(
+                                forge_provider_api::ProviderPhase::Observation,
+                                forge_provider_api::FailureDisposition::Unchanged,
+                            ),
+                        };
+                        crate::storage::SqliteStore::persist_unconsumed_turn(
+                            &self.root,
+                            native_scope,
+                            failure,
+                            super::retry::now_ms(),
+                        ).await.map_err(super::submission::journal_failure)
+                    }
+                    Err(error) => Err(error),
+                };
+                return match collected {
                     Ok(()) => Err(primary),
                     Err(cleanup) => Err(ProviderError::Combined {
                         primary: Box::new(primary),
@@ -1112,22 +1147,6 @@ impl ProviderBridge {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
             })?;
         }
-        let authority = Arc::new(ObservedPermissionAuthority::new(
-            binding.id.clone(),
-            scope.clone(),
-            Arc::downgrade(&permissions),
-            Arc::downgrade(&host),
-            sink.clone(),
-        ));
-        host.observed_authorities
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(scope.turn_id.clone(), authority.clone());
-        permissions
-            .bind_observed_authority(authority.clone())
-            .map_err(|error| {
-                super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
-            })?;
         permissions.bind_context(Some(&context)).map_err(|_| {
             ProviderError::Failure(ProviderFailure::new(
                 ProviderOperation::TurnStart,
@@ -1150,7 +1169,6 @@ impl ProviderBridge {
             context.clone(),
             &tools,
             super::host_invocation::HostInvocationResources {
-                observed_authority: authority,
                 provider_closed: self.closed.clone(),
                 provider_id: self.descriptor.kind.clone(),
                 permissions: permissions.clone(),
@@ -1362,9 +1380,18 @@ impl ProviderBridge {
                     self.native.image_attachment_delivery(),
                 )
                 .await?;
+                let delivery_receipt = receipt.receipt_for_attempt()?;
+                crate::storage::SqliteStore::persist_provider_steering_claim(
+                    &self.root,
+                    scope.clone(),
+                    receipt,
+                    delivery_receipt.attempt_id()?,
+                )
+                .await
+                .map_err(super::submission::journal_failure)?;
                 (
                     forge_provider_api::SteeringDelivery::Journaled {
-                        receipt: receipt.receipt_for_attempt()?,
+                        receipt: delivery_receipt,
                     },
                     normalized,
                     attachments,
@@ -2075,6 +2102,22 @@ impl ProviderBridge {
         })?
     }
 
+    /// Resolve a checkpoint against the selected source's existing native generation.
+    pub(crate) async fn checkpoint_binding(
+        &self,
+        owner: &ThreadOwner,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+    ) -> Result<Option<BindingId>, ProviderError> {
+        let operation = ProviderOperation::Inspect;
+        self.ensure_admission(operation)?;
+        let (binding, _observation) = self.observe_binding(operation, owner).await?;
+        let context = OperationControl::fresh(operation)?.context();
+        self.register_binding_operation(&context, &binding).await?;
+        let present = self.native.thread_contains_checkpoint(context, &binding, history, checkpoint).await?;
+        Ok(present.then_some(binding))
+    }
+
     /// Fork native history using the first complete request retained for this attempt.
     pub async fn thread_fork(
         &self,
@@ -2609,9 +2652,6 @@ impl ProviderBridge {
                 })?;
             }
             host.changed.notify_waiters();
-            for invocation in host.invocations.lock().await.values() {
-                invocation.collect_observed().await?;
-            }
             host.open_operation.cancel();
             if let Some(bound) = host.initialized.get() {
                 bound
@@ -2624,6 +2664,46 @@ impl ProviderBridge {
         }
         let _admission = self.admission.write().await;
         self.retire_owner(owner).await
+    }
+
+    /// Collect the exact opening of a fenced owner whose orderly retirement failed.
+    pub(crate) async fn collect_retired_opening(&self, owner: &ThreadOwner) -> Result<bool, ProviderError> {
+        let _admission = self.admission.write().await;
+        let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
+            return Ok(false);
+        };
+        if !host.closing.load(std::sync::atomic::Ordering::Acquire)
+            || host.initialized.get().is_some()
+            || host.open_operation.pending_id().is_none()
+        {
+            return Ok(false);
+        }
+        self.terminate_opening(owner, &host).await
+    }
+
+    async fn terminate_opening(&self, owner: &ThreadOwner, host: &HostSession) -> Result<bool, ProviderError> {
+        let processes = host.process_scope.as_ref().map(|scope| scope.stop());
+        let native = async {
+            let Some(opening) = host.open_operation.pending_id() else {
+                return Ok(false);
+            };
+            let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
+            if self.native.thread_terminate_opening(context, &owner.thread_id(), &opening).await? {
+                host.open_operation.release_stopped(&opening);
+                return Ok(true);
+            }
+            Ok::<_, ProviderError>(false)
+        }.await;
+        let (collected, failure) = match native {
+            Ok(collected) => (collected, None),
+            Err(error) => (false, Some(error)),
+        };
+        combined(
+            failure.into_iter()
+                .chain(processes.and_then(Result::err).map(process_scope_failure))
+                .collect(),
+        )?;
+        Ok(collected)
     }
 
     /// End the owner's native process or connection while keeping its host session routable.
@@ -2655,29 +2735,7 @@ impl ProviderBridge {
         host.open_operation.cancel();
         let Some(bound) = host.initialized.get() else {
             host.changed.notify_waiters();
-            let processes = host.process_scope.as_ref().map(|scope| scope.stop());
-            let native = async {
-                if let Some(opening) = host.open_operation.pending_id() {
-                    let context =
-                        OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-                    if self
-                        .native
-                        .thread_terminate_opening(context, &owner.thread_id(), &opening)
-                        .await?
-                    {
-                        host.open_operation.release_stopped(&opening);
-                    }
-                }
-                Ok::<_, ProviderError>(())
-            }
-            .await;
-            combined(
-                native
-                    .err()
-                    .into_iter()
-                    .chain(processes.and_then(Result::err).map(process_scope_failure))
-                    .collect(),
-            )?;
+            self.terminate_opening(owner, host).await?;
             return Ok(None);
         };
         bound
@@ -2795,9 +2853,6 @@ impl ProviderBridge {
             session.changed.notify_waiters();
             for invocation in session.invocations.lock().await.values() {
                 invocation.cancel();
-                if let Err(error) = invocation.retire_observed(None, None).await {
-                    errors.push(error);
-                }
             }
             if let Some(bound) = session.initialized.get() {
                 bound
@@ -3298,6 +3353,13 @@ impl ProviderBridge {
             }
         }
         state.consumed = sequence;
+        while state
+            .discarded_children
+            .first_key_value()
+            .is_some_and(|(end, _)| *end <= sequence)
+        {
+            state.discarded_children.pop_first();
+        }
         drop(state);
         host.changed.notify_waiters();
         Ok(())
@@ -3491,15 +3553,20 @@ impl ProviderBridge {
                 ))
             })?;
         let source = match checkpoint {
-            Some(checkpoint) => forge_provider_api::ForkSource::Checkpoint {
-                provider_session_id: request.source.provider_session_id.ok_or_else(|| {
+            Some(checkpoint) => {
+                let provider_session_id = request.source.provider_session_id.ok_or_else(|| {
                     failure(
                         ProviderOperation::ThreadFork,
                         ProviderFailureKind::SessionMissing,
                     )
-                })?,
-                checkpoint,
-            },
+                })?;
+                match request.checkpoint_binding {
+                    Some(binding) => forge_provider_api::ForkSource::BindingCheckpoint {
+                        binding, provider_session_id, checkpoint,
+                    },
+                    None => forge_provider_api::ForkSource::Checkpoint { provider_session_id, checkpoint },
+                }
+            }
             None => {
                 // Session forks also support stored source conversations whose binding is not open yet.
                 // The caller already holds bridge admission; do not recursively acquire its read lock.
@@ -3546,7 +3613,6 @@ impl ProviderBridge {
                     initialized: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     observed_contexts: Default::default(),
-                    observed_authorities: Default::default(),
                     open_operation: Default::default(),
                     sender,
                     owner_stopped: owner_stopped.clone(),
@@ -3752,6 +3818,29 @@ fn ownership_identity(event: &ProviderEvent) -> serde_json::Value {
     identity.into()
 }
 
+/// Identify child traffic outside this binding's independent invocation authority.
+fn is_native_child_observation(owner: &ThreadOwner, event: &ProviderEvent) -> bool {
+    let thread = match event {
+        ProviderEvent::Agent { .. } => return true,
+        ProviderEvent::Thread { thread_id, .. }
+        | ProviderEvent::Turn { thread_id, .. }
+        | ProviderEvent::Item { thread_id, .. } => thread_id,
+        ProviderEvent::Provider {
+            event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+        } => match &warning.scope {
+            forge_provider_api::WarningScope::Agent { .. } => return true,
+            forge_provider_api::WarningScope::Thread { thread_id }
+            | forge_provider_api::WarningScope::Turn { thread_id, .. }
+            | forge_provider_api::WarningScope::Item { thread_id, .. } => thread_id,
+            forge_provider_api::WarningScope::Provider
+            | forge_provider_api::WarningScope::Operation { .. } => return false,
+        },
+        ProviderEvent::Provider { .. } => return false,
+    };
+    ThreadOwner::from_thread_id(thread)
+        .is_ok_and(|candidate| candidate.session_id() == owner.session_id() && candidate != *owner)
+}
+
 /// Check binding identity before forwarding an event without reinterpreting its lifecycle.
 async fn relay_events(
     native: Arc<dyn NativeProvider>,
@@ -3815,6 +3904,26 @@ async fn relay_events(
                 return Ok(());
             }
             Ok(Some(observation)) if observation.binding_id == binding => {
+                if is_native_child_observation(&owner, &observation.event) {
+                    let mut state = host.observation
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let predecessor = state.published;
+                    if state
+                        .discarded_children
+                        .last_key_value()
+                        .is_some_and(|(_, previous)| *previous == predecessor)
+                    {
+                        state.discarded_children.pop_last();
+                    }
+                    state
+                        .discarded_children
+                        .insert(observation.sequence, predecessor);
+                    state.forwarded = observation.sequence;
+                    drop(state);
+                    host.changed.notify_waiters();
+                    continue;
+                }
                 let registration = match &observation.event {
                     ProviderEvent::Turn { turn_id, .. }
                     | ProviderEvent::Item { turn_id, .. }
@@ -3826,30 +3935,6 @@ async fn relay_events(
                             },
                         ..
                     } => events.registrations().registered_turn(turn_id),
-                    ProviderEvent::Agent {
-                        event: forge_provider_api::agent::AgentEvent::Lifecycle { event },
-                        ..
-                    } => {
-                        let agent = match event {
-                            forge_provider_api::agent::AgentLifecycleEvent::Started {
-                                agent,
-                                ..
-                            }
-                            | forge_provider_api::agent::AgentLifecycleEvent::Updated {
-                                agent,
-                                ..
-                            }
-                            | forge_provider_api::agent::AgentLifecycleEvent::Finished {
-                                agent,
-                                ..
-                            } => agent,
-                        };
-                        agent.delegation.as_ref().and_then(|delegation| {
-                            events
-                                .registrations()
-                                .registered_turn(&delegation.parent_turn_id)
-                        })
-                    }
                     ProviderEvent::Provider {
                         event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
                     } => match &warning.scope {
@@ -3995,109 +4080,15 @@ async fn relay_events(
                         .await;
                     }
                 };
-                if matches!(&observation.event, ProviderEvent::Agent { .. })
-                    && let Some(parent) = scope.invocation()
-                {
-                    for invocation in host.invocations.lock().await.values() {
-                        invocation
-                            .mark_descendant_work(parent)
-                            .map_err(|_| EventDeliveryError::InvalidTransportData)?;
-                    }
-                }
                 let invocation = if let Some(scope) = scope.invocation() {
                     host.invocations.lock().await.get(&scope.turn_id).cloned()
                 } else {
                     None
                 };
-                let observed_context = (|| -> Result<_, ProviderError> {
-                    // Late compaction uses its retained turn identity for timeline ownership and
-                    // needs neither a live invocation nor an observed child's tool context.
-                    Ok(
-                        if invocation.is_none()
-                            && !matches!(
-                                &observation.event,
-                                ProviderEvent::Thread {
-                                    event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
-                                    ..
-                                }
-                            )
-                        {
-                            if let Some(child) = scope.invocation() {
-                                let ownership = host
-                                    .observation
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .ownership
-                                    .clone()
-                                    .ok_or(EventDeliveryError::InvalidTransportData)?;
-                                let association = ownership
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .observed_child(
-                                        &child.owner().thread_id(),
-                                        &child.turn_id().map_err(|_| {
-                                            EventDeliveryError::InvalidTransportData
-                                        })?,
-                                    )?;
-                                let authority = host
-                                    .observed_authorities
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .get(&association.parent().turn_id)
-                                    .cloned()
-                                    .ok_or(EventDeliveryError::InvalidTransportData)?;
-                                Some(authority.context_for(&host, &association)?)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        },
-                    )
-                })();
-                let observed_context = match observed_context {
-                    Ok(context) => context,
-                    Err(error) => {
-                        let conflict = match &error {
-                            ProviderError::Observation(
-                                forge_provider_api::ObservationFailure::OwnershipConflict,
-                            ) => true,
-                            ProviderError::Delivery(delivery) => delivery_conflict(delivery),
-                            _ => false,
-                        };
-                        record_ownership_conflict(
-                            &owner,
-                            &binding,
-                            "observed_context",
-                            Some(&observation),
-                            Some(&scope),
-                            conflict,
-                        );
-                        return Err(error);
-                    }
-                };
-                let additional = match invocation {
-                    Some(invocation) => invocation.observe(&observation.event),
-                    None => match observed_context {
-                        Some(context) => context
-                            .skill_observer()?
-                            .map_or_else(
-                                || Ok(Vec::new()),
-                                |observer| observer.additional_events(&scope, &observation.event),
-                            )
-                            .map(|events| {
-                                events
-                                    .into_iter()
-                                    .map(|event| super::HarnessEvent::Host {
-                                        scope: scope.clone(),
-                                        event,
-                                    })
-                                    .collect()
-                            }),
-                        None => Ok(Vec::new()),
-                    },
-                };
-                let additional = match additional {
+                let additional = match invocation.map_or_else(
+                    || Ok(Vec::new()),
+                    |invocation| invocation.observe(&observation.event),
+                ) {
                     Ok(events) => events,
                     Err(error) => {
                         record_ownership_conflict(
@@ -4120,83 +4111,6 @@ async fn relay_events(
                         .await;
                     }
                 };
-                if let ProviderEvent::Turn {
-                    turn_id,
-                    event: forge_provider_api::TurnEvent::Completed(_),
-                    ..
-                } = &observation.event
-                {
-                    for invocation in host.invocations.lock().await.values() {
-                        invocation
-                            .retire_observed(None, Some(turn_id))
-                            .await
-                            .map_err(|_| EventDeliveryError::InvalidTransportData)?;
-                    }
-                    if let Some(context) = host
-                        .observed_contexts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(turn_id)
-                    {
-                        context
-                            .retire()
-                            .map_err(|_| EventDeliveryError::InvalidTransportData)?;
-                    }
-                }
-                if let ProviderEvent::Agent {
-                    agent_id,
-                    event:
-                        forge_provider_api::agent::AgentEvent::Lifecycle {
-                            event: forge_provider_api::agent::AgentLifecycleEvent::Finished { .. },
-                        },
-                } = &observation.event
-                {
-                    let child_thread = {
-                        let ownership = host
-                            .observation
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .ownership
-                            .clone()
-                            .ok_or(EventDeliveryError::InvalidTransportData)?;
-                        let proof = ownership
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .observed_agent(agent_id, None)?;
-                        proof.thread_id().cloned()
-                    };
-                    if let Some(thread) = child_thread {
-                        for invocation in host.invocations.lock().await.values() {
-                            invocation
-                                .retire_observed(Some(&thread), None)
-                                .await
-                                .map_err(|_| EventDeliveryError::InvalidTransportData)?;
-                        }
-                        let ownership = host
-                            .observation
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .ownership
-                            .clone()
-                            .ok_or(EventDeliveryError::InvalidTransportData)?;
-                        let contexts = host
-                            .observed_contexts
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for (turn, context) in contexts.iter() {
-                            if ownership
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .observed_agent(agent_id, Some(turn))
-                                .is_ok_and(|proof| proof.thread_id() == Some(&thread))
-                            {
-                                context
-                                    .retire()
-                                    .map_err(|_| EventDeliveryError::InvalidTransportData)?;
-                            }
-                        }
-                    }
-                }
                 // Publish the position and its metadata only now, after every fallible step, so
                 // the close watermark never names a position that was not handed to the owner.
                 // Metadata is retained before the send, because the owner may consume at once.
@@ -4457,15 +4371,21 @@ async fn wait_for_consumption(
                 .observation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.consumed >= watermark {
+            let discarded = state
+                .discarded_children
+                .range(watermark..)
+                .next()
+                .filter(|(_, predecessor)| watermark > **predecessor);
+            let required = discarded.map_or(watermark, |(_, predecessor)| *predecessor);
+            if state.consumed >= required {
                 return Ok(WatermarkProgress::Consumed);
             }
-            if state.closed && state.published < watermark {
+            if state.closed && state.published < required {
                 return Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::Disconnected,
                 ));
             }
-            if state.rejected >= watermark || host.sender.is_closed() {
+            if state.rejected >= required || host.sender.is_closed() {
                 return Ok(WatermarkProgress::Abandoned);
             }
         }

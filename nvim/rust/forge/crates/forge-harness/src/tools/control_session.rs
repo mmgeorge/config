@@ -345,6 +345,7 @@ impl ControlEndpoint for ControlSession {
         let name = call.name.clone();
         let invocation = ControlToolInvocation {
             call_id: Some(call.id),
+            item_id: call.item_id,
             task_permit: None,
             name: call.name,
             arguments: call.arguments,
@@ -429,6 +430,7 @@ mod binding_tests {
         assert!(shortened.description.len() < full.description.len());
         let reply = endpoint
             .call(ToolCall {
+                item_id: None,
                 id: ToolCallId::new("fixture-call").unwrap(),
                 name: "check_run".into(),
                 arguments: serde_json::json!({"contract": true}).into(),
@@ -443,6 +445,7 @@ mod binding_tests {
         assert!(
             plain
                 .call(ToolCall {
+                    item_id: None,
                     id: ToolCallId::new("fixture-call").unwrap(),
                     name: "check_run".into(),
                     arguments: serde_json::json!({"contract": true}).into(),
@@ -457,6 +460,7 @@ mod binding_tests {
     async fn binding_routes_only_to_the_installed_invocation() {
         let endpoint = BindingControl::new(Vec::new(), false);
         let call = || ToolCall {
+            item_id: None,
             id: ToolCallId::new("fixture-call").unwrap(),
             name: "fixture".into(),
             arguments: serde_json::json!({}).into(),

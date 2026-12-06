@@ -188,18 +188,9 @@ fn reconcile(services: &OwnerServices, runs: &crate::checks::owner::CheckOwnerRu
         group.sort_by(|left, right| {
             (left.started_at_ms, &left.id).cmp(&(right.started_at_ms, &right.id))
         });
-        let source =
-            crate::storage::HistoryReader::current(&services.root)?.load_exchange(&exchange_id)?;
-        if !source.is_some_and(|source| {
-            source.session_id == services.observer.session_id()
-                && source.disposition() == crate::exchange::HistoryDisposition::Current
-                && matches!(
-                    source.state(),
-                    crate::exchange::ExchangeState::Running
-                        | crate::exchange::ExchangeState::Finalizing
-                        | crate::exchange::ExchangeState::Complete
-                )
-        }) {
+        if !crate::storage::HistoryReader::current(&services.root)?
+            .accepts_check_result(services.observer.session_id(), &exchange_id)?
+        {
             continue;
         }
         let mut results =

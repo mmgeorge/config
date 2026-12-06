@@ -22,11 +22,36 @@ pub(crate) struct TaskEffects<'exchange> {
     pub plan: Vec<crate::plan::PlanRecord>,
     pub execution: Vec<crate::plan::PlanExecutionRecord>,
     pub lifecycle: Vec<crate::plan::PlanLifecycleRecord>,
+    pub plan_submission: Option<PlanSubmissionHistory<'exchange>>,
+    pub plan_amendment: Option<PlanAmendmentHistory<'exchange>>,
+    pub implementation_report: Option<ImplementationReportHistory<'exchange>>,
     pub event: Vec<crate::timeline::SessionEventRecord>,
     pub exchange: Vec<crate::exchange::Exchange>,
     /// Persist an exchange whose live owner retains it across this commit.
     pub borrowed_exchange: Option<&'exchange crate::exchange::Exchange>,
     pub checkpoint: Vec<crate::checkpoint::CheckpointRecord>,
+}
+
+/// Indexed source content committed with its submitted revision and lifecycle.
+pub(crate) struct PlanSubmissionHistory<'exchange> {
+    pub(crate) turn_id: &'exchange str,
+    pub(crate) lifecycle: &'exchange crate::plan::PlanLifecycleRecord,
+    pub(crate) nodes: &'exchange crate::exchange::PlanSubmissionNodes,
+}
+
+/// Indexed amendment artifact and review event committed with its execution state.
+pub(crate) struct PlanAmendmentHistory<'exchange> {
+    pub(crate) turn_id: &'exchange str,
+    pub(crate) artifact: &'exchange crate::exchange::ArtifactChange,
+    pub(crate) execution_id: String,
+    pub(crate) lifecycle: crate::plan::execution::PlanExecutionLifecycleRecord,
+}
+
+/// Implementation report placed at the tail of the settled invocation.
+pub(crate) struct ImplementationReportHistory<'exchange> {
+    pub exchange_id: &'exchange str,
+    pub turn_id: &'exchange str,
+    pub node: &'exchange crate::exchange::ExchangeNode,
 }
 
 pub(crate) struct PlanArtifactGuard {
@@ -39,6 +64,18 @@ pub(crate) struct PlanArtifactGuard {
 enum TaskFence<'permit> {
     Revision(Option<&'permit TaskRevision>),
     Observation(&'permit crate::task::TaskPermit),
+}
+
+impl TaskFence<'_> {
+    fn validate(&self, active: Option<&Task>) -> Result<()> {
+        match self {
+            Self::Revision(expected) if active.map(|task| &task.revision) != *expected => {
+                Err(crate::task::StaleTask.into())
+            }
+            Self::Observation(permit) => permit.validate_observation(active),
+            Self::Revision(_) => Ok(()),
+        }
+    }
 }
 
 /// Revalidate the selected continuation source inside the same transaction as its reservation.
@@ -171,6 +208,27 @@ impl SqliteStore {
         session_id: &str,
         turn: &crate::task::TaskTurnId,
     ) -> Result<bool> {
+        if self.uses_event_history() {
+            return self.connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM session_event AS opening
+                    JOIN exchange AS work ON work.id = opening.exchange_id AND work.session_id = opening.session_id
+                    WHERE opening.session_id = ?1 AND json_extract(opening.details, '$.ordinal') = ?2
+                      AND opening.kind = 'exchange_opened' AND work.state = 'complete'
+                      AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
+                          WHERE retracted.exchange_id = work.id AND retracted.kind = 'exchange_retracted')
+                      AND ?3 = (
+                        SELECT count(*) FROM session_event AS requested
+                        WHERE requested.session_id = ?1 AND requested.exchange_id = work.id AND requested.kind = 'turn_requested'
+                          AND EXISTS (SELECT 1 FROM session_event AS timing WHERE timing.turn_id = requested.turn_id
+                                     AND timing.kind = 'turn_timing'
+                                     AND json_extract(timing.details, '$.native_started_at_ms') IS NOT NULL)
+                      )
+                )",
+                params![session_id, i64::try_from(turn.exchange_ordinal)?, i64::try_from(turn.turn_ordinal)?],
+                |row| row.get(0),
+            ).context("read indexed task continuation source boundary");
+        }
         completed_task_turn(&self.connection, session_id, turn)
             .context("read task continuation source boundary")
     }
@@ -190,6 +248,9 @@ impl SqliteStore {
     }
 
     pub(crate) fn load_active_task(&self, session_id: &str) -> Result<Option<Task>> {
+        if self.uses_event_history() {
+            return self.event_session_task_load(session_id);
+        }
         let payload: Option<String> = self
             .connection
             .query_row(
@@ -287,6 +348,9 @@ impl SqliteStore {
         document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
+        if self.uses_event_history() {
+            return self.commit_event_task_effects(session_id, fence, now_ms, document, change);
+        }
         let artifacts =
             crate::plan::PlanFileStore::new(self.data_root.clone(), std::path::PathBuf::new())?;
         let mut affected_plans = Vec::new();
@@ -300,17 +364,7 @@ impl SqliteStore {
                 .as_ref()
                 .map(|payload| super::decode(payload))
                 .transpose()?;
-            match &fence {
-                TaskFence::Revision(expected)
-                    if prepared_active.as_ref().map(|task| &task.revision) != *expected =>
-                {
-                    return Err(crate::task::StaleTask.into());
-                }
-                TaskFence::Observation(permit) => {
-                    permit.validate_observation(prepared_active.as_ref())?
-                }
-                TaskFence::Revision(_) => {}
-            }
+            fence.validate(prepared_active.as_ref())?;
             let (output, mut effects) = change(&mut prepared_active)?;
             // The active planning task also writes its artifact below. Include that
             // implicit effect before sealing files or acquiring SQLite's write lock.
@@ -360,15 +414,7 @@ impl SqliteStore {
             );
             let mut active: Option<Task> =
                 payload.map(|payload| super::decode(&payload)).transpose()?;
-            match fence {
-                TaskFence::Revision(expected)
-                    if active.as_ref().map(|task| &task.revision) != expected =>
-                {
-                    return Err(crate::task::StaleTask.into());
-                }
-                TaskFence::Observation(permit) => permit.validate_observation(active.as_ref())?,
-                TaskFence::Revision(_) => {}
-            }
+            fence.validate(active.as_ref())?;
             let previous = std::mem::replace(&mut active, prepared_active);
             if let Some(rollback) = &effects.rollback {
                 rollback.apply(&transaction)?;
@@ -571,7 +617,7 @@ impl SqliteStore {
             "UPDATE session_record SET updated_at_ms=max(updated_at_ms,?2), payload=json_set(payload,'$.session.active_task',json(?3),'$.session.updated_at_ms',max(updated_at_ms,?2)) WHERE id=?1",
             params![session_id, now_ms, encoded],
         )?;
-            if let Some(receipt) = effects.terminal_commit {
+            if let Some(mut receipt) = effects.terminal_commit {
                 // Only the commit that installs an Execute task starts execution. A revision
                 // accepted while that task runs keeps the same task, and its own lifecycle row
                 // records the acceptance.
@@ -582,12 +628,23 @@ impl SqliteStore {
                                 && previous.kind() == crate::task::TaskKind::Implement
                         })
                 });
+                if receipt.id.starts_with("plan_acceptance:")
+                    && let Some(task) = &active
+                    && let Some(result) = receipt.result.as_object_mut()
+                {
+                    result.insert("execution_task_id".into(), serde_json::json!(task.id));
+                }
                 super::terminal::commit(&transaction, session_id, receipt, executing)?;
             }
-            if let Some(commit) = effects.owner_task_commit {
-                crate::exchange::journal::commit_task_command(&transaction, session_id, commit)?;
-            }
+            let command_state = effects.owner_task_commit
+                .map(|commit| crate::exchange::journal::commit_task_command(
+                    &transaction, &self.data_root, session_id, commit,
+                ))
+                .transpose()?;
             transaction.commit()?;
+            if let Some(state) = command_state {
+                state.publish();
+            }
             if retire_questions {
                 self.refresh_admission_membership(session_id)?;
             } else {
@@ -615,23 +672,242 @@ impl SqliteStore {
         }
         result
     }
+
+    /// Hold the same mutation gate for task authority, review artifacts, and publication.
+    fn commit_event_task_effects<'exchange, Output>(
+        &mut self,
+        session_id: &str,
+        fence: TaskFence<'_>,
+        now_ms: i64,
+        document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
+    ) -> Result<Option<Output>> {
+        self.settle_write_behind();
+        if let Some(failure) = self.write_behind_failure(session_id) {
+            return Err(failure.into());
+        }
+        let previous_payload = Self::event_task_payload(&self.connection, session_id)?;
+        let previous: Option<Task> = previous_payload.as_deref().map(crate::codec::from_str).transpose()?;
+        fence.validate(previous.as_ref())?;
+        let mut active = previous.clone();
+        let (output, mut effects) = change(&mut active)?;
+        if let Some(rollback) = &effects.rollback {
+            rollback.validate_owner(self, session_id)?;
+        }
+        let interaction_question = effects.continuation_guard.iter().find_map(|guard| {
+            use crate::exchange::command::{QuestionWorkflow, WorkflowContinuationTarget};
+            if let WorkflowContinuationTarget::Questions(selection) = &guard.target
+                && let QuestionWorkflow::Exchange(source) = &selection.workflow
+            {
+                return Some(source.id().as_str().to_owned());
+            }
+            None
+        });
+        let consumes_interaction = matches!(effects.exchange.as_slice(), [exchange]
+            if interaction_question.as_deref() == Some(exchange.id.as_str())
+                && exchange.session_id == session_id
+                && !exchange.awaiting_input() && exchange.elicitation().is_none()
+                && matches!(&effects.owner_task_commit,
+                    Some(crate::exchange::journal::TaskCommandCommit::WorkflowInput { .. })));
+        ensure!(interaction_question.is_none() || consumes_interaction,
+            "interaction continuation must consume its owning exchange");
+        if let Some(task) = &active {
+            match &task.workflow {
+                WorkflowSnapshot::Goal { .. } => {}
+                WorkflowSnapshot::Plan { plan } => {
+                    effects.plan.retain(|record| record.id != plan.artifact.id);
+                    effects.plan.push(plan.artifact.clone());
+                }
+                WorkflowSnapshot::Implement { execution } => {
+                    effects.execution.retain(|record| record.id != execution.record.id);
+                    effects.execution.push(execution.record.clone());
+                }
+            }
+        }
+        let artifacts = self.event_plan_files()?;
+        let mut claimed = Vec::new();
+        let result = (|| -> Result<_> {
+            for record in &effects.plan {
+                ensure!(record.session_id == session_id, "plan belongs to another session");
+                let owns_artifacts = match document.filter(|document| document.matches(record)) {
+                    Some(document) => document.claim_artifacts(record)?,
+                    None => artifacts.claim_plan_artifacts(record)?,
+                };
+                if owns_artifacts {
+                    claimed.push(record.id.clone());
+                }
+            }
+            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure!(
+                Self::event_task_payload(&transaction, session_id)? == previous_payload,
+                "task changed during artifact preparation"
+            );
+            fence.validate(previous.as_ref())?;
+            if let Some(rollback) = &effects.rollback {
+                rollback.apply(&transaction)?;
+            }
+            for guard in &effects.continuation_guard {
+                Self::event_validate_task_continuation(&transaction, &artifacts, session_id, guard, previous.as_ref())?;
+            }
+            if consumes_interaction && let Some(exchange) = interaction_question.as_deref() {
+                ensure!(
+                    super::event_questions::interaction::consume(&transaction, session_id, exchange, now_ms)?,
+                    "interaction question changed before continuation"
+                );
+            }
+            if let Some(report) = &effects.implementation_report {
+                super::event_store::record_implementation_report(
+                    &transaction, &self.objects, session_id, report, now_ms,
+                )?;
+            }
+            for exchange in effects.exchange.iter().chain(effects.borrowed_exchange) {
+                Self::write_event_task_exchange(&transaction, session_id, exchange, now_ms)?;
+            }
+            for selection in &effects.source_plan {
+                let source = Self::event_plan_read(&transaction, &artifacts, selection.id().as_str())?
+                    .ok_or(crate::exchange::command::TaskCommandFailure::PlanMissing)?;
+                selection.validate(&source)?;
+            }
+            for guard in &effects.plan_guard {
+                let target = Self::event_plan_read(&transaction, &artifacts, &guard.id)?
+                    .filter(|target| target.session_id == session_id)
+                    .context("reviewed plan is unavailable")?;
+                ensure!(
+                    target.document_version == guard.document_version
+                        && target.review_digest == guard.review_digest,
+                    "reviewed plan changed before task commit"
+                );
+            }
+            for record in &effects.plan {
+                let lifecycle = effects.lifecycle.iter().filter(|event| event.plan_id == record.id)
+                    .cloned().collect::<Vec<_>>();
+                let saved = Self::event_plan_write(&transaction, &artifacts, record, &lifecycle)?;
+                if let Some(task) = &mut active {
+                    task.edit(|draft| {
+                        if let WorkflowSnapshot::Plan { plan } = &mut draft.workflow
+                            && plan.artifact.id == saved.id
+                        {
+                            plan.artifact = saved;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            for event in effects.lifecycle.iter().filter(|event| !effects.plan.iter().any(|record| record.id == event.plan_id)) {
+                ensure!(event.session_id == session_id, "plan lifecycle belongs to another session");
+                Self::event_plan_append_lifecycle(&transaction, event)?;
+            }
+            if let Some(submission) = &effects.plan_submission {
+                ensure!(submission.lifecycle.session_id == session_id, "plan submission belongs to another session");
+                Self::event_plan_append_submission(&transaction, submission)?;
+            }
+            for record in &effects.execution {
+                ensure!(record.session_id == session_id, "execution belongs to another session");
+                Self::event_plan_execution_write(&transaction, record, now_ms)?;
+            }
+            if let Some(amendment) = &effects.plan_amendment {
+                let record = effects.execution.iter().find(|record| record.id == amendment.execution_id)
+                    .context("amendment has no execution in this task commit")?;
+                Self::event_plan_append_amendment(&transaction, record, amendment)?;
+            }
+            for checkpoint in &effects.checkpoint {
+                ensure!(checkpoint.session_id == session_id, "checkpoint belongs to another session");
+                Self::event_task_checkpoint(&transaction, &self.objects, checkpoint, now_ms)?;
+            }
+            for event in &effects.event {
+                ensure!(event.session_id == session_id, "task event belongs to another session");
+                Self::event_task_timeline(&transaction, event)?;
+            }
+            let retire = previous.as_ref().is_some_and(|previous| {
+                effects.retire_questions || active.as_ref().is_none_or(|task| {
+                    previous.id != task.id || previous.kind() != task.kind()
+                        || previous.entry.as_ref().map(|entry| &entry.id) != task.entry.as_ref().map(|entry| &entry.id)
+                })
+            });
+            if retire && let Some(previous) = &previous {
+                Self::event_retire_owned_task_questions(&transaction, session_id, previous.id.as_str(), now_ms)?;
+            }
+            Self::event_task_commit(&transaction, session_id, active.as_ref(), now_ms)?;
+            if let Some(mut receipt) = effects.terminal_commit.take() {
+                if receipt.id.starts_with("plan_acceptance:")
+                    && let Some(task) = &active
+                    && let Some(result) = receipt.result.as_object_mut()
+                {
+                    let executing = task.kind() == crate::task::TaskKind::Implement
+                        && !previous.as_ref().is_some_and(|previous| {
+                            previous.id == task.id && previous.kind() == crate::task::TaskKind::Implement
+                        });
+                    result.insert("execution_task_id".into(), serde_json::json!(task.id));
+                    result.insert("execution_started".into(), serde_json::json!(executing));
+                }
+                super::terminal::commit_indexed(&transaction, session_id, receipt)?;
+            }
+            let command_state = effects.owner_task_commit.take().map(|commit| {
+                crate::exchange::journal::commit_task_command(&transaction, &self.data_root, session_id, commit)
+            }).transpose()?;
+            transaction.commit()?;
+            if let Some(state) = command_state {
+                state.publish();
+            }
+            if retire || consumes_interaction || effects.rollback.is_some() {
+                self.refresh_admission_membership(session_id)?;
+            } else {
+                self.publish_admission(session_id)?;
+            }
+            Ok(Some(output))
+        })();
+        for id in claimed {
+            if let Some(committed) = self.event_plan_load(&id)? {
+                match document.filter(|document| document.matches(&committed)) {
+                    Some(document) => document.reconcile(&committed)?,
+                    None => artifacts.reconcile_plan_artifacts(&committed)?,
+                }
+            }
+        }
+        if result.is_ok() {
+            for record in &effects.plan {
+                if matches!(record.state, crate::plan::PlanState::Cancelled | crate::plan::PlanState::Rejected)
+                    && let Err(error) = artifacts.authoring_remove(session_id, &record.id)
+                {
+                    tracing::warn!(target: "forge::plan", session_id, plan_id = %record.id, error = %format!("{error:#}"),
+                        "Cancelled plan workspace was not removed");
+                }
+            }
+        }
+        result
+    }
 }
 
 pub(super) fn recover_active_task(
     connection: &rusqlite::Connection,
     session_id: &str,
-    check_root: &std::path::Path,
+    _check_root: &std::path::Path,
 ) -> Result<()> {
     let payload: Option<String> = connection.query_row(
         "SELECT json_extract(payload,'$.session.active_task') FROM session_record WHERE id=?1",
         [session_id],
         |row| row.get(0),
     )?;
-    let Some(mut active): Option<Task> =
+    let Some(active): Option<Task> =
         payload.map(|payload| super::decode(&payload)).transpose()?
     else {
         return Ok(());
     };
+    let active = pause_recovered_task(&active)?;
+    if let WorkflowSnapshot::Implement { execution } = &active.workflow {
+        let mut payload = serde_json::to_value(&execution.record)?;
+        payload["schema_version"] = serde_json::json!(crate::plan::PLAN_SCHEMA_VERSION);
+        connection.execute(
+            "UPDATE plan_execution_record SET payload=?2 WHERE id=?1 AND session_id=?3",
+            params![execution.record.id, super::encode(&payload)?, session_id],
+        )?;
+    }
+    connection.execute("UPDATE session_record SET payload=json_set(payload,'$.session.active_task',json(?2)) WHERE id=?1", params![session_id,super::encode(&active)?])?;
+    Ok(())
+}
+
+/// Revoke the previous owner's workflow permit and retain its paused task.
+pub(super) fn pause_recovered_task(active: &Task) -> Result<Task> {
     let mut draft = active.draft();
     match &mut draft.workflow {
         WorkflowSnapshot::Goal { goal } => {
@@ -660,17 +936,7 @@ pub(super) fn recover_active_task(
         }
     }
     draft.renew(draft.updated_at_ms);
-    active = Task::try_from(draft)?;
-    if let WorkflowSnapshot::Implement { execution } = &active.workflow {
-        let mut payload = serde_json::to_value(&execution.record)?;
-        payload["schema_version"] = serde_json::json!(crate::plan::PLAN_SCHEMA_VERSION);
-        connection.execute(
-            "UPDATE plan_execution_record SET payload=?2 WHERE id=?1 AND session_id=?3",
-            params![execution.record.id, super::encode(&payload)?, session_id],
-        )?;
-    }
-    connection.execute("UPDATE session_record SET payload=json_set(payload,'$.session.active_task',json(?2)) WHERE id=?1", params![session_id,super::encode(&active)?])?;
-    Ok(())
+    Ok(Task::try_from(draft)?)
 }
 
 fn completed_task_turn(
@@ -732,6 +998,101 @@ mod tests {
     use crate::session::{SessionStore, continuation::ContinuationBudget};
 
     #[test]
+    fn indexed_goal_commit_recovers_the_same_task_and_revokes_old_authority() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = SqliteStore::open_event_history(root.path())?;
+        let session = super::super::test::session("session", "workspace");
+        owner.save_session(&session)?;
+        owner.lock_session(&session.id, "owner")?;
+        let admission = owner.session_admission(&session.id)?;
+        let goal = Task::goal("Finish one goal".into(), ContinuationBudget::default(), 1);
+        owner.commit_task_change(&session.id, None, 1, |active| {
+            *active = Some(goal.clone());
+            Ok(())
+        })?;
+        assert_eq!(admission.runtime()?.active_task.as_ref().unwrap().revision, goal.revision);
+        owner.record_task_terminal_request(&session.id, "goal-completion", Some(&goal.id), &"finish", None)?;
+        drop(admission);
+        drop(owner);
+        let mut owner = SqliteStore::open_event_history(root.path())?;
+        owner.lock_session(&session.id, "replacement-owner")?;
+        owner.interrupt_detached_execution(&session.id)?;
+        let recovered = owner.load_active_task(&session.id)?.context("committed goal was lost")?;
+        assert_eq!(recovered.id, goal.id);
+        assert_eq!(recovered.entry.as_ref().map(|entry| &entry.id), goal.entry.as_ref().map(|entry| &entry.id));
+        assert_ne!(recovered.revision, goal.revision);
+        assert_eq!(recovered.status(), crate::task::TaskStatus::Paused);
+        assert_eq!(owner.pending_terminal_requests(&session.id)?, vec![("goal-completion".into(), Some(goal.id.as_str().into()))]);
+        let stale = owner.commit_task_change::<()>(&session.id, Some(&goal.revision), 2, |_| {
+            anyhow::bail!("stale task passed the authority fence")
+        }).unwrap_err();
+        assert!(stale.is::<crate::task::StaleTask>());
+        owner.commit_task_effects(&session.id, Some(&recovered.revision), 3, |active| {
+            *active = None;
+            Ok(((), TaskEffects {
+                terminal_commit: Some(super::super::TerminalCommit {
+                    id: "goal-completion".into(),
+                    result: serde_json::json!({"state": "complete"}),
+                }),
+                ..Default::default()
+            }))
+        })?;
+        assert!(owner.load_active_task(&session.id)?.is_none());
+        assert!(matches!(
+            owner.terminal_disposition(&session.id, "goal-completion")?,
+            Some(super::super::TerminalDisposition::Committed { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_plan_install_publishes_metadata_and_lifecycle_with_its_task() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open_event_history(root.path())?;
+        let session = super::super::test::session("session", "workspace");
+        store.save_session(&session)?;
+        store.lock_session(&session.id, "owner")?;
+        let plan: crate::plan::PlanRecord = serde_json::from_value(serde_json::json!({
+            "id": "plan", "session_id": "session", "request": "Design the change",
+            "title": "Owned plan", "state": "generating", "working_path": "working.md",
+            "model_revision": 0, "user_revision": 0, "created_at_ms": 1, "updated_at_ms": 1
+        }))?;
+        let task = Task::plan(plan.clone(), 1)?;
+        let lifecycle = crate::plan::PlanLifecycleRecord {
+            title: plan.title.clone(),
+            anchor: None,
+            id: "plan-creation".into(),
+            session_id: session.id.clone(),
+            plan_id: plan.id.clone(),
+            kind: crate::plan::PlanLifecycleKind::Created,
+            model_revision: 0,
+            user_revision: 0,
+            overall_comment: None,
+            annotation: Vec::new(),
+            question: None,
+            answer: None,
+            created_at_ms: 1,
+        };
+        store.commit_task_effects(&session.id, None, 1, |active| {
+            *active = Some(task.clone());
+            Ok(((), TaskEffects { lifecycle: vec![lifecycle], ..Default::default() }))
+        })?;
+        assert_eq!(store.load_active_task(&session.id)?.unwrap().id, task.id);
+        let retained = store.load_plan(&plan.id)?.context("plan metadata was lost")?;
+        assert_eq!(retained.title, plan.title);
+        assert_eq!(
+            std::path::PathBuf::from(retained.working_path),
+            store.event_plan_files()?.working_path(&session.id, &plan.id),
+        );
+        assert_eq!(store.list_plan(&session.id)?.len(), 1);
+        let history = store.list_plan_lifecycle(&session.id)?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, crate::plan::PlanLifecycleKind::Created);
+        assert!(!super::super::state::version_directory(root.path(), 106).join("harness.sqlite3").exists());
+        Ok(())
+    }
+
+    #[test]
     fn task_commit_preserves_unrelated_session_updates_and_rejects_stale_writers() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut owner = SqliteStore::open(root.path())?;
@@ -755,13 +1116,19 @@ mod tests {
         );
 
         stale.model = "updated-model".into();
-        writer.save_session(&stale)?;
+        if owner.uses_event_history() {
+            assert!(writer.save_session(&stale).is_err());
+            owner.save_session(&stale)?;
+        } else {
+            writer.save_session(&stale)?;
+        }
         let saved = owner.load_session(&stale.id)?.unwrap();
         assert_eq!(saved.model, "updated-model");
         assert_eq!(saved.active_task.as_ref().unwrap().revision, task.revision);
 
         stale.effort = "updated-effort".into();
-        writer.save_owned_session(&stale, "owner")?;
+        assert!(writer.save_owned_session(&stale, "owner").is_err());
+        owner.save_owned_session(&stale, "owner")?;
         let saved = owner.load_session(&stale.id)?.unwrap();
         assert_eq!(saved.effort, "updated-effort");
         assert_eq!(saved.active_task.as_ref().unwrap().revision, task.revision);

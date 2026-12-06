@@ -1,5 +1,5 @@
 use super::error::native_failure;
-use super::handle::CopilotSession;
+use super::handle::{CopilotSession, ForkCut};
 use super::request::SdkRequest;
 use super::runtime::CopilotRuntime;
 use super::sessions::{CopilotSessions, PreparedSession, SessionReuse, SessionSelection};
@@ -18,7 +18,7 @@ use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
 use forge_provider_api::{
     CancelRequest, CompactionResult, ConfiguredSession, ForkSource, InputReconcileRequest,
     InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
-    SessionConfiguration, SessionForkRequest, SessionHistory, TurnAddress, TurnInterruptResult,
+    SessionConfiguration, SessionForkRequest, SessionHistory, TurnInterruptResult,
 };
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SubmissionEvidence,
@@ -317,33 +317,17 @@ struct CallbackRouter {
     active: RwLock<HashMap<forge_provider_api::InvocationScope, CallbackRegistration>>,
     native_calls: RwLock<HashMap<String, Arc<InvocationCallbacks>>>,
     retired_native_calls: RwLock<HashSet<String>>,
-    observed_call_owners: RwLock<HashMap<String, TurnAddress>>,
     /// Host tool item the event decoder admitted for each native call, so a permission request
     /// that names only the native call can identify the tool it gates.
     native_call_items: RwLock<HashMap<String, forge_provider_api::ItemId>>,
-    observed_agents: RwLock<HashMap<forge_provider_api::InvocationScope, Arc<InvocationCallbacks>>>,
-    /// Child turn each native agent ID names, so a pre-tool hook can find its actor's authority.
-    ///
-    /// Copilot's pre-tool hook names its actor, never its call. A finished agent stays retired,
-    /// so its late hooks are refused instead of waiting for a lifecycle that will not come.
-    observed_native_agents: RwLock<HashMap<String, ObservedNativeAgent>>,
-    child_resources:
-        RwLock<HashMap<forge_provider_api::InvocationScope, super::child_turn::ChildResources>>,
     mcp_tools: RwLock<HashMap<String, HashSet<String>>>,
     /// Native session whose MCP servers back `mcp_tools`; a catalog miss reads one server on demand.
     mcp_session: RwLock<Option<Arc<github_copilot_sdk::session::Session>>>,
     next_generation: AtomicU64,
     revoked: std::sync::Mutex<CallbackAdmission>,
     running_callbacks: AtomicU64,
-    foreground_callbacks: AtomicU64,
     callbacks_changed: tokio::sync::Notify,
     provider_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
-}
-
-/// Track whether a native agent ID still names a live observed child.
-enum ObservedNativeAgent {
-    Live(TurnAddress),
-    Retired,
 }
 
 #[derive(Default)]
@@ -357,31 +341,11 @@ enum CallbackAdmission {
 /// Retain one admitted native callback through asynchronous permission and effect work.
 struct NativeCallbackGuard<'a> {
     router: &'a CallbackRouter,
-    foreground: bool,
-    child: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-}
-
-impl NativeCallbackGuard<'_> {
-    /// Transfer a retained callback to child collection once its exact published owner is known.
-    fn retain_as_child(&mut self) {
-        if self.foreground {
-            self.foreground = false;
-            self.router
-                .foreground_callbacks
-                .fetch_sub(1, Ordering::AcqRel);
-            self.router.callbacks_changed.notify_waiters();
-        }
-    }
 }
 
 impl Drop for NativeCallbackGuard<'_> {
     fn drop(&mut self) {
         self.router.running_callbacks.fetch_sub(1, Ordering::AcqRel);
-        if self.foreground {
-            self.router
-                .foreground_callbacks
-                .fetch_sub(1, Ordering::AcqRel);
-        }
         self.router.callbacks_changed.notify_waiters();
     }
 }
@@ -413,83 +377,9 @@ impl CallbackRouter {
             ));
         }
         self.running_callbacks.fetch_add(1, Ordering::AcqRel);
-        self.foreground_callbacks.fetch_add(1, Ordering::AcqRel);
         Ok(NativeCallbackGuard {
             router: self,
-            foreground: true,
-            child: None,
         })
-    }
-
-    /// Admit known child work independently of foreground retirement, retaining binding revocation.
-    async fn begin_native_callback(
-        &self,
-        call_id: Option<&str>,
-    ) -> Result<NativeCallbackGuard<'_>, ProviderError> {
-        loop {
-            let changed = self.callbacks_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let child = match call_id {
-                Some(call_id) => self.observed_call_owners.read().await.contains_key(call_id),
-                None => false,
-            };
-            if child {
-                break;
-            }
-            let open = self.permits_effect();
-            let retaining_child = !self.observed_agents.read().await.is_empty();
-            let closed = matches!(
-                *self
-                    .revoked
-                    .lock()
-                    .expect("callback admission lock is not poisoned"),
-                CallbackAdmission::Closed
-            ) || self
-                .provider_closed
-                .as_ref()
-                .is_some_and(|closed| closed.load(Ordering::Acquire));
-            if open || !retaining_child || closed || call_id.is_none() {
-                return self.begin_callback();
-            }
-            changed.await;
-        }
-        self.begin_child_callback()
-    }
-
-    /// Admit a callback under a known child's authority, which outlives foreground retirement.
-    fn begin_child_callback(&self) -> Result<NativeCallbackGuard<'_>, ProviderError> {
-        let admission = self
-            .revoked
-            .lock()
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
-        if matches!(*admission, CallbackAdmission::Closed)
-            || self
-                .provider_closed
-                .as_ref()
-                .is_some_and(|closed| closed.load(Ordering::Acquire))
-        {
-            return Err(ProviderError::Cancelled);
-        }
-        self.running_callbacks.fetch_add(1, Ordering::AcqRel);
-        Ok(NativeCallbackGuard {
-            router: self,
-            foreground: false,
-            child: None,
-        })
-    }
-
-    /// Drain only original foreground callbacks while preserving independently live child authority.
-    async fn collect_foreground_callbacks(&self) {
-        loop {
-            let changed = self.callbacks_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.foreground_callbacks.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            changed.await;
-        }
     }
 
     /// Revoke native effect admission without waiting for network or callback completion.
@@ -661,11 +551,7 @@ impl CallbackRouter {
             .collect::<Vec<_>>();
         self.retired_native_calls.write().await.extend(retired);
         self.native_calls.write().await.clear();
-        self.observed_call_owners.write().await.clear();
         self.native_call_items.write().await.clear();
-        self.observed_agents.write().await.clear();
-        self.observed_native_agents.write().await.clear();
-        self.child_resources.write().await.clear();
         Ok(())
     }
 
@@ -680,7 +566,6 @@ impl CallbackRouter {
         if calls
             .get(call_id)
             .is_some_and(|known| known.scope != *scope || known.generation != callbacks.generation)
-            || self.observed_call_owners.read().await.contains_key(call_id)
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
@@ -692,158 +577,6 @@ impl CallbackRouter {
         drop(calls);
         self.callbacks_changed.notify_waiters();
         Ok(())
-    }
-
-    /// Bind a child callback only after its native relationship and item were published.
-    async fn bind_observed_call(
-        &self,
-        call_id: &str,
-        parent: &forge_provider_api::InvocationScope,
-        child: TurnAddress,
-    ) -> Result<(), ProviderError> {
-        let callbacks = self
-            .observed_agents
-            .read()
-            .await
-            .get(&child.scope)
-            .cloned()
-            .filter(|callbacks| &callbacks.scope == parent)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        let mut calls = self.native_calls.write().await;
-        let mut owners = self.observed_call_owners.write().await;
-        if calls
-            .get(call_id)
-            .is_some_and(|known| known.scope != *parent)
-            || owners.get(call_id).is_some_and(|known| known != &child)
-            || (calls.contains_key(call_id) && !owners.contains_key(call_id))
-        {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
-            ));
-        }
-        self.retired_native_calls.write().await.remove(call_id);
-        owners.insert(call_id.to_owned(), child);
-        calls.entry(call_id.to_owned()).or_insert(callbacks);
-        drop(owners);
-        drop(calls);
-        self.callbacks_changed.notify_waiters();
-        Ok(())
-    }
-
-    /// Attach an exact child callback to its independent collection group before effects.
-    async fn retain_child_callback(
-        &self,
-        callback: &mut NativeCallbackGuard<'_>,
-        child: &TurnAddress,
-    ) -> Result<super::child_turn::ChildResources, ProviderError> {
-        let resources = self
-            .child_resources
-            .read()
-            .await
-            .get(&child.scope)
-            .cloned()
-            .ok_or(ProviderError::Cancelled)?;
-        if resources.revoked.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let retained = resources.callbacks.clone().read_owned().await;
-        if resources.revoked.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        callback.retain_as_child();
-        callback.child = Some(retained);
-        Ok(resources)
-    }
-
-    /// Wait until the native agent a pre-tool hook names is registered as an observed child.
-    ///
-    /// The hook can arrive before the event stream has delivered the agent's start, so the wait
-    /// ends only when the agent registers, has finished, or nothing could still register it.
-    async fn observed_native_agent(
-        &self,
-        native_agent: &str,
-    ) -> Result<TurnAddress, ProviderError> {
-        loop {
-            let changed = self.callbacks_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            match self.observed_native_agents.read().await.get(native_agent) {
-                Some(ObservedNativeAgent::Live(child)) => return Ok(child.clone()),
-                Some(ObservedNativeAgent::Retired) => {
-                    return Err(failure(
-                        ProviderOperation::TurnStart,
-                        ProviderFailureKind::Rejected,
-                    ));
-                }
-                None => {}
-            }
-            let closed = matches!(
-                *self
-                    .revoked
-                    .lock()
-                    .expect("callback admission lock is not poisoned"),
-                CallbackAdmission::Closed
-            ) || self
-                .provider_closed
-                .as_ref()
-                .is_some_and(|closed| closed.load(Ordering::Acquire));
-            let foreground = self
-                .active
-                .read()
-                .await
-                .values()
-                .any(|registration| matches!(registration.phase, CallbackPhase::Foreground));
-            if closed || (!foreground && self.observed_agents.read().await.is_empty()) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
-                ));
-            }
-            changed.await;
-        }
-    }
-
-    /// Hold a pre-tool hook on the barrier of the native subagent its actor names.
-    async fn before_child_hook(&self, native_agent: &str) -> Result<(), ProviderError> {
-        let child = self.observed_native_agent(native_agent).await?;
-        let mut callback = self.begin_child_callback()?;
-        let callbacks = self
-            .observed_agents
-            .read()
-            .await
-            .get(&child.scope)
-            .cloned()
-            .ok_or(ProviderError::Cancelled)?;
-        let resources = self.retain_child_callback(&mut callback, &child).await?;
-        tokio::select! {
-            result = callbacks.permissions.before_observed_child(&callbacks.scope, &child) => result?,
-            _ = resources.revoked.cancelled() => return Err(ProviderError::Cancelled),
-        }
-        if matches!(
-            *self
-                .revoked
-                .lock()
-                .expect("callback admission lock is not poisoned"),
-            CallbackAdmission::Closed
-        ) {
-            return Err(ProviderError::Cancelled);
-        }
-        Ok(())
-    }
-
-    /// Retire every native agent ID that names the finished child.
-    async fn retire_native_agent(&self, child: &forge_provider_api::InvocationScope) {
-        for registration in self.observed_native_agents.write().await.values_mut() {
-            if matches!(registration, ObservedNativeAgent::Live(live) if &live.scope == child) {
-                *registration = ObservedNativeAgent::Retired;
-            }
-        }
     }
 
     async fn prune_settled_scope(
@@ -857,13 +590,7 @@ impl CallbackRouter {
             .await
             .values()
             .any(|active| active.scope == *scope && active.generation == generation);
-        let child_owned = self
-            .observed_agents
-            .read()
-            .await
-            .values()
-            .any(|callbacks| callbacks.scope == *scope && callbacks.generation == generation);
-        if !still_owned && !child_owned {
+        if !still_owned {
             let mut active = self.active.write().await;
             if active.get(scope).is_some_and(|registration| {
                 registration.callbacks.generation == generation
@@ -909,7 +636,6 @@ impl CallbackRouter {
             if let Some(callbacks) = self.native_calls.read().await.get(call_id).cloned() {
                 return Ok(callbacks);
             }
-            let retaining_child = !self.observed_agents.read().await.is_empty();
             let closed = matches!(
                 *self
                     .revoked
@@ -921,11 +647,10 @@ impl CallbackRouter {
                 .as_ref()
                 .is_some_and(|closed| closed.load(Ordering::Acquire));
             if closed
-                || (!retaining_child
-                    && (!self.permits_effect()
-                        || !self.active.read().await.values().any(|registration| {
-                            matches!(registration.phase, CallbackPhase::Foreground)
-                        })))
+                || !self.permits_effect()
+                || !self.active.read().await.values().any(|registration| {
+                    matches!(registration.phase, CallbackPhase::Foreground)
+                })
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
@@ -1028,16 +753,6 @@ impl NativeCallbackRouter for CallbackRouter {
     /// Wait for the exact observed outer call before admitting a helper-side permission or tool.
     async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
         let mut cancellation = self.shell().map(|shell| shell.cancellation());
-        let child = self.observed_call_owners.read().await.get(call_id).cloned();
-        if let Some(child) = child {
-            let mut callback = self.begin_native_callback(Some(call_id)).await?;
-            let callbacks = self.callbacks_for_native_call(call_id).await?;
-            let resources = self.retain_child_callback(&mut callback, &child).await?;
-            return tokio::select! {
-                result = callbacks.permissions.before_observed_child(&callbacks.scope, &child) => result,
-                _ = resources.revoked.cancelled() => Err(ProviderError::Cancelled),
-            };
-        }
         let native = self.native_calls.read().await.get(call_id).cloned();
         let original = if let Some(callbacks) = native {
             callbacks
@@ -1107,13 +822,6 @@ impl NativeCallbackRouter for CallbackRouter {
                 } => return Err(ProviderError::Cancelled),
             }
         }
-        let child = self.observed_call_owners.read().await.get(call_id).cloned();
-        if let Some(child) = child {
-            return original
-                .permissions
-                .before_observed_child(&original.scope, &child)
-                .await;
-        }
         original.permissions.before_tool(&original.scope).await?;
         if original.control.status(&original.scope).await?.cancelled {
             return Err(ProviderError::Cancelled);
@@ -1132,20 +840,13 @@ impl NativeCallbackRouter for CallbackRouter {
         call_id: &str,
         mut call: ToolCall,
     ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
-        let mut callback = self.begin_native_callback(Some(call_id)).await?;
+        let _callback = self.begin_callback()?;
         call.id = forge_provider_api::control::ToolCallId::new(call_id)
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         let callbacks = self.callbacks_for_native_call(call_id).await?;
-        let child = self.observed_call_owners.read().await.get(call_id).cloned();
-        if let Some(child) = child {
-            let _resources = self.retain_child_callback(&mut callback, &child).await?;
-            return callbacks
-                .tools
-                .call_observed_child_reply(&callbacks.scope, &child, call)
-                .await;
-        }
         callbacks.authorize_tool(&call)?;
         callbacks.permissions.before_tool(&callbacks.scope).await?;
+        call.item_id = self.native_call_items.read().await.get(call_id).cloned();
         if !self.permits_effect() {
             return Err(failure(
                 ProviderOperation::TurnStart,
@@ -1160,7 +861,7 @@ impl NativeCallbackRouter for CallbackRouter {
         call_id: &str,
         mut request: PermissionRequest,
     ) -> PermissionResponse {
-        let Ok(mut callback) = self.begin_native_callback(Some(call_id)).await else {
+        let Ok(_callback) = self.begin_callback() else {
             return PermissionResponse::Cancelled;
         };
         if let Some(item_id) = self.native_call_items.read().await.get(call_id) {
@@ -1181,16 +882,6 @@ impl NativeCallbackRouter for CallbackRouter {
             Ok(callbacks) => callbacks,
             Err(_) => return PermissionResponse::Cancelled,
         };
-        let child = self.observed_call_owners.read().await.get(call_id).cloned();
-        if let Some(child) = child {
-            let Ok(resources) = self.retain_child_callback(&mut callback, &child).await else {
-                return PermissionResponse::Cancelled;
-            };
-            return tokio::select! {
-                response = callbacks.permissions.authorize_observed_child(&callbacks.scope, &child, request) => response,
-                _ = resources.revoked.cancelled() => PermissionResponse::Cancelled,
-            };
-        }
         let response = if callbacks
             .session_directory
             .as_ref()
@@ -1215,42 +906,10 @@ impl NativeCallbackRouter for CallbackRouter {
 
     async fn before_tool_native(&self, tool: NativeToolIdentity<'_>) -> Result<(), ProviderError> {
         let call_id = match tool {
-            NativeToolIdentity::ChildHook(native_agent) => {
-                return self.before_child_hook(native_agent).await;
-            }
             NativeToolIdentity::Call(call_id) => Some(call_id),
             NativeToolIdentity::RootHook => None,
         };
-        // A hook that names no subagent names no call either, so a live child makes its
-        // authority ambiguous.
-        if call_id.is_none() && !self.observed_agents.read().await.is_empty() {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Policy,
-            ));
-        }
-        let mut callback = self.begin_native_callback(call_id).await?;
-        if let Some(call_id) = call_id {
-            let callbacks = self.callbacks_for_native_call(call_id).await?;
-            let child = self.observed_call_owners.read().await.get(call_id).cloned();
-            if let Some(child) = child {
-                let resources = self.retain_child_callback(&mut callback, &child).await?;
-                tokio::select! {
-                    result = callbacks.permissions.before_observed_child(&callbacks.scope, &child) => result?,
-                    _ = resources.revoked.cancelled() => return Err(ProviderError::Cancelled),
-                }
-                if matches!(
-                    *self
-                        .revoked
-                        .lock()
-                        .expect("callback admission lock is not poisoned"),
-                    CallbackAdmission::Closed
-                ) {
-                    return Err(ProviderError::Cancelled);
-                }
-                return Ok(());
-            }
-        }
+        let _callback = self.begin_callback()?;
         let callbacks = match call_id {
             Some(call_id) => vec![self.callbacks_for_native_call(call_id).await?],
             // The SDK's pre-tool hook has no call identity. Fence all retained invocation
@@ -1292,102 +951,17 @@ impl NativeCallbackRouter for CallbackRouter {
         CallbackRouter::bind_native_call(self, call_id, scope).await
     }
 
-    async fn observe_native_child(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        native_agents: &[String],
-        child: TurnAddress,
-        finished: bool,
-    ) -> Result<(), ProviderError> {
-        if finished {
-            self.retire_native_agent(&child.scope).await;
-            let resources = self.child_resources.write().await.remove(&child.scope);
-            if let Some(resources) = resources {
-                resources.collect().await;
-            }
-            let callbacks = self.observed_agents.write().await.remove(&child.scope);
-            if let Some(callbacks) = callbacks {
-                self.prune_settled_scope(&callbacks.scope, callbacks.generation)
-                    .await;
-            }
-        } else {
-            let callbacks = self.callbacks(parent).await?;
-            self.child_resources
-                .write()
-                .await
-                .entry(child.scope.clone())
-                .or_insert_with(super::child_turn::ChildResources::new);
-            {
-                let mut registrations = self.observed_native_agents.write().await;
-                for native_agent in native_agents {
-                    registrations
-                        .entry(native_agent.clone())
-                        .or_insert_with(|| ObservedNativeAgent::Live(child.clone()));
-                }
-            }
-            self.observed_agents
-                .write()
-                .await
-                .entry(child.scope)
-                .or_insert(callbacks);
-        }
-        self.callbacks_changed.notify_waiters();
-        Ok(())
-    }
-
-    async fn native_child_resources(
-        &self,
-        child: &TurnAddress,
-    ) -> Result<super::child_turn::ChildResources, ProviderError> {
-        self.child_resources
-            .read()
-            .await
-            .get(&child.scope)
-            .cloned()
-            .ok_or(ProviderError::Cancelled)
-    }
-
-    async fn collect_native_child(&self, child: &TurnAddress) -> Result<(), ProviderError> {
-        self.retire_native_agent(&child.scope).await;
-        let resources = self.child_resources.read().await.get(&child.scope).cloned();
-        if let Some(resources) = resources {
-            resources.collect().await;
-        }
-        let callbacks = self.observed_agents.write().await.remove(&child.scope);
-        self.child_resources.write().await.remove(&child.scope);
-        if let Some(callbacks) = callbacks {
-            self.prune_settled_scope(&callbacks.scope, callbacks.generation)
-                .await;
-        }
-        self.callbacks_changed.notify_waiters();
-        Ok(())
-    }
-
-    async fn bind_observed_native_call(
-        &self,
-        call_id: &str,
-        parent: &forge_provider_api::InvocationScope,
-        child: TurnAddress,
-    ) -> Result<(), ProviderError> {
-        self.bind_observed_call(call_id, parent, child).await
-    }
-
     async fn release_owned_native_call(
         &self,
         call_id: &str,
         scope: &forge_provider_api::InvocationScope,
     ) {
         let mut calls = self.native_calls.write().await;
-        let child = self.observed_call_owners.read().await.get(call_id).cloned();
-        let original_scope = child
-            .as_ref()
-            .map(|child| &child.scope)
-            .or_else(|| calls.get(call_id).map(|callbacks| &callbacks.scope));
+        let original_scope = calls.get(call_id).map(|callbacks| &callbacks.scope);
         if original_scope != Some(scope) {
             return;
         }
         let callbacks = calls.remove(call_id);
-        self.observed_call_owners.write().await.remove(call_id);
         self.native_call_items.write().await.remove(call_id);
         self.retired_native_calls
             .write()
@@ -1406,7 +980,6 @@ impl NativeCallbackRouter for CallbackRouter {
             .await
             .insert(call_id.to_owned());
         let callbacks = self.native_calls.write().await.remove(call_id);
-        self.observed_call_owners.write().await.remove(call_id);
         self.native_call_items.write().await.remove(call_id);
         if let Some(callbacks) = callbacks {
             self.prune_settled_scope(&callbacks.scope, callbacks.generation)
@@ -1562,22 +1135,13 @@ impl crate::turn_runner::NativeTurnDriver for CopilotTurnDriver {
                 .insert(self.submission.clone());
         }
         self.state.callbacks.revoke();
-        self.state.callbacks.collect_foreground_callbacks().await;
+        self.state.callbacks.collect_callbacks().await;
         // A stopped turn's foreground shell launches stop their native tasks and publish the
         // inventory without them before this turn may report completion.
         if let Some(shell) = self.state.callbacks.shell() {
             shell.settle_revoked_launches().await;
         }
-        let has_children = !self.state.callbacks.observed_agents.read().await.is_empty();
-        let callbacks = if !has_children {
-            self.state.callbacks.collect_callbacks().await;
-            self.state
-                .callbacks
-                .retire_all(&self.state.binding.id)
-                .await
-        } else {
-            Ok(())
-        };
+        let callbacks = self.state.callbacks.retire_all(&self.state.binding.id).await;
         match (history, callbacks) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -1589,7 +1153,7 @@ impl crate::turn_runner::NativeTurnDriver for CopilotTurnDriver {
 }
 
 impl BindingState {
-    /// Reject native context mutation while its foreground owner or an independent observed child lives.
+    /// Reject native context mutation while its foreground owner is running.
     async fn require_native_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let foreground = self
             .active
@@ -1597,7 +1161,7 @@ impl BindingState {
             .await
             .as_ref()
             .is_some_and(|active| !active.task.is_finished());
-        if foreground || !self.callbacks.observed_agents.read().await.is_empty() {
+        if foreground {
             return Err(failure(operation, ProviderFailureKind::ExecutionActive));
         }
         Ok(())
@@ -1815,43 +1379,6 @@ pub(super) trait NativeCallbackRouter: Send + Sync {
         call_id: &str,
         scope: &forge_provider_api::InvocationScope,
     ) -> Result<(), ProviderError>;
-    /// Retain or release the original authority for a positively published child lifetime.
-    ///
-    /// `native_agents` lists every native ID Copilot uses for the child, so a pre-tool hook
-    /// whose actor names one of them waits on the child's own barrier.
-    async fn observe_native_child(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        native_agents: &[String],
-        child: TurnAddress,
-        finished: bool,
-    ) -> Result<(), ProviderError> {
-        let _ = (parent, native_agents, child, finished);
-        Ok(())
-    }
-    /// Get the independently registered original child callback collection group.
-    async fn native_child_resources(
-        &self,
-        child: &TurnAddress,
-    ) -> Result<super::child_turn::ChildResources, ProviderError> {
-        let _ = child;
-        Ok(super::child_turn::ChildResources::new())
-    }
-    /// Collect only the original child's callbacks after its native terminal boundary.
-    async fn collect_native_child(&self, child: &TurnAddress) -> Result<(), ProviderError> {
-        let _ = child;
-        Ok(())
-    }
-    /// Retain exact observed-child authority after its causal native publications.
-    async fn bind_observed_native_call(
-        &self,
-        call_id: &str,
-        parent: &forge_provider_api::InvocationScope,
-        child: TurnAddress,
-    ) -> Result<(), ProviderError> {
-        let _ = (call_id, parent, child);
-        Err(ProviderError::Cancelled)
-    }
     /// Release only the positively attributed original invocation when native IDs are reused.
     async fn release_owned_native_call(
         &self,
@@ -1878,8 +1405,6 @@ pub(super) enum NativeToolIdentity<'native> {
     Call(&'native str),
     /// A pre-tool hook that names no subagent, from the root agent or an older runtime.
     RootHook,
-    /// A pre-tool hook from the native subagent with this native agent ID.
-    ChildHook(&'native str),
 }
 
 pub(super) struct NoopNativeCallbacks;
@@ -2226,6 +1751,42 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             async move { provider.fork_history(request).await },
         )
         .await
+    }
+
+    async fn thread_contains_checkpoint(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        history: &forge_provider_api::ProviderSessionId,
+        checkpoint: &forge_provider_api::CheckpointId,
+    ) -> Result<bool, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        let proof = async {
+            let source = self.binding(binding, OPERATION).await?;
+            let _admission = source.admission.lock().await;
+            if self.closed.load(Ordering::Acquire) || source.closing.load(Ordering::Acquire) {
+                return Err(failure(OPERATION, ProviderFailureKind::BindingClosed));
+            }
+            if source.unsafe_history.load(Ordering::Acquire) {
+                return Err(failure(OPERATION, ProviderFailureKind::BindingInvalidated));
+            }
+            source.require_native_idle(OPERATION).await?;
+            let session = source.session.read().await.clone();
+            if session.id() != history.as_str() {
+                return Ok(false);
+            }
+            session.ensure_healthy()?;
+            Ok(session.fork_cut(checkpoint, OPERATION).await?.is_some())
+        };
+        tokio::select! {
+            result = proof => result,
+            reason = context.interrupted() => Err(reason.failure(
+                OPERATION,
+                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::FailureDisposition::Unchanged,
+            )),
+        }
     }
 
     async fn thread_compact(
@@ -4409,11 +3970,9 @@ impl CopilotProvider {
                 ProviderFailureKind::BindingClosed,
             ));
         }
-        let (session_id, checkpoint, workspace, source) = match request.source {
-            ForkSource::Binding(binding) => {
-                let state = self
-                    .binding(&binding, ProviderOperation::ThreadFork)
-                    .await?;
+        let (session_id, checkpoint, workspace, source) = match &request.source {
+            ForkSource::Binding(binding) | ForkSource::BindingCheckpoint { binding, .. } => {
+                let state = self.binding(binding, ProviderOperation::ThreadFork).await?;
                 let workspace = state.request.lock().await.workspace.clone();
                 if state.binding.provider_session_id.is_none() {
                     return Err(failure(
@@ -4421,30 +3980,70 @@ impl CopilotProvider {
                         ProviderFailureKind::Rejected,
                     ));
                 }
-                let id = forge_provider_api::ProviderSessionId::try_from(
-                    state.session.read().await.id().to_owned(),
-                )
-                .map_err(|_| {
-                    failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
-                })?;
-                (id, None, workspace, Some(state))
+                let (session_id, checkpoint) = if let ForkSource::BindingCheckpoint {
+                    provider_session_id,
+                    checkpoint,
+                    ..
+                } = &request.source
+                {
+                    (provider_session_id.clone(), Some(checkpoint.clone()))
+                } else {
+                    let id = forge_provider_api::ProviderSessionId::try_from(
+                        state.session.read().await.id().to_owned(),
+                    )
+                    .map_err(|_| {
+                        failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                    })?;
+                    (id, None)
+                };
+                (session_id, checkpoint, workspace, Some(state))
             }
             ForkSource::Checkpoint {
                 provider_session_id,
                 checkpoint,
             } => (
-                provider_session_id,
-                Some(checkpoint.as_str().to_owned()),
-                request.target.workspace,
+                provider_session_id.clone(),
+                Some(checkpoint.clone()),
+                request.target.workspace.clone(),
                 None,
             ),
+        };
+        let unavailable = || failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected);
+        let (source, persisted_successor) = if source.is_none()
+            && let Some(checkpoint) = &checkpoint
+        {
+            let client = self.runtime.client(&workspace).await?;
+            let cut = client
+                .persisted_fork_cut(session_id.as_str(), checkpoint)
+                .await?
+                .ok_or_else(unavailable)?;
+            match cut {
+                ForkCut::Before(successor) => (None, Some(successor)),
+                ForkCut::Tip => {
+                    // An open-ended request needs an idle source guard through native dispatch.
+                    let bindings = self.bindings.lock().await;
+                    let mut candidates = bindings.values().filter(|state| {
+                        state.binding.provider_session_id.as_ref() == Some(&session_id)
+                    });
+                    let source = candidates.next().cloned().ok_or_else(unavailable)?;
+                    if candidates.next().is_some() {
+                        return Err(failure(
+                            ProviderOperation::ThreadFork,
+                            ProviderFailureKind::HistoryConflict,
+                        ));
+                    }
+                    (Some(source), None)
+                }
+            }
+        } else {
+            (source, None)
         };
         let _source_admission = if let Some(state) = &source {
             Some(state.admission.lock().await)
         } else {
             None
         };
-        if let Some(state) = &source {
+        let (client, successor) = if let Some(state) = &source {
             if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
@@ -4460,11 +4059,30 @@ impl CopilotProvider {
             state
                 .require_native_idle(ProviderOperation::ThreadFork)
                 .await?;
-        }
-        let runtime = source
-            .as_ref()
-            .map_or(&self.runtime, |state| &state.runtime);
-        let client = runtime.client(&workspace).await?;
+            let session = state.session.read().await.clone();
+            if session.id() != session_id.as_str() {
+                return Err(failure(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::HistoryConflict,
+                ));
+            }
+            session.ensure_healthy()?;
+            let successor = if let Some(checkpoint) = &checkpoint {
+                match session
+                    .fork_cut(checkpoint, ProviderOperation::ThreadFork)
+                    .await?
+                    .ok_or_else(unavailable)?
+                {
+                    ForkCut::Before(successor) => Some(successor),
+                    ForkCut::Tip => None,
+                }
+            } else {
+                None
+            };
+            (session.client(), successor)
+        } else {
+            (self.runtime.client(&workspace).await?, persisted_successor)
+        };
         let unknown = ProviderError::Failure(
             ProviderFailure::new(
                 ProviderOperation::ThreadFork,
@@ -4484,7 +4102,10 @@ impl CopilotProvider {
             },
         );
         let result = client
-            .fork(session_id.as_str().to_owned(), checkpoint)
+            .fork(
+                session_id.as_str().to_owned(),
+                successor.map(|id| id.as_str().to_owned()),
+            )
             .await
             .and_then(|id| {
                 Ok(forge_provider_api::ProviderForkResult::unprofiled(
@@ -5507,112 +5128,17 @@ mod callback_tests {
         }
     }
 
-    /// Keep child policy distinct from a parent policy that would otherwise allow the request.
-    #[tokio::test]
-    async fn native_child_permission_waits_for_exact_published_owner_without_parent_fallback() {
-        let router = CallbackRouter::default();
-        let parent = forge_provider_api::InvocationScope::new(
-            forge_provider_api::testing::root_thread("child-permission"),
-            "parent",
-        );
-        let generation = install(&router, &parent).await;
-        let child_scope = forge_provider_api::InvocationScope::new(
-            parent
-                .thread_id
-                .child(&forge_provider_api::agent::AgentId::new("observed-child").unwrap())
-                .unwrap(),
-            parent.exchange_id.clone(),
-        );
-        let child = TurnAddress {
-            thread_id: child_scope.thread_id.clone(),
-            turn_id: child_scope.turn_id().unwrap(),
-            scope: child_scope,
-        };
-        let pending = router.before_tool_native(NativeToolIdentity::Call("child-call"));
-        tokio::pin!(pending);
-        assert!(futures_util::poll!(pending.as_mut()).is_pending());
-        router
-            .observe_native_child(&parent, &[], child.clone(), false)
-            .await
-            .unwrap();
-        assert!(
-            router
-                .before_tool_native(NativeToolIdentity::RootHook)
-                .await
-                .is_err()
-        );
-        router
-            .bind_observed_native_call("child-call", &parent, child.clone())
-            .await
-            .unwrap();
-        assert!(pending.await.is_err());
-        assert!(
-            router
-                .call_native(
-                    "child-call",
-                    ToolCall {
-                        id: forge_provider_api::control::ToolCallId::new("child-call").unwrap(),
-                        name: "fixture_tool".into(),
-                        arguments: json!({}).into(),
-                    }
-                )
-                .await
-                .is_err(),
-            "child host tools must use the dedicated child executor"
-        );
-        let request = PermissionRequest {
-            id: "child-permission".into(),
-            provider: forge_provider_api::ProviderId::new("copilot").unwrap(),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![forge_provider_api::permissions::PermissionTarget::Unknown],
-        };
-        assert!(matches!(
-            router.authorize_native("child-call", request.clone()).await,
-            PermissionResponse::Deny { .. }
-        ));
-        router.finish_foreground_scope(&parent, generation).await;
-        router.release_native_call("child-call").await;
-        assert!(router.callbacks(&parent).await.is_ok());
-        router.revoke();
-        let later = router.before_tool_native(NativeToolIdentity::Call("later-child-call"));
-        tokio::pin!(later);
-        assert!(futures_util::poll!(later.as_mut()).is_pending());
-        router
-            .bind_observed_native_call("later-child-call", &parent, child.clone())
-            .await
-            .unwrap();
-        assert!(later.await.is_err());
-        assert!(matches!(
-            router.authorize_native("later-child-call", request).await,
-            PermissionResponse::Deny { .. }
-        ));
-        router.release_native_call("later-child-call").await;
-        router
-            .observe_native_child(&parent, &[], child, true)
-            .await
-            .unwrap();
-        assert!(router.callbacks(&parent).await.is_err());
-    }
-
-    /// Open the host barrier for an observed child as well as for its parent.
-    struct ObservedChildAuthority;
+    /// Open the root invocation's host barrier for the hook fixture.
+    struct RootHookAuthority;
 
     #[async_trait]
-    impl ProviderPermissions for ObservedChildAuthority {
+    impl ProviderPermissions for RootHookAuthority {
         async fn authorize(
             &self,
             _: &forge_provider_api::InvocationScope,
             _: PermissionRequest,
         ) -> PermissionResponse {
             PermissionResponse::Allow
-        }
-        async fn before_observed_child(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-            _: &TurnAddress,
-        ) -> Result<(), ProviderError> {
-            Ok(())
         }
         async fn before_tool(
             &self,
@@ -5654,75 +5180,26 @@ mod callback_tests {
         )
     }
 
-    /// A live subagent's read-only tool passes that subagent's own host barrier.
-    ///
-    /// Copilot's pre-tool hook carries no call ID, so the router once treated every hook as
-    /// ambiguous while a child was live and denied each of the child's tools before it ran.
-    /// The hook's actor names the child, which identifies the authority to wait on.
+    /// Child hooks fail before permission lookup while the root retains its barrier.
     #[tokio::test]
-    async fn native_child_pre_tool_hook_uses_the_child_barrier() {
+    async fn native_child_pre_tool_hook_is_denied() {
         let router = Arc::new(CallbackRouter::default());
         let parent = forge_provider_api::InvocationScope::new(
             forge_provider_api::testing::root_thread("child-hook"),
             "parent",
         );
-        install_with(&router, &parent, Arc::new(ObservedChildAuthority)).await;
-        let child_scope = forge_provider_api::InvocationScope::new(
-            parent
-                .thread_id
-                .child(&forge_provider_api::agent::AgentId::new("observed-child").unwrap())
-                .unwrap(),
-            parent.exchange_id.clone(),
-        );
-        let child = TurnAddress {
-            thread_id: child_scope.thread_id.clone(),
-            turn_id: child_scope.turn_id().unwrap(),
-            scope: child_scope,
-        };
-        let hooks = super::super::permission::checkpoint_hooks(router.clone());
-        let pending = {
-            let hooks = hooks.clone();
-            tokio::spawn(async move {
-                let (event, actor) = pre_tool_hook(Some("call_search"));
-                hooks.on_hook_with_actor(event, actor).await
-            })
-        };
-        tokio::task::yield_now().await;
-        assert!(
-            !pending.is_finished(),
-            "a hook that precedes the child's lifecycle must wait for it"
-        );
-        router
-            .observe_native_child(&parent, &["call_search".into()], child.clone(), false)
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                pending.await.unwrap(),
-                github_copilot_sdk::hooks::HookOutput::None
-            ),
-            "the child's tool was denied before it ran"
-        );
-        let (event, actor) = pre_tool_hook(None);
-        assert!(
-            matches!(
-                hooks.on_hook_with_actor(event, actor).await,
-                github_copilot_sdk::hooks::HookOutput::PreToolUse(_)
-            ),
-            "a hook without an actor stays ambiguous while a child is live"
-        );
-        router
-            .observe_native_child(&parent, &["call_search".into()], child, true)
-            .await
-            .unwrap();
+        install_with(&router, &parent, Arc::new(RootHookAuthority)).await;
+        let hooks = super::super::permission::checkpoint_hooks(router);
         let (event, actor) = pre_tool_hook(Some("call_search"));
-        assert!(
-            matches!(
-                hooks.on_hook_with_actor(event, actor).await,
-                github_copilot_sdk::hooks::HookOutput::PreToolUse(_)
-            ),
-            "a finished child can run no further tools"
-        );
+        assert!(matches!(
+            hooks.on_hook_with_actor(event, actor).await,
+            github_copilot_sdk::hooks::HookOutput::PreToolUse(_)
+        ));
+        let (event, actor) = pre_tool_hook(None);
+        assert!(matches!(
+            hooks.on_hook_with_actor(event, actor).await,
+            github_copilot_sdk::hooks::HookOutput::None
+        ));
     }
 
     /// Install authority shared by successive native tool callbacks.
@@ -6252,6 +5729,7 @@ mod retained_recovery_tests {
     enum HelperBehavior {
         CompleteTurn,
         StalledTurn,
+        InheritedCheckpoint,
         /// Create `notes/wave.txt` in the binding's workspace and report a notification type the
         /// adapter does not apply, then complete.
         CreatedFile,
@@ -6262,6 +5740,207 @@ mod retained_recovery_tests {
         /// reports the abort and then runs the turn anyway, as Copilot does; an abort after the
         /// start ends the running turn as aborted.
         DeferredStart(Arc<std::sync::atomic::AtomicBool>),
+    }
+
+    /// Both attempts translate the selected native event to the same exclusive successor.
+    #[tokio::test]
+    async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event()
+    -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let (provider, opened, root, peer) = opened_helper_fixture(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            AbortAcknowledgement::Success,
+            None,
+            HelperBehavior::InheritedCheckpoint,
+        )
+        .await;
+        let binding = &opened.binding.id;
+        let history = opened
+            .binding
+            .provider_session_id
+            .as_ref()
+            .context("fixture has no history")?;
+        let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
+        let foreign_history = forge_provider_api::ProviderSessionId::try_from("foreign-history")?;
+        let foreign_event = forge_provider_api::CheckpointId::new("foreign-agent-checkpoint")?;
+        assert!(
+            !provider
+                .thread_contains_checkpoint(
+                    context("wrong-history"),
+                    binding,
+                    &foreign_history,
+                    &checkpoint
+                )
+                .await?
+        );
+        assert!(
+            !peer
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "session.eventLog.read")
+        );
+        assert!(
+            !provider
+                .thread_contains_checkpoint(
+                    context("foreign-event"),
+                    binding,
+                    history,
+                    &foreign_event
+                )
+                .await?
+        );
+        assert!(
+            provider
+                .thread_contains_checkpoint(context("checkpoint"), binding, history, &checkpoint)
+                .await?
+        );
+
+        let configuration = provider
+            .binding(binding, ProviderOperation::Inspect)
+            .await?
+            .request
+            .lock()
+            .await
+            .configuration
+            .clone();
+        let target = forge_provider_api::ForkTarget {
+            thread_id: forge_provider_api::testing::root_thread("inherited-fork-target"),
+            workspace: root.path().to_string_lossy().into_owned(),
+            configuration,
+            system_instructions: String::new(),
+        };
+        let forked = provider
+            .thread_fork(
+                context("inherited-fork"),
+                SessionForkRequest {
+                    source: ForkSource::BindingCheckpoint {
+                        binding: binding.clone(),
+                        provider_session_id: history.clone(),
+                        checkpoint: checkpoint.clone(),
+                    },
+                    target: target.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(
+            forked.provider_session_id.as_str(),
+            "forked-copilot-history"
+        );
+        let requests = peer.requests();
+        assert_fork_requests(&requests, "session.eventLog.read", history.as_str(), 6);
+
+        let (reader, writer, persisted_peer) = super::super::test_peer::streams(|request| {
+            let reply = match request["method"].as_str().unwrap() {
+                "status.get" => json!({"version":"1.0.103"}),
+                "sessions.readPersistedEvents" => fork_history_page(&request["params"]["cursor"]),
+                "sessions.fork" => json!({"sessionId":"retried-copilot-history"}),
+                method => panic!("unexpected checkpoint retry request: {method}"),
+            };
+            vec![super::super::test_peer::response(request, reply)]
+        });
+        provider
+            .runtime
+            .attach_streams(reader, writer, root.path().to_owned(), None)
+            .await?;
+        let tip = SessionForkRequest {
+            source: ForkSource::Checkpoint {
+                provider_session_id: history.clone(),
+                checkpoint: forge_provider_api::CheckpointId::new("later-prompt")?,
+            },
+            target: target.clone(),
+        };
+        provider
+            .thread_fork(context("guarded-tip"), tip.clone())
+            .await?;
+        let tip_requests = peer.requests();
+        let tip_fork = tip_requests[requests.len()..]
+            .iter()
+            .find(|row| row["method"] == "sessions.fork")
+            .context("the ready tip was forked through the live binding")?;
+        assert_eq!(tip_fork["params"]["sessionId"], history.as_str());
+        assert!(tip_fork["params"].get("toEventId").is_none());
+        provider
+            .thread_close(context("inherited-source-close"), binding)
+            .await?;
+
+        let retry_start = persisted_peer.requests().len();
+        let retry = provider
+            .thread_fork(
+                context("inherited-fork-retry"),
+                SessionForkRequest {
+                    source: ForkSource::Checkpoint {
+                        provider_session_id: history.clone(),
+                        checkpoint,
+                    },
+                    target,
+                },
+            )
+            .await?;
+        assert_eq!(
+            retry.provider_session_id.as_str(),
+            "retried-copilot-history"
+        );
+        assert_fork_requests(
+            &persisted_peer.requests()[retry_start..],
+            "sessions.readPersistedEvents",
+            history.as_str(),
+            2,
+        );
+
+        let unreserved_tip = provider.thread_fork(context("unreserved-tip"), tip).await;
+        assert!(matches!(unreserved_tip, Err(ProviderError::Failure(error))
+            if error.kind() == ProviderFailureKind::Rejected));
+        assert_eq!(
+            persisted_peer
+                .requests()
+                .iter()
+                .filter(|row| row["method"] == "sessions.fork")
+                .count(),
+            1
+        );
+        provider
+            .shutdown(context("inherited-fork-shutdown"))
+            .await?;
+        Ok(())
+    }
+
+    fn assert_fork_requests(requests: &[Value], read: &str, history: &str, read_count: usize) {
+        let fork_index = requests
+            .iter()
+            .position(|request| request["method"] == "sessions.fork")
+            .expect("the selected provider checkpoint was forked");
+        assert_eq!(requests[fork_index]["params"]["sessionId"], history);
+        assert_eq!(
+            requests[fork_index]["params"]["toEventId"],
+            "first-excluded-event"
+        );
+        let history_reads: Vec<_> = requests[..fork_index]
+            .iter()
+            .filter(|request| request["method"] == read)
+            .collect();
+        assert_eq!(history_reads.len(), read_count);
+        assert!(
+            history_reads
+                .iter()
+                .all(|request| request["params"]["sessionId"] == history)
+        );
+    }
+
+    fn fork_history_page(cursor: &Value) -> Value {
+        if cursor.is_null() {
+            return json!({"cursor":"next-page", "cursorStatus":"ok", "hasMore":true, "events":[
+                {"id":"foreign-agent-checkpoint", "type":"assistant.turn_end", "agentId":"foreign-agent", "timestamp":"2026-11-04T00:00:00Z", "data":{}},
+                {"id":"inherited-checkpoint", "type":"assistant.turn_end", "timestamp":"2026-11-04T00:00:01Z", "data":{}}
+            ]});
+        }
+        assert_eq!(cursor, "next-page");
+        json!({"cursor":"at-tip", "cursorStatus":"ok", "hasMore":false, "events":[
+            {"id":"ephemeral-event", "type":"session.idle", "ephemeral":true, "timestamp":"2026-11-04T00:00:02Z", "data":{}},
+            {"id":"first-excluded-event", "type":"assistant.turn_end", "agentId":"foreign-agent", "timestamp":"2026-11-04T00:00:03Z", "data":{}},
+            {"id":"later-prompt", "type":"user.message", "timestamp":"2026-11-04T00:00:04Z", "data":{}}
+        ]})
     }
 
     /// An acknowledged abort without terminal evidence must fence the runtime rather than hang
@@ -6846,8 +6525,20 @@ mod retained_recovery_tests {
                 }
                 "session.plan.readSqlTodosWithDependencies" => json!({"rows":[],"dependencies":[]}),
                 "session.eventLog.tail" => json!({"cursor":"before-input"}),
+                "session.eventLog.read"
+                    if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
+                {
+                    assert_eq!(request["params"]["agentScope"], "all");
+                    assert_eq!(request["params"]["includeEphemeral"], false);
+                    fork_history_page(&request["params"]["cursor"])
+                }
                 "session.eventLog.read" => {
                     json!({"cursor":"anchor", "cursorStatus":"ok", "hasMore":false, "events":[]})
+                }
+                "sessions.fork"
+                    if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
+                {
+                    json!({"sessionId":"forked-copilot-history"})
                 }
                 "session.skills.reload" => json!({}),
                 "session.options.update" | "session.detach" => json!({"success":true}),

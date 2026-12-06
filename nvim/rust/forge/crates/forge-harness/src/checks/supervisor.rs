@@ -372,13 +372,13 @@ impl CheckSupervisor {
             repositories,
         )?;
         let mut state = CheckStateStore::default();
-        for mut run in Self::saved_history(&root)? {
+        for mut run in Self::retained_history(&data_root, &root, &session_id)? {
             ensure!(
                 run.owner.session_id() == session_id,
                 "saved check ownership crosses sessions"
             );
             let path = root.join(&run.id).join("record.json");
-            if run.state == CheckState::Running {
+            if run.completed_at_ms.is_none() {
                 run.state = CheckState::Interrupted;
                 for check in &mut run.commands {
                     if check.state == CheckState::Running {
@@ -391,7 +391,7 @@ impl CheckSupervisor {
                     "Checks interrupted: previous process detached".into(),
                 );
                 run.completed_at_ms = Some(now_ms());
-                write_record(&path, &run)?;
+                persist_record(&data_root, &path, &run)?;
             }
             state.record(Arc::new(run));
         }
@@ -461,6 +461,29 @@ impl CheckSupervisor {
         }
         records.sort_by_key(|run| run.started_at_ms);
         Ok(records)
+    }
+
+    /// Read check history from the backend that owns the session.
+    fn retained_history(data_root: &Path, root: &Path, session_id: &str) -> Result<Vec<CheckRun>> {
+        if !crate::storage::state::database(data_root).exists() {
+            return Self::saved_history(root);
+        }
+        let store = crate::storage::HistoryReader::current(data_root)?;
+        Self::history_for_store(&store, root, session_id)
+    }
+
+    /// Read check history through the same validated backend as the session view.
+    pub(crate) fn history_for_store(
+        store: &crate::storage::SqliteStore,
+        root: &Path,
+        session_id: &str,
+    ) -> Result<Vec<CheckRun>> {
+        let Some(mut runs) = store.event_check_history(session_id)? else {
+            return Self::saved_history(root);
+        };
+        runs.extend(Self::saved_history(root)?.into_iter().filter(|run| run.owner.exchange_id().is_none()));
+        runs.sort_by_key(|run| run.started_at_ms);
+        Ok(runs)
     }
 
     /// Lists persisted runs chronologically, including settled results from earlier hosts.
@@ -1174,6 +1197,7 @@ impl CheckSupervisor {
         run: PreparedCheckRun,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
+        tool_receipt: Option<&[u8]>,
     ) -> Result<AdmittedCheckRun> {
         self.validate_owner(&run.owner)?;
         let deadline = match deadline {
@@ -1234,6 +1258,7 @@ impl CheckSupervisor {
             changed: Default::default(),
         });
         let initial = Arc::new(run.clone().into_record());
+        persist_event_record(&self.data_root, &initial, tool_receipt)?;
         state.record(Arc::clone(&initial));
         state.active.insert(
             run.id.clone(),
@@ -1334,10 +1359,15 @@ impl CheckSupervisor {
             _parent_permit,
             _workspace,
         } = admitted;
-        let publication = CheckPublication::new(
-            self.root.join(&run.id).join("record.json"),
-            initial,
-        );
+        let path = self.root.join(&run.id).join("record.json");
+        let root = self.data_root.clone();
+        let publication = CheckPublication::with_writer(path.clone(), initial, move |run, barrier| {
+            if barrier || run.completed_at_ms.is_some() {
+                persist_record(&root, &path, run)
+            } else {
+                write_record(&path, run)
+            }
+        });
         let process_owner = _workspace.process_owner();
         use futures_util::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.run_inner(
@@ -2625,7 +2655,8 @@ impl CheckSupervisor {
         let path = self.root.join(&run.id).join("record.json");
         let record = Arc::new(run.clone());
         let pending = Arc::clone(&record);
-        tokio::task::spawn_blocking(move || write_record(&path, &pending))
+        let root = self.data_root.clone();
+        tokio::task::spawn_blocking(move || persist_record(&root, &path, &pending))
             .await
             .context("check persistence worker failed")??;
         self.update(&record, sink)
@@ -2650,7 +2681,7 @@ impl CheckSupervisor {
                 ensure!(previous.owner == run.owner, "check ownership cannot change");
             }
             let path = self.root.join(&run.id).join("record.json");
-            write_record(&path, run)?;
+            persist_record(&self.data_root, &path, run)?;
             self.update(&Arc::new(run.clone()), sink)
         })
     }
@@ -2695,11 +2726,20 @@ impl CheckSupervisor {
             state.active.remove(&run.id);
         }
         let activity = super::CheckActivity::from_run(state.visible_run().unwrap_or(run));
-        let patch = self
+        let store = (run.state != CheckState::Running
+            && run.owner.exchange_id().is_some()
+            && crate::storage::state::database(&self.data_root).exists())
+            .then(|| crate::storage::HistoryReader::current(&self.data_root))
+            .transpose()?;
+        let mut presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
-            .update_checks(run, activity)?;
+            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?;
+        let patch = match store.as_deref().filter(|store| store.uses_event_history()) {
+            Some(store) => presentation.update_committed_checks(store, run, activity)?,
+            None => presentation.update_checks(run, activity)?,
+        };
+        drop(presentation);
         let error = run
             .lifecycle
             .last()
@@ -2750,6 +2790,7 @@ impl CheckSupervisor {
     }
 
     /// Launch already resolved work only from an authenticated owner update step.
+    #[cfg(test)]
     pub(crate) fn launch_owned(
         self: &Arc<Self>,
         run: PreparedCheckRun,
@@ -2759,7 +2800,21 @@ impl CheckSupervisor {
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(run, sink, external_cancelled, None, None)
+        self.admit_and_launch(run, sink, external_cancelled, None, None, None)
+    }
+
+    /// Launch an authenticated tool check with its immutable admission receipt.
+    pub(super) fn launch_tool(
+        self: &Arc<Self>,
+        run: PreparedCheckRun,
+        sink: Option<SessionUpdateSink>,
+        external_cancelled: tokio::sync::watch::Receiver<bool>,
+        receipt: &[u8],
+    ) -> Result<(
+        String,
+        tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
+    )> {
+        self.admit_and_launch(run, sink, Some(external_cancelled), None, None, Some(receipt))
     }
 
     async fn launch(
@@ -2774,7 +2829,7 @@ impl CheckSupervisor {
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
         let run = self.resolve(run).await?;
-        self.admit_and_launch(run, sink, external_cancelled, admission, deadline)
+        self.admit_and_launch(run, sink, external_cancelled, admission, deadline, None)
     }
 
     fn admit_and_launch(
@@ -2784,12 +2839,13 @@ impl CheckSupervisor {
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
+        tool_receipt: Option<&[u8]>,
     ) -> Result<(
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
         std::fs::create_dir_all(self.root.join(&run.id))?;
-        let admitted = self.admit(run, admission, deadline)?;
+        let admitted = self.admit(run, admission, deadline, tool_receipt)?;
         let id = admitted.run.id.clone();
         if let Err(error) = self.update(&admitted.initial, sink.as_ref()) {
             self.state
@@ -2831,13 +2887,21 @@ impl CheckSupervisor {
 
 /// Decode one current-format run record, or `None` for a record from another history version.
 pub(super) fn saved_record(path: &Path, directory_name: &str) -> Result<Option<CheckRun>> {
-    let value: serde_json::Value = crate::codec::from_slice(&std::fs::read(path)?)
-        .with_context(|| format!("decode check history {}", path.display()))?;
-    if value["version"] != CHECK_HISTORY_VERSION {
+    decode_saved_record(&std::fs::read(path)?, CHECK_HISTORY_VERSION, directory_name)
+        .with_context(|| format!("decode check history {}", path.display()))
+}
+
+/// Decode the saved record for a selected state version and check identity.
+pub(crate) fn decode_saved_record(
+    bytes: &[u8],
+    version: u32,
+    directory_name: &str,
+) -> Result<Option<CheckRun>> {
+    let value: serde_json::Value = crate::codec::from_slice(bytes)?;
+    if value["version"] != version {
         return Ok(None);
     }
-    let run: CheckRun = crate::codec::from_value(value["run"].clone())
-        .with_context(|| format!("decode current check history {}", path.display()))?;
+    let run: CheckRun = crate::codec::from_value(value["run"].clone())?;
     ensure!(
         directory_name == run.id,
         "check history identity differs from its directory"
@@ -2867,6 +2931,20 @@ pub(super) fn write_record(path: &Path, run: &CheckRun) -> Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn persist_event_record(root: &Path, run: &CheckRun, tool_receipt: Option<&[u8]>) -> Result<bool> {
+    if run.owner.exchange_id().is_none() {
+        return Ok(false);
+    }
+    crate::storage::writer::HistoryWriter::lease_for(root)?.event_check_write(run, tool_receipt)
+}
+
+fn persist_record(root: &Path, path: &Path, run: &CheckRun) -> Result<()> {
+    if !persist_event_record(root, run, None)? {
+        write_record(path, run)?;
+    }
     Ok(())
 }
 

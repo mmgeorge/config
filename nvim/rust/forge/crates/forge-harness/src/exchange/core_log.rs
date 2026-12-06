@@ -1,4 +1,4 @@
-//! Retain lifecycle ordering evidence without input, tool output, or optional diagnostic text.
+//! Describe owner and provider lifecycle observations using structured metadata.
 
 use forge_provider_api::{
     BindingId, EventScope, EventSequence, InvocationScope, OperationId, ProviderEvent,
@@ -12,7 +12,7 @@ use super::command::{
 };
 use super::journal::{CommandJournal, CommandJournalError};
 
-/// Preserve safe owner facts independently of optional trace enablement, capacity, and rotation.
+/// Describe one observation with its command, invocation, or operation identity.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub(crate) enum CoreRecord {
@@ -64,6 +64,16 @@ pub(crate) enum CoreRecord {
 }
 
 impl CoreRecord {
+    /// Send metadata-only owner diagnostics to the trace subscriber.
+    pub(super) fn trace(&self, session: &str) {
+        if tracing::enabled!(target: "forge::record", tracing::Level::TRACE)
+            && let Ok(record) = serde_json::to_string(self)
+        {
+            tracing::trace!(target: "forge::record", session_id = session,
+                event_name = "exchange.core", payload = %record);
+        }
+    }
+
     /// Capture typed native lifecycle evidence without retaining completion text or tool payloads.
     pub(crate) fn provider_event_metadata(
         binding: BindingId,
@@ -416,15 +426,19 @@ impl CoreEventLog {
         self.operations.clone()
     }
 
-    /// Append safe metadata using the existing schema and transaction sequence allocator.
-    /// Hold no asynchronous guard or lifecycle resource while SQLite commits this evidence.
-    /// Streamed output deltas are never appended: nothing reads them back, and one commit per
-    /// delta would pace the stream by the disk.
+    /// Record lifecycle diagnostics through the sink selected by the history format.
+    ///
+    /// Indexed history retains provider execution evidence through its own event writers.
+    /// The legacy sink commits its metadata through SQLite.
     pub(crate) fn append(
         &self,
         session: &str,
         record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            record.trace(session);
+            return Ok(None);
+        }
         let mut sessions = self
             .sessions
             .lock()
@@ -445,7 +459,7 @@ impl CoreEventLog {
         if !journal.has_durable_session()? {
             return Ok(None);
         }
-        journal.append_core(record).map(Some)
+        journal.append_core(record)
     }
 }
 

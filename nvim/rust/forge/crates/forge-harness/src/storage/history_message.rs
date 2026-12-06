@@ -418,18 +418,83 @@ mod tests {
     use crate::session::SessionStore;
     use forge_provider_api::{
         AgentMessageStart, ItemEvent, ItemId, ItemStart, MessageClassification, MessageItemEvent,
-        ProviderEvent,
+        ProviderEvent, TurnAddress, TurnEvent, turn::TurnStarted,
     };
+
+    fn message_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
+        store.save_session(&super::super::test::session("session", "D:/work"))?;
+        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
+        let exchange = super::super::test::running_exchange(id);
+        if store.uses_event_history() {
+            store.save_event_exchange_opening(&exchange)?;
+        }
+        Ok(exchange)
+    }
+
+    fn start_message_turn(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+    ) -> Result<()> {
+        if !store.uses_event_history() {
+            return exchange.start_turn(address.clone(), 10);
+        }
+        super::super::test::seed_event_turn_request(store, &address.scope, 9)?;
+        let start = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(10)),
+                },
+                10,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("missing message owner's native start")?;
+        assert!(store.save_native_turn_start(exchange, &start)?);
+        Ok(())
+    }
 
     #[test]
     fn normalized_exchange_rejects_an_address_without_its_turn_header() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("header-missing");
+        let mut exchange = message_exchange(&mut store, "header-missing")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address, 10)?;
+        exchange.start_turn(address.clone(), 10)?;
+        if store.uses_event_history() {
+            let item = exchange
+                .observe_provider_evidence(
+                    &address.scope.clone().into(),
+                    &ProviderEvent::Item {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        item_id: ItemId::new("unowned-message")?,
+                        event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                            text: "unowned".to_owned().into(),
+                            classification: MessageClassification::Unclassified,
+                        })),
+                    },
+                    11,
+                    Vec::new(),
+                )?
+                .message
+                .context("expected a message accepted by the in-memory turn")?;
+            let error = store
+                .save_addressed_item_admission(&exchange, Some(&item), None)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("has no executing turn"));
+            assert!(store.load_provider_exchange("session", &address)?.is_none());
+            let persisted: bool = store.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_event WHERE exchange_id = ?1 AND kind = 'message_opened')",
+                [&exchange.id],
+                |row| row.get(0),
+            )?;
+            assert!(!persisted);
+            return Ok(());
+        }
         store.save_exchange(&exchange)?;
         store.connection().execute(
             "DELETE FROM exchange_turn_header WHERE exchange_id=?1",
@@ -443,11 +508,10 @@ mod tests {
     fn message_appends_validate_offsets_and_keep_the_durable_prefix() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("active");
+        let indexed = store.uses_event_history();
+        let mut exchange = message_exchange(&mut store, "active")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 10)?;
+        start_message_turn(&mut store, &mut exchange, &address)?;
         let scope = address.scope.clone().into();
         let item = ItemId::new("item")?;
         let event = |event| ProviderEvent::Item {
@@ -456,17 +520,25 @@ mod tests {
             item_id: item.clone(),
             event,
         };
-        exchange.observe_provider_event(
-            &scope,
-            &event(ItemEvent::Started(ItemStart::AgentMessage(
-                AgentMessageStart {
-                    text: "é".to_owned().into(),
-                    classification: MessageClassification::Unclassified,
-                },
-            ))),
-            10,
-        )?;
-        store.save_exchange(&exchange)?;
+        let opened = exchange
+            .observe_provider_evidence(
+                &scope,
+                &event(ItemEvent::Started(ItemStart::AgentMessage(
+                    AgentMessageStart {
+                        text: "é".to_owned().into(),
+                        classification: MessageClassification::Unclassified,
+                    },
+                ))),
+                10,
+                Vec::new(),
+            )?
+            .message
+            .context("missing message admission")?;
+        if indexed {
+            assert!(store.save_addressed_item_admission(&exchange, Some(&opened), None)?);
+        } else {
+            store.save_exchange(&exchange)?;
+        }
         let observation = exchange.observe_provider_evidence(
             &scope,
             &event(ItemEvent::Message {
@@ -486,7 +558,16 @@ mod tests {
         let connection = store.connection();
         let commit = |append: &MessageAppend| -> Result<()> {
             let transaction = connection.unchecked_transaction()?;
-            append_message(&transaction, &exchange.id, append)?;
+            if indexed {
+                super::super::event_store::commit_message_append(
+                    &transaction,
+                    "session",
+                    12,
+                    append,
+                )?;
+            } else {
+                append_message(&transaction, &exchange.id, append)?;
+            }
             transaction.commit()?;
             Ok(())
         };
@@ -498,27 +579,46 @@ mod tests {
         append.text.push('!');
         assert!(commit(&append).is_err());
         append.text.pop();
-        append.sequence += 2;
         append.offset += append.text.len();
+        if indexed {
+            append.offset += 1;
+        } else {
+            append.sequence += 2;
+        }
         assert!(commit(&append).is_err());
 
-        let loaded = store
-            .load_provider_exchange("session", &address)?
-            .context("indexed owner")?;
+        let loaded = if indexed {
+            store.load_exchange(&exchange.id)?
+        } else {
+            store.load_provider_exchange("session", &address)?
+        }
+        .context("durable message owner")?;
         assert_eq!(loaded.turn[0].messages()[0].text(), "é λ");
-        assert_eq!(loaded.turn[0].messages()[0].append_sequence, 1);
-        let payload: String = connection.query_row(
-            "SELECT payload FROM exchange_record WHERE id=?1",
-            [&exchange.id],
-            |row| row.get(0),
-        )?;
-        assert!(
-            serde_json::from_str::<Value>(&payload)?["turn"][0]
-                .get("message")
-                .is_none()
-        );
+        if indexed {
+            let mut chunks = connection.prepare(
+                "SELECT byte_offset FROM content_chunk WHERE stream_id = ?1 ORDER BY byte_offset",
+            )?;
+            let offsets = chunks
+                .query_map([format!("message:{}", append.message_id)], |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(offsets, [0, 2]);
+        } else {
+            assert_eq!(loaded.turn[0].messages()[0].append_sequence, 1);
+            let payload: String = connection.query_row(
+                "SELECT payload FROM exchange_record WHERE id=?1",
+                [&exchange.id],
+                |row| row.get(0),
+            )?;
+            assert!(
+                serde_json::from_str::<Value>(&payload)?["turn"][0]
+                    .get("message")
+                    .is_none()
+            );
+        }
 
-        exchange.observe_provider_event(
+        let completed = exchange.observe_provider_evidence(
             &scope,
             &event(ItemEvent::Completed(
                 forge_provider_api::ItemCompletion::AgentMessage(
@@ -529,8 +629,13 @@ mod tests {
                 ),
             )),
             13,
+            Vec::new(),
         )?;
-        store.save_exchange(&exchange)?;
+        if indexed {
+            assert!(store.save_addressed_message_lifecycle(&exchange, completed.message.as_ref())?);
+        } else {
+            store.save_exchange(&exchange)?;
+        }
         let loaded = store
             .load_exchange(&exchange.id)?
             .context("completed owner")?;
@@ -552,11 +657,10 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("active");
+        let indexed = store.uses_event_history();
+        let mut exchange = message_exchange(&mut store, "active")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 10)?;
+        start_message_turn(&mut store, &mut exchange, &address)?;
         let scope = address.scope.clone().into();
         let item = ItemId::new("item")?;
         let current = ItemId::new("current")?;
@@ -579,13 +683,25 @@ mod tests {
                 Vec::new(),
             )
         };
-        apply(&mut exchange, &item, start("é"), 10)?;
-        apply(&mut exchange, &current, start("current"), 11)?;
-        store.save_exchange(&exchange)?;
-        store.connection().execute_batch(
+        for (item_id, text, at) in [(&item, "é", 10), (&current, "current", 11)] {
+            let opened = apply(&mut exchange, item_id, start(text), at)?;
+            if indexed {
+                assert!(store.save_addressed_item_admission(
+                    &exchange,
+                    opened.message.as_ref(),
+                    None
+                )?);
+            }
+        }
+        let trigger = if indexed {
+            "CREATE TEMP TRIGGER forbid_message_history_rewrite BEFORE UPDATE ON session_event
+             BEGIN SELECT RAISE(ABORT,'message lifecycle rewrote an indexed event'); END;"
+        } else {
+            store.save_exchange(&exchange)?;
             "CREATE TEMP TRIGGER forbid_message_history_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'message lifecycle rewrote exchange history'); END;",
-        )?;
+             BEGIN SELECT RAISE(ABORT,'message lifecycle rewrote exchange history'); END;"
+        };
+        store.connection().execute_batch(trigger)?;
         let appended = apply(
             &mut exchange,
             &item,
@@ -609,11 +725,12 @@ mod tests {
             13,
         )?;
         assert!(store.save_addressed_message_lifecycle(&exchange, classified.message.as_ref())?);
-        assert!(
-            store
-                .save_addressed_message_lifecycle(&exchange, classified.message.as_ref())
-                .is_err()
-        );
+        let replay = store.save_addressed_message_lifecycle(&exchange, classified.message.as_ref());
+        if indexed {
+            assert!(replay?);
+        } else {
+            assert!(replay.is_err());
+        }
         let loaded = store
             .load_exchange(&exchange.id)?
             .context("classified owner")?;
@@ -648,18 +765,46 @@ mod tests {
         let message = turn.provider_message(&item).context("completed message")?;
         assert_eq!(message.text(), "éω");
         assert_eq!(message.state(), MessageState::Completed);
-        assert_eq!(message.append_sequence, 1);
+        if indexed {
+            assert_eq!(turn.started_at_ms(), 10);
+            let mut events = store.connection().prepare(
+                "SELECT kind FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+                 AND turn_id = ?3 AND item_id = ?4 ORDER BY event_id",
+            )?;
+            let kinds = events
+                .query_map(
+                    params![
+                        exchange.session_id,
+                        exchange.id,
+                        address.scope.turn_id.as_str(),
+                        message.id()
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                kinds,
+                [
+                    "message_opened",
+                    "message_text",
+                    "message_classified",
+                    "message_text",
+                    "message_finished"
+                ]
+            );
+        } else {
+            assert_eq!(message.append_sequence, 1);
+            assert_eq!(
+                loaded.metrics.observed_elapsed_ms,
+                exchange.metrics.observed_elapsed_ms
+            );
+        }
         assert_eq!(
             turn.provider_message(&current)
                 .context("second message")?
                 .state(),
             MessageState::Streaming
         );
-        assert_eq!(
-            loaded.metrics.observed_elapsed_ms,
-            exchange.metrics.observed_elapsed_ms
-        );
-
         let current_completed = apply(
             &mut exchange,
             &current,
@@ -695,9 +840,18 @@ impl SqliteStore {
         append: std::sync::Arc<MessageAppend>,
     ) -> Result<()> {
         let exchange_id = exchange.id.clone();
+        let session_id = exchange.session_id.clone();
+        let event_history = self.uses_event_history();
+        let occurred_at_ms = crate::provider::retry::now_ms();
         let ticket = self.connection.writer(&self.data_root)?.enqueue(
             WriteScope::Session(exchange.session_id.clone()),
-            move |transaction| append_message(transaction, &exchange_id, &append),
+            move |transaction| {
+                if event_history {
+                    super::event_store::commit_message_append(transaction, &session_id, occurred_at_ms, &append)
+                } else {
+                    append_message(transaction, &exchange_id, &append)
+                }
+            },
         )?;
         self.connection.retain(ticket);
         Ok(())
@@ -727,6 +881,10 @@ impl SqliteStore {
         }
 
         self.settle_write_behind();
+        if self.uses_event_history() {
+            self.event_save_message(exchange, update)?;
+            return Ok(true);
+        }
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }

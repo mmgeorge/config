@@ -18,6 +18,12 @@ pub struct HostFileChange {
 }
 
 impl HostFileChange {
+    /// Identify the same callback heading in live and saved transcripts.
+    pub(crate) fn heading_id(&self) -> anyhow::Result<String> {
+        let call = serde_json::to_vec(&(&self.scope, &self.call_id))?;
+        Ok(format!("{}:host-file-changes:{}", self.scope.exchange_id, crate::plan::digest(&call)))
+    }
+
     /// Acknowledge durable physical-change storage without depending on a surviving caller.
     pub(crate) fn recorded(&self) -> anyhow::Result<()> {
         if let Some(reservation) = &self.reservation {

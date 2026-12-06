@@ -479,11 +479,11 @@ impl HarnessBroker {
             return Ok(());
         }
         let baseline = self.prepare_workspace_capture().run().await?;
-        self.store.save_checkpoint(&baseline)?;
+        let checkpoint_id = self.store.save_checkpoint(&baseline)?;
         self.task_controller.apply(
             &mut self.store,
             &task.permit(),
-            crate::task::TaskEvent::ExecutionBaselineCaptured(baseline.id),
+            crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint_id),
             self.clock.now_ms(),
         )
     }
@@ -1196,7 +1196,32 @@ impl HarnessBroker {
                 )
             })
             .transpose()?;
+        let proposal_scope = &exchange.scope;
+        let has_report = report.is_some();
         let execution = current_interaction.commit_execution_content(nodes, report, |exchange| {
+            let kind = if phase_completion {
+                let report = if has_report {
+                    Some(exchange.source_node_count().checked_sub(1)
+                        .and_then(|position| exchange.source_node(position))
+                        .filter(|node| matches!(node, ExchangeNode::ImplementationReport { .. }))
+                        .context("phase settlement has no staged implementation report")?)
+                } else {
+                    None
+                };
+                crate::task::ExecutionSettlementKind::PhaseFinished {
+                    turn_id: proposal_scope.turn_id.as_str(),
+                    report,
+                }
+            } else {
+                let Some(ExchangeNode::ArtifactChange { change }) = exchange.source_node(source_start) else {
+                    anyhow::bail!("amendment settlement has no staged artifact");
+                };
+                crate::task::ExecutionSettlementKind::RevisionSubmitted {
+                    manual_verification: revised_manual,
+                    turn_id: proposal_scope.turn_id.as_str(),
+                    artifact: change,
+                }
+            };
             self.task_controller.settle_execution(
                 &mut self.store,
                 &permit,
@@ -1204,13 +1229,7 @@ impl HarnessBroker {
                     record: execution,
                     plan,
                     exchange,
-                    kind: if phase_completion {
-                        crate::task::ExecutionSettlementKind::PhaseFinished
-                    } else {
-                        crate::task::ExecutionSettlementKind::RevisionSubmitted {
-                            manual_verification: revised_manual,
-                        }
-                    },
+                    kind,
                     title,
                     terminal_request: phase_completion.then(|| request_id.clone()),
                 },

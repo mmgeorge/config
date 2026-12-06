@@ -1,4 +1,3 @@
-use crate::provider::ScopeOwner;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -29,10 +28,6 @@ pub(crate) struct HostInvocation {
     submission_invocation: super::contract::SubmissionInvocation,
     executor: ControlToolExecutor,
     template: ControlTurnContext,
-    observed_authority: Arc<super::bridge::ObservedPermissionAuthority>,
-    observed_tools: tokio::sync::Mutex<
-        std::collections::HashMap<forge_provider_api::TurnId, Arc<ObservedTools>>,
-    >,
     permissions: Arc<crate::permissions::provider::ProviderPermissionContext>,
     directories: Mutex<Option<super::approval::DirectoryExecution>>,
     tools: std::collections::HashSet<String>,
@@ -48,79 +43,6 @@ pub(crate) struct HostInvocation {
     changed: Notify,
     live_host_effects: Option<super::LiveHostEffectSender>,
     calls: Mutex<std::collections::HashMap<forge_provider_api::control::ToolCallId, Arc<HostCall>>>,
-}
-
-/// Retain a native child's executor and physical receipts independently from its parent's settlement.
-struct ObservedTools {
-    scope: InvocationScope,
-    template: ControlTurnContext,
-    executor: ControlToolExecutor,
-    completion: Arc<CompletionSlot>,
-    sink: super::HarnessEventSink,
-    calls: Mutex<std::collections::HashMap<forge_provider_api::control::ToolCallId, Arc<HostCall>>>,
-}
-impl ObservedTools {
-    /// Replay the original response and physical receipts without repeating committed file writes.
-    async fn call(&self, call: ToolCall) -> Result<ToolReply, ProviderError> {
-        let (record, fresh) = {
-            let mut calls = self.calls.lock().map_err(|_| rejected())?;
-            if let Some(record) = calls.get(&call.id) {
-                if !record.matches(&call, HostCallTransport::Direct) {
-                    return Err(rejected());
-                }
-                (record.clone(), false)
-            } else {
-                let record = Arc::new(HostCall {
-                    transport: HostCallTransport::Direct,
-                    name: call.name,
-                    arguments: call.arguments,
-                    state: Mutex::new(HostCallState::Running),
-                    changed: Notify::new(),
-                });
-                calls.insert(call.id.clone(), record.clone());
-                (record, true)
-            }
-        };
-        if fresh {
-            let _running = RunningHostCall(record.clone());
-            let invocation = ControlToolInvocation {
-                call_id: Some(call.id),
-                task_permit: None,
-                name: record.name.clone(),
-                arguments: Arc::clone(&record.arguments),
-            };
-            let result = match self.executor.execute(invocation).await {
-                Ok(outcome) => match outcome.result {
-                    Ok(result) => Ok(ToolReply::succeeded(result.message)),
-                    Err(error) => Ok(ToolReply::failed(crate::tools::control_tool_failure_text(
-                        &record.name,
-                        &error,
-                        outcome.plan_document.as_ref(),
-                        None,
-                    ))),
-                },
-                Err(error) => refused_before_execution(&record.name, error),
-            };
-            *record.state.lock().map_err(|_| rejected())? = HostCallState::Complete(result);
-            record.changed.notify_waiters();
-        }
-        loop {
-            let changed = record.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let state = record.state.lock().map_err(|_| rejected())?.clone();
-            match state {
-                HostCallState::Running => changed.await,
-                HostCallState::Complete(result) => {
-                    for change in self.completion.collected_file_changes() {
-                        self.sink.send_host_file_change(change)?;
-                    }
-                    return result;
-                }
-                HostCallState::Published(_) => return Err(rejected()),
-            }
-        }
-    }
 }
 
 /// Answer a call that the host refused before it produced any effect.
@@ -142,6 +64,7 @@ fn refused_before_execution(name: &str, error: anyhow::Error) -> Result<ToolRepl
 
 struct HostCall {
     transport: HostCallTransport,
+    item_id: Option<forge_provider_api::ItemId>,
     name: String,
     arguments: Arc<serde_json::Value>,
     state: Mutex<HostCallState>,
@@ -197,7 +120,6 @@ impl Drop for RunningHostCall {
 
 /// Own the callback transports and policy leases retained by one invocation.
 pub(crate) struct HostInvocationResources {
-    pub(crate) observed_authority: Arc<super::bridge::ObservedPermissionAuthority>,
     pub(crate) provider_closed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) provider_id: ProviderId,
     pub(crate) permissions: Arc<crate::permissions::provider::ProviderPermissionContext>,
@@ -329,7 +251,6 @@ impl HostInvocation {
         resources: HostInvocationResources,
     ) -> Self {
         let HostInvocationResources {
-            observed_authority,
             provider_closed,
             provider_id,
             permissions,
@@ -352,8 +273,6 @@ impl HostInvocation {
             scope,
             submission_invocation: request.submission_invocation(),
             template: context.clone(),
-            observed_authority,
-            observed_tools: Default::default(),
             executor: ControlToolExecutor::new(context),
             permissions,
             directories: Mutex::new(directories),
@@ -373,66 +292,6 @@ impl HostInvocation {
         }
     }
 
-    /// Retain host replay risk for this original delegation subtree without absorbing child results.
-    pub(crate) fn mark_descendant_work(
-        &self,
-        parent: &InvocationScope,
-    ) -> Result<(), ProviderError> {
-        if self.observed_authority.owns_parent(parent) {
-            self.completion.record_descendant_work()?;
-        }
-        Ok(())
-    }
-    /// Retire only independently owned child executors at their actual native lifecycle boundary.
-    pub(crate) async fn retire_observed(
-        &self,
-        thread: Option<&forge_provider_api::ThreadId>,
-        turn: Option<&forge_provider_api::TurnId>,
-    ) -> Result<(), ProviderError> {
-        let children = self.observed_tools.lock().await;
-        for (id, child) in children.iter() {
-            if turn.is_some_and(|turn| turn != id)
-                || thread.is_some_and(|thread| thread != &child.scope.owner().thread_id())
-            {
-                continue;
-            }
-            child.executor.cancel();
-            for change in child.completion.collected_file_changes() {
-                child.sink.send_host_file_change(change)?;
-            }
-        }
-        Ok(())
-    }
-    /// Collect every independently retained child callback after binding fencing wakes pending proof admission.
-    pub(crate) async fn collect_observed(&self) -> Result<(), ProviderError> {
-        let children = self
-            .observed_tools
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut mutation_failed = false;
-        for child in children {
-            child.executor.close().await;
-            mutation_failed |= child.executor.mutation_failed();
-            for change in child.completion.collected_file_changes() {
-                child.sink.send_host_file_change(change)?;
-            }
-        }
-        if mutation_failed {
-            return Err(ProviderFailure::new(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Runtime,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Collection,
-                forge_provider_api::FailureDisposition::Uncertain,
-            )
-            .into());
-        }
-        Ok(())
-    }
     /// Get immutable invocation preferences only for the fully matching invocation scope.
     pub(crate) fn submission_invocation(
         &self,
@@ -712,6 +571,7 @@ impl HostInvocation {
     ) -> Result<ToolReply, ProviderError> {
         let invocation = ControlToolInvocation {
             call_id: Some(call_id.clone()),
+            item_id: record.item_id.clone(),
             task_permit: None,
             name: record.name.clone(),
             arguments: Arc::clone(&record.arguments),
@@ -768,79 +628,11 @@ impl ProviderTools for HostInvocation {
         crate::tools::unavailable_tool_reason(name)
     }
 
-    async fn call_observed_child(
-        &self,
-        parent: &InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-        call: ToolCall,
-    ) -> Result<String, ProviderError> {
-        self.call_observed_child_reply(parent, child, call)
-            .await
-            .map(|reply| reply.text)
-    }
 
     async fn call(&self, scope: &InvocationScope, call: ToolCall) -> Result<String, ProviderError> {
         self.call_reply(scope, call).await.map(|reply| reply.text)
     }
 
-    /// Execute only a positively registered native child's independently forked host context.
-    async fn call_observed_child_reply(
-        &self,
-        parent: &InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        if self
-            .provider_closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ProviderError::Cancelled);
-        }
-        if !self.tools.contains(&call.name) {
-            return Err(rejected());
-        }
-        let (proof, sink) = self.observed_authority.resolve(parent, child).await?;
-        self.mark_descendant_work(parent)?;
-        let tools = {
-            let mut children = self.observed_tools.lock().await;
-            for ancestor in self.observed_authority.ancestry(&proof)? {
-                let scope = ancestor.turn().ok_or_else(rejected)?;
-                let id = scope.turn_id().map_err(|_| rejected())?;
-                if children.contains_key(&id) {
-                    continue;
-                }
-                let template = if ancestor.parent() == &self.scope {
-                    self.template.clone()
-                } else {
-                    children
-                        .values()
-                        .find(|tools| &tools.scope == ancestor.parent())
-                        .ok_or_else(rejected)?
-                        .template
-                        .clone()
-                };
-                let sink = if scope == &child.scope {
-                    sink.clone()
-                } else {
-                    self.observed_authority.tool_sink(&ancestor)?
-                };
-                let context = template.fork_observed(&ancestor, sink.clone())?;
-                children.insert(
-                    id,
-                    Arc::new(ObservedTools {
-                        scope: scope.clone(),
-                        completion: context.provider_completion.clone(),
-                        template: context.clone(),
-                        executor: ControlToolExecutor::new(context),
-                        sink,
-                        calls: Default::default(),
-                    }),
-                );
-            }
-            children.get(&child.turn_id).cloned().ok_or_else(rejected)?
-        };
-        tools.call(call).await
-    }
 
     /// Execute one call and report whether Harness refused it, with the refusal's reason.
     async fn call_reply(
@@ -905,6 +697,7 @@ impl HostInvocation {
             } else {
                 let record = Arc::new(HostCall {
                     transport,
+                    item_id: call.item_id,
                     name: call.name,
                     arguments: call.arguments,
                     state: Mutex::new(HostCallState::Running),

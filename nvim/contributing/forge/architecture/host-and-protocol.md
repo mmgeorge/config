@@ -26,6 +26,21 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 62 adds `session.prompt.history.recall`. Indexed session snapshots
+advertise `prompt_recall: true`. Recall seeks one authored draft across all sessions
+and reads only its text and attachment metadata. The editor omits `before` to load
+the newest draft and passes the returned opaque `cursor` as `before` for the next
+older draft. The host returns `entry: null` at the end. Recording a draft returns
+`recorded: true` after storage commits. The legacy history backend still includes
+the recall list in session snapshots and returns the list after recording.
+When the editor transforms a user prompt for delivery, the submit message carries
+the original `authored` draft with its own attachment spans. The indexed owner
+commits both projections under the same prompt identity. Recall opens the original
+draft, and delivery uses the transformed text and spans.
+
+Wire version 61 removes the unused exchange comment write route. Plan Review
+keeps its comment protocol and plan-file storage.
+
 Wire version 60 adds the host-scoped `markdown.preview` request. The editor
 sends authored Markdown, a display width profile, and the preview generation.
 The host echoes the generation with the rendered block, link destinations, and
@@ -76,6 +91,14 @@ ordinary frame and serializes it by reference after admission. A sequenced
 offer writes the durable publication stamp into the outgoing payload while
 borrowing the retained event. Saturation or an oversized frame leaves the
 event available for ordinary outbox delivery, which supports multipart frames.
+
+The indexed history backend keeps its outbound queue in the live session owner.
+Queue admission assigns an owner-local sequence to each notification. A reconnect
+snapshot captures that sequence behind the publication barrier. The editor applies
+updates after the snapshot boundary and requests another snapshot after a gap or
+owner replacement. Plan answers commit their result and retry receipt before
+entering this queue. The reconnect response carries the live boundary without a
+publication replay page.
 
 The request reader cannot wait for output, because it also reads the `host.transport.consumed` acknowledgements that let the writer drain. Failures the reader produces itself, such as undecodable requests, `busy`, and generation admission rejections, use the reserved control lane and queue in order while that lane is full; the reader admits them as capacity returns, and shutdown delivers the remainder before its terminal response. A request whose response cannot be delivered is logged and affects only that request, and a request task that panics is answered with a failure response instead of closing the connection.
 

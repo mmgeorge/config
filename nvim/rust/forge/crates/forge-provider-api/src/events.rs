@@ -1704,15 +1704,31 @@ impl NativeTurnStart {
 
     /// Publish the first positive start once, preserving its original native timestamp.
     pub async fn observed(&self, started_at_ms: i64) -> Result<(), ProviderError> {
+        self.publish_start(crate::turn::TurnStarted::new(started_at_ms)).await
+    }
+
+    /// Publish a positive start with the provider's own turn ID.
+    ///
+    /// The native ID is observation evidence. The normalized address still owns delivery.
+    pub async fn observed_with_native_id(
+        &self,
+        started_at_ms: i64,
+        native_turn_id: crate::TurnId,
+    ) -> Result<(), ProviderError> {
+        self.publish_start(crate::turn::TurnStarted { started_at_ms, native_turn_id: Some(native_turn_id) }).await
+    }
+
+    async fn publish_start(&self, observation: crate::turn::TurnStarted) -> Result<(), ProviderError> {
         let mut started = self.started.lock().await;
         if started.is_some() {
             return Ok(());
         }
         let _delivery = self.sink.delivery.lock().await;
+        let started_at_ms = observation.started_at_ms;
         let event = ProviderEvent::Turn {
             thread_id: self.address.thread_id.clone(),
             turn_id: self.address.turn_id.clone(),
-            event: crate::TurnEvent::Started(crate::turn::TurnStarted { started_at_ms }),
+            event: crate::TurnEvent::Started(observation),
         };
         self.sink.validate(&event)?;
         for observer in &self.sink.observer {

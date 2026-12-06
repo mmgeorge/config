@@ -54,6 +54,11 @@ impl PlanSelection {
         self.document_version
     }
 
+    /// Get the selected submitted revision independently of subsequent working edits.
+    pub(crate) fn model_revision(&self) -> u32 {
+        self.model_revision
+    }
+
     /// Get the captured submitted digest for revision-checked review requests.
     pub(crate) fn review_digest(&self) -> Option<&str> {
         self.review_digest.as_deref()

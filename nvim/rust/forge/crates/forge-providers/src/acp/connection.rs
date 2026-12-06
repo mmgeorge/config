@@ -726,7 +726,7 @@ impl AcpConnection {
                 let result = response_value(&response_method, response).and_then(|response| {
                     super::response::NativePromptEnd::parse(
                         &response,
-                        super::children::timestamp(),
+                        super::timestamp(),
                         order.fetch_add(1, Ordering::Relaxed),
                     )
                     .map_err(|source| AcpConnectionError::Protocol {

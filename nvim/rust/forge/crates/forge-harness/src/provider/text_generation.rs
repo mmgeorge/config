@@ -158,6 +158,14 @@ pub(crate) fn history(entries: &[TimelineEntry]) -> Result<String> {
         }
     }
     parts.reverse();
+    finish_history(parts)
+}
+
+pub(crate) fn indexed_history(store: &crate::storage::SqliteStore, session_id: &str) -> Result<String> {
+    finish_history(store.indexed_conversation_lines(session_id)?)
+}
+
+fn finish_history(parts: Vec<String>) -> Result<String> {
     ensure!(
         !parts.is_empty(),
         "There is no conversation to summarize yet"

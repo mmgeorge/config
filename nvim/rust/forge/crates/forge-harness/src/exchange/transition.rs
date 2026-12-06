@@ -443,6 +443,9 @@ impl ExchangeStop {
                 self.stage = TransitionStage::Preparing { ownership };
                 let view: crate::broker::ExchangeControlView =
                     broker.owner_control_view().map_err(transition_failure)?;
+                let target = view.selection.filter(|_| {
+                    !(view.parked_for_check_results && matches!(self.id, TransitionIdentity::Shutdown(_)))
+                });
                 let input = match self.intent {
                     StopIntent::Cancel(_) => {
                         let command = match &self.id {
@@ -452,9 +455,10 @@ impl ExchangeStop {
                                 "internal input collection never creates explicit cancellation"
                             ),
                         };
-                        broker
+                        let notice_owners = broker
                             .cancel_question_delivery()
                             .map_err(transition_failure)?;
+                        services.publish_settled_task_notices(notice_owners);
                         Some(Box::new(
                             services
                                 .input
@@ -514,7 +518,7 @@ impl ExchangeStop {
                         StopIntent::Reconfigure {
                             children: ChildCollectionPolicy::Collect
                         }
-                    ) && let Some(target) = &view.selection
+                    ) && let Some(target) = &target
                     {
                         broker.cancel_observed_children_of(target.id().as_str());
                     }
@@ -548,13 +552,13 @@ impl ExchangeStop {
                         .await
                     });
                     self.stage = TransitionStage::Collecting {
-                        target: view.selection,
+                        target,
                         ownership,
                         task,
                     };
                 } else {
                     self.stage = TransitionStage::Draining {
-                        target: view.selection,
+                        target,
                         ownership,
                     };
                 }

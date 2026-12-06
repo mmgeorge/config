@@ -1,13 +1,19 @@
 use super::*;
 
-/// Create an unfinished, persisted source without introducing a native provider protocol into these tests.
-pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, String)> {
+/// Initialize the actual question owner without a native provider protocol.
+pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionController>)> {
     let root = tempfile::tempdir()?;
     let broker = HarnessBroker::initialize(serde_json::from_value(json!({
         "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"question-owner-events",
         "provider":{"kind":"mock","command":[]},
     }))?)?;
     let controller = SessionController::new(broker).await?;
+    Ok((root, controller))
+}
+
+/// Create an unfinished, persisted source for a local waiting question.
+pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, String)> {
+    let (root, controller) = controller_fixture().await?;
     let session = controller.observer.session_id();
     let exchange = crate::exchange::Exchange {
         finalization_error: None,
@@ -52,8 +58,27 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         question: crate::exchange::ExchangeQuestion::None,
         clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
     };
-    SqliteStore::open(&controller.data_root)?.save_exchange(&exchange)?;
+    let mut store = SqliteStore::open(&controller.data_root)?;
+    if store.uses_event_history() {
+        store.save_event_exchange_opening(&exchange)?;
+    } else {
+        store.save_exchange(&exchange)?;
+    }
     Ok((root, controller, exchange.id))
+}
+
+fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<()> {
+    let mut store = SqliteStore::open(&controller.data_root)?;
+    if store.uses_event_history() {
+        let mut exchange = store.load_exchange(exchange_id)?.context("missing question fixture exchange")?;
+        let now = crate::provider::retry::now_ms();
+        let outcome = crate::exchange::ExchangeOutcome::Interrupted;
+        exchange.begin_finalization(outcome, now)?;
+        store.save_event_finalization(&exchange, now)?;
+        exchange.finish(outcome, now)?;
+        store.save_event_exchange_close(&exchange)?;
+    }
+    Ok(())
 }
 
 /// Capture the real owner event handle and task authority used by a tool callback.
@@ -91,9 +116,10 @@ pub(super) fn creation(
 }
 
 /// Waiting publication must not hold the runtime lock, lose a fast answer, or manufacture input delivery.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and_answer()
 -> Result<()> {
+    let bound = std::time::Duration::from_secs(3600);
     let (_root, controller, exchange) = fixture().await?;
     let mut context = context(&controller, &exchange);
     // Owner intake authenticates tool-created questions against a live native invocation,
@@ -104,15 +130,15 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
     let executor = crate::tools::ControlToolExecutor::new(context);
     let broker = controller.broker.lock().await;
     let (barrier, published) = tokio::sync::oneshot::channel();
-    let mut waiting = Box::pin(executor.execute_with_barrier(crate::tools::ControlToolInvocation { call_id: None,
+    let mut waiting = Box::pin(executor.execute_with_barrier(crate::tools::ControlToolInvocation { item_id: None, call_id: None,
         task_permit: None, name: "question_ask".into(), arguments: json!({"wait":true,"questions":[{"header":"Scope","question":"Which scope?","options":[]}]}).into(),
     }, Some(barrier)));
-    async {
+    tokio::time::timeout(bound, async {
         tokio::select! {
             result = waiting.as_mut() => Err(anyhow::anyhow!("waiting question settled before an answer: {}", result.is_ok())),
             ready = published => ready.context("question publication barrier was lost"),
         }
-    }.await?;
+    }).await.context("the waiting tool never published its initial question")??;
     let question = controller.questions.snapshot()?.questions[0].clone();
     assert!(question.pending());
     assert_eq!(
@@ -120,9 +146,9 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
         crate::question::QuestionDelivery::ToolResult
     );
     {
-        let revised = executor.execute(crate::tools::ControlToolInvocation { call_id: None,
+        let revised = tokio::time::timeout(bound, executor.execute(crate::tools::ControlToolInvocation { item_id: None, call_id: None,
             task_permit: None, name: "question_revise".into(), arguments: json!({"question_id":question.id,"revision":1,"draft":{"header":"Scope","question":"Which project scope?","options":[]}}).into(),
-        }).await?;
+        })).await.context("the question revision did not settle")??;
         assert!(revised.result.is_ok());
     }
     assert_eq!(
@@ -131,7 +157,7 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
             .revision,
         2
     );
-    controller
+    tokio::time::timeout(bound, controller
         .exchange_owner
         .question_events()
         .change(crate::exchange::QuestionChange::user(
@@ -146,8 +172,9 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
                 },
             },
         )?)
-        .await?;
-    let outcome = waiting.as_mut().await?;
+        ).await.context("the question owner did not acknowledge the answer")??;
+    let outcome = tokio::time::timeout(bound, waiting.as_mut())
+        .await.context("the waiting tool did not receive the committed answer")??;
     let answer: Value = serde_json::from_str(&outcome.result?.message)?;
     assert_eq!(
         answer["answers"][0]["resolution"]["answer"]["text"],
@@ -163,6 +190,8 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
             .is_empty()
     );
     drop(broker);
-    controller.finish_exchange_owner().await?;
+    settle_fixture(&controller, &exchange)?;
+    tokio::time::timeout(bound, controller.finish_exchange_owner())
+        .await.context("the question owner did not finish shutdown")??;
     Ok(())
 }

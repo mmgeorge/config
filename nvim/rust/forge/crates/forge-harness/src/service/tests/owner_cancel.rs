@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// Input accounting emitted after the fixture's native user echo.
+const ECHO_INPUT_TOKENS: u64 = 1;
+
 /// Select the native boundary held by a cancellation scenario.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CollectionBoundary {
@@ -35,7 +38,7 @@ enum CollectionBoundary {
 
 /// Hold one real owner at a selected boundary while native collection remains delayed.
 struct SlowCollectionFixture {
-    provider: crate::provider::test_support::ProviderTestSession,
+    provider: Arc<crate::provider::Provider>,
     controller: Arc<SessionController>,
     engine: Arc<crate::provider::session_execution::SessionExecution>,
     sink: MessageSender,
@@ -137,6 +140,23 @@ async fn slow_collection_fixture(
                         })
                         .await?;
                     }
+                    let accounting = forge_provider_api::TurnUsageReport::accounting(
+                        forge_provider_api::identity::UsageReportId::new("echoed-input-accounting")
+                            .expect("fixture usage identity is valid"),
+                        1,
+                        Some(forge_provider_api::usage::TokenUsage {
+                            input: Some(ECHO_INPUT_TOKENS),
+                            ..Default::default()
+                        }),
+                        None,
+                    )
+                    .expect("fixture usage reports its input count");
+                    sink.send_wait(forge_provider_api::AdapterActivity::Turn {
+                        thread_id: request.thread_id.clone(),
+                        turn_id: request.turn_id.clone(),
+                        event: forge_provider_api::TurnMetadataEvent::Usage(accounting),
+                    })
+                    .await?;
                 }
                 let tool_event = |event| forge_provider_api::AdapterActivity::Item {
                     thread_id: request.thread_id.clone(),
@@ -367,9 +387,14 @@ async fn slow_collection_fixture(
             }
         });
     }
-    let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
     let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-    broker.set_provider_for_test(provider.provider_handle());
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &broker.data_root,
+        broker.permission_coordinator(),
+        broker.trace.clone(),
+        native,
+    );
+    broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     controller
         .trace
@@ -442,25 +467,22 @@ fn echoed_turn_usage() -> forge_provider_api::context::ContextUsage {
 impl SlowCollectionFixture {
     /// Stop after the provider echoes the prompt and preserve that exact exchange.
     async fn stop_echoed_prompt(&self) -> Result<String> {
-        // The echo precedes the fixture's start signal, so wait until the broker applied it.
+        // Turn accounting follows the completed user echo through the same invocation.
+        let store = SqliteStore::read_only(&self.controller.data_root)?;
         let exchange_id = loop {
-            let changed = self.events_changed.notified();
-            let echoed = SqliteStore::read_only(&self.controller.data_root)?
+            let echoed = store
                 .list_exchange(self.controller.observer.session_id())?
                 .into_iter()
                 .find(|exchange| {
-                    exchange
-                        .turn
-                        .iter()
-                        .flat_map(|turn| turn.messages())
-                        .next()
-                        .is_some()
+                    exchange.turn.iter().any(|turn| {
+                        turn.usage().is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
+                    })
                 })
                 .map(|exchange| exchange.id);
             if let Some(exchange_id) = echoed {
                 break exchange_id;
             }
-            changed.await;
+            tokio::task::yield_now().await;
         };
         use crate::exchange::command::{
             CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command,
@@ -603,7 +625,7 @@ impl SlowCollectionFixture {
                 .store(true, Ordering::Release);
             self.controller.coordinator.submissions.changed.notify_one();
             self.controller.finish_exchange_owner().await?;
-            self.provider.provider_handle().shutdown().await?;
+            self.provider.shutdown().await?;
             self.controller.finish_session_events().await
         };
         // A failed scenario can leave an owner that never stops. Bounding its teardown reports
@@ -1250,6 +1272,7 @@ impl MockOwnerFixture {
             TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
             TestPromptTerminal,
         };
+        super::bootstrap::install_worker_profile(self.root.path())?;
         // Retain an exclusive repository operation while the parent parks for its child.
         self.reservation = Some(crate::repository_access::RepositoryReservation::acquire(
             &self.controller.data_root,
@@ -1279,11 +1302,16 @@ impl MockOwnerFixture {
             .await?;
         self.submit("Delegate an inspection")?;
         loop {
+            let exchanges = self.exchanges()?;
+            if let Some(exchange) = exchanges.first() {
+                ensure!(
+                    !exchange.is_finished(),
+                    "parent settled before waiting for its child: {}",
+                    exchange_summary(exchange)
+                );
+            }
             let parked = self.controller.agent_coordinator.active_count() == 1
-                && crate::storage::HistoryReader::current(&self.controller.data_root)?
-                    .list_exchange(&self.session)?
-                    .first()
-                    .is_some_and(|exchange| {
+                && exchanges.first().is_some_and(|exchange| {
                         // The stored child wait is the parked state. A finished turn alone
                         // precedes it, and a command admitted in between meets a turn that is
                         // completing, not one that waits for its children.
@@ -1337,8 +1365,12 @@ impl MockOwnerFixture {
     }
 
     /// Stop the owner as the editor's exit does, then reopen the session's history.
-    async fn exit_and_reopen(mut self) -> Result<Vec<crate::exchange::Exchange>> {
+    async fn exit_and_reopen(self) -> Result<Vec<crate::exchange::Exchange>> {
         self.controller.finish_exchange_owner().await?;
+        self.reopen_history()
+    }
+
+    fn reopen_history(mut self) -> Result<Vec<crate::exchange::Exchange>> {
         self.reservation.take();
         let data_root = self.controller.data_root.clone();
         let session = self.session.clone();
@@ -1346,6 +1378,7 @@ impl MockOwnerFixture {
         self.reader.abort();
         drop(self.controller);
         let mut store = SqliteStore::open(&data_root)?;
+        store.lock_session(&session, "replacement")?;
         store.interrupt_detached_execution(&session)?;
         let exchanges = store.list_exchange(&session)?;
         drop(store);
@@ -1538,7 +1571,7 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
                 TestPromptStep::ToolEvent { id: tool.clone(), event: TestToolEvent::ExecutionStarted },
                 TestPromptStep::Barrier { id: TestHoldId::new("while-tool-runs")? },
                 TestPromptStep::ToolEvent {
-                    id: tool,
+                    id: tool.clone(),
                     event: TestToolEvent::Completed { outcome: forge_provider_api::ToolOutcome::Succeeded },
                 },
                 TestPromptStep::Barrier { id: TestHoldId::new("after-tool")? },
@@ -1561,12 +1594,16 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     let original = format!("{} Keep my original request", attachment.label);
     fixture.submit_with_attachments(&original, vec![attachment])?;
     control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "while-tool-runs".into() }).await?;
-    let provider_session = fixture.controller.observer.snapshot()?.session.provider_session_id;
+    // The adapter barrier follows enqueueing. Wait for the owning turn to apply the start.
     let address = loop {
-        if let Some(address) = fixture.exchanges()?.first().and_then(|exchange| exchange.turn.first())
-            .map(|turn| turn.provider().clone())
+        if let Some(exchange) = fixture.exchanges()?.first()
+            && let Some(turn) = exchange.turn.first()
+            && exchange.tool_history_records().any(|(turn_id, call, _)| {
+                turn_id == turn.id() && call.id == tool.as_str() && call.started_at_ms.is_some()
+                    && call.state() == crate::turn::ToolState::Running
+            })
         {
-            break address;
+            break turn.provider().clone();
         }
         tokio::task::yield_now().await;
     };
@@ -1592,7 +1629,8 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     }
     assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Workspace);
     control.dispatch(&fixture.session, MockResponseCommand::Release { id: "while-tool-runs".into() }).await?;
-    let pending = control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "replacement-admitted".into() }).await?;
+    let pending = control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "replacement-admitted".into() })
+        .await.context("the write-scope replacement did not reach the provider")?;
     let prompt = pending["prompt"].as_str().context("replacement prompt")?;
     assert!(prompt.contains(&original) && prompt.contains(&expected_attachment.context), "{prompt}");
     assert_eq!(std::fs::read_to_string(expected_attachment.path)?, "attached evidence");
@@ -1606,11 +1644,22 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     assert_eq!(exchange.turn.iter().map(crate::turn::Turn::access_label).collect::<Vec<_>>(), [Some("rxw"), Some("rx")]);
     assert!(exchange.tool_history_records().any(|(_, tool, _)| tool.state() == crate::turn::ToolState::Completed));
     assert_eq!(std::fs::read_to_string(written)?, "first");
-    assert_eq!(fixture.controller.observer.snapshot()?.session.provider_session_id, provider_session);
     let input = fixture.controller.submission_store.latest_input(&fixture.session, "prompt")?
         .context("original accepted input did not retain its attachment")?;
     assert_eq!(input.attachments().len(), 1);
     let trace = fixture.trace()?;
+    let mut bindings = Vec::new();
+    for line in trace.lines() {
+        let event: serde_json::Value = serde_json::from_str(line)?;
+        if event["event"] == "exchange.dispatch.confirmed" {
+            bindings.push(event["payload"]["binding_id"].as_str()
+                .context("dispatch confirmation has no native binding")?.to_owned());
+        }
+    }
+    let [original_binding, replacement_binding] = bindings.as_slice() else {
+        anyhow::bail!("expected two confirmed native dispatches, got {bindings:?}");
+    };
+    assert_eq!(replacement_binding, original_binding);
     assert!(trace.contains("write_scope_replay_accepted"), "{trace}");
     assert!(!trace.contains("settings_reconcile_completed"), "{trace}");
     assert!(!trace.contains("\"operation\":\"thread_close\""), "{trace}");
@@ -1675,13 +1724,23 @@ async fn queued_input_records_write_scope_at_dispatch() -> Result<()> {
 #[tokio::test]
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
+    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        let broker = fixture.controller.broker.lock().await;
+        crate::broker::test::execute_owner_fixture_sql(
+            &broker,
+            "CREATE TEMP TRIGGER reject_write_scope BEFORE INSERT ON session_event
+             WHEN NEW.kind='configuration_effect_pending'
+             BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
+        )?;
+    } else {
+        let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+        database.execute_batch(
+            "CREATE TRIGGER reject_write_scope BEFORE INSERT ON command_receipt
+             WHEN NEW.result='configuration_intent_v1'
+             BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
+        )?;
+    }
     fixture.hold_running_turn().await?;
-    let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
-    database.execute_batch(
-        "CREATE TRIGGER reject_write_scope BEFORE INSERT ON command_receipt
-         WHEN NEW.result='configuration_intent_v1'
-         BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
-    )?;
     let result = fixture.controller.exchange_owner
         .execute_identified(write_scope_command("reject-write-scope")?, fixture.sink.clone()).await;
     assert!(result.is_err(), "{result:?}");
@@ -1988,31 +2047,44 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         .control()?
         .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
         .await?;
-    let database = crate::storage::test::raw_connection(&fixture.root.path().join("data"))?;
-    database.execute_batch(
-        "CREATE TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON exchange_record
-         WHEN json_extract(NEW.payload,'$.collection') IS NOT NULL
-         BEGIN SELECT RAISE(ABORT,'collection rewrote exchange history'); END;",
-    )?;
-    let controller = fixture.controller.clone();
-    let shutdown = tokio::spawn(async move { controller.finish_exchange_owner().await });
-    let mut recovered = loop {
+    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+        let database = crate::storage::test::raw_connection(&fixture.root.path().join("data"))?;
+        database.execute_batch(
+            "CREATE TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON exchange_record
+             WHEN json_extract(NEW.payload,'$.collection') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'collection rewrote exchange history'); END;",
+        )?;
+    }
+    fixture.controller.exchange_owner.close().await;
+    let pending = loop {
         let exchange = fixture.exchanges()?.into_iter().next();
-        if let Some(exchange) = exchange.filter(|exchange| exchange.collection.is_some()) {
+        if let Some(exchange) = exchange.filter(|exchange| {
+            exchange.collection == Some(crate::exchange::ExchangeCollection::Pending)
+        }) {
             break exchange;
         }
         tokio::task::yield_now().await;
     };
-    shutdown.abort();
-    crate::storage::interrupt_detached_exchange(
-        &mut recovered,
-        &crate::session::HarnessSession::primary_agent_id(&fixture.session),
-        crate::storage::DetachedSettlement::Outcome,
-    )?;
+    assert!(pending.cancellation_requested);
+    let owner = fixture
+        .controller
+        .exchange_task
+        .lock()
+        .await
+        .take()
+        .context("missing owner task")?;
+    owner.abort();
+    assert!(owner.await.is_err_and(|error| error.is_cancelled()));
+
+    let exchanges = fixture.reopen_history()?;
+    let recovered = exchanges.first().context("the exchange was lost on reopen")?;
+    assert_eq!(recovered.id, pending.id);
     ensure!(
-        recovered.state() == crate::exchange::ExchangeState::Cancelled,
-        "the exchange the exit was stopping reopened {}",
-        exchange_summary(&recovered)
+        recovered.state() == crate::exchange::ExchangeState::Cancelled
+            || recovered.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Cancelled),
+        "the exchange the exit was stopping reopened with {:?}. {}",
+        recovered.finalization_outcome(),
+        exchange_summary(recovered)
     );
     Ok(())
 }
@@ -2181,11 +2253,16 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
             ))
         },
     );
-    let provider_fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-    *controller.provider.write().unwrap() = provider_fixture.provider_handle();
+    let provider = crate::provider::test_support::host_fixture_provider(
+        &controller.data_root,
+        controller.permission.clone(),
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
     let presentation = {
         let mut broker = controller.broker.lock().await;
-        broker.set_provider_for_test(provider_fixture.provider_handle());
+        broker.set_provider_for_test(provider);
         broker.presentation()
     };
     let document = DocumentId("transcript:stopped-reply".into());

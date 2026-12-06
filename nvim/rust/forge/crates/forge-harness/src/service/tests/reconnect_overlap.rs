@@ -91,18 +91,27 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
             .await?;
         let (response, confirmation) = reconnect.into_parts();
         assert_eq!(response["input"], serde_json::to_value(&canonical)?);
-        assert_eq!(
-            response["owner_publication"]["more"], true,
-            "fixture did not retain a page older than its authoritative input snapshot"
-        );
-        for record in response["owner_publication"]["events"]
-            .as_array()
-            .context("publication page missing")?
-        {
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            let initial = &initial_state["live_publication"];
+            let latest = &response["live_publication"];
+            assert_eq!(latest["epoch"], initial["epoch"]);
+            let initial_sequence = initial["sequence"].as_u64().context("initial live sequence missing")?;
+            let latest_sequence = latest["sequence"].as_u64().context("latest live sequence missing")?;
+            assert!(latest_sequence > initial_sequence);
+        } else {
             assert_eq!(
-                record["event"]["payload"]["_publication"]["sequence"], record["sequence"],
-                "retained page did not carry the live publication identity"
+                response["owner_publication"]["more"], true,
+                "fixture did not retain a page older than its authoritative input snapshot"
             );
+            for record in response["owner_publication"]["events"]
+                .as_array()
+                .context("publication page missing")?
+            {
+                assert_eq!(
+                    record["event"]["payload"]["_publication"]["sequence"], record["sequence"],
+                    "retained page did not carry the live publication identity"
+                );
+            }
         }
         controller
             .exchange_owner

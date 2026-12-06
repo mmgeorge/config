@@ -44,6 +44,20 @@ struct VerifiedReference {
     file: super::manifest::Content,
 }
 
+/// Visit every immutable object the next capture may reuse from this cache.
+pub(crate) fn visit_cached_objects(
+    reader: impl std::io::Read,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let references: BTreeMap<String, VerifiedReference> = serde_json::from_reader(reader)?;
+    for reference in references.values() {
+        if let super::manifest::Content::Stored(object_id) = &reference.file {
+            visit(object_id)?;
+        }
+    }
+    Ok(())
+}
+
 impl CachedCheckpoint {
     fn unchanged(&self) -> bool {
         self.source.iter().all(|(path, stamp)| {

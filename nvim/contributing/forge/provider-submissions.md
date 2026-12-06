@@ -19,7 +19,7 @@ Owner-targeted steering is registered with the shared session execution engine b
 
 The foreground owner admits user steers in queue order. It releases the next input after tracked transport handoff or after the current delivery settles. Antigravity reports handoff when its local ACP writer takes ownership, so the next send can proceed while the first still awaits its native reply. An unsent steer releases the slot only after the owner has handled its disposition.
 
-An explicit `NotConsumed` result proves that the addressed delivery did not consume input; it carries no native continuation authority. The host may retain that input for a later explicitly owned admission after the previous invocation settles. That admission uses ordinary `turn_start`, a fresh invocation scope, and a fresh delivery attempt for the original journal entry. An accepted result, disconnect, or unknown outcome never permits replay. Native terminal coverage, native resource settlement, and host commit all precede the completed host result.
+An explicit `NotConsumed` result proves that the addressed delivery did not consume input. The host may retain that input for a later owned admission after the previous invocation settles. That admission uses ordinary `turn_start`, a fresh invocation scope, and a fresh delivery attempt for the original journal entry. Native terminal coverage, native resource settlement, and host commit all precede the completed host result.
 
 | State | Meaning |
 | --- | --- |
@@ -31,9 +31,17 @@ An explicit `NotConsumed` result proves that the addressed delivery did not cons
 
 ## Recovery checkpoints
 
+The input owner checks a repeated user submission against the original authored prompt before applying queue controls. A matching prompt retains its delivery state and the call receives the current queue snapshot. New admissions publish the owner command's completion after the prompt transaction commits.
+
+Preparing a receipt leaves the prompt queued in history while the owner opens its exchange. Before dispatching a root turn, Forge commits the turn request and binds the prepared receipt to the prompt's sending state in the same history transaction.
+
+Stop can retire a prepared receipt for draft restoration before that history transaction commits. On reopen, the owner checks the latest receipt for the exact input and runtime. If the receipt records restoration, recovery retracts the provisional opening and restores a failed draft under a new input ID. A follow-up keeps its place, and an automatic prompt goes behind the queued follow-ups. The original prompt retains its recall history.
+
 Across adapters, `provider.submission` and `provider.input_reconciliation` share the submission and attempt IDs. The latter records when a history lookup starts and whether the adapter reports acceptance, positive non-acceptance, inconclusive evidence, or an error. A receipt-read failure before the lookup has its own stage. An inconclusive result does not mean the provider rejected the input.
 
-Each logical `SubmissionId` retains a separate `DeliveryAttemptId`, rotated only after positive rejection proves another attempt is eligible. A `Sending` record retains that exact attempt, an opaque conversation identity, and a versioned adapter checkpoint. The journal does not decode native thread, cursor, or prompt fields. Only the owning adapter recognizes the checkpoint format and exact version, then checks native history for positive acceptance evidence. Unknown versions remain uncertain and cannot authorize replay. `input_reconcile` observes the original submission and attempt without sending input or opening a writable recovery binding. Lookup failures retain typed causes; inconclusive evidence remains unknown. Once reconciliation succeeds, the journal can restore the normalized conversation identity without matching a provider-specific variant.
+Each receipt retains a `SubmissionId` and a `DeliveryAttemptId`. Positive rejection can rotate the attempt on that receipt. A `Sending` record retains that exact attempt, an opaque conversation identity, and a versioned adapter checkpoint. Only the owning adapter interprets the checkpoint and checks native history for positive acceptance evidence. `input_reconcile` observes the original submission and attempt without sending input or opening a writable recovery binding. Unknown versions, lookup failures, and inconclusive evidence leave the outcome uncertain. Once reconciliation succeeds, the journal can restore the normalized conversation identity.
+
+Explicit **Retry** of a user prompt checks the original receipt first. When history confirms acceptance, the owner settles the queue entry using that receipt. When delivery stays uncertain, Retry authorizes dispatch under the same logical input ID with a new receipt and attempt ID. The previous receipt stops blocking dispatch once the replacement exists and can still record a late acknowledgment. If the provider runs both sends, Forge keeps each observed native turn under its own identity. This authorization applies to the selected user prompt. Generated checks, child messages, task continuations, and commands retain their own delivery rules.
 
 Tracking and local acceptance are explicit integration capabilities. Mock declares local acceptance at its own boundary; real adapters declare tracking before dispatch. Adding a provider does not require a journal allowlist change.
 
@@ -45,8 +53,8 @@ A successful local write is not evidence of acceptance. Each adapter relies on w
 | --- | --- | --- |
 | Codex | Successful native `turn/start` or `turn/steer` response | Exact client UUID in fully paginated native history. |
 | Copilot | Native `session.send` message ID | One exact unclaimed primary user message after the saved history cursor. |
-| Claude Code stream-json | `command_lifecycle` reports the input `uuid` as queued or later | Exact previously accepted receipt; otherwise keep the uncertainty and block replay. |
-| Antigravity ACP v1 | For a root prompt, the session's first root-turn activity after the prompt is published, or else a valid prompt completion. For a steer, its own valid prompt completion. | Keep the uncertainty and block replay. |
+| Claude Code stream-json | `command_lifecycle` reports the input `uuid` as queued or later | Exact previously accepted receipt when available. |
+| Antigravity ACP v1 | For a root prompt, the session's first root-turn activity after the prompt is published, or else a valid prompt completion. For a steer, its own valid prompt completion. | Preserve the uncertain delivery until the owner receives evidence or the user acts on it. |
 
 Mock has no remote delivery boundary, and records local acceptance before processing.
 
@@ -94,13 +102,27 @@ Acceptance proves that the provider owns an input, so the journal never replays 
 
 A covered input in a terminal result is not a consumption report, because coverage lists accepted attempts and a terminal result can describe interruption or failure. An exchange that settles without a report, and recovery that detaches the invocation, settle the input as `Unconfirmed`. Its transcript row keeps the user's text. On restart the host includes outstanding user steers in the replacement submission without reopening their accepted journal entries. A consumption report for that submission confirms the included messages; sending it does not.
 
-Before native steering dispatch, Forge records the receipt's attempt and host invocation. A continuation that sends the steer as its prompt records the successor invocation in that receipt. The queue retains accepted steering until the exchange owner commits its transcript append. If the host stops first, recovery restores the text to the named exchange before removing the queue copy. Repeating recovery matches the same submission in history and leaves one row. When shutdown returns an unsent receipt to the queue, the receipt records that intent in the retirement transaction. A restart recognizes the intent even if the queue write did not commit.
+Before native steering dispatch, Forge records the receipt's attempt and host invocation and binds a queued user prompt to that invocation's exchange. A continuation that sends the steer as its prompt records the successor invocation in that receipt. The queue retains accepted steering until the exchange owner commits its transcript append. If the host stops first, recovery restores the text to the named exchange before removing the queue copy. Repeating recovery matches the same submission in history and leaves one row. When shutdown returns an unsent receipt to the queue, the receipt records that intent in the retirement transaction. A restart recognizes the intent even if the queue write did not commit.
+
+In indexed history, an accepted steer appears with an unconfirmed marker when its turn settles without a consumption report. Late acceptance can add the same row after recovery, and later confirmation replaces its presentation at cutoffs that include the confirmation.
 
 ## Recovery before the next prompt
 
 Before a later prompt dispatches, the runner reconciles older uncertain entries. It includes only definitely undelivered inputs as earlier context, keeping their order, skills, and attachments. Later queued inputs cannot be included in an earlier submission. Acceptance of a combined message commits all included inputs in one transaction, so a failed commit leaves them recoverable without authorizing duplicate execution. Each recovered input carries its original `CoveredInput { submission_id, attempt_id }`; the native `TurnResult` covers those exact attempts and the current input together. A new grouped prompt cannot rewrite an earlier input's journal identity.
 
-Failure to reconcile blocks dispatch and reports the last error, keeping both the earlier input and the newest prompt saved. A timeout after dispatch cannot enter the steering fallback queue. Accepted but unfinished work stays a failed or interrupted exchange rather than being relabeled as missing input.
+Uncertainty blocks automatic dispatch and keeps the earlier input and newest prompt saved. Explicit Retry can replace the selected user prompt's unresolved receipt. A timeout after dispatch cannot enter the steering fallback queue. Accepted but unfinished work stays a failed or interrupted exchange.
+
+## Generated deliveries and retracted prompts
+
+Event history uses the workflow reservation or check batch identity to recover generated input in its recipient session. Before native dispatch, Forge links the prepared receipt and its exact attempt to the admitted delivery and invocation. Recovery reads that binding and the latest receipt separately from the immutable admission, so an accepted delivery survives loss of the queue acknowledgement. Reconnect builds a current queue from pending deliveries and omits old editor notifications.
+
+A retracted copy keeps its original prompt identity as source metadata. The owner commits that attribution with the replacement queue entry. Composer recall lists the authored prompt once, and the replacement stays available for explicit retry.
+
+## Retained attachments
+
+The event history records attachment references in composer order when it commits the prompt. The artifact identifies the retained bytes by content hash. Each reference keeps its own filename and selection, so two attachments with identical bytes can appear under different names.
+
+The attachment importer stores bytes under the history version that owns the prompt. Composer recall reads artifact metadata and the saved editor selection. Provider preparation opens the retained object, detects its media type on demand, and verifies its contents before passing a path or inline image to the adapter. The process caches the detected type by content hash. Missing retained bytes stop provider preparation while the authored draft remains available in recall.
 
 ## Add a provider
 

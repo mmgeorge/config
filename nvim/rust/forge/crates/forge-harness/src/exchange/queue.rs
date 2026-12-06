@@ -40,11 +40,11 @@ impl CommandQueue {
         self.availability.subscribe()
     }
 
-    /// Append safe core evidence through this queue's existing durable journal owner.
+    /// Record owner diagnostics through the sink selected by the history format.
     pub(super) fn append_core(
         &mut self,
         record: super::core_log::CoreRecord,
-    ) -> Result<u64, CommandJournalError> {
+    ) -> Result<Option<u64>, CommandJournalError> {
         self.journal.append_core(record)
     }
 
@@ -110,10 +110,9 @@ impl CommandQueue {
             step,
         );
     }
-    /// Recover the journal before admitting any commands in the new owner epoch.
+    /// Start admission with an empty command epoch.
     pub(super) fn open(root: &std::path::Path, session: &str) -> Result<Self, CommandJournalError> {
-        let mut journal = CommandJournal::open(root, session)?;
-        journal.recover()?;
+        let journal = CommandJournal::begin_owner(root, session)?;
         Ok(Self {
             journal,
             order: VecDeque::new(),
@@ -139,38 +138,32 @@ impl CommandQueue {
         else {
             return Ok(None);
         };
-        let Some(failed) = self.journal.failed_task_input(&entry.id)? else {
+        if services
+            .submissions
+            .latest_input(services.observer.session_id(), entry.id.as_str())
+            .map_err(|_| CommandJournalError::DomainCommit)?
+            .is_some()
+        {
             return Ok(None);
-        };
+        }
         let input = services
             .input
             .snapshot()
             .map_err(|_| CommandJournalError::DomainCommit)?;
-        if input.suspended {
+        if input.suspended
+            || services.input.resumed_recovery_hold(entry.id.as_str())
+                .map_err(|_| CommandJournalError::DomainCommit)?
+        {
             return Ok(None);
-        }
-        // Only an explicit, later delivery-resume commit can lift the failed-startup pause across epochs.
-        if let Some(id) = &input.control_operation_id {
-            let id = CommandId::new(id.clone()).map_err(|_| CommandJournalError::DomainCommit)?;
-            if let Some(resumed) = self.journal.lookup(&id)?
-                && resumed.sequence > failed.sequence
-                && matches!(
-                    &resumed.request.command,
-                    super::command::Command::Input(super::command::InputCommand::ResumeDelivery)
-                )
-                && resumed.completion().is_some_and(|result| result.is_ok())
-            {
-                return Ok(None);
-            }
         }
         services
             .input
-            .suspend(true, Some(failed.request.id.as_str()))
+            .suspend(true, Some(entry.id.as_str()))
             .map(Some)
             .map_err(|_| CommandJournalError::DomainCommit)
     }
 
-    /// Attach/replay an existing identity or durably append one FIFO admission.
+    /// Attach to an existing command or append the live FIFO admission.
     pub(super) fn admit(
         &mut self,
         admission: CommandAdmission,
@@ -724,6 +717,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         super::super::core_log::persist_test_session(root.path(), "session")?;
         let trace = crate::trace::TraceStore::open(root.path())?;
+        trace.configure(crate::trace::LogLevel::None)?;
         let mut queue = CommandQueue::open(root.path(), "session")?;
         let (reply, response) = oneshot::channel();
         let stop = request("stop");
@@ -779,10 +773,13 @@ mod tests {
         Ok(())
     }
 
-    /// A failed required response record fences admission and resolves all waiters without a trace queue dependency.
+    /// A failed legacy response write fences admission and resolves all waiters.
     #[tokio::test]
     async fn core_response_failure_downgrades_reply_and_releases_pending_observers()
     -> anyhow::Result<()> {
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            return Ok(());
+        }
         let root = tempfile::tempdir()?;
         super::super::core_log::persist_test_session(root.path(), "session")?;
         let trace = crate::trace::TraceStore::open(root.path())?;

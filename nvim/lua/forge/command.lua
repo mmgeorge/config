@@ -84,6 +84,8 @@ function M.dispatch(transport, session_id, method, params, callback, owned_comma
     elseif event == "command_completed" and payload.id == identity then
       notice = true
       if phase == "waiting" then reconcile() end
+    elseif event == "publication_confirmed" and phase == "waiting" then
+      reconcile()
     end
   end)
   receive = function(result, failure, detail)

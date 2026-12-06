@@ -169,24 +169,6 @@ pub struct ActiveWait {
 }
 ```
 
-## ExchangeComment
-
-Source: [exchange/record.rs](../../../rust/forge/crates/forge-harness/src/exchange/record.rs).
-
-```rust
-/// Represents one review comment anchored to an interaction diff.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ExchangeComment {
-    pub id: String,
-    pub exchange_id: String,
-    pub file_path: String,
-    pub old_line: Option<u32>,
-    pub new_line: Option<u32>,
-    pub body: String,
-    pub created_at_ms: i64,
-}
-```
-
 ## ActiveTask
 
 Source: [task/active.rs](../../../rust/forge/crates/forge-harness/src/task/active.rs).
@@ -1807,6 +1789,7 @@ pub struct PresentationOpen {
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: std::collections::BTreeMap<&'static str, f64>,
+    pub history_has_older: Option<bool>,
 }
 ```
 
@@ -1822,8 +1805,11 @@ pub struct PresentationSync {
     pub syntax_pending: bool,
     pub patch: Vec<BufferPatch>,
     pub snapshot: Option<BufferSnapshot>,
+    pub history_has_older: Option<bool>,
 }
 ```
+
+The summary-backed indexed transcript includes all collapsed local history in its opening result. `history_has_older` remains available for compatibility with older clients. The indexed service reports no older page, and `history_older` uses the normal synchronization response.
 
 ## OutputDelivery
 

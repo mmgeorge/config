@@ -148,7 +148,8 @@ impl SessionPhase {
     /// stayed empty while the prompt read `[submitting]`.
     pub(crate) fn preparing_fork(self, fork_state: &crate::session::ProviderForkState) -> Self {
         match (self, fork_state) {
-            (Self::Idle, crate::session::ProviderForkState::Preparing { .. }) => {
+            (Self::Idle, crate::session::ProviderForkState::Preparing { .. }
+                | crate::session::ProviderForkState::WaitingForTurn { .. }) => {
                 Self::PreparingFork
             }
             (phase, _) => phase,

@@ -21,6 +21,7 @@ pub(crate) struct AutomaticCheckRefresh {
     owner: crate::timeline::TimelineOwner,
     exchange_id: String,
     scope: Option<InvocationScope>,
+    foreground_finalizing: bool,
     shell: crate::session::CheckShell,
     sink: Option<SessionUpdateSink>,
     cancelled: Arc<TurnCancellationSignal>,
@@ -104,9 +105,29 @@ impl HarnessBroker {
     /// Select and capture automatic completion checks after their host prerequisites settle.
     pub(crate) fn begin_automatic_checks(
         &mut self,
+        result: (Value, Vec<SessionEvent>),
+        mode: crate::provider::PromptMode,
+        exchange_id: Option<&str>,
+    ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
+        self.begin_automatic_checks_for(result, mode, exchange_id, false)
+    }
+
+    /// Reserve checks inside the foreground settlement while its exchange remains finalizing.
+    pub(crate) fn begin_foreground_automatic_checks(
+        &mut self,
+        result: (Value, Vec<SessionEvent>),
+        mode: crate::provider::PromptMode,
+        exchange_id: &str,
+    ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
+        self.begin_automatic_checks_for(result, mode, Some(exchange_id), true)
+    }
+
+    fn begin_automatic_checks_for(
+        &mut self,
         mut result: (Value, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
         exchange_id: Option<&str>,
+        foreground_finalizing: bool,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
         if !matches!(
             mode,
@@ -127,13 +148,13 @@ impl HarnessBroker {
         let Some(interaction) = interaction else {
             return Ok((None, AutomaticCheckAction::Finish(result)));
         };
-        if interaction.state() != ExchangeState::Complete
+        if !self.check_exchange_ready(&interaction, foreground_finalizing)
             || interaction.awaiting_input()
             || interaction.check_setup.is_some()
         {
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
-        let settings = crate::settings::SettingsStore::open(&self.data_root)?;
+        let settings = self.store.open_settings_for_history()?;
         let desired = settings
             .get(
                 &self.session.workspace,
@@ -195,7 +216,7 @@ impl HarnessBroker {
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
-        let desired = crate::settings::SettingsStore::open(&self.data_root)?
+        let desired = self.store.open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -262,7 +283,7 @@ impl HarnessBroker {
         if run.state == CheckState::Interrupted {
             return Err(TurnCancelled.into());
         }
-        let desired = crate::settings::SettingsStore::open(&self.data_root)?
+        let desired = self.store.open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -349,7 +370,7 @@ impl HarnessBroker {
         tx.result.1.extend(repaired.1);
         tx.automatic.repair_exchange = Some(latest.id.clone());
         tx.automatic.save()?;
-        if latest.state() != ExchangeState::Complete
+        if !self.check_exchange_ready(&latest, tx.interaction.state() == ExchangeState::Finalizing)
             || latest.awaiting_input()
             || self.find_active_interaction_elicitation()?.is_some()
             || self.agent_coordinator.active_count() != 0
@@ -368,7 +389,7 @@ impl HarnessBroker {
         &self,
         tx: &mut AutomaticCheckTransaction,
     ) -> Result<AutomaticCheckAction> {
-        let desired = crate::settings::SettingsStore::open(&self.data_root)?
+        let desired = self.store.open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -389,14 +410,15 @@ impl HarnessBroker {
             .store
             .load_exchange(&tx.interaction.id)?
             .ok_or_else(|| anyhow::anyhow!("automatic check exchange disappeared"))?;
-        if interaction
+        let foreground_finalizing = tx.interaction.state() == ExchangeState::Finalizing;
+        if !foreground_finalizing && interaction
             .turn
             .last()
             .is_some_and(|turn| self.host_settlement.is_settling(&turn.provider().scope))
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
-        if interaction.state() != ExchangeState::Complete
+        if !self.check_exchange_ready(&interaction, foreground_finalizing)
             || interaction.awaiting_input()
             || interaction.check_owner.as_deref() != Some(tx.change_owner.as_str())
             || self.find_active_interaction_elicitation()?.is_some()
@@ -427,6 +449,8 @@ impl HarnessBroker {
                 .capture_timeline_owner(&self.session.id, &interaction.id)?,
             exchange_id: interaction.id.clone(),
             scope,
+            foreground_finalizing: self.store.uses_event_history()
+                && interaction.state() == ExchangeState::Finalizing,
             shell: self.session.shell,
             sink: self.event_sink.clone(),
             cancelled: self.turn_cancellation.capture(),
@@ -445,7 +469,7 @@ impl HarnessBroker {
         if capture.cancelled.requested.load(Ordering::Acquire) {
             return Err(TurnCancelled.into());
         }
-        let desired = crate::settings::SettingsStore::open(&self.data_root)?
+        let desired = self.store.open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -502,16 +526,30 @@ impl HarnessBroker {
             return Ok(false);
         };
         Ok(current.id == capture.exchange_id
+            && (!capture.foreground_finalizing || (
+                self.check_exchange_ready(&current, true)
+                    && current.check_owner == interaction.check_owner
+            ))
             && (!check_timeline
                 || self
                     .store
                     .capture_timeline_owner(&self.session.id, &interaction.id)?
                     == capture.owner)
             && current.turn.last().map(|turn| &turn.provider().scope) == capture.scope.as_ref()
-            && capture
+            && (capture.foreground_finalizing || capture
                 .scope
                 .as_ref()
-                .is_none_or(|scope| !self.host_settlement.is_settling(scope)))
+                .is_none_or(|scope| !self.host_settlement.is_settling(scope))))
+    }
+
+    fn check_exchange_ready(&self, interaction: &Exchange, foreground_finalizing: bool) -> bool {
+        if foreground_finalizing {
+            self.store.uses_event_history()
+                && interaction.state() == ExchangeState::Finalizing
+                && interaction.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Complete)
+        } else {
+            interaction.state() == ExchangeState::Complete
+        }
     }
 }
 
@@ -609,8 +647,30 @@ mod tests {
         }))?)?;
         let mut exchange =
             super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
-        exchange.check_owner = Some(exchange.id.clone());
-        broker.store.save_exchange(&exchange)?;
+        if broker.store.uses_event_history() {
+            exchange.phase = crate::exchange::ExchangePhase::Running;
+            broker.store.save_event_exchange_opening(&exchange)?;
+            let baseline = crate::checkpoint::CheckpointRecord {
+                id: "format-verification-baseline".into(),
+                session_id: broker.session.id.clone(),
+                workspace: broker.session.workspace.clone(),
+                head: "UNBORN".into(),
+                tree: None,
+                retained: None,
+                file: Vec::new(),
+                deleted: Vec::new(),
+                checkout: Default::default(),
+                excluded: Default::default(),
+                created_at_ms: 1,
+            };
+            exchange.checkpoint_before = Some(broker.store.save_initial_checkpoint(&baseline, &exchange, &exchange.id)?);
+            exchange.check_owner = Some(exchange.id.clone());
+            exchange.finish(crate::exchange::ExchangeOutcome::Complete, 2)?;
+            broker.store.save_event_exchange_close(&exchange)?;
+        } else {
+            exchange.check_owner = Some(exchange.id.clone());
+            broker.store.save_exchange(&exchange)?;
+        }
         let snapshot = crate::checks::ConfigSnapshot::load(workspace.path())?;
         let definition = snapshot
             .config

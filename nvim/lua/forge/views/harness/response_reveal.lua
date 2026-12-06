@@ -63,10 +63,14 @@ function Reveal:publish(document, views, reset, handoff)
   for index = finish, 0, -1 do
     local block = document.sequence:at(index)
     local metadata = block.entry.metadata
-    local node = metadata.node
-    if node and node ~= vim.NIL and (not node.parent or node.parent == vim.NIL) then
-      local marker = metadata.layout and metadata.layout.marker
-      if node.kind == "exchange" then
+    local node = metadata.node ~= vim.NIL and metadata.node
+    -- Complete summary prose has a marker but no fold node. For prose inside a fold, the
+    -- content owner gives its parent even when the block has no node of its own.
+    local parent = metadata.content_node
+    if node then parent = node.parent end
+    if not parent or parent == vim.NIL then
+      local marker = metadata.layout and metadata.layout ~= vim.NIL and metadata.layout.marker
+      if node and node.kind == "exchange" then
         if exchange then break end
         exchange, settled = node.id, node.lifecycle == "settled"
         live = node.lifecycle == "live"
@@ -80,11 +84,12 @@ function Reveal:publish(document, views, reset, handoff)
         -- newest steering row, not the exchange's original prompt, anchors the reveal.
         local _, row = document.sequence:position(block.id)
         prompt_row = row
-      elseif not exchange and not prompt_row and node.kind == "message" and marker and marker ~= vim.NIL
-        and marker.capture == "ForgeHarnessResponse" then
+      elseif not exchange and not prompt_row and marker and marker ~= vim.NIL
+        and marker.capture == "ForgeHarnessResponse" and (not node or node.kind == "message") then
         local _, row = document.sequence:position(block.id)
         response_row = row
-        complete_response = complete_response and block.entry.row_count > 0 and node.display == "full" and not node.more
+        complete_response = complete_response and block.entry.row_count > 0
+          and (not node or node.display == "full" and not node.more)
       end
     end
   end

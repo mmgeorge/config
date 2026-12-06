@@ -22,7 +22,18 @@ impl CheckPublication {
     /// barriers report their own write errors; `finish` reports the final snapshot's error. A
     /// transient error, such as a Windows sharing violation on one rename, cannot turn a run
     /// whose terminal record was saved into an execution error.
+    #[cfg(test)]
     pub(super) fn new(path: PathBuf, run: Arc<CheckRun>) -> Self {
+        Self::with_writer(path.clone(), run, move |run, _| super::supervisor::write_record(&path, run))
+    }
+
+    /// Start the progress worker with the supervisor's selected history writer.
+    pub(super) fn with_writer(
+        path: PathBuf,
+        run: Arc<CheckRun>,
+        write: impl Fn(&CheckRun, bool) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let write = Arc::new(write);
         let (update, mut pending) = watch::channel(run);
         let (barrier, mut barriers) = mpsc::channel::<oneshot::Sender<Result<()>>>(1);
         let worker = tokio::spawn(async move {
@@ -30,8 +41,8 @@ impl CheckPublication {
                 let run = Arc::clone(&pending.borrow_and_update());
                 let path = path.clone();
                 let written = tokio::task::spawn_blocking({
-                    let path = path.clone();
-                    move || super::supervisor::write_record(&path, &run)
+                    let write = Arc::clone(&write);
+                    move || write(&run, false)
                 })
                 .await
                 .context("check persistence worker failed")
@@ -44,9 +55,9 @@ impl CheckPublication {
                         // Consume pending progress before committing so an older snapshot
                         // cannot overwrite the barrier's snapshot after acknowledgment.
                         let current = Arc::clone(&pending.borrow_and_update());
-                        let path = path.clone();
+                        let write = Arc::clone(&write);
                         let committed = tokio::task::spawn_blocking(move || {
-                            super::supervisor::write_record(&path, &current)
+                            write(&current, true)
                         })
                         .await
                         .context("check persistence worker failed")

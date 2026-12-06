@@ -586,6 +586,7 @@ mod tests {
                     id: input(),
                     text: "prompt".into(),
                     attachments: Vec::new(),
+                    authored: None,
                     config: None,
                     intent: crate::input::InputIntent::Auto,
                     turn: None,

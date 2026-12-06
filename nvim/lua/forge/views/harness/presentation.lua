@@ -444,7 +444,7 @@ function M.open(options, callback)
     local header = owner.transcript.node_owner[id]
     local block = header and owner.transcript.block[header]
     local node = block and block.metadata.node
-    if node and node ~= vim.NIL then return node end
+    if node and node ~= vim.NIL then return node, header end
   end
 
   local function clear_opening(window, id)
@@ -463,13 +463,14 @@ function M.open(options, callback)
     local boundary_id = id .. ":deferred-body"
     local block = owner.transcript.block[boundary_id]
     if not block then return nil end
-    local more = false
+    local revision
     for _, section in ipairs(block.metadata.section or {}) do
-      if section.id == id and section.more then more = true break end
+      if section.id == id and section.more then revision = section.revision break end
     end
-    if not more then return nil end
+    if revision == nil then return nil end
     local node = section_state(id)
     local cursor = node and table.concat({ tostring(node.generation), tostring(node.loaded_rows), tostring(node.loaded_bytes) }, ":") or id
+    cursor = cursor .. ":" .. tostring(revision)
     local _, row = owner.transcript.sequence:position(boundary_id)
     if not row or row == 0 then return cursor .. ":empty" end
     local previous = replica.locate(owner.transcript, row - 1, 0)
@@ -485,13 +486,14 @@ function M.open(options, callback)
     return false
   end
 
-  local function section_failed(id, message)
+  local function section_failed(id, message, generation)
+    local node, header = section_state(id)
+    -- Settlement can replace the requested live fold while the host is answering.
+    if not node or generation and node.generation ~= generation then return end
     owner.section_failure = owner.section_failure or {}
     owner.section_failure[id] = tostring(message)
-    local node = section_state(id)
     owner.section_failure_revision = owner.section_failure_revision or {}
-    owner.section_failure_revision[id] = node and tostring(node.generation) .. ":" .. tostring(node.content_revision)
-    local header = owner.transcript.node_owner[id]
+    owner.section_failure_revision[id] = tostring(node.generation) .. ":" .. tostring(node.content_revision)
     local _, row = owner.transcript.sequence:position(header)
     if row then
       if loading_mark[id] then vim.api.nvim_buf_del_extmark(options.transcript_buffer, loading_namespace, loading_mark[id]) end
@@ -630,7 +632,8 @@ function M.open(options, callback)
     end
     owner.refresh_ready = nil
     owner.pending, owner.syncing = false, true
-    request({ operation = "sync", document = identity, revision = owner.transcript.revision }, function(result, failure)
+    request({ operation = "sync", document = identity,
+      revision = owner.transcript.revision }, function(result, failure)
       if not alive() then owner.syncing = false return end
       if failure then
         owner.syncing = false
@@ -735,6 +738,7 @@ function M.open(options, callback)
     if not view then return end
     local node = section_state(section)
     if not node then return end
+    local generation = node.generation
     owner.section_failure = owner.section_failure or {}
     local retry = expanded and not more and owner.section_failure[section] ~= nil
     if expanded and not more then
@@ -753,7 +757,7 @@ function M.open(options, callback)
     local inflight = owner.section_inflight and owner.section_inflight[view.id]
     local active = inflight and inflight[section]
     if active and not more and not retry and not active.more and intent[section] == expanded
-      and active.generation == node.generation then
+      and active.generation == generation then
       return
     end
     owner.section_intent[view.id] = intent
@@ -768,9 +772,9 @@ function M.open(options, callback)
     local pending = owner.section_inflight[view.id] or {}
     owner.section_inflight[view.id] = pending
     pending[section] = { sequence = sequence, ready = false, view = view.id,
-      generation = node.generation, more = more, boundary = more and page_boundary(section) or nil }
+      generation = generation, more = more, boundary = more and page_boundary(section) or nil }
     request({ operation = "node", document = identity, view = view.id,
-      sequence = sequence, node = section, generation = node.generation,
+      sequence = sequence, node = section, generation = generation,
       action = more and "load_more" or (retry and "retry_loading" or "set_expansion"), expanded = expanded,
       rows = 2 * vim.api.nvim_win_get_height(view.window),
       width = require("forge.width").capture(view.window) }, function(_, failure)
@@ -785,7 +789,7 @@ function M.open(options, callback)
         pending[section] = nil
         clear_opening(view.window, section)
         intent[section] = nil
-        section_failed(section, failure)
+        section_failed(section, failure, generation)
       else
         if active then active.ready = true end
         local opening = owner.transcript.fold_loading[view.window]

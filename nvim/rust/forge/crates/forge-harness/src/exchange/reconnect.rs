@@ -88,6 +88,7 @@ pub(super) fn capture(
     execution_available: bool,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
     let lease = services.publications.begin_reconciliation()?;
+    let live_boundary = services.publications.live_boundary();
     let snapshot = snapshot().map_err(ReconnectError::Snapshot)?;
     let input = services
         .input
@@ -125,14 +126,17 @@ pub(super) fn capture(
     // Include their authoritative queue state before that page can be confirmed.
     response["input"] =
         serde_json::to_value(input).map_err(|error| ReconnectError::Snapshot(error.into()))?;
-    let mut owner_publication = serde_json::json!({
-        "receipt_id": uuid::Uuid::new_v4().to_string(),
-        "after": cursor, "through": through, "high_water": high_water,
-        "more": through.or(page_start) != high_water,
-        "update_step": step, "execution_available": execution_available,
-    });
-    owner_publication["events"] = serde_json::Value::Array(events);
-    response["owner_publication"] = owner_publication;
+    if !services.publications.uses_live_queue() {
+        response["owner_publication"] = serde_json::json!({
+            "receipt_id": uuid::Uuid::new_v4().to_string(),
+            "after": cursor, "through": through, "high_water": high_water,
+            "more": through.or(page_start) != high_water,
+            "update_step": step, "execution_available": execution_available,
+            "events": events,
+        });
+    }
+    response["live_publication"] = serde_json::to_value(live_boundary)
+        .map_err(|error| ReconnectError::Snapshot(error.into()))?;
     Ok(ReconnectSnapshot {
         response,
         confirmation: ReconnectConfirmation { lease, receipt },

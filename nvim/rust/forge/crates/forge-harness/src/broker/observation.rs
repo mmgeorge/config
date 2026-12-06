@@ -21,6 +21,7 @@ impl InputReadiness {
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
 pub(crate) struct BrokerObserver {
+    pub(super) task_notice_frontier: Option<i64>,
     pub(crate) input: Arc<crate::input::SessionInputQueue>,
     pub(crate) check_inbox: Arc<crate::input::SessionInputQueue>,
     pub(crate) activity: RwLock<crate::exchange::ActivitySnapshot>,
@@ -57,6 +58,13 @@ pub(super) struct ObservationMetadata {
     pub manifest: Option<forge_provider_api::CapabilityManifest>,
     pub active_wait: Option<ActiveWait>,
     pub no_checkpoint: bool,
+}
+
+enum SnapshotSource<'exchange> {
+    Timeline { retained: &'exchange [String] },
+    OwnedTimeline { retained: &'exchange [String], notice_frontier: Option<i64> },
+    Opening(&'exchange Exchange),
+    ClientState,
 }
 
 impl BrokerObserver {
@@ -252,24 +260,6 @@ impl BrokerObserver {
         ))
     }
 
-    /// Persists an annotation independently of provider execution after checking its session.
-    pub(super) fn save_exchange_comment(
-        &self,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        let mut comment: ExchangeComment = serde_json::from_value(params)?;
-        anyhow::ensure!(
-            store
-                .load_exchange(&comment.exchange_id)?
-                .is_some_and(|interaction| interaction.session_id == self.session_id),
-            "interaction comment does not belong to the active session"
-        );
-        comment.created_at_ms = SystemClock.now_ms();
-        store.save_exchange_comment(&comment)?;
-        Ok((serde_json::to_value(comment)?, Vec::new()))
-    }
-
     /// Reads an immutable submitted declaration without acquiring execution ownership.
     pub(super) fn read_plan_declaration(
         &self,
@@ -398,8 +388,34 @@ impl BrokerObserver {
 
     /// Reads current durable state together with the last published runtime metadata.
     pub(crate) fn snapshot(&self) -> Result<BrokerSnapshot> {
-        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        self.read_snapshot(SnapshotSource::Timeline { retained: &[] })
+    }
+
+    /// Read client state while the execution broker may be busy.
+    pub(crate) fn client_snapshot(&self) -> Result<BrokerSnapshot> {
+        self.read_snapshot(SnapshotSource::ClientState)
+    }
+
+    /// Read the owner lane for task state published outside the broker lock.
+    pub(crate) fn owned_snapshot<T>(
+        &self,
+        retained: &[String],
+        project: impl FnOnce(&SqliteStore, BrokerSnapshot) -> Result<T>,
+    ) -> Result<T> {
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        let snapshot = self.read_snapshot_from(&store, SnapshotSource::OwnedTimeline {
+            retained, notice_frontier: self.task_notice_frontier,
+        })?;
+        project(&store, snapshot)
+    }
+
+    fn read_snapshot(&self, source: SnapshotSource<'_>) -> Result<BrokerSnapshot> {
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        self.read_snapshot_from(&store, source)
+    }
+
+    fn read_snapshot_from(&self, store: &SqliteStore, source: SnapshotSource<'_>) -> Result<BrokerSnapshot> {
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         store.read_snapshot(|| {
             let session = store
                 .load_session(&self.session_id)?
@@ -409,8 +425,8 @@ impl BrokerObserver {
                 .read()
                 .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
                 .clone();
-            let agents = load_agent_registry(&store, &session.id)?.list();
-            self.build(&store, &session, &metadata, agents, revision, None)
+            let agents = load_agent_registry(store, &session.id)?.list();
+            self.build(store, &session, &metadata, agents, revision, source)
         })
     }
 
@@ -434,7 +450,12 @@ impl BrokerObserver {
     }
 
     pub(super) fn publish(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
-        self.publish_with_opening(broker, None)
+        self.publish_snapshot(broker, SnapshotSource::Timeline { retained: &[] })
+    }
+
+    /// Publish the broker's current metadata and build the client state response.
+    pub(crate) fn publish_client_snapshot(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
+        self.publish_snapshot(broker, SnapshotSource::ClientState)
     }
 
     /// Publish the execution state after a fresh root opening is already in the timeline.
@@ -443,13 +464,20 @@ impl BrokerObserver {
         broker: &HarnessBroker,
         opening: &Exchange,
     ) -> Result<BrokerSnapshot> {
-        self.publish_with_opening(broker, Some(opening))
+        self.publish_snapshot(broker, SnapshotSource::Opening(opening))
     }
 
-    fn publish_with_opening(
+    /// Refresh the local exchanges already attached to the live timeline.
+    pub(super) fn reconcile(&self, broker: &HarnessBroker, retained: &[String]) -> Result<BrokerSnapshot> {
+        self.publish_snapshot(broker, SnapshotSource::OwnedTimeline {
+            retained, notice_frontier: self.task_notice_frontier,
+        })
+    }
+
+    fn publish_snapshot(
         &self,
         broker: &HarnessBroker,
-        opening: Option<&Exchange>,
+        source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let metadata = ObservationMetadata {
@@ -466,7 +494,7 @@ impl BrokerObserver {
             &metadata,
             broker.agent_registry.list(),
             revision,
-            opening,
+            source,
         )?;
         if broker.session.id == self.session_id {
             let mut published = self
@@ -486,8 +514,17 @@ impl BrokerObserver {
         metadata: &ObservationMetadata,
         agent_run_list: Vec<Agent>,
         revision: u64,
-        opening: Option<&Exchange>,
+        source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
+        let indexed = store.uses_event_history();
+        let (opening, retained, include_timeline, notice_frontier) = match source {
+            SnapshotSource::Timeline { retained } => (None, retained, true, None),
+            SnapshotSource::OwnedTimeline { retained, notice_frontier } => {
+                (None, retained, true, notice_frontier)
+            }
+            SnapshotSource::Opening(opening) => (Some(opening), &[][..], false, None),
+            SnapshotSource::ClientState => (None, &[][..], !indexed, None),
+        };
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let mut session = source_session.clone();
         let settings_store = crate::settings::SettingsStore::read_only(&self.data_root)?;
@@ -523,9 +560,38 @@ impl BrokerObserver {
             );
         }
         let questions = self.questions.snapshot()?;
+        let check_snapshot = self.check_runner.snapshot()?;
+        let mut check_history = check_snapshot.history;
+        let active_check_run = check_snapshot.active_run;
         let mut interaction = Vec::new();
         if opening.is_none() {
-            interaction = store.list_exchange_metadata(&source_session.id)?;
+            if indexed {
+                // Rebuild active owners. A settled root is represented by its durable summary.
+                for id in retained {
+                    if store.is_root_exchange(&source_session.id, id)?
+                        && !store.has_exchange_summary(&source_session.id, id)?
+                        && let Some(exchange) = store.load_event_exchange_with_message_nodes(id)?
+                    {
+                        interaction.push(exchange);
+                    }
+                }
+                if let Some((id, ExchangeState::Running | ExchangeState::Finalizing)) =
+                    store.compaction_status_root(&source_session.id)?
+                    && !interaction.iter().any(|exchange| exchange.id == id)
+                {
+                    let exchange = if include_timeline {
+                        store.load_event_exchange_with_message_nodes(&id)?
+                    } else {
+                        store.load_exchange_metadata(&id)?
+                    };
+                    if let Some(exchange) = exchange {
+                        interaction.push(exchange);
+                        interaction.sort_unstable_by_key(|exchange| exchange.ordinal);
+                    }
+                }
+            } else {
+                interaction = store.list_exchange_metadata(&source_session.id)?;
+            }
             crate::question::project(&mut interaction, &questions)?;
         }
         let plan_input = active_plan.as_ref().filter(|_| {
@@ -571,7 +637,7 @@ impl BrokerObserver {
                             })
                     })
             });
-        if opening.is_some() && active_elicitation.is_none() {
+        if (opening.is_some() || indexed) && active_elicitation.is_none() {
             active_elicitation = store.latest_exchange_elicitation(&source_session.id)?.map(
                 |(exchange_id, elicitation)| ActiveElicitation {
                     owner: ElicitationOwner::Interaction,
@@ -589,7 +655,7 @@ impl BrokerObserver {
             _ => None,
         };
         let active_wait = metadata.active_wait.clone();
-        let session_event_list = if opening.is_none() {
+        let mut session_event_list = if include_timeline && notice_frontier.is_none() {
             store.list_session_event(&source_session.id)?
         } else {
             Vec::new()
@@ -630,7 +696,7 @@ impl BrokerObserver {
         if let Some(execution) = goal_execution.as_ref() {
             status.apply_execution(execution);
         }
-        let compaction_started_at = if opening.is_some() {
+        let compaction_started_at = if opening.is_some() || indexed {
             store.latest_session_compaction_start(&source_session.id)?
         } else {
             session_event_list
@@ -685,23 +751,16 @@ impl BrokerObserver {
 
         let agent_exchange_list =
             store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?;
+        if indexed {
+            session_event_list.retain(|event| {
+                event.owner.exchange_id().is_none_or(|owner| {
+                    interaction.iter().chain(&agent_exchange_list).any(|exchange| exchange.id == owner)
+                })
+            });
+        }
         let continuation_source = interaction
             .iter()
-            .map(|exchange| {
-                use crate::exchange::command::{
-                    ExchangeContinuationSelection, PlanQuestionSetSelection,
-                };
-                Ok(ExchangeContinuationSource {
-                    selection: ExchangeContinuationSelection::capture(
-                        exchange,
-                        session.active_task.as_ref(),
-                    )?,
-                    questions: exchange
-                        .elicitation()
-                        .map(PlanQuestionSetSelection::capture),
-                    settled: exchange.is_finished() || exchange.awaiting_input(),
-                })
-            })
+            .map(|exchange| ExchangeContinuationSource::capture(exchange, session.active_task.as_ref()))
             .collect::<Result<Vec<_>>>()?;
         let agent_summary = agent_summaries(&agent_run_list, &agent_exchange_list);
         let exchange_id: std::collections::HashSet<_> = interaction
@@ -709,6 +768,11 @@ impl BrokerObserver {
             .chain(&agent_exchange_list)
             .map(|exchange| exchange.id.as_str())
             .collect();
+        let mut retired_task_notices = Vec::new();
+        if let Some(frontier) = notice_frontier {
+            (session_event_list, retired_task_notices) =
+                store.owned_task_notices(&source_session.id, &exchange_id, frontier)?;
+        }
         let pending_approval = self.permission_coordinator.pending_presentations()?;
         let mut approval = Vec::new();
         for candidate in pending_approval {
@@ -716,20 +780,23 @@ impl BrokerObserver {
                 continue;
             };
             if exchange_id.contains(id)
-                || (opening.is_some() && store.is_root_exchange(&source_session.id, id)?)
+                || ((opening.is_some() || indexed) && store.is_root_exchange(&source_session.id, id)?)
             {
                 approval.push(candidate);
             }
         }
-        let check_snapshot = self.check_runner.snapshot()?;
-        let check_history = check_snapshot.history;
-        let active_check_run = check_snapshot.active_run;
         let checks = active_check_run
             .as_ref()
             .and_then(|id| check_history.iter().find(|run| &run.id == id))
             .and_then(crate::checks::CheckActivity::from_run);
         let checks_running = checks.is_some();
-        let timeline = if opening.is_none() {
+        let timeline = if include_timeline {
+            if indexed {
+                // Indexed history pages project checks outside the exchanges retained here.
+                check_history.retain(|run| {
+                    run.owner.exchange_id().is_none_or(|owner| exchange_id.contains(owner))
+                });
+            }
             let retired = TimelineProjector::retired_exchange_ids(
                 interaction.iter().chain(&agent_exchange_list),
             );
@@ -746,11 +813,12 @@ impl BrokerObserver {
                 session_event_list,
                 plan_file: &self.plan_file,
             })?;
-            let timeline = store.with_fork_history(
-                &source_session.id,
-                TimelineProjector::with_history(timeline, check_history, &retired)?,
-                &self.plan_file,
-            )?;
+            let timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
+            let timeline = if indexed {
+                timeline
+            } else {
+                store.with_fork_history(&source_session.id, timeline, &self.plan_file)?
+            };
             let mut timeline = TimelineProjector::with_observed_agents(
                 timeline,
                 store.list_observed_agents(&source_session.id)?,
@@ -769,6 +837,7 @@ impl BrokerObserver {
         } else {
             Vec::new()
         };
+        let prompt_recall = store.uses_event_history();
         Ok(BrokerSnapshot {
             activity: self
                 .activity
@@ -818,10 +887,16 @@ impl BrokerObserver {
                 .map(ArtifactSummary::from)
                 .collect(),
             timeline,
+            retired_task_notices,
             status,
             timeline_revision: check_snapshot.revision,
             active_wait,
-            prompt_history: store.list_prompt_history()?,
+            prompt_recall,
+            prompt_history: if prompt_recall {
+                None
+            } else {
+                Some(store.list_prompt_history()?)
+            },
             agent: AgentSnapshot {
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
@@ -836,14 +911,19 @@ impl BrokerObserver {
     /// Handles session queries and independent metadata writes without a provider turn lock.
     pub(crate) fn query(&self, method: RuntimeMethod, params: Value) -> Result<Option<Value>> {
         let result = match method {
-            RuntimeMethod::SessionStateGet => serde_json::to_value(self.snapshot()?)?,
+            RuntimeMethod::SessionStateGet => serde_json::to_value(self.client_snapshot()?)?,
             RuntimeMethod::SessionTaskGet => {
-                serde_json::to_value(self.snapshot()?.session.active_task)?
+                let store = crate::storage::HistoryReader::current(&self.data_root)?;
+                let task = store.read_snapshot(|| {
+                    let session = store.load_session(&self.session_id)?
+                        .context("observed session is missing")?;
+                    Ok(session.active_task)
+                })?;
+                serde_json::to_value(task)?
             }
             RuntimeMethod::SessionList => self.list_session(params)?.0,
             RuntimeMethod::SessionRename => self.rename_session(params)?.0,
             RuntimeMethod::SessionDelete => self.delete_session(params)?.0,
-            RuntimeMethod::SessionExchangeCommentSave => self.save_exchange_comment(params)?.0,
             RuntimeMethod::SessionExchangeRollbackPreview => {
                 let store = crate::storage::HistoryReader::current(&self.data_root)?;
                 let id = required_text(&params, "preview_id")?;
@@ -873,6 +953,7 @@ impl BrokerObserver {
             RuntimeMethod::SessionPromptHistoryRecord => {
                 self.record_prompt_history(params, SystemClock.now_ms())?.0
             }
+            RuntimeMethod::SessionPromptHistoryRecall => self.recall_prompt_history(params)?,
             RuntimeMethod::PermissionsDocumentOpen => self.open_permission_document()?.0,
             RuntimeMethod::PermissionsDocumentSave => self.save_permission_document(params)?.0,
             _ => return Ok(None),
@@ -958,7 +1039,7 @@ impl BrokerObserver {
     /// Save a link in the current session.
     pub(super) fn status_question_save(&self, params: Value) -> Result<Value> {
         let store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        store.status_question_save(&self.session_id, serde_json::from_value(params)?)?;
+        store.status_question_save(&self.session_id, serde_json::from_value(params)?, SystemClock.now_ms())?;
         Ok(json!({ "saved": true }))
     }
 
@@ -1029,10 +1110,7 @@ impl BrokerObserver {
         let session = store
             .load_session(&self.session_id)?
             .context("observed session is missing")?;
-        let mut interaction_list = store.list_exchange_metadata(&session.id)?;
-        for interaction in &mut interaction_list {
-            interaction.comment = store.list_exchange_comment(&interaction.id)?;
-        }
+        let interaction_list = store.list_exchange_metadata(&session.id)?;
         let capability = self
             .metadata
             .read()
@@ -1043,10 +1121,7 @@ impl BrokerObserver {
             label: &session.provider_label,
             capability: &capability,
             native_history: session.provider_session_id.is_some(),
-            newest_session_compaction_ms:
-                crate::exchange::rollback::RewindProvider::newest_session_compaction(
-                    &store.list_session_event(&session.id)?,
-                ),
+            newest_session_compaction_ms: store.newest_session_compaction(&session.id)?,
         };
         Ok(crate::exchange::rollback::ExchangeRollbackReview::list(
             SystemClock.now_ms(),
@@ -1056,6 +1131,7 @@ impl BrokerObserver {
         ))
     }
 
+    /// Retain an authored draft and acknowledge it after the history transaction commits.
     pub(super) fn record_prompt_history(
         &self,
         params: Value,
@@ -1063,11 +1139,39 @@ impl BrokerObserver {
     ) -> Result<(Value, Vec<SessionEvent>)> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
         let draft: crate::attachment::PromptDraft = serde_json::from_value(params)?;
-        store.record_prompt_history(&draft, now_ms)?;
-        Ok((
-            serde_json::to_value(store.list_prompt_history()?)?,
-            Vec::new(),
-        ))
+        store.record_prompt_history(&self.session_id, &draft, now_ms)?;
+        let result = if store.uses_event_history() {
+            json!({ "recorded": true })
+        } else {
+            serde_json::to_value(store.list_prompt_history()?)?
+        };
+        Ok((result, Vec::new()))
+    }
+
+    /// Read the latest draft older than the supplied cursor, regardless of its owning session.
+    pub(super) fn recall_prompt_history(&self, params: Value) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        struct RecallRequest {
+            before: Option<String>,
+        }
+        let request: RecallRequest = serde_json::from_value(params)?;
+        let before = request
+            .before
+            .as_deref()
+            .map(|value| -> Result<i64> {
+                let order = value.parse::<i64>().context("invalid prompt recall cursor")?;
+                anyhow::ensure!(
+                    order > 0 && order.to_string() == value,
+                    "invalid prompt recall cursor"
+                );
+                Ok(order)
+            })
+            .transpose()?;
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        let entry = store
+            .recall_event_prompt(before)?
+            .map(|(order, draft)| json!({ "cursor": order.to_string(), "draft": draft }));
+        Ok(json!({ "entry": entry }))
     }
 
     pub(super) fn open_permission_document(&self) -> Result<(Value, Vec<SessionEvent>)> {
@@ -1256,4 +1360,71 @@ struct PlanChoice {
     implemented: bool,
     state: PlanState,
     digest: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::state_machine::SessionPhase;
+
+    #[test]
+    fn client_snapshot_keeps_live_status_and_recall_without_indexed_timeline() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let mut broker = crate::broker::test::planning_question_broker(
+            workspace.path(),
+            data.path(),
+            false,
+        );
+        let (exchange, _, _, _) =
+            broker.stage_interaction_for_turn("Working prompt", "Fixture", true, 100, None)?;
+        let indexed = broker.store.uses_event_history();
+        if indexed {
+            broker.store.save_event_exchange_opening(&exchange)?;
+        } else {
+            broker.store.save_exchange(&exchange)?;
+        }
+        let notice = SessionEventRecord {
+            id: "prior-task-progress".to_owned(),
+            session_id: broker.session.id.clone(),
+            owner: crate::timeline::TimelineOwner::session(&broker.session.id),
+            created_at_ms: 10,
+            detail: SessionEventKind::TaskAdvancement { message: "Prior task progress".into() },
+        };
+        broker.store.save_session_event(&notice)?;
+        broker.store.record_prompt_history(
+            &broker.session.id,
+            &crate::attachment::PromptDraft { text: "Recalled prompt".into(), attachments: Vec::new() },
+            20,
+        )?;
+
+        let full = broker.observer.snapshot()?;
+        assert!(full.timeline.iter().any(|entry| entry.id() == notice.id));
+        assert!(matches!(full.status, SessionPhase::Working { .. }));
+        let full_published = broker.snapshot()?;
+        let client = broker.observer.client_snapshot()?;
+        let published = broker.observer.publish_client_snapshot(&broker)?;
+        assert_eq!(client.timeline.is_empty(), indexed);
+        assert_eq!(published.timeline.is_empty(), indexed);
+        let full = serde_json::to_value(full)?;
+        let client = serde_json::to_value(client)?;
+        let published = serde_json::to_value(published)?;
+        let full_published = serde_json::to_value(full_published)?;
+        for response in [&client, &published] {
+            assert_eq!(response["status"], full["status"]);
+        }
+        assert_eq!(client["session"], full["session"]);
+        assert_eq!(published["session"], full_published["session"]);
+        if indexed {
+            for snapshot in [full, client, published] {
+                assert_eq!(snapshot["prompt_recall"], true);
+                assert!(snapshot.get("prompt_history").is_none());
+            }
+        } else {
+            assert_eq!(client["prompt_history"], full["prompt_history"]);
+            assert_eq!(client["prompt_history"][0]["text"], "Recalled prompt");
+            assert!(client.get("prompt_recall").is_none());
+        }
+        Ok(())
+    }
 }

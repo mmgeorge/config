@@ -3,6 +3,7 @@
 use super::foreground_dispatch::{ClarificationContext, StagedInteraction};
 use super::*;
 use crate::exchange::command::InputSubmissionTarget;
+use crate::timeline::TimelineOwner;
 
 impl HarnessBroker {
     /// Retire the questions of a stopped exchange and say in the transcript which ones a task lost.
@@ -13,7 +14,7 @@ impl HarnessBroker {
     /// with no question to answer and no word of what became of it.
     pub(crate) fn retire_stopped_questions(&mut self, exchange_id: Option<&str>) -> Result<()> {
         let lost = self.questions.cancel_chat(exchange_id)?;
-        self.report_lost_questions(&lost)
+        self.report_lost_questions(&lost).map(drop)
     }
 
     /// Retire the questions of the running or latest exchange without reporting them yet.
@@ -43,7 +44,7 @@ impl HarnessBroker {
     pub(crate) fn report_lost_questions(
         &mut self,
         lost: &[crate::question::QuestionRecord],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let current_task = self.task_controller.current()?;
         let resumable = |question: &&crate::question::QuestionRecord| {
             current_task
@@ -51,19 +52,35 @@ impl HarnessBroker {
                 .is_some_and(|task| question.task_id.as_deref() == Some(task.id.as_str()))
         };
         let now_ms = self.clock.now_ms();
+        let indexed = self.store.uses_event_history();
+        let mut owner_by_exchange = std::collections::HashMap::<&str, TimelineOwner>::new();
         for question in lost.iter().filter(resumable) {
+            let owner = if indexed {
+                if let Some(owner) = owner_by_exchange.get(question.exchange_id.as_str()) {
+                    owner.clone()
+                } else {
+                    let exchange = self.store
+                        .load_event_exchange_with_message_nodes(&question.exchange_id)?
+                        .context("retired question has no source exchange")?;
+                    let owner = TimelineOwner::exchange(&exchange);
+                    owner_by_exchange.insert(question.exchange_id.as_str(), owner.clone());
+                    owner
+                }
+            } else {
+                TimelineOwner::session(&self.session.id)
+            };
             self.store
                 .save_session_event(&crate::timeline::SessionEventRecord {
                     id: format!("{}:question-lost:{}", self.session.id, question.id.as_str()),
                     session_id: self.session.id.clone(),
-                    owner: crate::timeline::TimelineOwner::session(&self.session.id),
+                    owner,
                     created_at_ms: now_ms,
                     detail: crate::timeline::SessionEventKind::TaskAdvancement {
                         message: lost_question_message(&question.content.header),
                     },
                 })?;
         }
-        Ok(())
+        Ok(owner_by_exchange.into_keys().map(str::to_owned).collect())
     }
 
     /// Revalidate selected question authority before preparing its clarification turn.
@@ -148,7 +165,7 @@ impl HarnessBroker {
                     question,
                     self.clock.now_ms(),
                 )?;
-                self.store.save_exchange(&exchange)?;
+                self.store.save_interaction_question(&exchange, self.clock.now_ms())?;
                 admission.clarification = Some(ClarificationContext::Interaction);
                 self.stage_foreground_interaction(
                     &text,

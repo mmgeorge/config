@@ -286,7 +286,7 @@ impl TranscriptDocument {
     }
 
     /// Iterate entry identities in document order without taking ownership.
-    pub(super) fn entry_ids(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn entry_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.entry.iter().map(|entry| entry.id.as_str())
     }
 
@@ -647,6 +647,51 @@ impl TranscriptDocument {
             self.entry[owner].blocks = count;
         }
         Ok(changes)
+    }
+
+    /// Insert loaded history entries immediately before an existing entry.
+    ///
+    /// An absent anchor appends at the end. Entry and block IDs must be distinct
+    /// from the document's existing IDs. A failed insertion preserves the current layout.
+    pub(crate) fn insert_history(
+        &mut self,
+        before: Option<&str>,
+        entries: Vec<TranscriptEntry>,
+    ) -> Result<Option<BufferPatch>> {
+        ensure!(self.synchronized, "transcript document is out of sync");
+        let index = match before {
+            Some(id) => self.entry_position(id).context("unknown transcript entry anchor")?,
+            None => self.entry.len(),
+        };
+        let offset = match self.entry.get(index) {
+            Some(entry) => self.document.block_index(&entry.first)
+                .context("transcript entry lost its first block")?,
+            None => self.document.block_count(),
+        };
+        let (position, blocks) = prepare_entries(entries)?;
+        ensure!(
+            position.iter().all(|entry| !self.entry_index.contains_key(&entry.id)),
+            "duplicate transcript entry identity"
+        );
+        ensure!(
+            blocks.iter().all(|block| !self.block_owner.contains_key(&block.id)),
+            "duplicate transcript block identity"
+        );
+        let owners = position.iter().flat_map(|entry| std::iter::repeat_n(entry.id.as_str(), entry.blocks));
+        let ownership: Vec<_> = blocks.iter().zip(owners)
+            .map(|(block, owner)| (block.id.clone(), owner.to_owned()))
+            .collect();
+        let patch = self.document.edit(offset..offset, blocks)?;
+        for entry in &position {
+            self.entry_order.mark(&entry.id);
+            self.dirty.insert(entry.id.clone());
+        }
+        self.block_owner.extend(ownership);
+        self.entry.splice(index..index, position);
+        for (index, entry) in self.entry.iter().enumerate().skip(index) {
+            self.entry_index.insert(entry.id.clone(), index);
+        }
+        Ok(patch)
     }
 
     pub fn replace_scope(

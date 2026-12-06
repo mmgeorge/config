@@ -3,16 +3,24 @@ use anyhow::{Context, Result, ensure};
 use crate::exchange::Exchange;
 use crate::plan::{
     ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState,
-    PlanPrompt, PlanRecord, PlanState, execution::ExecutionRevision,
+    PlanLifecycleKind, PlanLifecycleRecord, PlanPrompt, PlanRecord, PlanState,
+    execution::ExecutionRevision,
 };
 use crate::storage::SqliteStore;
 
 use super::{SessionTaskController, TaskPermit, TaskRevision, TaskSnapshot, WorkflowSnapshot};
 
 /// Distinguish phase evidence from a contract revision requiring acceptance.
-pub(crate) enum ExecutionSettlementKind {
-    PhaseFinished,
-    RevisionSubmitted { manual_verification: Vec<String> },
+pub(crate) enum ExecutionSettlementKind<'exchange> {
+    PhaseFinished {
+        turn_id: &'exchange str,
+        report: Option<&'exchange crate::exchange::ExchangeNode>,
+    },
+    RevisionSubmitted {
+        manual_verification: Vec<String>,
+        turn_id: &'exchange str,
+        artifact: &'exchange crate::exchange::ArtifactChange,
+    },
 }
 
 /// Carry prepared artifacts into one controller-owned acceptance decision.
@@ -20,7 +28,7 @@ pub(crate) struct ExecutionSettlement<'exchange> {
     pub record: PlanExecutionRecord,
     pub plan: PlanRecord,
     pub exchange: &'exchange Exchange,
-    pub kind: ExecutionSettlementKind,
+    pub kind: ExecutionSettlementKind<'exchange>,
     pub title: String,
     pub terminal_request: Option<String>,
 }
@@ -48,12 +56,24 @@ impl SessionTaskController {
             title,
             terminal_request,
         } = settlement;
+        let indexed = store.uses_event_history();
         self.settle_with_effects(store, permit, now_ms, true, |task| {
-            let (phase_completion, revised_manual) = match kind {
-                ExecutionSettlementKind::PhaseFinished => (true, None),
+            let (phase_completion, revised_manual, amendment_source, implementation_report) = match kind {
+                ExecutionSettlementKind::PhaseFinished { turn_id, report } => (
+                    true,
+                    None,
+                    None,
+                    report.filter(|_| indexed).map(|node| crate::storage::ImplementationReportHistory {
+                        exchange_id: &exchange.id,
+                        turn_id,
+                        node,
+                    }),
+                ),
                 ExecutionSettlementKind::RevisionSubmitted {
                     manual_verification,
-                } => (false, Some(manual_verification)),
+                    turn_id,
+                    artifact,
+                } => (false, Some(manual_verification), Some((turn_id, artifact)), None),
             };
             let WorkflowSnapshot::Implement {
                 execution: previous,
@@ -67,6 +87,7 @@ impl SessionTaskController {
                 unreachable!()
             };
             let anchor = ExchangeAnchor::capture(exchange);
+            let mut lifecycle = Vec::new();
             if let Some(manual_verification) = revised_manual.filter(|_| task.auto_accept_plan) {
                 let digest = plan
                     .review_digest
@@ -78,9 +99,26 @@ impl SessionTaskController {
                     digest,
                     manual_verification,
                     ExecutionRevisionApproval::Automatic,
-                    Some(anchor),
+                    Some(anchor.clone()),
                     now_ms,
                 )?;
+                if indexed {
+                    lifecycle.push(PlanLifecycleRecord {
+                        title: plan.title.clone(),
+                        anchor: Some(anchor),
+                        id: uuid::Uuid::new_v4().to_string(),
+                        session_id: plan.session_id.clone(),
+                        plan_id: plan.id.clone(),
+                        kind: PlanLifecycleKind::Accepted,
+                        model_revision: plan.model_revision,
+                        user_revision: plan.user_revision,
+                        overall_comment: None,
+                        annotation: Vec::new(),
+                        question: None,
+                        answer: None,
+                        created_at_ms: now_ms,
+                    });
+                }
             } else {
                 if !phase_completion || record.state == PlanExecutionState::Complete {
                     let event = if phase_completion {
@@ -102,12 +140,25 @@ impl SessionTaskController {
                 unreachable!()
             };
             let record = execution.record.clone();
+            let plan_amendment = if indexed && let Some((turn_id, artifact)) = amendment_source {
+                Some(crate::storage::PlanAmendmentHistory {
+                    turn_id,
+                    artifact,
+                    execution_id: record.id.clone(),
+                    lifecycle: record.lifecycle.last().cloned().context("amendment has no review lifecycle")?,
+                })
+            } else {
+                None
+            };
             let effects = crate::storage::TaskEffects {
                 terminal_commit: terminal_request.map(|id| crate::storage::TerminalCommit {
                     id,
                     result: record.response(),
                 }),
                 plan: vec![plan],
+                lifecycle,
+                plan_amendment,
+                implementation_report,
                 borrowed_exchange: Some(exchange),
                 ..Default::default()
             };

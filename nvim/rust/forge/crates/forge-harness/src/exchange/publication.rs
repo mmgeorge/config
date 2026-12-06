@@ -1,11 +1,12 @@
 //! Retain committed session notifications independently of their transient outbound channel.
 
 use std::{
+    collections::{HashMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
     path::Path,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -140,6 +141,9 @@ impl RetainedPublication {
 /// Serialize publication identity and delivery evidence independently of exchange mutation ownership.
 pub(crate) struct SessionPublications {
     session: String,
+    live_epoch: uuid::Uuid,
+    live_sequence: AtomicU64,
+    live_queue: Option<Mutex<LiveQueue>>,
     /// The state root's history writer. Every outbox statement runs on its connection, in
     /// queue order with every other history write.
     writer: crate::storage::writer::HistoryWriter,
@@ -153,6 +157,32 @@ pub(crate) struct SessionPublications {
     /// Whether a non-admitted row may exist. Only a drained delivery scan clears it, so a
     /// streaming session skips the offer transaction while its outbox is empty.
     unadmitted: AtomicBool,
+}
+
+/// Keep transport work under the current owner. A replacement reconstructs state from domain facts.
+#[derive(Default)]
+struct LiveQueue {
+    pending: VecDeque<LiveEntry>,
+    offering: Option<PublicationSequence>,
+    origins: HashMap<String, LiveReceipt>,
+}
+
+struct LiveEntry {
+    publication: RetainedPublication,
+    origin: Option<String>,
+}
+
+struct LiveReceipt {
+    sequence: PublicationSequence,
+    fingerprint: String,
+    state: PublicationState,
+}
+
+/// Identify an outbound notification boundary within one session owner.
+#[derive(Serialize)]
+pub(super) struct LivePublication {
+    epoch: uuid::Uuid,
+    sequence: u64,
 }
 
 /// Name the notification that only tells the editor a newer document revision exists.
@@ -226,6 +256,10 @@ struct PublicationBarrier {
 impl SessionPublications {
     /// Open session publication storage without changing a live owner's delivery evidence.
     pub(crate) fn open(root: &Path, session: &str) -> Result<Self, PublicationError> {
+        Self::open_with_queue(root, session, crate::storage::database::EVENT_HISTORY_ACTIVE)
+    }
+
+    fn open_with_queue(root: &Path, session: &str, live: bool) -> Result<Self, PublicationError> {
         if session.trim().is_empty() {
             return Err(PublicationError::SessionMismatch);
         }
@@ -233,6 +267,9 @@ impl SessionPublications {
             .map_err(crate::storage::database::DatabaseError::Initialization)?;
         Ok(Self {
             session: session.into(),
+            live_epoch: uuid::Uuid::new_v4(),
+            live_sequence: AtomicU64::new(0),
+            live_queue: live.then(Default::default),
             writer,
             changed: tokio::sync::Notify::new(),
             reconciliation: Mutex::new(None),
@@ -241,6 +278,68 @@ impl SessionPublications {
             document_wake: Mutex::new(None),
             unadmitted: AtomicBool::new(true),
         })
+    }
+
+    /// Capture the newest sequence assigned before a reconnect reserves outbound delivery.
+    pub(super) fn live_boundary(&self) -> LivePublication {
+        LivePublication {
+            epoch: self.live_epoch,
+            sequence: self.live_sequence.load(Ordering::Acquire),
+        }
+    }
+
+    /// Give one transport offer its owner-local identity without retaining the stamp in storage.
+    fn stamp_live_offer(&self, event: &mut SessionEvent) {
+        let sequence = self.live_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.stamp_live_event(event, sequence);
+    }
+
+    fn stamp_live_event(&self, event: &mut SessionEvent, sequence: u64) {
+        event.payload["_live_publication"] = serde_json::json!(LivePublication {
+            epoch: self.live_epoch,
+            sequence,
+        });
+    }
+
+    pub(super) fn uses_live_queue(&self) -> bool {
+        self.live_queue.is_some()
+    }
+
+    fn enqueue_live(
+        &self,
+        queue: &mut LiveQueue,
+        event: &SessionEvent,
+        origin: Option<&PublicationOrigin>,
+    ) -> Result<(PublicationSequence, PublicationState), PublicationError> {
+        let replay = origin.filter(|origin| !matches!(origin, PublicationOrigin::OwnerUpdate(_)))
+            .map(|origin| -> Result<_, PublicationError> {
+                Ok((serde_json::to_string(origin)?, crate::plan::digest(&serde_json::to_vec(event)?)))
+            }).transpose()?;
+        if let Some((origin, fingerprint)) = &replay
+            && let Some(receipt) = queue.origins.get(origin)
+        {
+            if receipt.fingerprint != *fingerprint {
+                return Err(PublicationError::IdentityConflict);
+            }
+            return Ok((receipt.sequence, receipt.state));
+        }
+
+        let next = self.live_sequence.load(Ordering::Acquire).checked_add(1)
+            .ok_or(PublicationError::SequenceExhausted)?;
+        let sequence = PublicationSequence::try_from(next)?;
+        let mut event = event.clone();
+        self.stamp_live_event(&mut event, next);
+        let origin = replay.map(|(origin, fingerprint)| {
+            queue.origins.insert(origin.clone(), LiveReceipt { sequence, fingerprint, state: PublicationState::Pending });
+            origin
+        });
+        queue.pending.push_back(LiveEntry {
+            publication: RetainedPublication { sequence, event, state: PublicationState::Pending },
+            origin,
+        });
+        self.live_sequence.store(next, Ordering::Release);
+        self.mark_ready();
+        Ok((sequence, PublicationState::Pending))
     }
 
     /// Borrow the history writer's connection for one outbox operation.
@@ -265,8 +364,9 @@ impl SessionPublications {
     }
 
     /// Keep only the newest document notification; delivery sends it once the outbox drains.
-    fn retain_wake(&self, event: SessionEvent) -> Result<(), PublicationError> {
+    fn retain_wake(&self, mut event: SessionEvent) -> Result<(), PublicationError> {
         self.validate(&event)?;
+        event.payload["_live_owner_epoch"] = serde_json::json!(self.live_epoch);
         let mut wake = self
             .document_wake
             .lock()
@@ -374,7 +474,7 @@ impl SessionPublications {
     pub(super) fn begin_reconciliation(
         self: &Arc<Self>,
     ) -> Result<PublicationLease, PublicationError> {
-        let connection = self.history()?;
+        let connection = (!self.uses_live_queue()).then(|| self.history()).transpose()?;
         let mut barrier = self
             .reconciliation
             .lock()
@@ -382,10 +482,14 @@ impl SessionPublications {
         if barrier.is_some() {
             return Err(PublicationError::DeliveryInProgress);
         }
-        let offering: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')='offering')",
-            [&self.session], |row| row.get(0),
-        )?;
+        let offering = if let Some(queue) = &self.live_queue {
+            queue.lock().map_err(|_| PublicationError::Unavailable)?.offering.is_some()
+        } else {
+            connection.as_ref().expect("durable publication connection").query_row(
+                "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')='offering')",
+                [&self.session], |row| row.get(0),
+            )?
+        };
         if offering {
             return Err(PublicationError::DeliveryInProgress);
         }
@@ -471,6 +575,9 @@ impl SessionPublications {
     /// history from the earlier epoch is pruned, because a new epoch's editor adopts current
     /// state without replaying it.
     pub(super) fn recover_interrupted_offers(&self) -> Result<(), PublicationError> {
+        if self.uses_live_queue() {
+            return Ok(());
+        }
         // Lock order matches `publish_once`: recovery queue, then connection.
         let recovery = self
             .recovery
@@ -589,6 +696,22 @@ impl SessionPublications {
         &self,
         events: &[(PublicationOrigin, SessionEvent)],
     ) -> Result<(), PublicationError> {
+        if let Some(queue) = &self.live_queue {
+            for (_, event) in events {
+                self.validate(event)?;
+            }
+            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+            let count = u64::try_from(events.len()).map_err(|_| PublicationError::SequenceExhausted)?;
+            if count != 0 {
+                let last = self.live_sequence.load(Ordering::Acquire).checked_add(count)
+                    .ok_or(PublicationError::SequenceExhausted)?;
+                PublicationSequence::try_from(last)?;
+            }
+            for (_, event) in events {
+                self.enqueue_live(&mut queue, event, None)?;
+            }
+            return Ok(());
+        }
         let mut connection = self.history()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (origin, event) in events {
@@ -643,6 +766,10 @@ impl SessionPublications {
         transport: Option<&MessageSender>,
     ) -> Result<(PublicationSequence, PublicationState), PublicationError> {
         self.validate(event)?;
+        if let Some(queue) = &self.live_queue {
+            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+            return self.enqueue_live(&mut queue, event, origin);
+        }
         let mut connection = self.history()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (sequence, state, insertion) =
@@ -669,8 +796,10 @@ impl SessionPublications {
         // or waits. The row stays `pending` across the send: a crash here leaves it for
         // `recover_interrupted_offers`, which marks it uncertain for the next reconnect.
         self.flush_wake(transport);
+        let mut live = event.clone();
+        self.stamp_live_offer(&mut live);
         if transport
-            .try_send_publication(event, sequence.0)
+            .try_send_publication(&live, sequence.0)
             .is_err()
         {
             self.mark_ready();
@@ -812,6 +941,31 @@ impl SessionPublications {
         &self,
         drained: &mut bool,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
+        if let Some(queue) = &self.live_queue {
+            let barrier = self.reconciliation.lock().map_err(|_| PublicationError::Unavailable)?;
+            if barrier.is_some() {
+                return Ok(None);
+            }
+            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+            if queue.offering.is_some() {
+                return Ok(None);
+            }
+            let Some(first) = queue.pending.front() else {
+                *drained = true;
+                return Ok(None);
+            };
+            let publication = RetainedPublication {
+                sequence: first.publication.sequence,
+                event: first.publication.event.clone(),
+                state: PublicationState::Offering,
+            };
+            let origin = first.origin.clone();
+            if let Some(receipt) = origin.and_then(|origin| queue.origins.get_mut(&origin)) {
+                receipt.state = PublicationState::Offering;
+            }
+            queue.offering = Some(publication.sequence);
+            return Ok(Some(publication));
+        }
         let mut connection = self.history()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if self.reconciliation_pending()? {
@@ -850,6 +1004,24 @@ impl SessionPublications {
         sequence: PublicationSequence,
         outcome: DeliveryOutcome,
     ) -> Result<(), PublicationError> {
+        if let Some(queue) = &self.live_queue {
+            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+            if queue.offering != Some(sequence)
+                || queue.pending.front().map(|first| first.publication.sequence) != Some(sequence)
+            {
+                return Err(PublicationError::Unavailable);
+            }
+            queue.offering = None;
+            if let Some(origin) = queue.pending.pop_front().and_then(|entry| entry.origin)
+                && let Some(receipt) = queue.origins.get_mut(&origin)
+            {
+                receipt.state = match outcome {
+                    DeliveryOutcome::Admitted => PublicationState::Admitted,
+                    DeliveryOutcome::Uncertain => PublicationState::Uncertain,
+                };
+            }
+            return Ok(());
+        }
         let connection = self.history()?;
         self.write_state(
             &connection,
@@ -908,6 +1080,13 @@ impl SessionPublications {
         cursor: Option<PublicationSequence>,
         limit: NonZeroU16,
     ) -> Result<PublicationSnapshot, PublicationError> {
+        if self.uses_live_queue() {
+            return Ok(PublicationSnapshot {
+                records: Vec::new(),
+                high_water: None,
+                receipt: PublicationReconciliation { session: self.session.clone(), after: None, through: None },
+            });
+        }
         // Capture the high-water mark and page under one read transaction.
         let mut connection = self.history()?;
         let transaction = connection.transaction()?;
@@ -1211,13 +1390,17 @@ impl PublicationDelivery {
         };
         let transport = transport.clone();
         let sequence = publication.sequence;
+        let event = if publications.uses_live_queue() {
+            publication.event
+        } else {
+            let mut event = publication.into_delivery_event();
+            publications.stamp_live_offer(&mut event);
+            event
+        };
         self.active = Some(ActiveDelivery::Sending {
             sequence,
             worker: tokio::spawn(async move {
-                match transport
-                    .send_event(publication.into_delivery_event())
-                    .await
-                {
+                match transport.send_event(event).await {
                     Ok(()) => DeliveryOutcome::Admitted,
                     Err(_) => DeliveryOutcome::Uncertain,
                 }
@@ -1298,6 +1481,67 @@ impl PublicationError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn indexed_owner_snapshot_covers_queued_events_without_replaying_them() -> Result<(), PublicationError> {
+        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let owner = Arc::new(SessionPublications::open_with_queue(root.path(), "session", true)?);
+        owner.recover_interrupted_offers()?;
+        let first = owner.publish_once(PublicationOrigin::Questions(1), event("committed"), None)?.unwrap();
+        let lease = owner.begin_reconciliation()?;
+        let (records, receipt) = owner.snapshot(None, NonZeroU16::new(1).unwrap())?.into_parts();
+        assert!(records.is_empty());
+        assert_eq!(owner.live_boundary().sequence, first.sequence().get());
+        assert!(owner.begin_offer()?.is_none());
+        owner.confirm_reconciliation(&lease, &receipt)?;
+        drop(lease);
+
+        let offered = owner.begin_offer()?.unwrap();
+        assert_eq!(offered.event().payload["_live_publication"]["sequence"], first.sequence().get());
+        assert!(matches!(owner.begin_reconciliation(), Err(PublicationError::DeliveryInProgress)));
+        owner.complete_offer(offered.sequence(), DeliveryOutcome::Uncertain)?;
+        let replay = owner.publish_once(PublicationOrigin::Questions(1), event("committed"), None)?.unwrap();
+        assert_eq!(replay.sequence(), first.sequence());
+        assert_eq!(replay.state(), PublicationState::Uncertain);
+        assert!(matches!(owner.publish_once(PublicationOrigin::Questions(1), event("conflict"), None),
+            Err(PublicationError::IdentityConflict)));
+
+        let replacement = SessionPublications::open_with_queue(root.path(), "session", true)?;
+        assert_ne!(replacement.live_boundary().epoch, owner.live_boundary().epoch);
+        assert_eq!(replacement.live_boundary().sequence, 0);
+        assert!(replacement.begin_offer()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_sequence_is_scoped_to_each_owner() -> Result<(), PublicationError> {
+        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let owner = Arc::new(SessionPublications::open(root.path(), "session")?);
+        let (transport, mut output) = forge_protocol::outbound::channel();
+        let mut delivery = PublicationDelivery::default();
+        let offered = owner.publish(event("offered"), None)?.unwrap();
+        admit_next(&mut delivery, &owner, &transport, offered.sequence()).await?;
+        let frame = output.try_recv().unwrap();
+        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(sent.payload["_live_publication"]["sequence"], 1);
+        assert_eq!(sent.payload["_live_publication"]["epoch"], serde_json::json!(owner.live_boundary().epoch));
+        let lease = owner.begin_reconciliation()?;
+        let held = owner.publish(event("held"), Some(&transport))?.unwrap();
+        assert!(delivery.update(&owner, Some(&transport))?.is_none());
+        assert!(output.try_recv().is_err());
+        assert_eq!(owner.live_boundary().sequence, if owner.uses_live_queue() { 2 } else { 1 });
+        drop(lease);
+        admit_next(&mut delivery, &owner, &transport, held.sequence()).await?;
+        let frame = output.try_recv().unwrap();
+        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(sent.payload["text"], "held");
+        assert_eq!(sent.payload["_live_publication"]["sequence"], 2);
+
+        let replacement = SessionPublications::open(root.path(), "session")?;
+        assert_ne!(replacement.live_boundary().epoch, owner.live_boundary().epoch);
+        assert_eq!(replacement.live_boundary().sequence, 0);
+        Ok(())
+    }
+
     /// A lost caller cannot pin output forever, and its late token cannot release a newer lease.
     #[tokio::test(start_paused = true)]
     async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<(), PublicationError>
@@ -1333,6 +1577,9 @@ mod tests {
     #[tokio::test]
     async fn reconnect_page_reconciles_uncertainty_without_skipping_later_appends()
     -> Result<(), PublicationError> {
+        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            return Ok(());
+        }
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let publications = SessionPublications::open(root.path(), "session")?;
         let first = publications
@@ -1387,6 +1634,9 @@ mod tests {
     -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let publications = Arc::new(SessionPublications::open(root.path(), "session")?);
+        if publications.uses_live_queue() {
+            return closed_transport_leaves_uncertain_offer_without_replay(&publications).await;
+        }
         let database = crate::storage::test::raw_connection(root.path()).unwrap();
         database.execute_batch("CREATE TRIGGER fail_admitted_state BEFORE UPDATE ON owner_publication WHEN json_extract(NEW.state,'$.state')='admitted' BEGIN SELECT RAISE(ABORT,'state write failed'); END;").unwrap();
         let (sender, mut receiver) = forge_protocol::outbound::channel();
@@ -1432,6 +1682,9 @@ mod tests {
     -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let publications = SessionPublications::open(root.path(), "session")?;
+        if publications.uses_live_queue() {
+            return invalid_live_batch_preserves_order_and_producer_identity(&publications);
+        }
         let database = crate::storage::test::raw_connection(root.path()).unwrap();
         database.execute_batch(
             "CREATE TRIGGER reject_second_publication BEFORE INSERT ON owner_publication
@@ -1478,7 +1731,8 @@ mod tests {
         };
 
         // A sequenced row with no transport stays pending, so the wakes wait behind it.
-        publications.publish(event("first"), None)?;
+        let first = publications.publish(event("first"), None)?.unwrap();
+        assert_eq!(first.sequence().get(), 1);
         let status = serde_json::json!({"kind":"idle"});
         assert!(
             publications
@@ -1492,12 +1746,12 @@ mod tests {
         publications.publish_batch(vec![wake(serde_json::json!({
             "revision":6,"status":{"kind":"awaiting_input"}
         }))])?;
-        assert_eq!(records(&publications).len(), 1, "a wake reached the outbox");
+        if !publications.uses_live_queue() {
+            assert_eq!(records(&publications).len(), 1, "a wake reached the outbox");
+        }
         assert!(received().is_none());
 
-        delivery.update(&publications, Some(&sender))?;
-        delivery.next().await;
-        delivery.update(&publications, Some(&sender))?;
+        admit_next(&mut delivery, &publications, &sender, first.sequence()).await?;
         assert_eq!(received().unwrap().payload["text"], "first");
         delivery.update(&publications, Some(&sender))?;
         let merged = received().unwrap();
@@ -1506,13 +1760,94 @@ mod tests {
         assert_eq!(merged.payload["status_revision"], 7);
         assert_eq!(merged.payload["status"], status);
         assert!(merged.payload.get("_publication").is_none());
+        assert!(merged.payload.get("_live_publication").is_none());
 
-        // With the outbox drained, a later wake precedes the next direct sequenced send.
+        // Deliver a later wake while the live queue is drained.
         publications.publish(wake(serde_json::json!({"revision":10})), Some(&sender))?;
-        publications.publish(event("second"), Some(&sender))?;
-        assert_eq!(received().unwrap().payload["revision"], 10);
+        if publications.uses_live_queue() {
+            delivery.update(&publications, Some(&sender))?;
+            assert_eq!(received().unwrap().payload["revision"], 10);
+        }
+        let second = publications.publish(event("second"), Some(&sender))?.unwrap();
+        assert_eq!(second.sequence().get(), 2);
+        if publications.uses_live_queue() {
+            admit_next(&mut delivery, &publications, &sender, second.sequence()).await?;
+        } else {
+            // The legacy direct send flushes an earlier wake before the sequenced event.
+            assert_eq!(received().unwrap().payload["revision"], 10);
+        }
         assert_eq!(received().unwrap().payload["text"], "second");
         assert!(received().is_none());
+        Ok(())
+    }
+
+    async fn closed_transport_leaves_uncertain_offer_without_replay(
+        publications: &SessionPublications,
+    ) -> Result<(), PublicationError> {
+        let (sender, receiver) = forge_protocol::outbound::channel();
+        let mut delivery = PublicationDelivery::default();
+        let origin = || PublicationOrigin::Questions(1);
+        let first = publications.publish_once(origin(), event("uncertain"), None)?.unwrap();
+        assert!(matches!(delivery.update(publications, Some(&sender))?,
+            Some(PublicationProgress::Offering(sequence)) if sequence == first.sequence()));
+        drop(receiver);
+        delivery.next().await;
+        assert!(matches!(delivery.update(publications, Some(&sender))?,
+            Some(PublicationProgress::Uncertain(sequence)) if sequence == first.sequence()));
+
+        let (replacement, mut output) = forge_protocol::outbound::channel();
+        let replay = publications.publish_once(origin(), event("uncertain"), Some(&replacement))?.unwrap();
+        assert_eq!(replay.sequence(), first.sequence());
+        assert_eq!(replay.state(), PublicationState::Uncertain);
+        assert!(delivery.update(publications, Some(&replacement))?.is_none());
+        assert!(output.try_recv().is_err());
+        let later = publications.publish(event("after uncertainty"), None)?.unwrap();
+        admit_next(&mut delivery, publications, &replacement, later.sequence()).await?;
+        let frame = output.try_recv().unwrap();
+        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(sent.payload["text"], "after uncertainty");
+        assert_eq!(sent.payload["_live_publication"]["sequence"], later.sequence().get());
+        assert!(output.try_recv().is_err());
+        Ok(())
+    }
+
+    fn invalid_live_batch_preserves_order_and_producer_identity(
+        publications: &SessionPublications,
+    ) -> Result<(), PublicationError> {
+        let mut foreign = event("second");
+        foreign.session_id = "other-session".into();
+        assert!(matches!(publications.publish_batch(vec![event("first"), foreign]),
+            Err(PublicationError::SessionMismatch)));
+        assert_eq!(publications.live_boundary().sequence, 0);
+        assert!(publications.begin_offer()?.is_none());
+        assert!(!publications.has_recovery());
+
+        publications.publish_batch(vec![event("first"), event("second")])?;
+        let origin = || PublicationOrigin::Questions(2);
+        let later = publications.publish_once(origin(), event("third"), None)?.unwrap();
+        let replay = publications.publish_once(origin(), event("third"), None)?.unwrap();
+        assert_eq!(later.sequence(), replay.sequence());
+        for (sequence, text) in [(1, "first"), (2, "second"), (3, "third")] {
+            let offered = publications.begin_offer()?.unwrap();
+            assert_eq!(offered.sequence().get(), sequence);
+            assert_eq!(offered.event().payload["text"], text);
+            publications.complete_offer(offered.sequence(), DeliveryOutcome::Admitted)?;
+        }
+        assert!(publications.begin_offer()?.is_none());
+        Ok(())
+    }
+
+    async fn admit_next(
+        delivery: &mut PublicationDelivery,
+        publications: &SessionPublications,
+        transport: &MessageSender,
+        sequence: PublicationSequence,
+    ) -> Result<(), PublicationError> {
+        assert!(matches!(delivery.update(publications, Some(transport))?,
+            Some(PublicationProgress::Offering(offered)) if offered == sequence));
+        delivery.next().await;
+        assert!(matches!(delivery.update(publications, Some(transport))?,
+            Some(PublicationProgress::Admitted(admitted)) if admitted == sequence));
         Ok(())
     }
 

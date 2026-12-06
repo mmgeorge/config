@@ -177,6 +177,10 @@ mod tests {
     fn user_message_source_and_text_survive_unrelated_chunk_gap() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
+        if store.uses_event_history() {
+            // The legacy observation store owns these provider-native user messages.
+            return Ok(());
+        }
         store.save_session(&crate::storage::test::session("session", "D:/work"))?;
         let parent = InvocationScope::new(ThreadOwner::root("session"), "exchange");
         let child = AgentId::new("child")?;
@@ -240,7 +244,7 @@ mod tests {
             ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted { started_at_ms: 1 }),
+                event: TurnEvent::Started(TurnStarted::new(1)),
             },
         )?;
         apply(

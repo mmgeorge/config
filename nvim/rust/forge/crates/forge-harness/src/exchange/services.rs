@@ -54,6 +54,33 @@ pub(crate) struct OwnerServices {
 }
 
 impl OwnerServices {
+    /// Publish changed settled task notices independently of the command's durable result.
+    pub(super) fn publish_settled_task_notices(&self, mut exchange_ids: Vec<String>) {
+        if exchange_ids.is_empty() {
+            return;
+        }
+        exchange_ids.sort_unstable();
+        exchange_ids.dedup();
+        let session_id = self.observer.session_id();
+        let updated = (|| -> anyhow::Result<()> {
+            let store = crate::storage::HistoryReader::current(&self.root)?;
+            let patch = self.presentation.lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
+            if !patch.is_empty() {
+                self.publications.publish_batch(vec![forge_protocol::message::SessionEvent {
+                    session_id: session_id.to_owned(),
+                    event: "document_changed".into(),
+                    payload: patch.notification(),
+                }])?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = updated {
+            tracing::error!(session_id, %error, "could not publish settled task notices");
+        }
+    }
+
     /// Resolve an admitted delivery identity without exposing the internal inbox to callers.
     pub(super) fn input_store(&self, id: &str) -> Result<&SessionInputQueue, anyhow::Error> {
         if self.check_inbox.owns(id)? {

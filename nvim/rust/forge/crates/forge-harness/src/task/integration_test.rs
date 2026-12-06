@@ -1,21 +1,15 @@
 use anyhow::Result;
 use serde_json::json;
 
-use super::{SessionTaskController, Task, TaskChange, TaskEvent, TaskPhase, TaskTurnId};
+use super::{SessionTaskController, Task, TaskChange, TaskEvent, TaskTurnId};
 
 /// Prove that rejected gate bypasses leave both the database and published admission unchanged.
 #[test]
 fn implementation_observations_cannot_commit_completion() -> Result<()> {
-    use crate::plan::{PlanExecutionRecord, PlanExecutionState};
-    let (_root, mut store, controller) = SessionTaskController::test_goal();
+    use crate::plan::PlanExecutionState;
+    let (root, mut store, controller) = SessionTaskController::test_goal();
     let previous = controller.current()?.unwrap();
-    let record: PlanExecutionRecord = serde_json::from_value(json!({
-        "id":"execution", "session_id":"session", "plan_id":"accepted-plan",
-        "state":"active", "phase":"implement", "original_revision":1,"revision":1,
-        "generation":0, "lifecycle":[],"findings":[],"progress":crate::plan::execution::SemanticProgress::default(),
-        "verification":[],"revision_history":[],"resume_after_review":false,
-        "observed_source":{},"observed_document_version":0,"observed_check":[],"created_at_ms":1
-    }))?;
+    let record = accepted_execution_fixture(root.path(), &mut store, &previous)?;
     let installed = controller
         .change(
             &mut store,
@@ -168,4 +162,72 @@ fn an_accepted_entry_stays_the_resume_instruction_until_a_turn_is_observed() -> 
     task.entry.as_mut().unwrap().delivery = TaskInputDelivery::Accepted;
     assert!(task.unobserved_entry().is_none());
     Ok(())
+}
+
+/// Admit a frozen plan under the fixture session before creating its execution record.
+pub(crate) fn accepted_execution_fixture(
+    root: &std::path::Path,
+    store: &mut crate::storage::SqliteStore,
+    previous: &Task,
+) -> Result<crate::plan::PlanExecutionRecord> {
+    use crate::plan::{
+        DeclarationDesign, PlanFileStore, PlanLifecycleKind, PlanLifecycleRecord, PlanState,
+    };
+    let files = PlanFileStore::new(root, root)?;
+    let mut document = crate::plan::test_fixture("accepted-plan", "Implement the accepted revision");
+    let mut design = DeclarationDesign::open(root)?;
+    design.document.objective = "Implement the accepted revision".into();
+    design.document.background = "The user approved the implementation.".into();
+    design.document.design = "Introduce a declaration for the workflow owner.".into();
+    design.proposed_source.insert(
+        "src/owner.rs".into(),
+        "/// Own workflow state.\npub struct Owner;\n".into(),
+    );
+    design.parsed = DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
+    document.design = Some(design);
+    let mut plan = files
+        .prepare_entry("session", "Implement the plan".into(), Some(document), 1)?
+        .record;
+    let (document, _, digest) =
+        files.submit_document_revision("session", &plan.id, 1, plan.document_version)?;
+    plan.document_version = document.version;
+    plan.submitted_version = Some(document.version);
+    plan.model_revision = 1;
+    plan.accepted_revision = Some(1);
+    plan.state = PlanState::Accepted;
+    plan.review_digest = Some(digest.clone());
+    plan.accepted_digest = Some(digest);
+    let accepted = PlanLifecycleRecord {
+        id: "accepted-revision".into(),
+        title: plan.title.clone(),
+        anchor: None,
+        session_id: "session".into(),
+        plan_id: plan.id.clone(),
+        kind: PlanLifecycleKind::Accepted,
+        model_revision: 1,
+        user_revision: 0,
+        overall_comment: None,
+        annotation: Vec::new(),
+        question: None,
+        answer: None,
+        created_at_ms: 1,
+    };
+    let execution = serde_json::from_value(json!({
+        "id":"execution", "session_id":"session", "plan_id":plan.id,
+        "state":"active", "phase":"implement", "original_revision":1,"revision":1,
+        "generation":0, "lifecycle":[],"findings":[],"progress":crate::plan::execution::SemanticProgress::default(),
+        "verification":[],"revision_history":[],"resume_after_review":false,
+        "observed_source":{},"observed_document_version":0,"observed_check":[],"created_at_ms":1
+    }))?;
+    store.commit_task_effects("session", Some(&previous.revision), 1, |_| {
+        Ok((
+            (),
+            crate::storage::TaskEffects {
+                plan: vec![plan],
+                lifecycle: vec![accepted],
+                ..Default::default()
+            },
+        ))
+    })?;
+    Ok(execution)
 }

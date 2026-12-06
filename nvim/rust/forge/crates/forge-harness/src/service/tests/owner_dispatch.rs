@@ -36,7 +36,7 @@ enum HoldPoint {
 /// Drive a real session whose first send pauses after `Sending` is recorded and before `confirm()`.
 struct HeldDispatch {
     controller: Arc<SessionController>,
-    provider: crate::provider::test_support::ProviderTestSession,
+    provider: Arc<crate::provider::Provider>,
     sink: MessageSender,
     reader: tokio::task::JoinHandle<Result<()>>,
     held: mpsc::UnboundedReceiver<()>,
@@ -160,9 +160,14 @@ impl HeldDispatch {
                 native.with_sending(move |_, interrupted| hold_send(Some(interrupted)));
             }
         }
-        let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
         let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
-        broker.set_provider_for_test(provider.provider_handle());
+        let provider = crate::provider::test_support::host_fixture_provider(
+            &broker.data_root,
+            broker.permission_coordinator(),
+            broker.trace.clone(),
+            native,
+        );
+        broker.set_provider_for_test(provider.clone());
         let controller = SessionController::new(broker).await?;
         let (sink, mut output) = forge_protocol::outbound::channel();
         let reader = tokio::spawn(async move {
@@ -326,7 +331,7 @@ impl HeldDispatch {
             .store(true, Ordering::Release);
         self.controller.coordinator.submissions.changed.notify_one();
         self.controller.finish_exchange_owner().await?;
-        self.provider.provider_handle().shutdown().await?;
+        self.provider.shutdown().await?;
         let observation = self.controller.finish_session_events().await;
         self.reader.abort();
         Ok(observation)
@@ -441,7 +446,7 @@ async fn shutdown_during_dispatch_finishes() -> Result<()> {
     fixture.settle().await;
     fixture.release(HeldSendEnd::Confirm);
     closing.await??;
-    fixture.provider.provider_handle().shutdown().await?;
+    fixture.provider.shutdown().await?;
     fixture.controller.finish_session_events().await?;
     fixture.reader.abort();
     Ok(())

@@ -315,6 +315,15 @@ pub struct DirectoryGrant {
 mod test {
     use super::*;
 
+    fn fixture_settings(root: &Path, workspace: &Path) -> Result<SettingsStore> {
+        use crate::session::SessionStore;
+        use crate::storage::{SqliteStore, test};
+
+        let session = test::session("fixture", &workspace.to_string_lossy());
+        SqliteStore::open(root)?.save_session(&session)?;
+        SettingsStore::open(root)
+    }
+
     /// Restrict temporary planning writes even when saved user access is Full.
     #[test]
     fn invocation_roots_deny_workspace_and_host_writes_without_persisted_grants() -> Result<()> {
@@ -385,7 +394,7 @@ mod test {
         for directory in [&workspace, &draft, &baseline, &unrelated] {
             std::fs::create_dir(directory)?;
         }
-        let mut settings = SettingsStore::open(&settings_root)?;
+        let mut settings = fixture_settings(&settings_root, &workspace)?;
         let revision = settings.get("", "fixture", "")?.revision;
         settings.update(
             revision,
@@ -602,7 +611,9 @@ mod test {
         std::fs::create_dir(&first)?;
         std::fs::create_dir(&second)?;
         let settings_root = root.path().join("settings");
-        let mut settings = SettingsStore::open(&settings_root)?;
+        let workspace = dunce::canonicalize(root.path())?.join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let mut settings = fixture_settings(&settings_root, &workspace)?;
         settings.update(
             0,
             SettingScope::Global,
@@ -656,11 +667,10 @@ mod test {
                 readable_directory: access.readable_directory.clone(),
                 ..AccessPolicy::default()
             },
-            workspace: dunce::canonicalize(root.path())?.join("workspace"),
+            workspace,
             session_id: "fixture".into(),
             settings_root: Some(settings_root),
         };
-        std::fs::create_dir(&policy.workspace)?;
         let compiled = CompiledPermissionDocument::compile(
             parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
             &policy.workspace,
