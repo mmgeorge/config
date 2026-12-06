@@ -332,7 +332,6 @@ pub(crate) struct ExchangeContinuationSource {
         crate::exchange::command::PlanQuestionSetSelection,
         crate::exchange::command::TaskCommandFailure,
     >>,
-    pub settled: bool,
 }
 
 impl ExchangeContinuationSource {
@@ -341,7 +340,6 @@ impl ExchangeContinuationSource {
         Ok(Self {
             selection: ExchangeContinuationSelection::capture(exchange, task)?,
             questions: exchange.elicitation().map(PlanQuestionSetSelection::capture),
-            settled: exchange.is_finished() || exchange.awaiting_input(),
         })
     }
 }
@@ -7567,6 +7565,7 @@ impl HarnessBroker {
         &mut self,
         transaction: &mut OwnedForegroundTransaction,
         provider_event: HarnessEvent,
+        receipt: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<(AppliedProviderEvent, Vec<SessionEvent>)> {
         if provider_event.scope().owner() != transaction.scope.owner() {
             return Ok((self.apply_observed_child(&provider_event)?, Vec::new()));
@@ -7594,6 +7593,7 @@ impl HarnessBroker {
             &mut transaction.interaction,
             provider_event,
             &mut events,
+            receipt,
         )?;
         Ok((effects, events))
     }
@@ -7679,8 +7679,9 @@ impl HarnessBroker {
         if let Some(runtime) = transaction.state.runtime.as_mut() {
             runtime.access_label = Some(transaction.request.access.abbreviation());
         }
+        let receipt = transaction.request.submission.as_ref().map(|submission| submission.receipt_id());
         let (applied, mut events) =
-            self.apply_owned_foreground(&mut transaction.state, observation)?;
+            self.apply_owned_foreground(&mut transaction.state, observation, receipt)?;
         if let Some(boundary) = retraction_boundary {
             transaction.retraction_boundary = Some((transaction.state.scope.clone(), boundary));
         }
@@ -9089,6 +9090,7 @@ impl HarnessBroker {
         interaction: &mut Exchange,
         observation: HarnessEvent,
         _events: &mut Vec<SessionEvent>,
+        receipt: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<AppliedProviderEvent> {
         let scope = observation.scope();
         if scope.owner() != crate::provider::ThreadOwner::root(&self.session.id) {
@@ -9175,13 +9177,13 @@ impl HarnessBroker {
                     }
                     self.session.context_usage = crate::session::ContextUsage::from_report(usage);
                     self.context_usage_fresh = true;
-                    self.apply_exchange_content(runtime, interaction, observation)
+                    self.apply_exchange_content(runtime, interaction, observation, None)
                 }
                 ProviderEvent::Provider { .. }
                 | ProviderEvent::Thread { .. }
                 | ProviderEvent::Turn { .. }
                 | ProviderEvent::Item { .. } => {
-                    self.apply_exchange_content(runtime, interaction, observation)
+                    self.apply_exchange_content(runtime, interaction, observation, receipt)
                 }
             },
             HarnessEvent::Host { scope, event } => match event {
@@ -9238,7 +9240,7 @@ impl HarnessBroker {
                 HostEvent::RetryUpdated { .. } => self.apply_provider_retry(interaction, &observation),
                 HostEvent::SkillRead { .. }
                 | HostEvent::Failure { .. } => {
-                    self.apply_exchange_content(runtime, interaction, observation)
+                    self.apply_exchange_content(runtime, interaction, observation, None)
                 }
             },
         }
@@ -9515,6 +9517,7 @@ impl HarnessBroker {
             &mut transaction.state.interaction,
             observation,
             &mut Vec::new(),
+            None,
         )?;
         self.prepare_provider_delivery(effects)
     }
@@ -9816,6 +9819,7 @@ impl HarnessBroker {
         runtime: &mut ExchangeRuntime,
         interaction: &mut Exchange,
         observation: HarnessEvent,
+        receipt: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<AppliedProviderEvent> {
         if let Some(routed) = self.apply_settled_parent_event(interaction, &observation)? {
             return Ok(routed);
@@ -10022,6 +10026,7 @@ impl HarnessBroker {
             return Ok(AppliedProviderEvent::Effects(effects));
         }
         let mut native_input_committed = false;
+        let mut confirmed_resumed_steering = false;
         let message_append = message
             .as_ref()
             .and_then(crate::exchange::MessageUpdate::append);
@@ -10035,10 +10040,10 @@ impl HarnessBroker {
                 if indexed && interaction.collection.is_some() {
                     interaction.cancellation_requested = start.previous_cancellation_requested;
                 }
-                match self.store.save_native_turn_start(interaction, start) {
-                    Ok(true) => {}
-                    Ok(false) if !indexed => self.store.save_exchange(interaction)?,
-                    Ok(false) => {
+                match self.store.save_root_native_turn_start(interaction, start, receipt) {
+                    Ok((true, confirmed)) => confirmed_resumed_steering = confirmed,
+                    Ok((false, _)) if !indexed => self.store.save_exchange(interaction)?,
+                    Ok((false, _)) => {
                         interaction.restore_native_turn_start(start);
                         anyhow::bail!("native start no longer belongs to the running exchange");
                     }
@@ -10103,6 +10108,7 @@ impl HarnessBroker {
                 event: Box::new(observation),
                 read_source_start: read_rows.map(|(_, start)| start),
                 native_input: native_input.filter(|_| native_input_committed),
+                confirmed_resumed_steering,
                 turn_metadata,
                 tool_output: tool_output.map(Box::new),
                 tool_output_replacement: tool_output_replacement.map(Box::new),
@@ -10845,6 +10851,7 @@ impl HarnessBroker {
                 event,
                 read_source_start,
                 native_input,
+                confirmed_resumed_steering,
                 turn_metadata,
                 tool_output,
                 tool_output_replacement,
@@ -10852,7 +10859,10 @@ impl HarnessBroker {
                 message,
                 usage,
             } => {
-                let incremental = if let Some(edit) = &turn_metadata {
+                let incremental = if confirmed_resumed_steering {
+                    // Start changed both the turn list and steering rows.
+                    None
+                } else if let Some(edit) = &turn_metadata {
                     self.project_live_turn_metadata(&interaction.id, edit)?
                 } else if let Some((update, edit)) = message.as_ref().zip(native_input.as_ref()) {
                     let status = self.live_interaction_status(Some(interaction))?;
@@ -11537,14 +11547,6 @@ impl HarnessBroker {
         };
         let continuing = match decision {
             ContinuationDecision::Continue | ContinuationDecision::RetryNoProgress => {
-                if task.kind() == crate::task::TaskKind::Implement {
-                    self.reserve_execution_continuation(completed_turn)?;
-                }
-                self.trace.record(
-                    &self.session.id,
-                    "task.continuation_reserved",
-                    json!({"revision":permit.revision()}),
-                );
                 event.push(self.event(
                     if task.kind() == crate::task::TaskKind::Goal {
                         "goal_changed"

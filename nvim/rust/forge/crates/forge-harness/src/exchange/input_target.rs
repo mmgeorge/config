@@ -102,19 +102,19 @@ pub(crate) fn is_current(
     })
 }
 
-/// Prepare the owner-controlled input purpose and any independent question outbox record.
+/// Bind a clarification to its source. Return whether the question outbox owns the submission.
 pub(super) fn prepare(
     services: &OwnerServices,
     operation: &mut InputOperation,
     target: &InputSubmissionTarget,
-) -> Result<Option<String>, super::input_command::InputCommandFailure> {
+) -> Result<bool, super::input_command::InputCommandFailure> {
     use super::{command::CommandFailure, input_command::InputCommandFailure};
     let reject = || InputCommandFailure::Rejected(CommandFailure::ExchangeChanged);
     let InputAction::Submit { message } = &mut operation.action else {
         return Err(reject());
     };
     match target {
-        InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. } => Ok(None),
+        InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. } => Ok(false),
         InputSubmissionTarget::Question {
             question_id,
             revision,
@@ -122,7 +122,7 @@ pub(super) fn prepare(
             services
                 .questions
                 .apply(crate::question::QuestionCommand {
-                    operation_id: message.id.clone(),
+                    operation_id: operation.id.clone(),
                     question_id: question_id.clone(),
                     revision: revision.get(),
                     action: crate::question::QuestionAction::Clarify {
@@ -130,27 +130,14 @@ pub(super) fn prepare(
                     },
                 })
                 .map_err(|_| reject())?;
-            let outbox = services
-                .questions
-                .outbox()
-                .map_err(InputCommandFailure::Domain)?
-                .into_iter()
-                .find(|outbox| outbox.id == message.id)
-                .ok_or_else(reject)?;
-            message.purpose = InputPurpose::Question {
-                content_revision: Some(revision.get()),
-                question_id: outbox.question_id,
-                task_id: outbox.task_id,
-                message_kind: outbox.kind,
-                reply: outbox.reply,
-                additional_replies: outbox.additional_replies,
-            };
-            Ok(Some(message.id.clone()))
+            Ok(true)
         }
         InputSubmissionTarget::Plan { .. }
         | InputSubmissionTarget::Interaction { .. }
         | InputSubmissionTarget::PlanReview { .. } => {
-            if !is_current(
+            let replay = services.questions.has_clarification_operation(&operation.id)
+                .map_err(InputCommandFailure::Domain)?;
+            if !replay && !is_current(
                 &services.root,
                 services.observer.session_id(),
                 target,
@@ -163,7 +150,9 @@ pub(super) fn prepare(
             message.purpose = InputPurpose::Clarification {
                 target: target.clone(),
             };
-            Ok(None)
+            services.questions.submit_targeted_clarification(&operation.id, message)
+                .map_err(InputCommandFailure::Domain)?;
+            Ok(true)
         }
     }
 }

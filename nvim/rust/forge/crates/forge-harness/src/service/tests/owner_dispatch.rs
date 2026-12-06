@@ -378,7 +378,7 @@ async fn model_change_during_dispatch_waits_and_applies() -> Result<()> {
     scenario
 }
 
-/// Stop acknowledges during a held send and queues one resend behind the next explicit prompt.
+/// Stop acknowledges during a held send and retains the uncertain draft for explicit retry.
 #[tokio::test]
 async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<()> {
     let mut fixture = HeldDispatch::start(HoldPoint::DuringSend).await?;
@@ -403,19 +403,23 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
             fixture.dispatches.recv().await.as_deref(),
             Some("Second prompt")
         );
-        // The next turn starts only once the Stop is collected, which settles the copy.
-        for message in fixture
+        // The next turn starts once Stop settles, without automatically replaying the draft.
+        let snapshot = fixture
             .controller
             .coordinator
             .submissions
-            .snapshot()?
-            .messages
-        {
-            assert!(serde_json::to_value(&message)?["resend_unsettled"].is_null());
-        }
+            .snapshot()?;
+        let draft = snapshot.messages.iter().find(|message| message.text == "First prompt")
+            .context("Stop lost the opening draft of unknown delivery")?;
+        assert_eq!(draft.delivery(), crate::input::InputDelivery::Failed);
+        assert!(draft.resend_receipt().is_some(), "unknown delivery lost its receipt");
+        assert!(serde_json::to_value(draft)?["resend_unsettled"].is_null());
+        assert!(fixture.dispatches.try_recv().is_err(), "Stop automatically replayed the draft");
+
+        let stored = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
         assert_eq!(
-            fixture.dispatches.recv().await.as_deref(),
-            Some("First prompt")
+            stored.list_exchange(fixture.controller.observer.session_id())?[0].state(),
+            crate::exchange::ExchangeState::Cancelled
         );
         Ok::<(), anyhow::Error>(())
     }

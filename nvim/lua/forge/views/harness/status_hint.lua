@@ -11,6 +11,8 @@ local display_text = require("forge.render.display_text")
 ---@field recap? table
 ---@field questions? ForgeQuestionView
 ---@field can_interrupt_steering? fun(): boolean
+---@field recoverable_drafts? ForgeStagedInput[]
+---@field queue_pause_hint? string
 
 local function clip_thought(text, available)
   if display_text.take_prefix(text, available).remainder == "" then return text, #text end
@@ -118,6 +120,11 @@ function M.compose(snapshot, context, commands, width)
       if not root_thought or index ~= root_thought.start.row + 1 then
         local row = #content.lines
         rendered_rows[index] = row
+        local pause_hint = context.queue_pause_hint
+        if block.id == "harness:staging" and pause_hint then
+          if line == "Queued follow-up inputs" then line = line .. " · paused" end
+          if line == "Queued follow-up inputs · paused" and pause_hint ~= "" then line = line .. " · " .. pause_hint end
+        end
         append(line, "ForgeTimelineStatus")
         if type(status) == "table" and index == status.row + 1 then
           content.phase_row = row
@@ -203,6 +210,10 @@ function M.compose(snapshot, context, commands, width)
     append_questions()
   end
   if context.message_notice then append(context.message_notice.text, context.message_notice.failed and "ForgeHarnessToolFailure" or "ForgeStatusHint") end
+  if context.recoverable_drafts then
+    append("Drafts to recover", "ForgeStatusHint")
+    for _, draft in ipairs(context.recoverable_drafts) do append(draft.text, "ForgeHarnessToolFailure") end
+  end
   if context.restore_recovery then append("Restore interrupted. Open Harness undo to continue or recover pre-restore files.", "ErrorMsg") end
   if context.rename_status then append(context.rename_status, "ForgeStatusHint") end
   if terminal_notice then append(terminal_notice, "ForgeStatusHint") end

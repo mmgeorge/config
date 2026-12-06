@@ -586,6 +586,40 @@ impl AcpSessionState {
             .map(|root| root.address.clone())
     }
 
+    /// Publish a correlated steering input on the root turn that accepted it.
+    pub(super) async fn echo_steering(
+        &self,
+        scope: &InvocationScope,
+        submission_id: SubmissionId,
+        text: String,
+    ) -> Result<(), ProviderError> {
+        let address = self
+            .root_address()
+            .await
+            .filter(|address| &address.scope == scope)
+            .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
+        let item_id = ItemId::new(format!("steering:{}", submission_id.as_str()))
+            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+        self.emit(item_activity(
+            &address,
+            &item_id,
+            ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                text: text.clone(),
+                submission_id: Some(submission_id),
+            })),
+        ))
+        .await?;
+        self.emit(item_activity(
+            &address,
+            &item_id,
+            ItemEvent::Completed(ItemCompletion::UserMessage(MessageCompletion {
+                text: text.into(),
+                outcome: MessageOutcome::Completed,
+            })),
+        ))
+        .await
+    }
+
     /// Append text to the identified native stream without inventing empty items.
     async fn message_chunk(
         &self,

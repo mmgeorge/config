@@ -8,6 +8,8 @@ use super::SqliteStore;
 /// Records that must become visible in the same commit as the session task mutation.
 #[derive(Default)]
 pub(crate) struct TaskEffects<'exchange> {
+    /// Commit the closing exchange before its task effects in the same transaction.
+    pub(crate) foreground_close: Option<ForegroundClose<'exchange>>,
     pub terminal_commit: Option<super::TerminalCommit>,
     /// Revalidate captured workflow and question revisions before reserving continuation input.
     pub continuation_guard: Vec<crate::exchange::command::WorkflowContinuationRequest>,
@@ -30,6 +32,69 @@ pub(crate) struct TaskEffects<'exchange> {
     /// Persist an exchange whose live owner retains it across this commit.
     pub borrowed_exchange: Option<&'exchange crate::exchange::Exchange>,
     pub checkpoint: Vec<crate::checkpoint::CheckpointRecord>,
+}
+
+/// Retain the checkpoint and legacy write receipt for an owned close.
+pub(crate) struct ForegroundCloseCheckpoint<'exchange> {
+    pub(crate) checkpoint: &'exchange crate::checkpoint::CheckpointRecord,
+    pub(crate) previous_before: Option<&'exchange str>,
+    pub(crate) previous_after: Option<&'exchange str>,
+    pub(crate) settlement: Option<crate::exchange::CheckpointSettlement<'exchange>>,
+}
+
+pub(crate) struct ForegroundClose<'exchange> {
+    exchange: &'exchange crate::exchange::Exchange,
+    checkpoint: Option<ForegroundCloseCheckpoint<'exchange>>,
+}
+
+impl ForegroundClose<'_> {
+    fn pending(&self, connection: &rusqlite::Connection, indexed: bool) -> Result<bool> {
+        use crate::exchange::{ExchangeOutcome, ExchangeState};
+        let owner = params![self.exchange.id, self.exchange.session_id];
+        let (state, closed_at): (String, Option<i64>) = if indexed {
+            connection.query_row(
+                "SELECT state, (SELECT occurred_at_ms FROM session_event
+                    WHERE exchange_id=?1 AND session_id=?2 AND kind='exchange_closed'
+                    ORDER BY event_id DESC LIMIT 1)
+                 FROM exchange WHERE id=?1 AND session_id=?2",
+                owner, |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        } else {
+            connection.query_row(
+                "SELECT json_extract(payload,'$.state'), json_extract(payload,'$.completed_at_ms')
+                 FROM exchange_record WHERE id=?1 AND session_id=?2",
+                owner, |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        };
+        let state: ExchangeState = serde_json::from_value(state.into())?;
+        if ExchangeOutcome::try_from(state).is_ok() {
+            ensure!(
+                state == self.exchange.state() && closed_at == self.exchange.completed_at_ms(),
+                "task exchange close does not match the retained close"
+            );
+            return Ok(false);
+        }
+        ensure!(state == ExchangeState::Finalizing, "task exchange is not ready to close");
+        if indexed {
+            let retained_turn: Option<String> = connection.query_row(
+                "SELECT request.turn_id FROM session_event AS request
+                 WHERE request.exchange_id=?1 AND request.session_id=?2 AND request.kind='turn_requested'
+                   AND EXISTS (
+                       SELECT 1 FROM session_event AS timing WHERE timing.turn_id=request.turn_id
+                         AND timing.kind='turn_timing'
+                         AND json_extract(timing.details,'$.native_started_at_ms') IS NOT NULL
+                   )
+                 ORDER BY request.event_id DESC LIMIT 1",
+                owner, |row| row.get(0),
+            ).optional()?;
+            let closing_turn = self.exchange.turn.last().map(|turn| turn.provider().scope.turn_id.as_str());
+            ensure!(
+                retained_turn.as_deref() == closing_turn,
+                "task exchange close lost its final native turn"
+            );
+        }
+        Ok(true)
+    }
 }
 
 /// Indexed source content committed with its submitted revision and lifecycle.
@@ -64,6 +129,8 @@ pub(crate) struct PlanArtifactGuard {
 enum TaskFence<'permit> {
     Revision(Option<&'permit TaskRevision>),
     Observation(&'permit crate::task::TaskPermit),
+    /// Exchange close evaluates the current task under the session mutation gate.
+    Current,
 }
 
 impl TaskFence<'_> {
@@ -73,7 +140,7 @@ impl TaskFence<'_> {
                 Err(crate::task::StaleTask.into())
             }
             Self::Observation(permit) => permit.validate_observation(active),
-            Self::Revision(_) => Ok(()),
+            Self::Revision(_) | Self::Current => Ok(()),
         }
     }
 }
@@ -202,6 +269,34 @@ pub(super) fn validate_task(
 }
 
 impl SqliteStore {
+    /// Commit the pending task decision together with this exact foreground close.
+    pub(crate) fn save_foreground_task_close(
+        &mut self,
+        exchange: &crate::exchange::Exchange,
+        checkpoint: Option<ForegroundCloseCheckpoint<'_>>,
+    ) -> Result<Option<crate::task::TaskKind>> {
+        self.verify_committed_exchange(exchange)?;
+        let now_ms = exchange.completed_at_ms().context("task exchange has no close time")?;
+        let indexed = self.uses_event_history();
+        let close = ForegroundClose { exchange, checkpoint };
+        if !close.pending(&self.connection, indexed)? {
+            return Ok(None);
+        }
+        self.retire_late_tool_streams(&exchange.id);
+        let output = self.commit_task_effects_fenced(
+            &exchange.session_id,
+            TaskFence::Current,
+            now_ms,
+            |active| {
+                let (output, mut effects) = crate::task::settle_automatic_exchange(active, exchange, indexed)?;
+                effects.foreground_close = Some(close);
+                Ok((output, effects))
+            },
+        )?;
+        self.publish_checkpoint_exchange(exchange)?;
+        Ok(output.flatten())
+    }
+
     /// Reads the finalized source boundary before admitting its persisted continuation.
     pub(crate) fn continuation_source_complete(
         &self,
@@ -399,6 +494,12 @@ impl SqliteStore {
             let transaction = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(close) = &effects.foreground_close {
+                if !close.pending(&transaction, false)? {
+                    return Ok(None);
+                }
+                Self::write_legacy_foreground_close(&transaction, close.exchange, close.checkpoint.as_ref())?;
+            }
             Self::ensure_no_configuration_intent(&transaction, session_id)?;
             let payload: Option<String> = transaction
             .query_row(
@@ -738,6 +839,12 @@ impl SqliteStore {
                 }
             }
             let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(close) = &effects.foreground_close {
+                if !close.pending(&transaction, true)? {
+                    return Ok(None);
+                }
+                Self::write_indexed_foreground_close(&transaction, &self.objects, close.exchange, close.checkpoint.as_ref())?;
+            }
             ensure!(
                 Self::event_task_payload(&transaction, session_id)? == previous_payload,
                 "task changed during artifact preparation"

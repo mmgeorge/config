@@ -21,7 +21,7 @@ pub(crate) fn input_purpose_is_current(
             return crate::exchange::input_target::is_current(root, session, target, true)
                 .map_err(InputAuthorityError::Questions);
         }
-        InputPurpose::WorkflowContinuation { exchange } => {
+        InputPurpose::ExplicitQuestionContinuation { exchange } => {
             return questions
                 .workflow_continuation_is_current(exchange)
                 .map_err(InputAuthorityError::Questions);
@@ -114,7 +114,7 @@ pub(crate) fn input_purpose_is_current(
                     | InputPurpose::CheckResult { .. }
                     | InputPurpose::Question { .. }
                     | InputPurpose::QuestionContinuation { .. }
-                    | InputPurpose::WorkflowContinuation { .. } => {
+                    | InputPurpose::ExplicitQuestionContinuation { .. } => {
                         unreachable!("non-task input returned before task authority validation")
                     }
                 }

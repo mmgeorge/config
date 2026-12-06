@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Own bounded turn and no-progress accounting for Harness continuation loops.
+/// Own the exchange allowance and no-progress count for automatic task continuation.
 ///
 /// Exhausting either configured limit stops automatic continuation before another
 /// input is scheduled. Native goal state and provider token budgets do not alter
@@ -24,7 +24,7 @@ impl ContinuationBudget {
         }
     }
 
-    /// Record one provider turn and report whether another turn remains available.
+    /// Account for one closed exchange and report whether another exchange remains available.
     pub fn observe(&mut self, progress: bool) -> bool {
         self.turn_count = self.turn_count.saturating_add(1);
         if progress {

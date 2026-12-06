@@ -443,6 +443,15 @@ pub(crate) struct InputSubmission {
     pub(crate) turn: Option<Box<forge_provider_api::forge::TurnInput>>,
 }
 
+/// The display content of a submit admitted before the input owner applies it.
+pub(crate) struct AdmittedPrompt {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) intent: InputIntent,
+    /// Whether the submitted delivery text can be carried by a steering interrupt.
+    pub(crate) can_steer: bool,
+}
+
 /// Select an existing input at the exact revision observed by its caller.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct InputRevision {

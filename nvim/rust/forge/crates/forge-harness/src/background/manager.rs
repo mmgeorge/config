@@ -1016,7 +1016,7 @@ impl BackgroundManager {
                     presentation
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
-                        .dispatch(request, &Default::default())?,
+                        .dispatch(request)?,
                 )
             }
         } else {

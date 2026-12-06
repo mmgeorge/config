@@ -294,30 +294,19 @@ fn partial_failure(
     Some(crate::checks::completion::result(&partial, exchange_id))
 }
 
-/// Hold successful runs until collection finishes for the group; release failures immediately.
+/// Deliver completed runs as soon as their collection settles.
 fn ready_results(
     group: &[&crate::checks::CheckRun],
     exchange_id: &str,
     delivered: &std::collections::HashSet<String>,
     collected: impl Fn(&str) -> bool,
 ) -> Vec<forge_provider_api::forge::CheckResult> {
-    let pending = group
-        .iter()
-        .any(|run| run.completed_at_ms.is_none() || !collected(&run.id));
     group
         .iter()
         .filter(|run| {
             !delivered.contains(&run.id) && run.completed_at_ms.is_some() && collected(&run.id)
         })
         .map(|run| crate::checks::completion::result(run, exchange_id))
-        .filter(|result| {
-            !pending
-                || matches!(
-                    result.state,
-                    forge_provider_api::forge::CheckResultState::Failed
-                        | forge_provider_api::forge::CheckResultState::Blocked
-                )
-        })
         .collect()
 }
 
@@ -362,7 +351,7 @@ mod tests {
 
     /// Model overlapping check runs without starting check commands or advancing a real clock.
     #[test]
-    fn successes_wait_for_collection_and_failures_are_immediate_once() -> Result<()> {
+    fn completed_results_deliver_once_while_other_checks_run() -> Result<()> {
         let make_run = |id: &str,
                         state: &str,
                         completed: Option<i64>|
@@ -379,7 +368,6 @@ mod tests {
         let failure = make_run("failure", "failed", Some(2))?;
         let mut running = make_run("running", "running", None)?;
         let mut delivered = std::collections::HashSet::new();
-        assert!(ready_results(&[&success, &running], "exchange", &delivered, |_| true).is_empty());
         assert!(ready_results(&[&success, &failure], "exchange", &delivered, |_| false).is_empty());
         let immediate = ready_results(
             &[&success, &failure, &running],
@@ -392,9 +380,10 @@ mod tests {
                 .iter()
                 .map(|result| result.run_id.as_str())
                 .collect::<Vec<_>>(),
-            ["failure"]
+            ["success", "failure"]
         );
         delivered.insert("failure".into());
+        delivered.insert("success".into());
         assert!(
             ready_results(
                 &[&success, &failure, &running],
@@ -417,7 +406,7 @@ mod tests {
                 .iter()
                 .map(|result| result.run_id.as_str())
                 .collect::<Vec<_>>(),
-            ["success", "running"]
+            ["running"]
         );
         Ok(())
     }

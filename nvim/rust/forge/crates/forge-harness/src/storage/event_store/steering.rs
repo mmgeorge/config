@@ -352,9 +352,12 @@ impl SqliteStore {
         for id in input_ids {
             let prompt = exchange.input_node(id).context("restart echo lost its original input")?;
             let original = original_key(prompt)?;
+            let matches_live = (prompt.restarted_submission.as_ref() == Some(&replacement)
+                && !prompt.consumption.is_consumed())
+                || (prompt.restarted_submission.is_none() && prompt.consumption.is_consumed());
             ensure!(
                 record.request.input.turn().restarted_steering_ids().any(|carried| carried == id)
-                    && prompt.restarted_submission.is_none() && prompt.consumption.is_consumed()
+                    && matches_live
                 && matches!(restart(connection, owner, &original, i64::MAX)?,
                         Some(Restart::Bound(bound)) if bound == replacement),
                 "restart echo does not match the retained carried steer"
@@ -367,6 +370,53 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
+
+/// Confirm carried or newly dispatched steers bound to this invocation.
+pub(in crate::storage) fn confirm_resumed_steering_at_start(
+    connection: &Connection,
+    root: &Path,
+    exchange: &Exchange,
+    scope: &InvocationScope,
+    now: i64,
+) -> Result<(Option<SubmissionId>, Option<crate::exchange::PreparedInput>)> {
+    let receipt: Option<String> = connection.query_row(
+        "SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+         AND turn_id = ?3 AND kind = 'exchange_resume_dispatched'",
+        params![exchange.session_id, exchange.id, scope.turn_id.as_str()],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(receipt) = receipt else {
+        return Ok((None, None));
+    };
+    let receipt = SubmissionId::try_from(receipt.as_str())?;
+    let record = SqliteStore::event_prompt_receipt(root, &receipt)?;
+    let input_ids = record.request.input.turn().restarted_steering_ids()
+        .map(str::to_owned).collect::<Vec<_>>();
+    let carried = if input_ids.is_empty() {
+        None
+    } else {
+        SqliteStore::consume_event_restarted_steering(connection, exchange, scope, &record, &input_ids, now)?;
+        Some(receipt.clone())
+    };
+    let dispatched = if record.steering_target() == Some((scope, AcceptedInputDelivery::TurnPrompt))
+        && record.is_user_input()
+        && let Some(id) = &record.input_message_id
+    {
+        let prepared = exchange.prepare_recovered_dispatch(
+            scope, id.clone(), receipt, record.request.input.text(), now,
+        )?;
+        let placement = exchange.accepted_input_source_edit(&prepared)
+            .map(|edit| dispatch_source(connection, exchange, scope, edit, prepared.prompt(exchange).follow_up_at_ms))
+            .transpose()?;
+        SqliteStore::retain_event_prompt_acceptance_at(
+            connection, scope, &record, &InputId::new(id)?, true, placement, now,
+        )?;
+        Some(prepared)
+    } else {
+        None
+    };
+    Ok((carried, dispatched))
 }
 
 impl AcceptedPrompt<'_> {

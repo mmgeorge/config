@@ -61,6 +61,8 @@ pub(crate) use reservation::MutationReservation;
 pub(crate) use response::DetailRequest;
 pub use selection::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
 pub(crate) use supervisor::{CheckAdmission, CheckDeadline, decode_saved_record};
+#[cfg(test)]
+pub(crate) use supervisor::test_support::hold_verification;
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};
 pub(crate) use tools::CheckAuthority;
 pub(crate) use tools::{CheckOverrides, ConfigureChecks, UserDefinitionChange};

@@ -71,6 +71,9 @@ impl CommandIntake {
             Err(CommandJournalError::IdentityConflict) => {
                 return Err(ExecuteCommandError::IdentityConflict);
             }
+            Err(CommandJournalError::InvalidPrompt(rejection)) => {
+                return Err(ExecuteCommandError::Failed(rejection));
+            }
             Err(error) => {
                 *journal = None;
                 permit.send(OwnerEvent::CommandStorageFailed(error.to_string()));
@@ -193,6 +196,21 @@ impl QuestionEvents {
 }
 
 impl ExchangeOwner {
+    /// Read an admitted command directly so a control request can capture its current target.
+    pub(crate) fn retained_command(&self, id: &CommandId) -> Result<Option<super::journal::CommandRecord>, CommandJournalError> {
+        let journal = self.intake.journal.lock().map_err(|_| CommandJournalError::CoreUnavailable)?;
+        journal.as_ref().map_or_else(|| Ok(None), |journal| journal.lookup(id))
+    }
+
+    /// Read composer submits that the owner has admitted and still needs to apply.
+    pub(crate) fn admitted_prompts(&self) -> Result<Vec<super::command::AdmittedPrompt>, CommandJournalError> {
+        if !matches!(*self.intake.availability.borrow(), QueueAvailability::Open) {
+            return Ok(Vec::new());
+        }
+        let journal = self.intake.journal.lock().map_err(|_| CommandJournalError::CoreUnavailable)?;
+        journal.as_ref().map_or_else(|| Ok(Vec::new()), CommandJournal::admitted_prompts)
+    }
+
     /// Settle initialization through the owner and attach output for either outcome.
     pub(crate) async fn initialize_provider(
         &self,
@@ -474,25 +492,6 @@ impl ExchangeOwner {
             .map_err(|_| InputOfferError::ObservationLost)?
     }
 
-    /// Reconcile committed task input through the owner without granting this observer mutation authority.
-    pub(crate) async fn reconcile_task_input(
-        &self,
-        messages: MessageSender,
-    ) -> Result<(), InputOfferError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::TaskInputReady {
-                id: InputReadinessId(uuid::Uuid::new_v4()),
-                messages,
-                reply,
-            })
-            .await
-            .map_err(|_| InputOfferError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputOfferError::ObservationLost)?
-    }
-
     /// Wake input scheduling without selecting an input, route, or execution capability.
     /// The owner reads current queue state and retains every admitted effect independently.
     pub(crate) async fn input_ready(
@@ -651,11 +650,6 @@ pub(super) enum OwnerEvent {
     QuestionsReady {
         messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<super::QuestionInputProgress, super::QuestionInputError>>,
-    },
-    TaskInputReady {
-        id: InputReadinessId,
-        messages: MessageSender,
-        reply: oneshot::Sender<Result<(), InputOfferError>>,
     },
     LocalInputSettled {
         input: super::command::InputRevision,

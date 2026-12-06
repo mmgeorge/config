@@ -246,6 +246,25 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                 }
                 return outgoing;
             }
+            if matches!(mode.as_str(), "steer_echo" | "cancelled_steer_echo") {
+                let original_chunk = |text: &str| {
+                    json!({"method":"session/update","params":{
+                        "sessionId":"fixture",
+                        "update":{"sessionUpdate":"agent_message_chunk","messageId":"original",
+                            "content":{"type":"text","text":text}},
+                    }})
+                };
+                if let Some(primary) = held_prompt.take() {
+                    let reason = if mode == "steer_echo" { "end_turn" } else { "cancelled" };
+                    outgoing.push(json!({"id":request_id,"result":{"stopReason":reason}}));
+                    outgoing.push(original_chunk(" answer"));
+                    outgoing.push(json!({"id":primary,"result":{"stopReason":"end_turn"}}));
+                } else {
+                    outgoing.push(original_chunk("Original"));
+                    held_prompt = Some(request_id);
+                }
+                return outgoing;
+            }
             if mode == "attachment_steer" {
                 if let Some(primary) = held_prompt.take() {
                     outgoing.push(json!({"id":primary,"result":{"stopReason":"end_turn"}}));
@@ -1254,6 +1273,101 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
     assert!(prompt.await.is_err());
     assert!(root_receipt.state.lock().unwrap().accepted);
     assert!(!steer_receipt.state.lock().unwrap().accepted);
+    provider
+        .thread_close(operation_context(), &binding)
+        .await
+        .unwrap();
+}
+
+/// Confirm a steer on its own terminal reply while its original invocation still owns activity.
+#[tokio::test]
+async fn accepted_steer_echoes_on_its_original_turn() {
+    assert_steer_echo("steer_echo", 1).await;
+}
+
+/// A cancelled reply settles delivery without confirming that the model handled the steer.
+#[tokio::test]
+async fn cancelled_steer_reply_does_not_echo() {
+    assert_steer_echo("cancelled_steer_echo", 0).await;
+}
+
+async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
+    use forge_provider_api::provider::Provider;
+    use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
+    use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ProviderEvent, TurnEvent};
+
+    let (_fixture, provider, mut opened) = provider_fixture(mode, "").await;
+    let binding = opened.binding.id.clone();
+    let root_receipt = FixtureReceipt::named("root");
+    let request = fixture_prompt_with_receipt(&opened, "root", root_receipt.clone());
+    let turn_id = request.turn_id.clone();
+    let scope = request.scope.clone();
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), &binding, request));
+    accepted_while_running(&root_receipt, &mut prompt).await;
+
+    let receipt = FixtureReceipt::named("steered draft");
+    provider
+        .turn_steer(
+            operation_context(),
+            &binding,
+            SteeringRequest {
+                scope,
+                delivery: SteeringDelivery::Journaled {
+                    receipt: receipt.clone(),
+                },
+                dispatch: None,
+                input: forge_provider_api::forge::TurnInput::user(
+                    forge_provider_api::input::PromptInput::Text("steered draft".into()),
+                ),
+                attachments: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(receipt.state.lock().unwrap().accepted);
+    prompt.await.unwrap();
+
+    let mut starts = Vec::new();
+    let mut completions = Vec::new();
+    let mut responses = Vec::new();
+    loop {
+        match opened.events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Item {
+                turn_id: actual_turn,
+                item_id,
+                event: ItemEvent::Started(ItemStart::UserMessage(start)),
+                ..
+            } => {
+                assert_eq!(actual_turn, turn_id);
+                assert_eq!(start.submission_id.as_ref(), Some(receipt.id()));
+                assert_eq!(start.text, "steered draft");
+                starts.push(item_id);
+            }
+            ProviderEvent::Item {
+                item_id,
+                event: ItemEvent::Completed(ItemCompletion::UserMessage(_)),
+                ..
+            } => {
+                completions.push(item_id);
+            }
+            ProviderEvent::Item {
+                turn_id: actual_turn,
+                event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)),
+                ..
+            } => {
+                assert_eq!(actual_turn, turn_id);
+                responses.push(message.text.to_string());
+            }
+            ProviderEvent::Turn {
+                event: TurnEvent::Completed(_),
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(starts.len(), expected_echoes, "correlated steering echoes");
+    assert_eq!(starts, completions);
+    assert_eq!(responses, ["Original answer"]);
     provider
         .thread_close(operation_context(), &binding)
         .await

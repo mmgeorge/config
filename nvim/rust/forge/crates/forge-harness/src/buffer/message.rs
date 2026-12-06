@@ -391,7 +391,6 @@ pub(super) fn project(
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),
             status: metadata.status.clone(),
-            steering_input_ids: metadata.steering_input_ids.clone(),
             node: Some(node),
             content_node: metadata.content_node.clone(),
             section: metadata.section.clone(),

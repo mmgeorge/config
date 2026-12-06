@@ -41,6 +41,7 @@ pub(crate) struct ForegroundAdmission {
     pub(crate) text: String,
     attachments: Vec<crate::attachment::InputAttachment>,
     pub(crate) purpose: crate::input::InputPurpose,
+    check_owner: Option<crate::provider::ExchangeId>,
     /// Typed Harness input of a queued Harness message; `text` is then only its label.
     turn: Option<forge_provider_api::forge::TurnInput>,
     pub(crate) command: Option<crate::task::command::SessionCommand>,
@@ -334,6 +335,24 @@ impl TurnTransaction {
         .then(|| submission.receipt_id().clone()))
     }
 
+    /// Identify an opening draft whose exact send still lacks a provider acknowledgment.
+    pub(crate) fn unconfirmed_opening_send(&self) -> Result<Option<forge_provider_api::SubmissionId>> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self else {
+            return Ok(None);
+        };
+        let Some(submission) = &transaction.request.submission else {
+            return Ok(None);
+        };
+        let Some(opening) = &transaction.state.interaction.input_message_id else {
+            return Ok(None);
+        };
+        let record = submission.record()?;
+        Ok((record.is_user_input()
+            && record.input_message_id.as_ref() == Some(opening)
+            && !matches!(record.delivery, crate::provider::submission::SubmissionState::Accepted { .. }))
+            .then(|| submission.receipt_id().clone()))
+    }
+
     /// Name the opening user input whose acceptance a terminating Stop cannot rely on.
     ///
     /// An adapter confirms an input when it hands it to the provider, which can be a moment
@@ -588,6 +607,7 @@ pub(crate) struct StagedInteraction {
     pub(crate) mode: PromptMode,
     pub(crate) input: ProviderInput,
     pub(crate) submission: Arc<crate::provider::submission::Submission>,
+    pub(super) resumed_user_steer: bool,
     pub(super) reservation: Option<ForegroundReservation>,
     task_configuration: Option<TaskInvocationConfiguration>,
     pub(crate) events: Vec<SessionEvent>,
@@ -708,16 +728,11 @@ impl ForegroundAdmission {
             .context("prompt submission authority already transferred")
     }
 
-    /// Validate source-work admission and decide whether question selection needs I/O.
+    /// Decide whether question selection needs I/O.
     pub(crate) fn requires_question_catalog(&self, broker: &HarnessBroker) -> Result<bool> {
         if self.command.is_some() {
             return Ok(false);
         }
-        anyhow::ensure!(
-            matches!(self.purpose, crate::input::InputPurpose::User)
-                || broker.check_runner.active()?.is_none(),
-            "wait for or cancel the active check run before starting source work"
-        );
         if !matches!(
             self.purpose,
             crate::input::InputPurpose::Question { .. }
@@ -764,6 +779,7 @@ impl HarnessBroker {
         submission: Arc<crate::provider::submission::Submission>,
         attachments: Vec<crate::attachment::InputAttachment>,
         sink: publication::SessionUpdateSink,
+        check_owner: Option<crate::provider::ExchangeId>,
     ) -> Result<TurnTransaction> {
         let turn = message.turn().cloned();
         let previous_purpose = std::mem::replace(&mut self.input_purpose, message.purpose);
@@ -788,6 +804,7 @@ impl HarnessBroker {
             unreachable!("queued input begins at foreground admission")
         };
         admission.input_submission = Some(submission);
+        admission.check_owner = check_owner;
         Ok(dispatch)
     }
 
@@ -1073,6 +1090,7 @@ impl HarnessBroker {
             mode,
             input,
             submission,
+            resumed_user_steer: false,
             reservation: None,
             task_configuration: None,
             events,
@@ -1496,6 +1514,7 @@ impl HarnessBroker {
             text,
             attachments: Vec::new(),
             purpose,
+            check_owner: None,
             turn,
             command,
             command_result: None,
@@ -1761,6 +1780,17 @@ impl HarnessBroker {
         admission: &mut ForegroundAdmission,
     ) -> Result<StagedInteraction> {
         let text = admission.text.clone();
+        if let Some(owner) = &admission.check_owner {
+            let mode = self.task_prompt_mode()?;
+            if let Some(task) = self.task_controller.current()? {
+                admission.planning = self.planning_context(&task, mode)?;
+            }
+            let mut staged = self.stage_selected_foreground_interaction(
+                &text, mode, None, ProviderInput::from_user_text(text.clone()), Some(owner),
+            )?;
+            staged.resumed_user_steer = true;
+            return Ok(staged);
+        }
         let status_diff = admission
             .turn
             .as_ref()
@@ -1829,7 +1859,7 @@ impl HarnessBroker {
         if matches!(
             &admission.purpose,
             crate::input::InputPurpose::QuestionContinuation { .. }
-                | crate::input::InputPurpose::WorkflowContinuation { .. }
+                | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
         ) {
             anyhow::ensure!(
                 self.task_controller.current()?.is_none(),
@@ -2838,7 +2868,7 @@ mod tests {
         queue.delivery(input.as_str(), Some(crate::input::InputDelivery::Delivering), Some(submission.id().into()), None)?;
 
         let (sink, _stream) = publication::channel();
-        let mut dispatch = broker.begin_queued_input_dispatch(message, submission.clone(), Vec::new(), sink)?;
+        let mut dispatch = broker.begin_queued_input_dispatch(message, submission.clone(), Vec::new(), sink, None)?;
         let requested = dispatch.next().await?;
         assert!(matches!(&requested, ForegroundSignal::AdmissionRequested));
         assert!(matches!(broker.step_foreground(&mut dispatch, requested)?, ForegroundAction::Wait));

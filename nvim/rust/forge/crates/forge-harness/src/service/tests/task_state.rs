@@ -13,6 +13,64 @@ async fn goal_completion_settles_final_response_and_accepts_next_input() -> Resu
     goal_request_waits_for_native_completion(false, false).await
 }
 
+/// A queued prompt must wait for the successor of the exchange that advanced the goal.
+#[tokio::test]
+async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let provider = controller.provider_handle();
+    let script = provider.mock_response_control().context("mock controls missing")?;
+    let hold = || async {
+        let result = script.dispatch(&session_id, MockResponseCommand::Hold {
+            mode: None, any_session: false,
+        }).await?;
+        Ok::<_, anyhow::Error>(result["id"].as_str().context("hold id missing")?.to_owned())
+    };
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    let first = hold().await?;
+    service.dispatch(Some(session_id.clone()), goal_command_request("transition", "goal", 2), &sink).await?;
+    script.dispatch(&session_id, MockResponseCommand::Wait { id: first.clone() }).await?;
+    service.dispatch(Some(session_id.clone()), Request {
+        id: 3,
+        method: "session.input.apply".into(),
+        params: json!({"id":"queue-after-goal","action":{"kind":"submit","message":{
+            "id":"follow-up","text":"Run this after the goal","intent":"queue","attachments":[]
+        }}}),
+    }, &sink).await?;
+    let successor = hold().await?;
+    script.dispatch(&session_id, MockResponseCommand::Release { id: first }).await?;
+    script.dispatch(&session_id, MockResponseCommand::Wait { id: successor }).await?;
+
+    let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
+    let first = exchanges.first().context("the first exchange disappeared")?;
+    let second = exchanges.get(1).context("the successor did not open")?;
+    assert_eq!(first.state(), crate::exchange::ExchangeState::Complete);
+    assert!(matches!(second.opening, crate::exchange::ExchangeOpening::TaskContinuation { .. }),
+        "a queued follow-up ran ahead of the goal: {:?}", second.opening);
+    for exchange in [first, second] {
+        let id = exchange.input_message_id.as_deref().context("task input lost its receipt identity")?;
+        assert!(!controller.coordinator.submissions.owns(id)?,
+            "task input {id} was admitted to the shared queue");
+    }
+    assert!(controller.coordinator.submissions.snapshot()?.messages.iter()
+        .any(|message| message.id == "follow-up" && message.delivery() == crate::input::InputDelivery::Queued));
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Keep a blocking request pending until the provider's final response settles.
 #[tokio::test]
 async fn goal_blocking_waits_for_native_completion() -> Result<()> {
@@ -943,7 +1001,6 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                     "rows": 64,
                     "width": width,
                 }))?,
-                &Default::default(),
             )?;
             let details = reopened.snapshot(&document)?.block.iter()
                 .flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n");
@@ -1414,13 +1471,9 @@ async fn interrupted_plan_start_keeps_its_exchange_and_pauses() -> Result<()> {
     Ok(())
 }
 
-/// Resuming a paused task publishes the resumed task before the input it schedules.
-///
-/// The task input reached the editor first, so for one frame the status read `◷ Paused` beside a
-/// "Queued follow-up inputs • Execute continued" row: the queue was still drawn as paused because
-/// the session snapshot that resumed the task arrived after the input.
+/// Resuming publishes the running task before returning its confirmed dispatch.
 #[tokio::test]
-async fn task_resume_publishes_the_resumed_task_before_its_input() -> Result<()> {
+async fn task_resume_publishes_the_resumed_task_before_dispatch_confirmation() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
@@ -1481,6 +1534,7 @@ async fn task_resume_publishes_the_resumed_task_before_its_input() -> Result<()>
                 {
                     Some("task input".to_owned())
                 }
+                _ if event["id"] == 10 && event["error"].is_null() => Some("task dispatched".into()),
                 _ => None,
             };
             if let Some(entry) = entry {
@@ -1503,7 +1557,7 @@ async fn task_resume_publishes_the_resumed_task_before_its_input() -> Result<()>
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|entry| entry == "task input")
+                .any(|entry| entry == "task dispatched")
             {
                 break;
             }
@@ -1513,12 +1567,13 @@ async fn task_resume_publishes_the_resumed_task_before_its_input() -> Result<()>
     .await
     .context("the resumed task never scheduled its input")?;
     let order = published.lock().unwrap().clone();
-    let input = order
+    let dispatched = order
         .iter()
-        .position(|entry| entry == "task input")
+        .position(|entry| entry == "task dispatched")
         .unwrap();
+    assert!(order.iter().all(|entry| entry != "task input"), "resume published a queued task: {order:?}");
     assert!(
-        order[..input]
+        order[..dispatched]
             .iter()
             .any(|entry| entry.starts_with("status ") && entry != "status paused"),
         "the task input was published while the task still read paused: {order:?}"

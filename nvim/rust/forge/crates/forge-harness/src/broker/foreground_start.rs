@@ -184,6 +184,11 @@ impl HarnessBroker {
             .submission
             .as_ref()
             .context("prepared foreground has no input receipt")?;
+        if staged.resumed_user_steer {
+            // A steer sent between turns uses the same addressed acceptance as a
+            // steer deferred by the previous invocation. Native start consumes it.
+            submission.bind_steering_fallback(submission.record()?.attempt_id, scope.clone())?;
+        }
         engine.reserve_invocation(scope.clone(), submission.clone())?;
         let active = self
             .parent_input

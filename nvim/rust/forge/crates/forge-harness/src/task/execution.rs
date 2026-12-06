@@ -140,6 +140,11 @@ impl SessionTaskController {
                 unreachable!()
             };
             let record = execution.record.clone();
+            if phase_completion && record.state == PlanExecutionState::Active {
+                // A successful phase can leave model work pending. Let exchange close choose
+                // its successor using workspace evidence from every turn in the exchange.
+                super::close::retain_progress(task, &exchange.id, false, None);
+            }
             let plan_amendment = if indexed && let Some((turn_id, artifact)) = amendment_source {
                 Some(crate::storage::PlanAmendmentHistory {
                     turn_id,

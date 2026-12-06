@@ -1,7 +1,7 @@
 //! Select queued input from committed question and delivery facts without acquiring transport resources.
 
 use crate::{
-    input::{InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot},
+    input::{InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot, SteeringSelection},
     question::QuestionController,
     task::command::SessionCommand,
 };
@@ -98,16 +98,11 @@ pub(crate) struct TurnOfferGates {
 impl TurnOfferGates {
     /// Get whether `message` may start its own turn while these facts hold.
     pub(crate) fn admit(self, message: &InputMessage) -> bool {
-        let Self {
-            checks_running,
-            has_approval,
-            has_elicitation,
-        } = self;
-        let held_for_checks = checks_running
+        let held_for_checks = self.checks_running
             && !message.is_direct_prompt()
             && !matches!(message.purpose, InputPurpose::CheckResult { .. });
-        let held_for_answer = message.intent == InputIntent::Queue && has_elicitation;
-        !(held_for_checks || has_approval || held_for_answer)
+        let held_for_answer = message.intent == InputIntent::Queue && self.has_elicitation;
+        !(self.has_approval || held_for_checks || held_for_answer)
     }
 }
 
@@ -121,7 +116,7 @@ pub(crate) fn questions_block_task_work(
         .map_err(InputOfferError::Queue)?
         .required_pending()
         || !questions
-            .outbox()
+            .outbox_for_delivery(false)
             .map_err(InputOfferError::Queue)?
             .is_empty()
         || input.messages.iter().any(|message| {
@@ -134,10 +129,21 @@ pub(crate) fn questions_block_task_work(
 
 /// Select one candidate using the same priority rules for owner intake and remaining legacy producers.
 pub(crate) fn select_pending_input(
-    input: InputSnapshot,
+    mut input: InputSnapshot,
     questions: &QuestionController,
     policy: InputQueuePolicy,
 ) -> Result<PendingInput, InputOfferError> {
+    if matches!(policy, InputQueuePolicy::AllowSteering) {
+        return match input.select_steering() {
+            SteeringSelection::Ready(index) => ready_input(input.messages.swap_remove(index)),
+            SteeringSelection::Uncertain => Ok(PendingInput::Waiting),
+            SteeringSelection::Empty if input.suspended => Ok(PendingInput::Waiting),
+            SteeringSelection::Empty if input.messages.iter().any(|message| {
+                !matches!(message.delivery(), InputDelivery::Delivering | InputDelivery::Accepted)
+            }) => Ok(PendingInput::WaitExecution),
+            SteeringSelection::Empty => Ok(PendingInput::Empty),
+        };
+    }
     if input
         .messages
         .iter()
@@ -151,7 +157,7 @@ pub(crate) fn select_pending_input(
         .messages
         .into_iter()
         .filter(|message| {
-            !matches!(
+            !message.requires_explicit_stop_recovery() && !matches!(
                 message.delivery(),
                 InputDelivery::Delivering | InputDelivery::Accepted
             )
@@ -167,22 +173,26 @@ pub(crate) fn select_pending_input(
         return Ok(PendingInput::Empty);
     }
 
-    // Preserve question authority and explicit input priority over automatic task continuations.
+    // Open direct input and question work before a task successor. Follow-ups wait for it.
     let selected = pending
         .iter()
         .position(|message| {
-            matches!(
+            (message.is_direct_prompt() && message.delivery() == InputDelivery::Queued && message.reservation().is_none())
+                || matches!(
                 message.purpose,
-                InputPurpose::User
-                    | InputPurpose::Clarification { .. }
+                InputPurpose::Clarification { .. }
                     | InputPurpose::Question { .. }
+                    | InputPurpose::QuestionContinuation { .. }
+                    | InputPurpose::ExplicitQuestionContinuation { .. }
             )
         })
         .or_else(|| {
             pending.iter().position(|message| {
-                !matches!(message.purpose, InputPurpose::TaskContinuation { .. })
+                matches!(message.purpose, InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. })
+                    && message.delivery() == InputDelivery::Queued && message.reservation().is_none()
             })
         })
+        .or_else(|| pending.iter().position(|message| matches!(message.purpose, InputPurpose::User)))
         .unwrap_or(0);
     let mut message = pending.remove(selected);
     if matches!(message.purpose, InputPurpose::QuestionContinuation { .. })
@@ -214,26 +224,14 @@ pub(crate) fn select_pending_input(
         message = pending.remove(position);
     }
 
-    // Allow immediate steering to pass drafts without retrying failed or reserved input.
-    let mut command = SessionCommand::queued_input(&message).map_err(InputOfferError::Queue)?;
-    if command.is_none()
-        && matches!(policy, InputQueuePolicy::AllowSteering)
-        && message.intent == InputIntent::Queue
-        && message.delivery() == InputDelivery::Queued
-    {
-        let Some(immediate) = pending.into_iter().find(|message| {
-            !matches!(message.purpose, InputPurpose::TaskContinuation { .. })
-                && (message.intent != InputIntent::Queue
-                    || message.delivery() != InputDelivery::Queued)
-        }) else {
-            return Ok(PendingInput::WaitExecution);
-        };
-        message = immediate;
-        command = SessionCommand::queued_input(&message).map_err(InputOfferError::Queue)?;
-    }
     if message.delivery() != InputDelivery::Queued || message.reservation().is_some() {
         return Ok(PendingInput::Waiting);
     }
+    ready_input(message)
+}
+
+fn ready_input(message: InputMessage) -> Result<PendingInput, InputOfferError> {
+    let command = SessionCommand::queued_input(&message).map_err(InputOfferError::Queue)?;
     Ok(PendingInput::Ready(PendingInputSelection {
         message: Box::new(message),
         command: command.map(Box::new),
@@ -284,13 +282,9 @@ pub(crate) enum TaskSuccessor {
 
 /// Report the task work the owner will start next from committed task authority.
 ///
-/// A task reserves its next turn in task state when the finished turn's evidence is applied; the
-/// queued input for it appears only after the finished input settles, and Execute checks have no
-/// queued input at all. Between those steps the session would otherwise read idle. This applies
-/// the facts the producers apply before they start that work: the task runs, its input is still
-/// pending, the exchange it continues completed (`source_complete`), no question, answer,
-/// deliverable composer message, or approval holds it back, and a continuation starts only when
-/// no check run is collecting. A running task can continue while composer drafts are parked.
+/// Between exchange close and successor admission the session would otherwise read idle.
+/// A running task starts its pending model input after its source exchange completes and its
+/// admission gates clear. Composer drafts can remain parked while the task continues.
 pub(crate) fn task_successor_pending(
     task: Option<&crate::task::Task>,
     input: &InputSnapshot,
@@ -302,8 +296,7 @@ pub(crate) fn task_successor_pending(
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
         return Ok(None);
     };
-    if input.user_input_waiting()
-        || gates.has_approval
+    if gates.has_approval
         || questions_block_task_work(input, questions)?
         || input
             .messages
@@ -343,6 +336,34 @@ pub(crate) fn task_successor_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eligible_steer_passes_failed_follow_up() -> anyhow::Result<()> {
+        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
+        let questions = QuestionController::open(root.path(), "session")?;
+        let draft = |id: &str, intent| crate::input::InputDraft {
+            id: id.into(),
+            text: id.into(),
+            purpose: InputPurpose::User,
+            intent,
+            attachments: Vec::new(),
+            config: None,
+        };
+        let failed = InputMessage::restore_prompt(
+            draft("follow-up", InputIntent::Queue),
+            2,
+            None,
+            InputDelivery::Failed,
+            None,
+            None,
+            Some("The previous delivery failed".into()),
+        )?;
+        let steer = InputMessage::queued(draft("steer", InputIntent::Auto));
+        let snapshot = InputSnapshot { messages: vec![failed, steer], ..Default::default() };
+        let selected = select_pending_input(snapshot, &questions, InputQueuePolicy::AllowSteering)?;
+        assert!(matches!(selected, PendingInput::Ready(selected) if selected.message.id == "steer"));
+        Ok(())
+    }
 
     /// Predict a successor turn only for a message the owner would start without the user.
     ///
@@ -508,7 +529,7 @@ mod tests {
             successor(&task, &suspended, open, true)?,
             Some(TaskSuccessor::Turn)
         );
-        // A queued user message runs first, so the checks are not what starts next.
+        // A queued follow-up waits for a ready successor of the completed exchange.
         let user_waiting = InputSnapshot {
             messages: vec![InputMessage::queued(crate::input::InputDraft {
                 id: "follow-up".into(),
@@ -520,7 +541,7 @@ mod tests {
             })],
             ..idle.clone()
         };
-        assert_eq!(successor(&task, &user_waiting, open, true)?, None);
+        assert_eq!(successor(&task, &user_waiting, open, true)?, Some(TaskSuccessor::Turn));
         assert_eq!(
             successor(
                 &task,

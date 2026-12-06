@@ -3,10 +3,6 @@ local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 local command = require("forge.command")
 
----How long a submission may stay unsettled before the status split reports that it waits: an
----undrawn submission gains its row, and a drawn one gains its progress label.
-M.submission_notice_delay_ms = 500
-
 ---@class ForgeInputViewState
 ---@field session_id string
 ---@field runtime_epoch? string
@@ -15,17 +11,6 @@ M.submission_notice_delay_ms = 500
 ---@field confirmed table[] Committed host input; never optimistically edited.
 ---@field drafts table[] Unacknowledged or rejected editor drafts, never eligible for host delivery.
 ---@field entry_by_id table<string, table> Stable display objects for queue editing.
----@field awaiting_claim table<string, true> Automatic submissions from this view that the host has
----  yet to claim and that no running turn was due to take as steering, which no list draws until
----  the notice delay passes.
----@field settling table<string, true> Submissions from this view younger than the notice delay,
----  drawn without a progress label.
----@field follow_up table<string, true> Messages the status split has shown waiting. Membership
----  lasts until the message is accepted or removed, so a shown row never hides and returns.
----@field waiting_steer table<string, true> Automatic submissions still unclaimed after the notice
----  delay while a provider turn ran, listed under steering as waiting until the host claims them.
----@field running_steer table<string, true> Steering the running turn took, kept staged after its
----  acceptance until that turn ends.
 ---@field committing table<string, integer> In-flight edit commits per message id.
 ---@field removing table<string, integer> In-flight editor commands that remove a message, which no
 ---  list draws while the host has yet to answer.
@@ -90,73 +75,11 @@ local function host_produced(entry)
   return type(purpose) == "table" and host_produced_purpose[purpose.kind] == true
 end
 
-local notice_overdue
-
--- Session phases in which the owner holds every automatic submission rather than steering it: an
--- open approval request, a parent waiting for its children, and a stop.
-local holding_phase = { awaiting_approval = true, waiting_for_agent = true, stopping = true }
-
--- Get whether the running turn will take an unclaimed automatic submission as steering.
---
--- The host claims a steer only once the provider reports a running turn, so a steer sent while the
--- provider is still starting its turn stays unclaimed for as long as that start takes. Such a steer
--- waits for the active turn, not behind it, so it belongs in the steering section. A paused queue,
--- a failed or reserved message, and a phase in which the owner holds input keep it in the queue.
-local function awaits_steering(state, input, entry)
-  local status = state.status
-  if input.suspended or entry.error ~= nil or entry.reservation ~= nil or entry.intent == "queue" then return false end
-  if host_produced(entry) or type(status) ~= "table" or holding_phase[status.kind] then return false end
-  local activity = require("forge.views.harness.activity")
-  return activity.turn_running(state) and activity.turn_awaited(state)
-end
-
--- Get whether an unclaimed message belongs in the queued follow-up list.
---
--- Only the host knows where an automatic submission goes: an idle session starts it as a turn, an
--- active turn takes it as steering, and other work makes it wait. Guessing from the editor's view
--- of the session drew such prompts as queued follow-ups for the moment before the host claimed them,
--- after a cancellation and for every steer. An automatic submission from this view therefore awaits
--- its claim undrawn, in `awaiting_claim`, until the notice delay shows that it waits, unless a
--- running turn will take it as steering: `M.perform` lists that one under steering from the start.
--- The queue draws other unsettled user messages: one the user queued, one that failed or is
--- reserved for an edit, any user message while the queue is paused, and messages another view
--- submitted. An unanswered
--- draft ignores a pause, because the host resumes the queue when it admits an automatic one.
-local function waits_in_queue(input, entry)
-  if input.follow_up[entry.id] or not input.awaiting_claim[entry.id] then return true end
-  if entry.local_only then return entry.draft_state ~= "pending" end
-  return entry.error ~= nil or entry.reservation ~= nil or input.suspended or entry.delivery ~= "queued"
-end
-
--- Place unsettled user messages in the editor lists without exposing host scheduling entries.
---
--- An automatic submission that a running turn will take is listed in `pending_steer` from the
--- moment it is submitted, because the host steers it into that turn once the provider can take
--- it. It moves to `queue` only when the owner starts holding input, and keeps its row through a
--- hand-off when the turn ended first and the host starts it as its own turn.
---
--- An unclaimed message that does not wait stays in `pending_submit`, which no view stages, until
--- the host claims it into steering or a turn. A message shown in `queue` stays shown through its
--- claim, in `pending_handoff`, until the host accepts it; by then the transcript holds its prompt, so
--- the row hands over without a gap. Steering is different: the host reports a steer accepted from
--- its receipt before the exchange records the acknowledged copy that the status section lists
--- next, so an accepted steer stays in `pending_steer` while the turn that took it runs. The host
--- drops a staged copy once the exchange holds the message, so the section never lists it twice. A
--- message the editor is removing is drawn nowhere, so a deleted or retracted entry never
--- reappears while the host confirms the removal.
---
--- A resend copy the host marks `resend_unsettled` is in no list either. A Stop queues that copy
--- for a send it met in flight and keeps the provider, which can still acknowledge the send until
--- the Stop's interrupt settles. The host then withdraws the copy or publishes it without the
--- mark. Drawn from the Stop on, it showed a `delivery unknown` row that vanished a moment later
--- whenever the provider had taken the prompt. It is no pending submission either, so a second
--- interrupt in that interval acts as it does on an idle session.
+-- Keep editor action targets and drafts separate from the host's status document.
 local function render(state)
   local input = state.input
   local queue, steering, handoff, submitting, retained, known = {}, {}, {}, {}, {}, {}
   local function place(entry, destination)
-    if destination == queue then input.follow_up[entry.id] = true end
-    -- A saved edit is drawn until the host publishes a revision past the one the commit edited.
     local saved = input.saved_edit[entry.id]
     if saved and saved.revision and (entry.revision or 0) > saved.revision then
       input.saved_edit[entry.id], saved = nil, nil
@@ -164,110 +87,42 @@ local function render(state)
     if destination then
       local displayed = display_entry(input, entry)
       displayed.saved_text = saved and saved.text
-      displayed.settling = input.settling[entry.id]
       destination[#destination + 1] = displayed
     end
     retained[entry.id] = true
   end
-  -- A waiting steer leaves the steering section for the queue once the owner holds it; it never
-  -- returns, so a held row does not move back and forth.
-  local function unclaimed_destination(entry)
-    if input.waiting_steer[entry.id] and not awaits_steering(state, input, entry) then
-      input.waiting_steer[entry.id] = nil
-      input.follow_up[entry.id] = true
-    end
-    if input.waiting_steer[entry.id] then return steering end
-    return waits_in_queue(input, entry) and queue or submitting
-  end
-  if not (input.running_steer and require("forge.views.harness.activity").busy(state)) then input.running_steer = {} end
   for _, entry in ipairs(input.confirmed) do
     known[entry.id] = true
-    if host_produced(entry) then
-      place(entry, nil)
-    elseif entry.delivery == "accepted" then
-      if input.running_steer[entry.id] and not input.removing[entry.id] then place(entry, steering) end
-    else
-      local destination
-      if input.removing[entry.id] then destination = nil
-      elseif entry.delivery == "delivering" then
-        if entry.route == "steering" then
-          destination = steering
-          input.running_steer[entry.id] = true
-        else
-          destination = (input.follow_up[entry.id] or input.waiting_steer[entry.id]) and handoff or submitting
-        end
-      elseif entry.resend_unsettled == true then
-        destination = nil
+    local destination
+    if not (host_produced(entry) or input.removing[entry.id]
+      or entry.delivery == "accepted" or entry.resend_unsettled == true) then
+      if entry.delivery == "delivering" then
+        if entry.route == "steering" then destination = steering
+        elseif entry.intent == "queue" then destination = handoff
+        else destination = submitting end
       else
-        destination = unclaimed_destination(entry)
+        destination = queue
       end
-      place(entry, destination)
     end
+    place(entry, destination)
   end
   for _, draft in ipairs(input.drafts) do
-    if not known[draft.id] then place(draft, unclaimed_destination(draft)) end
+    if not known[draft.id] then place(draft, draft.draft_state == "pending" and submitting or queue) end
   end
   for id, entry in pairs(input.entry_by_id) do
     if not retained[id] and not (state.queue_edit and state.queue_edit.drafts[entry]) then
       input.entry_by_id[id] = nil
     end
   end
-  for _, placement in ipairs({ input.awaiting_claim, input.settling, input.follow_up, input.waiting_steer,
-    input.running_steer, input.saved_edit }) do
-    for id in pairs(placement) do if not retained[id] then placement[id] = nil end end
-  end
+  for id in pairs(input.saved_edit) do if not retained[id] then input.saved_edit[id] = nil end end
   state.queue, state.pending_steer, state.pending_handoff, state.pending_submit = queue, steering, handoff, submitting
   input.changed()
 end
 
--- Report a submission that is still unsettled once the notice delay has passed.
---
--- The composer is cleared before the request leaves, and an owner that is holding commands, as it
--- does through a stop or a provider restart, answers minutes later. Until then a prompt awaiting
--- its claim would exist nowhere on screen. The delay keeps an ordinary submission, answered and
--- claimed at once, from opening the status split for one frame. A submission that is already
--- drawn in the queue gains its `[submitting]` label here; steering keeps its original text.
---
--- Only a message no owner has claimed waits. A claimed message belongs to its turn, whose exchange
--- shows the prompt in the transcript, so it stays unstaged while the provider takes its time to
--- accept it. Staging it here handed the host a follow-up row that the host hid only for as long as
--- that exchange existed: a Stop that removed the exchange to return the prompt to the composer
--- then drew the row under the queue heading until the editor's next staging update arrived. The
--- delay has still passed for a claimed message, so one that later returns to the queue unsent
--- is drawn there at once.
-notice_overdue = function(state, input, id)
-  vim.defer_fn(function()
-    if state.input ~= input or not owns_input(state, input) then return end
-    local confirmed = input.confirmed[index_of(input.confirmed, id) or 0]
-    local unsettled = index_of(input.drafts, id) ~= nil or (confirmed ~= nil and confirmed.delivery ~= "accepted")
-    if not unsettled then return end
-    local settling, awaiting = input.settling[id], input.awaiting_claim[id]
-    input.settling[id], input.awaiting_claim[id] = nil, nil
-    if awaiting and not (confirmed and confirmed.delivery == "delivering") then
-      local entry = confirmed or input.drafts[index_of(input.drafts, id)]
-      if awaits_steering(state, input, entry) then input.waiting_steer[id] = true else input.follow_up[id] = true end
-    elseif not settling then
-      return
-    end
-    render(state)
-  end, M.submission_notice_delay_ms)
-end
 
 local function discard_draft(input, id)
   local index = index_of(input.drafts, id)
   if index then table.remove(input.drafts, index) end
-end
-
----Record the host's durable receipt while the session decides how to apply the input.
-function M.received(state, receipt)
-  local input = state.input
-  if not input or not owns_input(state, input) then return end
-  local index = index_of(input.drafts, receipt.id)
-  local draft = index and input.drafts[index]
-  if draft and draft.operation_id == receipt.operation_id and not draft.received then
-    draft.received = true
-    if not input.settling[draft.id] and index_of(state.queue, draft.id) then render(state) end
-  end
 end
 
 ---Apply ordered host input observations; only a missing baseline requires a snapshot.
@@ -314,12 +169,8 @@ local function project(state, input, update)
 end
 
 ---Receive one host input observation.
----
----A prompt that a Stop returns unsent stays where the host put it: an unsent entry in the paused
----queue, which `<M-r>` sends again and `<M-s>` opens for editing. The editor once moved that text
----back into the composer by removing the host's copy in a second request. The text then existed
----only in editor memory between the two steps, the row flashed in the queue, and a composer that
----filled in the meantime needed a third, local copy.
+---A Stop result hands drafts to the composer. The host retains recovery copies until the
+---composer applies that result, so a disconnect leaves the drafts recoverable.
 ---@param state table
 ---@param update table
 function M.receive(state, update)
@@ -338,20 +189,6 @@ function M.release_removal(state, input, id)
   if not input.removing[id] and state.input == input then render(state) end
 end
 
----Place the messages again after the owner's activity changes phase: steering accepted by a
----running turn leaves the status section when that turn ends.
----@param state table
-function M.activity_changed(state)
-  if state.input then render(state) end
-end
-
----Place a waiting steer again after the session status changes: an approval, a wait for
----children, or a stop holds it in the queue.
----@param state table
-function M.status_changed(state)
-  if state.input and next(state.input.waiting_steer) then render(state) end
-end
-
 ---@param state table
 ---@param changed fun()
 function M.attach(state, changed)
@@ -365,7 +202,6 @@ function M.attach(state, changed)
     session_id = state.session.id, runtime_epoch = state.runtime_epoch,
     host_generation = client.host_get_generation(), revision = 0, control_revision = 0,
     confirmed = {}, drafts = {}, entry_by_id = {}, suspended = false, changed = changed,
-    awaiting_claim = {}, settling = {}, follow_up = {}, waiting_steer = {}, running_steer = {},
     committing = {}, removing = {}, commit_waiters = {}, saved_edit = {},
   }
   M.refresh(state)
@@ -424,21 +260,7 @@ function M.perform(state, action, callback, target, restore)
     if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
     draft = vim.deepcopy(action.message)
     draft.local_only, draft.draft_state = true, "pending"
-    draft.operation_id, draft.submission_target = id, target and vim.deepcopy(target)
-    -- A running turn takes an automatic submission as steering, so the steering section lists it
-    -- from the start: awaiting its claim undrawn, a steer sent while the provider was still
-    -- starting its turn was on screen nowhere for the whole notice delay. Every other automatic
-    -- submission awaits its claim undrawn, because the host may start it as a turn at once, as it
-    -- does for a prompt sent while idle or while a stop settles.
-    if draft.intent ~= "queue" then
-      if awaits_steering(state, input, draft) then
-        input.waiting_steer[draft.id] = true
-      else
-        input.awaiting_claim[draft.id] = true
-      end
-    end
-    input.settling[draft.id] = true
-    notice_overdue(state, input, draft.id)
+    draft.submission_target = target and vim.deepcopy(target)
     input.drafts[#input.drafts + 1] = draft
     render(state)
   end
@@ -608,8 +430,6 @@ function M.retry(state, entry)
     return
   end
   M.discard_rejected(state, entry.id)
-  -- The failed row was on screen, so the retried message keeps its row instead of hiding until claimed.
-  state.input.follow_up[entry.id] = true
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
     purpose = entry.purpose, config = entry.config, intent = entry.intent,
     authored = state.prompt_recall and entry.authored or nil }

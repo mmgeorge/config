@@ -121,22 +121,6 @@ impl InputJournal {
         format!("{prefix}_{suffix}")
     }
 
-    /// Read an indexed workflow reservation without reloading the live input queue.
-    pub(super) fn workflow_reservation(
-        &self,
-        input: &str,
-        revision: u64,
-    ) -> Result<(bool, Option<super::InputMessage>)> {
-        let connection = self.writer.connection()?;
-        if !SqliteStore::uses_event_prompts(&connection)? {
-            return Ok((false, None));
-        }
-        let transaction = connection.unchecked_transaction()?;
-        let message = SqliteStore::event_workflow_reservation(&transaction, &self.session_id, input, revision)?;
-        transaction.commit()?;
-        Ok((true, message))
-    }
-
     /// Load active queue metadata and durable duplicate-detection records for one owner.
     pub(super) fn load(&self) -> Result<(InputState, bool)> {
         let mut connection = self.writer.connection()?;
@@ -300,6 +284,37 @@ impl InputJournal {
         })?
     }
 
+    pub(super) fn load_transferred_steer(&self, id: &str) -> Result<super::InputMessage> {
+        let connection = self.writer.connection()?;
+        if SqliteStore::uses_event_prompts(&connection)? {
+            return SqliteStore::load_event_steer_draft(&connection, &self.root, &self.session_id, id);
+        }
+        let payload: String = connection.query_row(
+            "SELECT revised.value FROM input_operation AS operation,
+                 json_each(operation.payload, '$.upsert') AS revised
+             WHERE operation.session_id=?1 AND json_extract(revised.value, '$.id')=?2
+             ORDER BY operation.rowid DESC LIMIT 1",
+            params![self.session_id, id],
+            |row| row.get(0),
+        ).context("replacement steer has no retained delivery draft")?;
+        Ok(serde_json::from_str(&payload)?)
+    }
+
+    /// Keep Stop recovery in original submission order across overlapping acknowledgments.
+    pub(super) fn submission_order(&self, ids: &[&str]) -> Result<Vec<i64>> {
+        let connection = self.writer.connection()?;
+        let query = if SqliteStore::uses_event_prompts(&connection)? {
+            "SELECT recall_order FROM prompt WHERE session_id=?1 AND id=?2"
+        } else {
+            "SELECT rowid FROM input_submitted WHERE session_id=?1 AND id=?2"
+        };
+        let mut statement = connection.prepare_cached(query)?;
+        ids.iter().map(|id| {
+            Ok(statement.query_row(params![self.session_id, id], |row| row.get(0))
+                .optional()?.unwrap_or(i64::MAX))
+        }).collect()
+    }
+
     /// Resolve retained attachments using the same store as the queue.
     pub(super) fn resolve_attachments(
         &self,
@@ -330,7 +345,13 @@ impl InputJournal {
             super::InputAction::Submit { message }
                 if matches!(message.purpose, super::InputPurpose::User) =>
             {
-                SqliteStore::event_prompt_is_replay(&transaction, &self.root, &self.session_id, message)?
+                let pending = crate::exchange::journal::prompt_intake_is_pending(
+                    &self.root, &self.session_id, operation_id, &message.id,
+                )?;
+                let saved = SqliteStore::event_prompt_is_replay(
+                    &transaction, &self.root, &self.session_id, message,
+                )?;
+                saved && !pending
             }
             super::InputAction::Remove { id, .. } => {
                 SqliteStore::event_prompt_is_removed(&transaction, &self.session_id, id)?
@@ -393,6 +414,7 @@ impl InputJournal {
                 };
                 SqliteStore::save_event_prompt_queue(
                     &transaction, &self.root, &self.session_id, snapshot, &edited_ids, authored,
+                    removed,
                 )?;
             }
             let admission = match (receipt, &action) {
@@ -452,72 +474,4 @@ impl InputJournal {
         }
         Ok(())
     }
-}
-
-/// Reserve a workflow input in the transaction that commits its source and owner checkpoint.
-pub(crate) fn reserve_workflow_input(
-    transaction: &rusqlite::Transaction<'_>,
-    session: &str,
-    message: &super::InputMessage,
-) -> Result<()> {
-    if SqliteStore::uses_event_prompts(transaction)? {
-        return SqliteStore::reserve_event_workflow_input(transaction, session, message);
-    }
-    ensure!(
-        !message.id.is_empty() && !message.text.trim().is_empty(),
-        "workflow input identity and text are required"
-    );
-    let payload: Option<String> = transaction
-        .query_row(
-            "SELECT payload FROM input_session WHERE session_id=?1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let mut snapshot: super::InputSnapshot = payload
-        .map(|payload| serde_json::from_str(&payload))
-        .transpose()?
-        .unwrap_or_default();
-    ensure!(
-        !snapshot.messages.iter().any(|input| input.id == message.id),
-        "workflow input was already reserved"
-    );
-    let mut message = message.clone();
-    message.revision = 1;
-    snapshot.messages.push(message.clone());
-    snapshot.revision = snapshot
-        .revision
-        .checked_add(1)
-        .context("input revision exhausted")?;
-    transaction.execute("INSERT INTO input_session(session_id,payload) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload", params![session, serde_json::to_string(&snapshot)?])?;
-    let operation = super::InputOperation {
-        id: message.id.clone(),
-        control_revision: snapshot.control_revision,
-        after_control: None,
-        action: super::InputAction::Submit {
-            message: Box::new(message.clone()),
-        },
-    };
-    let receipt = super::InputUpdate {
-        operation_id: Some(operation.id.clone()),
-        revision: snapshot.revision,
-        upsert: vec![message.clone()],
-        suspended: snapshot.suspended,
-        control_revision: snapshot.control_revision,
-        ..Default::default()
-    };
-    transaction.execute(
-        "INSERT INTO input_operation(session_id,id,request,payload) VALUES(?1,?2,?3,?4)",
-        params![
-            session,
-            operation.id,
-            serde_json::to_string(&operation)?,
-            serde_json::to_string(&receipt)?
-        ],
-    )?;
-    transaction.execute(
-        "INSERT INTO input_submitted(session_id,id) VALUES(?1,?2)",
-        params![session, message.id],
-    )?;
-    Ok(())
 }

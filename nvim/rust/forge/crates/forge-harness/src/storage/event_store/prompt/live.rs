@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 
 use crate::attachment::{Attachment, AttachmentSelection, PromptDraft};
 use crate::broker::{Clock, SystemClock};
-use crate::exchange::command::InputId;
+use crate::exchange::command::{CommandFailure, InputId};
 use crate::input::{InputDelivery, InputMessage, InputPurpose, InputRoute, InputSnapshot};
 use crate::provider::{
     SessionId, ThreadOwner, session_execution::AcceptedInputDelivery,
@@ -352,6 +352,52 @@ impl SqliteStore {
         )
     }
 
+    /// Recover the exact delivery draft of a steer already transferred to an exchange.
+    pub(crate) fn load_event_steer_draft(
+        connection: &Connection,
+        root: &Path,
+        session: &str,
+        id: &str,
+    ) -> Result<InputMessage> {
+        let prompt = super::by_id(connection, &InputId::new(id)?)?
+            .context("replacement steer has no retained prompt")?;
+        ensure!(prompt.session_id.as_str() == session, "replacement steer crosses sessions");
+        let objects = event_objects(root)?;
+        let draft = super::queue::composer_draft(
+            prompt.delivery_draft(connection)?,
+            |artifact, selection, name| editor_attachment(connection, &objects, artifact, selection, name),
+        )?;
+        Ok(InputMessage::queued(crate::input::InputDraft {
+            id: id.to_owned(),
+            text: draft.text,
+            purpose: InputPurpose::User,
+            intent: crate::input::InputIntent::Auto,
+            attachments: draft.attachments.into_iter().map(serde_json::to_value)
+                .collect::<serde_json::Result<_>>()?,
+            config: None,
+        }))
+    }
+
+    /// Save a recoverable prompt before its live owner applies the ordered command.
+    pub(crate) fn stage_event_prompt(
+        connection: &Connection, root: &Path, session: &str, message: &InputMessage,
+    ) -> Result<bool> {
+        if Self::event_prompt_is_replay(connection, root, session, message)? {
+            return Ok(false);
+        }
+        let ordinal: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(ordinal), -1) FROM prompt WHERE session_id = ?1
+             AND state IN ('queued', 'sending', 'failed')",
+            [session], |row| row.get(0),
+        )?;
+        let ordinal = u64::try_from(ordinal.checked_add(1).context("prompt queue ordinal exhausted")?)?;
+        let session_id = SessionId::from(session);
+        let queue = PromptQueue { connection, session_id: &session_id };
+        Ok(queue.admit(message, message.authored_draft(), ordinal, |file| {
+            register_attachment(connection, root, file)
+        })? == AdmissionResult::Inserted)
+    }
+
     /// Persist the current authored entries and delivery changes inside the owner's transaction.
     ///
     /// Generated inputs belong to their delivery writer. The exchange writer binds a prepared
@@ -363,6 +409,7 @@ impl SqliteStore {
         snapshot: &InputSnapshot,
         edited_ids: &HashSet<&str>,
         authored: Option<(&str, &PromptDraft)>,
+        removed: &HashSet<&str>,
     ) -> Result<()> {
         let session_id = SessionId::from(session);
         let queue = PromptQueue { connection, session_id: &session_id };
@@ -431,19 +478,26 @@ impl SqliteStore {
                 key.set_queue_order(connection, u64::try_from(ordinal)?, Some(&message.intent))?;
             }
         }
-        for saved in super::restore_queue(connection, &session_id)? {
-            if !retained.contains(saved.id.as_str()) {
-                let receipt = saved.delivery().and_then(|delivery| delivery.receipt.as_ref());
-                if saved.state == State::Sending && let Some(receipt) = receipt {
-                    let record = Self::event_prompt_receipt(root, receipt)?;
-                    if matches!(record.delivery, SubmissionState::Accepted { .. }) {
-                        let exchange = saved.exchange_id.as_ref().context("accepted prompt has no exchange")?;
-                        Self::settle_event_prompt_receipt(connection, None, exchange, &record, &saved.id, SystemClock.now_ms())?;
-                        continue;
-                    }
+        // A prompt can already be durable while its command is still outside the live queue.
+        // Only a mutation that owned the entry can remove it.
+        for id in removed.difference(&retained) {
+            let id = InputId::new(*id)?;
+            let key = PromptKey { session_id: &session_id, id: &id };
+            let Some(saved) = key.get(connection)?
+                .filter(|saved| matches!(saved.state, State::Queued | State::Sending | State::Failed))
+            else {
+                continue;
+            };
+            let receipt = saved.delivery().and_then(|delivery| delivery.receipt.as_ref());
+            if saved.state == State::Sending && let Some(receipt) = receipt {
+                let record = Self::event_prompt_receipt(root, receipt)?;
+                if matches!(record.delivery, SubmissionState::Accepted { .. }) {
+                    let exchange = saved.exchange_id.as_ref().context("accepted prompt has no exchange")?;
+                    Self::settle_event_prompt_receipt(connection, None, exchange, &record, &id, SystemClock.now_ms())?;
+                    continue;
                 }
-                queue.remove(&saved.id, receipt)?;
             }
+            queue.remove(&id, receipt)?;
         }
         Ok(())
     }
@@ -464,7 +518,8 @@ impl SqliteStore {
             crate::input::InputRejection::AlreadySubmitted,
         );
         let content = super::queue::admission_content(message, message.authored_draft(), |selected| {
-            let attachment = selection_metadata(&event_objects(root)?, selected)?;
+            let attachment = selection_metadata(&event_objects(root)?, selected)
+                .map_err(|_| CommandFailure::AttachmentUnavailable)?;
             Ok(attachment.object_id().to_owned())
         })?;
         let fingerprint = super::admission_fingerprint(
@@ -564,10 +619,12 @@ fn register_attachment_in(
     objects: &ObjectStore,
     selected: &AttachmentSelection,
 ) -> Result<String> {
-    let attachment = selection_metadata(objects, selected)?;
+    let attachment = selection_metadata(objects, selected)
+        .map_err(|_| CommandFailure::AttachmentUnavailable)?;
     let object_key = attachment.object_id();
-    let metadata = objects.path(object_key)?.metadata()?;
-    ensure!(metadata.is_file(), "retained attachment is not a regular file");
+    let metadata = objects.path(object_key)?.metadata()
+        .map_err(|_| CommandFailure::AttachmentUnavailable)?;
+    ensure!(metadata.is_file(), CommandFailure::AttachmentUnavailable);
     artifact::artifact_insert(connection, &artifact::Artifact {
         id: object_key.to_owned(),
         storage_kind: artifact::StorageKind::Object,

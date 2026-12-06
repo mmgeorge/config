@@ -37,9 +37,10 @@ pub(super) fn after_action(
             ),
         ));
     }
-    // G8: every command but a retry, which sends, is answered without waiting on cleanup.
+    // G8: Retry waits for a send. Stop returns drafts after the interrupted turn's final echoes.
+    // The at-rest check requires those two replies after the provider settles.
     for request in &after.requests {
-        if request.answer.is_none() && request.action != Action::Retry {
+        if request.answer.is_none() && !matches!(request.action, Action::Retry | Action::Stop) {
             found.push(violation(
                 "G8",
                 "request-not-answered-at-once",
@@ -185,6 +186,7 @@ fn idle(world: &World) -> bool {
             .requests
             .iter()
             .all(|request| request.answer.is_some())
+        && !world.queue.iter().any(|entry| entry.waits() && !entry.returned_by_stop)
         && (world.suspended
             || !world
                 .queue
@@ -273,10 +275,14 @@ fn accounting(editor: &Editor, world: &World) -> Vec<Violation> {
                 format!("`{text}` appears in {shown} exchanges: {}", world.summary()),
             ));
         }
-        // A waiting queue copy beside a transcript row is the resend of an unacknowledged send.
+        // An unconfirmed steer can retain history while Stop returns its text to the editor.
+        let unconfirmed_steer = world.exchanges.iter().any(|exchange| {
+            exchange.unconfirmed_steers.iter().any(|steer| steer == text)
+        });
         if shown > 0
             && let Some(entry) = queued.iter().find(|entry| entry.waits())
             && !(entry.is_resend() && accepted == 0)
+            && !(entry.returned_by_stop && unconfirmed_steer)
         {
             found.push(violation(
                 "G3",

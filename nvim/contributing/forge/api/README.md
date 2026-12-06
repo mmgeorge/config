@@ -154,6 +154,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.task.get` | [session](session.md#sessiontaskget) | Required explicit session ID |
 | `session.trace.clear` | [session](session.md#sessiontraceclear) | Required explicit session ID |
 | `session.turn.cancel` | [session](session.md#sessionturncancel) | Required explicit session ID |
+| `session.turn.interrupt` | [session](session.md#sessionturninterrupt) | Required explicit session ID |
 | `session.turn.steer` | [session](session.md#sessionturnsteer) | Required explicit session ID |
 | `settings.get` | [shared](shared.md#settingsget) | Optional explicit session ID |
 | `settings.import.apply` | [shared](shared.md#settingsimportapply) | Optional explicit session ID |

@@ -161,7 +161,8 @@ impl SqliteStore {
             // that merely reserves a source slot still waits for the original acceptance path.
             let consumed = matches!(update, MessageUpdate::Completed(_))
                 || is_user_steering && matches!(&edit.source, Some(NativeInputSourceEdit::MoveConsumed { .. }));
-            let input_id = record.input_message_id.as_deref().filter(|_| consumed);
+            let input_id = record.input_message_id.as_deref()
+                .filter(|_| consumed && record.is_user_input() && record.task_receipt.is_none());
             let now = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
             let transaction = self
                 .connection
@@ -253,8 +254,8 @@ impl SqliteStore {
                 .context("restarted input has no native submission")?;
             consume_input(
                 &transaction,
-                exchange,
-                id,
+                &exchange.id,
+                exchange.input_node(id).context("consumed steering has no canonical row")?,
                 InputProof::Restarted(submission),
             )?;
         }
@@ -298,8 +299,8 @@ impl SqliteStore {
                     .context("consumed input has no native submission")?;
                 consume_input(
                     &transaction,
-                    exchange,
-                    id,
+                    &exchange.id,
+                    exchange.input_node(id).context("consumed steering has no canonical row")?,
                     InputProof::Original {
                         submission,
                         invocation: &address.scope,
@@ -410,6 +411,24 @@ impl SqliteStore {
         if !Self::retain_event_generated_acceptance(
             &transaction, scope, &record, id.as_str(), prompt.consumption.is_consumed(),
         )? {
+            if !record.is_user_input() && record.request.input.turn().is_question_response() {
+                use crate::provider::ScopeOwner;
+                use crate::provider::submission::SubmissionState;
+
+                // The question ledger owns the transcript rows for outbox replies.
+                ensure!(
+                    record.input_message_id.as_deref() == Some(id.as_str())
+                        && record.request.owner()? == scope.owner()
+                        && record.steering_target().is_some_and(|(target, _)| target == scope)
+                        && (matches!(record.delivery, SubmissionState::Accepted { .. })
+                            || prompt.consumption.is_consumed()
+                                && matches!(record.delivery, SubmissionState::Sending { .. })),
+                    "question reply acceptance does not match its delivery receipt",
+                );
+                super::event_store::release_accepted_input_wait(&transaction, exchange, now_ms)?;
+                transaction.commit()?;
+                return Ok(());
+            }
             let dispatch = edit.filter(|_| record.steering_target().is_some_and(|(_, delivery)| {
                 delivery == crate::provider::session_execution::AcceptedInputDelivery::TurnPrompt
             })).map(|edit| {
@@ -768,18 +787,39 @@ enum InputProof<'input> {
     Restarted(&'input forge_provider_api::SubmissionId),
 }
 
-fn consume_input(
+pub(super) fn confirm_restarted_inputs(
     connection: &Connection,
     exchange: &Exchange,
-    id: &str,
+    submission: &forge_provider_api::SubmissionId,
+) -> Result<bool> {
+    let mut inputs = exchange.restarted_steering_inputs(submission).peekable();
+    if inputs.peek().is_none() {
+        return Ok(false);
+    }
+    for input in inputs {
+        let mut consumed = input.clone();
+        consumed.consumption = InputConsumption::Consumed;
+        consumed.restarted_submission = None;
+        consume_input(connection, &exchange.id, &consumed, InputProof::Restarted(submission))?;
+    }
+    let changed = connection.execute(
+        "UPDATE exchange_source_order SET revision=revision+1 WHERE exchange_id=?1",
+        [&exchange.id],
+    )?;
+    ensure!(changed == 1, "restarted input has no durable source owner");
+    Ok(true)
+}
+
+fn consume_input(
+    connection: &Connection,
+    exchange_id: &str,
+    canonical: &ExchangeInput,
     proof: InputProof<'_>,
 ) -> Result<()> {
-    let canonical = exchange
-        .input_node(id)
-        .context("consumed steering has no canonical row")?;
+    let id = &canonical.id;
     let previous: String = connection.query_row(
         "SELECT payload FROM exchange_source_node WHERE exchange_id=?1 AND node_id=?2 AND kind='source'",
-        params![exchange.id, id],
+        params![exchange_id, id],
         |row| row.get(0),
     ).context("consumed steering has no durable source row")?;
     let mut node: ExchangeNode = super::decode(&previous)?;
@@ -813,7 +853,7 @@ fn consume_input(
     );
     let changed = connection.execute(
         "UPDATE exchange_source_node SET payload=?3 WHERE exchange_id=?1 AND node_id=?2 AND payload=?4",
-        params![exchange.id, id, super::encode(&node)?, previous],
+        params![exchange_id, id, super::encode(&node)?, previous],
     )?;
     ensure!(changed == 1, "durable steering changed before consumption");
     Ok(())

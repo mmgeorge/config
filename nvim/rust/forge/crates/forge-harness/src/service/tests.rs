@@ -1558,10 +1558,9 @@ async fn queued_follow_up_hand_off_never_publishes_idle() -> Result<()> {
 
 /// Keep a goal working from a finished turn until the continuation it reserved starts.
 ///
-/// The goal reserves its continuation in task state when the turn's evidence is applied, and the
-/// continuation becomes queued input only after the finished input is removed. The hand-off
-/// predicted only queued user messages, so the session published an idle phase in between and
-/// the editor closed the status split for a frame at every goal turn.
+/// The goal retains its continuation in task state until the source exchange closes. Predicting
+/// only queued user messages left an idle phase during that hand-off and closed the editor's
+/// status split for a frame at every goal turn.
 #[tokio::test]
 async fn goal_continuation_hand_off_never_publishes_idle() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
@@ -2189,6 +2188,12 @@ async fn host_owned_input_steers_and_preserves_edit_and_pause_barriers() -> Resu
         .coordinator
         .submissions
         .apply(message("queued", InputIntent::Queue))?;
+    let failed = controller.coordinator.submissions.delivery(
+        "queued",
+        Some(crate::input::InputDelivery::Failed),
+        None,
+        Some("Earlier follow-up preparation failed".into()),
+    )?;
     controller
         .coordinator
         .submissions
@@ -2210,17 +2215,23 @@ async fn host_owned_input_steers_and_preserves_edit_and_pause_barriers() -> Resu
         Ok::<(), anyhow::Error>(())
     }
     .await?;
-    controller
-        .coordinator
-        .submissions
-        .apply(message("queued", InputIntent::Queue))?;
+    let blocked = controller.coordinator.submissions.snapshot()?.messages.into_iter()
+        .find(|message| message.id == "queued").context("failed follow-up disappeared")?;
+    assert_eq!(blocked.delivery(), crate::input::InputDelivery::Failed);
+    assert_eq!(blocked.revision, failed.upsert[0].revision);
+    let retry = controller.coordinator.submissions.apply(InputOperation {
+        id: "retry-queued".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Retry { id: blocked.id, revision: blocked.revision },
+    })?;
     controller.coordinator.submissions.apply(InputOperation {
         id: "edit".into(),
         control_revision: 0,
         after_control: None,
         action: InputAction::Reserve {
             id: "queued".into(),
-            revision: 1,
+            revision: retry.upsert[0].revision,
             reservation: "editor".into(),
         },
     })?;

@@ -1192,8 +1192,9 @@ impl AcpProvider {
             .filter(|active| active.scope == request.scope)
             .map(|active| active.cancellation.clone())
             .ok_or(ProviderError::NotConsumed)?;
+        let text = user_text(&request.input);
         let mut rendered = forge_provider_api::forge::input_block(&request.input);
-        rendered.push_str(&user_text(&request.input));
+        rendered.push_str(&text);
         let receipt = request.delivery.receipt().cloned();
         let prompt = match super::attachments::input(
             rendered,
@@ -1253,24 +1254,26 @@ impl AcpProvider {
                 return Err(error);
             }
         };
-        let mut active = session
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = active
-            .as_mut()
-            .filter(|active| active.scope == request.scope)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        active.steering_end = Some(
-            active
-                .steering_end
-                .map_or(native_end, |end| end.latest(native_end)),
-        );
+        {
+            let mut active = session
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let active = active
+                .as_mut()
+                .filter(|active| active.scope == request.scope)
+                .ok_or_else(|| {
+                    failure(
+                        ProviderOperation::TurnSteer,
+                        ProviderFailureKind::WrongInvocation,
+                    )
+                })?;
+            active.steering_end = Some(
+                active
+                    .steering_end
+                    .map_or(native_end, |end| end.latest(native_end)),
+            );
+        }
         if let Some(covered) = covered {
             let submission_id = covered.submission_id().clone();
             session
@@ -1282,6 +1285,14 @@ impl AcpProvider {
                     failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
                 })?
                 .push(covered);
+            if let super::response::PromptOutcome::Completed(_) = native_end.outcome() {
+                // ACP v1 correlates the terminal reply to this steer. Live user chunks carry no
+                // steering identity, and prose after the reply can still answer the root prompt.
+                session
+                    .state
+                    .echo_steering(&request.scope, submission_id.clone(), text)
+                    .await?;
+            }
             Ok(forge_provider_api::SteeringAcceptance::Journaled { submission_id })
         } else {
             Ok(forge_provider_api::SteeringAcceptance::Context)

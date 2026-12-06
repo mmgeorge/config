@@ -27,6 +27,7 @@ impl ExchangeDriver {
             foreground,
             command,
             command_messages,
+            pending_wake,
             deferred_publications,
             tasks:
                 RunningTasks {
@@ -39,8 +40,15 @@ impl ExchangeDriver {
         } = state;
         match wake {
             CommandEvent::Input(prepared) => {
-                let Some(ActiveCommand::Input(run)) = command.take() else {
-                    unreachable!("input evidence belongs to the active input command")
+                let run = match command.as_mut() {
+                    Some(ActiveCommand::NativeCommand(native)) => native.handoff_input.take()
+                        .expect("input evidence belongs to the steering handoff"),
+                    _ => {
+                        let Some(ActiveCommand::Input(run)) = command.take() else {
+                            unreachable!("input evidence belongs to the active input command")
+                        };
+                        run
+                    }
                 };
                 self.finish_input(
                     run,
@@ -313,6 +321,7 @@ impl ExchangeDriver {
                     Ok(TaskCommandProgress::DeliverInput(start)) => {
                         let start = *start;
                         let output = command_messages.clone();
+                        let from_queue = start.message.route().is_some();
                         let input = InputRevision {
                             id: crate::exchange::command::InputId::new(start.message.id.clone())
                                 .expect("task input identity was validated before its claim"),
@@ -324,10 +333,10 @@ impl ExchangeDriver {
                             start.capabilities.execution,
                             start.capabilities.control,
                             output.clone(),
+                            None,
                             services,
                         ));
-                        // The committed task state precedes its input, so the editor never draws
-                        // a paused task beside the queued input that resuming it scheduled.
+                        // Publish the new task revision before reporting its confirmed dispatch.
                         publish_task_state(
                             command_messages.as_ref(),
                             services,
@@ -336,18 +345,7 @@ impl ExchangeDriver {
                             &id,
                             step,
                         );
-                        // Retain native preparation before notifications can fail or observers disappear.
-                        for update in start.updates {
-                            publish_input_observation(
-                                update,
-                                output.as_ref(),
-                                services,
-                                trace,
-                                session_id,
-                                step,
-                            );
-                        }
-                        if let Ok(snapshot) = services.input.snapshot() {
+                        if from_queue && let Ok(snapshot) = services.input.snapshot() {
                             publish_input_observation(
                                 crate::input::InputUpdate {
                                     revision: snapshot.revision,
@@ -602,6 +600,34 @@ impl ExchangeDriver {
                 let Some(ActiveCommand::NativeCommand(mut run)) = command.take() else {
                     unreachable!("native policy evidence belongs to the active policy command")
                 };
+                if !*closed && !self.commands.storage_unavailable()
+                    && run.preparing_steering_replacement()
+                    && matches!(event, crate::exchange::native_command::NativeCommandEvent::Ready)
+                {
+                    // The native interrupt has settled. Apply already-admitted input before
+                    // freezing the replacement, using the ordinary submit path and FIFO order.
+                    if let Ok(received) = self.receiver.try_recv() {
+                        debug_assert!(pending_wake.is_none());
+                        *pending_wake = Some(DriverWake::Event(Box::new(Some(received))));
+                        *command = Some(ActiveCommand::NativeCommand(run));
+                        return WakeEnd::RestartStep;
+                    }
+                    if self.commands.next_command().is_some_and(|command| matches!(command,
+                        Command::Input(super::super::super::command::InputCommand::Submit(input))
+                            if matches!(input.target, super::super::super::command::InputSubmissionTarget::Conversation
+                                | super::super::super::command::InputSubmissionTarget::StatusDiff { .. })))
+                        && let Some(input) = self.commands.start(None, trace, session_id, step)
+                    {
+                        run.handoff_input = Some(InputCommandRun::start(input, services));
+                        *command = Some(ActiveCommand::NativeCommand(run));
+                        return WakeEnd::RestartStep;
+                    }
+                    if self.execution_state == ExecutionState::Ready && self.commands.pending_stop().is_some() {
+                        *command = Some(ActiveCommand::NativeCommand(run));
+                        self.command_start(env, state, step, *closed, true, foreground_status).await;
+                        return WakeEnd::RestartStep;
+                    }
+                }
                 let id = run.command.record.request.id.clone();
                 trace.record(session_id, "exchange.command.event", serde_json::json!({
                         "command_id":id.as_str(),"sequence":run.command.record.sequence,"event":event.name(),"update_step":step,"compaction_id":run.compaction_id().map(|id| id.as_str()),
@@ -657,6 +683,7 @@ impl ExchangeDriver {
                         *command = Some(ActiveCommand::NativeCommand(run));
                     }
                     Ok(NativeCommandProgress::Replacement(replacement)) => {
+                        publish_control(replacement.events, None, env.context(step), &id);
                         let messages = command_messages.clone();
                         let (completion, response) = oneshot::channel::<Result<DispatchResult>>();
                         let id = replacement.id;

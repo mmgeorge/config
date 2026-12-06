@@ -38,7 +38,7 @@ pub(super) mod session;
 pub(crate) use session::InheritedForkCheckpoint;
 pub(super) use schema::HISTORY_SCHEMA;
 mod steering;
-pub(super) use steering::{dispatch_source, retain_steering_source_slot};
+pub(super) use steering::{confirm_resumed_steering_at_start, dispatch_source, retain_steering_source_slot};
 mod tool;
 pub use tool::changes::IndexedFileChanges;
 mod transcript;

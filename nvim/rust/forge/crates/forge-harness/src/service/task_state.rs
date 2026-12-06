@@ -411,17 +411,12 @@ fn capture_continuation(
     let snapshot = controller.observer.snapshot()?;
     let current = snapshot.session.active_task.as_ref();
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let indexed_exchange = |selected: Option<&str>| -> Result<Option<crate::broker::ExchangeContinuationSource>> {
+    let indexed_exchange = |id: &str| -> Result<Option<crate::broker::ExchangeContinuationSource>> {
         store.read_snapshot(|| {
-            let id = match selected {
-                Some(id) => Some(id.to_owned()),
-                None => store.latest_exchange_frontier(&snapshot.session.id)?.map(|exchange| exchange.id),
-            };
-            let Some(id) = id else { return Ok(None); };
-            if !store.is_root_exchange(&snapshot.session.id, &id)? {
+            if !store.is_root_exchange(&snapshot.session.id, id)? {
                 return Ok(None);
             }
-            store.load_exchange_metadata(&id)?
+            store.load_exchange_metadata(id)?
                 .as_ref()
                 .map(|exchange| crate::broker::ExchangeContinuationSource::capture(exchange, current))
                 .transpose()
@@ -491,7 +486,7 @@ fn capture_continuation(
             ContinuationTargetIngress::Interaction { .. } => {
                 let retained;
                 let exchange = if store.uses_event_history() {
-                    retained = indexed_exchange(Some(id))?;
+                    retained = indexed_exchange(id)?;
                     retained.as_ref()
                 } else {
                     snapshot.continuation_source.iter().find(|exchange| exchange.selection.id().as_str() == id)
@@ -528,24 +523,7 @@ fn capture_continuation(
             Default::default(),
         )?)
     } else {
-        let retained;
-        let exchange = if store.uses_event_history() {
-            retained = indexed_exchange(None)?;
-            retained.as_ref()
-        } else {
-            snapshot.continuation_source.last()
-        }
-            .context("continuation source exchange is missing")?;
-        let selection = exchange.selection.clone();
-        ensure!(exchange.settled, "continuation source has not settled");
-        ensure!(
-            ingress
-                .completed_turn
-                .as_ref()
-                .is_none_or(|turn| turn == selection.completed_turn()),
-            "selected completed turn changed"
-        );
-        WorkflowContinuationTarget::Exchange(selection)
+        anyhow::bail!("Continue requires a question target or a plan awaiting review");
     };
     Ok(WorkflowContinuationRequest {
         target,

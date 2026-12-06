@@ -92,7 +92,6 @@ local function native_host_fixture()
       elseif params.operation == "background_terminals" then result = { supported = false }
       elseif params.operation == "sync" then
         result = { patch = {}, status = document_snapshot(params.document .. ":status", "Waiting") }
-      elseif params.operation == "staging" then result = { updated = true }
       elseif params.operation == "close" then result = { closed = true }
       else result = { patch = {} } end
     else error("Unexpected native request: " .. method) end

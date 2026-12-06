@@ -154,15 +154,13 @@ end
 ---Cancel the root exchange independently of the selected child timeline.
 ---@param state table
 ---@param reserved? ForgeReservedStop Identity a key handler reserved for this stop before it could run.
----@param steering? string[] Pending steering to send after the native interrupt.
-local function cancel_exchange(state, reserved, steering)
+local function cancel_exchange(state, reserved)
   local session_id = state.session and state.session.id
   if reserved and reserved.input ~= state.input then
     M.withdraw_reserved_stop(reserved)
     reserved = nil
   end
-  local supersedes = not steering and state.stop_request_id and state.stop_request_id == state.steering_interrupt_id
-  if not session_id or (state.stop_request_id and not supersedes) then
+  if not session_id or state.stop_request_id then
     if reserved then M.withdraw_reserved_stop(reserved) end
     return
   end
@@ -174,7 +172,7 @@ local function cancel_exchange(state, reserved, steering)
   local foreground_id = state.activity and state.activity.foreground_id
   local check_run_id
   local terminals_visible
-  if not steering and #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
+  if #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
     if state.checks_running and (not foreground_id or not activity.turn_running(state)) then
       check_run_id = state.active_check_run
     elseif state.activity then
@@ -186,16 +184,14 @@ local function cancel_exchange(state, reserved, steering)
   end
   if state.input then state.input.pause_operation_id = operation_id end
   state.stop_request_id = operation_id
-  state.steering_interrupt_id = steering and operation_id or nil
   client.request({ session_id = session_id, method = "session.turn.cancel",
-    params = { operation_id = operation_id, restore_prompt_if_no_output = not steering,
+    params = { operation_id = operation_id, restore_prompt_if_no_output = true,
       foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
-      steering_input_ids = steering,
       terminals_visible = terminals_visible,
       last_foreground_id = state.activity and state.activity.last_foreground_id } }, function(result, failure)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
       or state.stop_request_id ~= operation_id then return end
-    state.stop_request_id, state.steering_interrupt_id = nil, nil
+    state.stop_request_id = nil
     -- The reply holds the queue as the Stop committed it. Apply it before the Stop reads as
     -- settled, because the matching `input_changed` event can arrive after this reply.
     if state.input and result and type(result.input) == "table" and type(result.input.revision) == "number" then
@@ -212,7 +208,15 @@ local function cancel_exchange(state, reserved, steering)
         state.input.pause_operation_id = previous_control
       end
     end
-    if failure then notifications.error(failure, steering and "Harness interrupt" or "Harness cancellation") end
+    if result and type(result.restored_drafts) == "table"
+      and require("forge.views.harness.composer_draft").prepend_restored(state.composer_buf, result.restored_drafts)
+      and state.input and type(result.restored_draft_ids) == "table" then
+      -- The host keeps a recovery copy until the composer has the draft.
+      for _, draft in ipairs(result.restored_draft_ids) do
+        input_state.perform(state, { kind = "remove", id = draft.id, revision = draft.revision })
+      end
+    end
+    if failure then notifications.error(failure, "Harness cancellation") end
     if harness_state() == state then M.render() end
   end)
 end
@@ -569,21 +573,18 @@ render_status_hint = function(state)
     end
   end
   if state.presentation and state.presentation.transcript then
+    local recoverable = vim.tbl_filter(function(entry) return entry.local_only and entry.draft_state ~= "pending" end,
+      state.queue or {})
     local status_context = {
       restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
       message_notice = diagnostic.get(state, "execution_notice", "warning"),
       status_notice = require("forge.views.harness.health").notice(state),
       questions = state.questions,
-      can_interrupt_steering = function() return M.interrupt_steering_ids(state) ~= nil end,
+      can_interrupt_steering = function() return M.can_interrupt_steering(state) end,
+      recoverable_drafts = #recoverable > 0
+        and queue_editor.staging(state, composer_text(state.composer_buf), recoverable) or nil,
+      queue_pause_hint = M.paused_queue_hint(state),
     }
-    if state.presentation.set_staging then
-      -- A claimed follow-up keeps its row until the transcript shows its prompt, where the host
-      -- drops the staged copy in the same publication; hiding it at the claim closed the split
-      -- and reopened it one frame later.
-      local follow_ups = vim.list_extend(vim.list_slice(state.pending_handoff or {}), state.queue or {})
-      state.presentation.set_staging(queue_editor.staging(state, composer_text(state.composer_buf), follow_ups),
-        queue_editor.staging(state, nil, state.pending_steer or {}), M.paused_queue_hint(state))
-    end
     if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
       state.presentation.status_view:render(status_context, M.command_set())
     end
@@ -893,7 +894,10 @@ local function on_event(event, payload)
   -- A `document_changed` patch does not invalidate a state read: the read's `timeline_revision`
   -- comparison already rejects a snapshot older than the patch. Counting it would discard and
   -- reissue every read that overlaps a streamed patch.
-  if event == "input_received" then input_state.received(state, payload) return end
+  if event == "input_received" then
+    schedule_render()
+    return
+  end
   local changes_session = event ~= "provider_event" and event ~= "input_changed"
     and event ~= "activity_changed" and event ~= "command_completed" and event ~= "document_changed"
   if event == "provider_event" then
@@ -953,9 +957,6 @@ local function on_event(event, payload)
     end
     if adopt_status and type(payload.checks_running) == "boolean" then
       state.checks_running = payload.checks_running
-    end
-    if adopt_status and (payload.status or type(payload.checks_running) == "boolean") then
-      require("forge.views.harness.input_state").status_changed(state)
     end
     if adopt_status and payload.active_check_run ~= nil then
       if payload.active_check_run == vim.NIL then state.active_check_run = nil
@@ -1488,7 +1489,7 @@ function M.reserve_stop()
   local state = harness_state()
   local input = state.input
   if not input or state.host_error or state.selected_agent_run_id
-    or (state.stop_request_id and state.stop_request_id ~= state.steering_interrupt_id)
+    or state.stop_request_id
     or not (state.session and state.session.id) then
     return nil
   end
@@ -1520,33 +1521,21 @@ function M.cancel_turn(reserved)
   cancel_exchange(state, reserved)
 end
 
----Capture local and acknowledged steering for the visible root foreground.
+---Read the host's interrupt availability for the visible root foreground.
 ---@param state ForgeHarnessPresentationState
----@return string[]?
-function M.interrupt_steering_ids(state)
-  if state.selected_agent_run_id or state.stop_request_id or not activity.turn_running(state)
-    or not (state.session and state.activity and state.activity.foreground_id and state.input
-      and not state.input.suspended and state.capability and state.capability.native_steer) then return nil end
-  local ids, seen = {}, {}
-  local function include(id)
-    if type(id) ~= "string" or seen[id] then return end
-    ids[#ids + 1], seen[id] = id, true
-  end
-  local view = state.presentation and state.presentation.status_view
-  for _, block in ipairs(view and view.snapshot and view.snapshot.block or {}) do
-    for _, id in ipairs(block.metadata and block.metadata.steering_input_ids or {}) do include(id) end
-  end
-  for _, entry in ipairs(state.pending_steer or {}) do
-    if not entry.error and entry.purpose and entry.purpose.kind == "user" then include(entry.id) end
-  end
-  if #ids > 0 then return ids end
+---@return boolean
+function M.can_interrupt_steering(state)
+  return not state.selected_agent_run_id and not state.stop_request_id
+    and state.presentation ~= nil and state.presentation.can_interrupt_steering == true
 end
 
 ---Interrupt the observed root turn and give its pending steering first delivery.
 function M.interrupt_turn()
   local state = harness_state()
-  local ids = M.interrupt_steering_ids(state)
-  if ids then cancel_exchange(state, nil, ids) end
+  if not state.session or state.selected_agent_run_id or state.host_error then return end
+  client.request({ session_id = state.session.id, method = "session.turn.interrupt" }, function(_, failure)
+    if failure then notifications.error(failure, "Harness interrupt") end
+  end)
 end
 function M.compact(completed)
   if not (harness_state().capability and harness_state().capability.native_compact) then
@@ -3560,9 +3549,8 @@ function M.command_set()
       or not presentation.ready or presentation.closed or presentation.failure then return end
     presentation.selection.start()
   end)
-  -- Keys that read the draft wait for any paste that preceded them in the terminal stream.
-  -- The queue control is captured at the key, so a send pressed before an interrupt that overtakes
-  -- its deferred step still follows the pause the user saw rather than that interrupt.
+  -- Composer keys wait for paste callbacks queued before them. Capture the queue control at the
+  -- key so a later Stop reservation cannot change which pause a deferred submission follows.
   local function after_paste(action)
     return require("forge.views.harness.composer_draft").after_pending_paste(function()
       return harness_state().composer_buf
@@ -3601,10 +3589,28 @@ function M.command_set()
     -- An interrupt pauses the queue; with no failed message to retry, the key resumes it.
     if state.input and state.input.suspended and #(state.queue or {}) > 0 then input_state.resume(state) end
   end)
-  command_set.register(set, "cancel", M.cancel_turn)
+  command_set.register(set, "cancel", function()
+    local state = harness_state()
+    local buffer = state.composer_buf
+    if vim.api.nvim_get_current_buf() ~= buffer then M.cancel_turn() return end
+    local session_id, epoch = state.session and state.session.id, state.runtime_epoch
+    local agent_id = state.selected_agent_run_id
+    local reserved = M.reserve_stop()
+    -- Run behind any paste and submit callbacks queued by earlier keys. Unlike submit, Stop is
+    -- independent of edits made to the draft while the callback was waiting.
+    vim.schedule(function()
+      if state == harness_state() and state.composer_buf == buffer and vim.api.nvim_buf_is_valid(buffer)
+        and (state.session and state.session.id) == session_id and state.runtime_epoch == epoch
+        and state.selected_agent_run_id == agent_id then
+        M.cancel_turn(reserved)
+      elseif reserved then
+        M.withdraw_reserved_stop(reserved)
+      end
+    end)
+  end)
   command_set.register(set, "interrupt", M.interrupt_turn, { bind_while_disabled = true, enabled = function(context)
     if context.can_interrupt_steering then return context.can_interrupt_steering() end
-    return M.interrupt_steering_ids(harness_state()) ~= nil
+    return M.can_interrupt_steering(harness_state())
   end })
   command_set.register(set, "toggle_write", M.toggle_write)
   command_set.register(set, "previous_prompt", function() M.jump_prompt(-1) end)

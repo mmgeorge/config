@@ -44,6 +44,8 @@ pub(super) enum StopIntent {
     Cancel(CancelledInputPolicy),
     /// Park affected root work for owner-controlled reconfiguration and replacement dispatch.
     Reconfigure { children: ChildCollectionPolicy },
+    /// Interrupt the active root turn for steering while its checks and children keep running.
+    SteeringInterrupt,
     /// Restart the root after its tool work settled, preserving independently owned resources.
     WriteScope,
 }
@@ -59,7 +61,7 @@ impl StopIntent {
     fn collected_status(self, command_running: bool) -> Option<super::ExchangeCollection> {
         match self {
             Self::Cancel(_) => Some(super::ExchangeCollection::Settling),
-            Self::Reconfigure { .. } | Self::WriteScope => {
+            Self::Reconfigure { .. } | Self::SteeringInterrupt | Self::WriteScope => {
                 command_running.then_some(super::ExchangeCollection::Settling)
             }
         }
@@ -69,15 +71,21 @@ impl StopIntent {
         match self {
             Self::Cancel(_) => ChildCollectionPolicy::Collect,
             Self::Reconfigure { children } => children,
-            Self::WriteScope => ChildCollectionPolicy::Preserve,
+            Self::SteeringInterrupt | Self::WriteScope => ChildCollectionPolicy::Preserve,
         }
+    }
+
+    fn collects_checks(self) -> bool {
+        matches!(self, Self::Cancel(_) | Self::Reconfigure { .. })
     }
 
     /// Get retraction intent; internal reconfiguration never restores the user's draft.
     fn input(self) -> CancelledInputPolicy {
         match self {
             Self::Cancel(input) => input,
-            Self::Reconfigure { .. } | Self::WriteScope => CancelledInputPolicy::Retain,
+            Self::Reconfigure { .. } | Self::SteeringInterrupt | Self::WriteScope => {
+                CancelledInputPolicy::Retain
+            }
         }
     }
 }
@@ -466,10 +474,10 @@ impl ExchangeStop {
                                 .map_err(transition_failure)?,
                         ))
                     }
-                    StopIntent::Reconfigure { .. } | StopIntent::WriteScope => None,
+                    StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => None,
                 };
                 let checks =
-                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)) && !matches!(self.intent, StopIntent::WriteScope))
+                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)) && self.intent.collects_checks())
                         .map_err(transition_failure)?;
                 let TransitionStage::Preparing { ownership } =
                     std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -527,7 +535,7 @@ impl ExchangeStop {
                             StopIntent::Cancel(_) => {
                                 crate::broker::ForegroundCollection::Cancel(self.intent.input())
                             }
-                            StopIntent::Reconfigure { .. } | StopIntent::WriteScope => {
+                            StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => {
                                 crate::broker::ForegroundCollection::Restart
                             }
                         }),
@@ -842,7 +850,7 @@ impl ExchangeStop {
         RetainedTransition {
             stage: self.stage,
             intent: self.intent,
-            collect_checks: !matches!(self.id, TransitionIdentity::Input(_)) && !matches!(self.intent, StopIntent::WriteScope),
+            collect_checks: !matches!(self.id, TransitionIdentity::Input(_)) && self.intent.collects_checks(),
             child_operation: matches!(self.intent, StopIntent::Cancel(_)).then_some(self.id),
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
@@ -1286,7 +1294,7 @@ impl TransitionReporting {
         let policy = match (id, intent) {
             (TransitionIdentity::Shutdown(_), _) => Some(forge_provider_api::CleanupPolicy::Close),
             (_, StopIntent::Cancel(_)) => Some(forge_provider_api::CleanupPolicy::Cancellation),
-            (_, StopIntent::Reconfigure { .. } | StopIntent::WriteScope) => None,
+            (_, StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope) => None,
         };
         Self {
             admitted_at,
@@ -1414,7 +1422,7 @@ fn collection_completed_signal(
     });
     let disposition = match intent {
         StopIntent::Cancel(_) => crate::broker::ForegroundCollection::Cancel(intent.input()),
-        StopIntent::Reconfigure { .. } | StopIntent::WriteScope => crate::broker::ForegroundCollection::Restart,
+        StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => crate::broker::ForegroundCollection::Restart,
     };
     crate::broker::ForegroundSignal::CollectionCompleted(disposition, withdrawn)
 }

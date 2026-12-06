@@ -164,6 +164,32 @@ T["admission_queue"] = function()
   assert(writes[#writes].params.label == "startup-waiting", "initialized request never reached transport")
   respond(writes[#writes])
   wait_until(function() return results["startup-waiting"] end, "startup-waiting reply did not complete")
+
+  client.host_stop("startup fixture complete")
+  wait_until(function() return not client._client.process end, "startup fixture host did not stop")
+  start()
+  offset = #writes
+  for index = 1, 252 do ordinary("composer-ordinary-" .. index) end
+  wait_until(function() return #writes == offset + 252 end, "ordinary admission did not fill")
+  local function submit(label)
+    client.request({ session_id = "admission", method = "session.input.apply", params = {
+      id = label, action = { kind = "submit", message = { id = label, text = label, intent = "auto" } },
+    } }, record(label))
+  end
+  submit("before-stop")
+  client.request({ session_id = "admission", method = "session.turn.cancel", params = { operation_id = "stop" } },
+    record("stop"))
+  submit("after-stop")
+  control("unrelated-control")
+  wait_until(function() return #writes > offset + 252 end, "reserved control request did not reach transport")
+  eq(writes[offset + 253].params.label, "unrelated-control")
+  respond(writes[offset + 1])
+  wait_until(function() return #writes >= offset + 255 end, "submit and stop did not reach transport in order")
+  eq(writes[offset + 254].params.id, "before-stop")
+  eq(writes[offset + 255].method, "session.turn.cancel")
+  respond(writes[offset + 2])
+  wait_until(function() return #writes >= offset + 256 end, "the submission after Stop waited for its reply")
+  eq(writes[offset + 256].params.id, "after-stop")
 end
 
 T["callback_isolation"] = function()

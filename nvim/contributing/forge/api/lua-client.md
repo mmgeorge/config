@@ -71,6 +71,12 @@ end)
 
 When the target has a registered Harness presentation, the callback runs in that presentation's context and then restores the previous active presentation. Unregistered targets still retain the explicit wire ID. The transport never substitutes the active presentation's ID.
 
+The composer submits one `session.input.apply` request for Ctrl-S or Ctrl-Q.
+On `input_received`, it refreshes `session.document` with the usual `sync`
+operation. The host has the submitted text and can show pending rows while
+the execution owner is busy. Lua keeps the captured draft for intake failure
+and restores it only when the composer is free.
+
 ### Creation and discovery
 
 Discovery has no target. Creation returns the new ID. Omitting `source_session_id` creates from configured defaults rather than inheriting from the active view.
@@ -111,6 +117,19 @@ surface closes or changes context. A preview needs only the host connection.
 `generation_request` consumes `repository.generation.progress` and translates model/status events into `on_model` calls. A direct request can use its third argument to receive the same method-owned progress payload. Request progress is correlated by request ID. Session and document events use separate subscriptions below.
 
 There is no transport-wide cancel handle. Cancellation uses a documented operation such as `session.turn.cancel` or a generation operation's cancel action. Cancellation is itself asynchronous. A request that reports cancellation can still have committed effects documented by its service.
+
+When `session.turn.cancel` returns drafts, `restored_drafts` holds
+ordered text and attachments. The matching `restored_draft_ids` hold the
+identities and revisions of the host's recovery copies. The editor prepends
+the drafts to the current composer and removes those copies through
+`session.input.apply` after the merge succeeds. An editor that disconnects
+before the merge can still recover the saved drafts from the queue.
+When Stop interrupts active work, the owner publishes stopped activity
+immediately. The draft reply follows provider collection and any early
+conversation rewind. The opening draft comes first if Stop retracts it or
+successfully rewinds its exchange.
+
+`session.turn.interrupt` takes the session ID and needs no turn or input IDs from Lua. Rust captures the active root invocation and includes any earlier steers still in command intake, queued steers, and steers waiting for a provider echo. The owner revalidates that invocation before interrupting it. The reply reports the command outcome. The status and timeline update through the session document publications.
 
 ### Mutation outcomes
 

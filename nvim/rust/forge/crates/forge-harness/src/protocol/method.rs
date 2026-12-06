@@ -189,6 +189,8 @@ pub enum RuntimeMethod {
     HostShutdown,
     #[serde(rename = "session.turn.cancel")]
     SessionTurnCancel,
+    #[serde(rename = "session.turn.interrupt")]
+    SessionTurnInterrupt,
     #[serde(rename = "session.turn.steer")]
     SessionTurnSteer,
     #[serde(rename = "session.approval.resolve")]

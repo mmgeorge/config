@@ -261,10 +261,11 @@ impl TaskCommandRun {
             Some(TaskCommandCheckpoint::WorkflowInputPending {
                 task: Some(task), ..
             }) => task,
-            Some(
-                TaskCommandCheckpoint::WorkflowInputPending { task: None, .. }
-                | TaskCommandCheckpoint::Control { .. },
-            )
+            Some(TaskCommandCheckpoint::WorkflowInputPending { task: None, input }) => {
+                services.questions.retire_explicit_continuation(input.as_str())?;
+                return Ok(false);
+            }
+            Some(TaskCommandCheckpoint::Control { .. })
             | None => return Ok(false),
         };
         let Some(current) = services.tasks.current()? else {
@@ -924,14 +925,6 @@ impl TaskCommandRun {
                 };
                 self.transition.take();
                 self.control.take();
-                if let TaskCommitResult::ScheduleInput(
-                    TaskCommandCheckpoint::WorkflowInputPending { input, .. },
-                ) = &committed {
-                    services
-                        .input
-                        .refresh_workflow_reservation(input.as_str())
-                        .map_err(OperationFailure::Domain)?;
-                }
                 services.input.changed.notify_one();
                 // Parked collection defers the final checkpoint to the next admission. A finite
                 // control that removed the task schedules none, so the collected exchange would
@@ -1676,73 +1669,21 @@ impl TaskCommandRun {
                 return Err(TaskSynchronizationFailure::TargetChanged);
             }
             if workflow && expected_task.is_none() {
-                let Command::ContinueWorkflow(request) = &self.command.record.request.command
-                else {
-                    unreachable!("workflow checkpoint retains ContinueWorkflow");
-                };
-                let source = match &request.target {
-                    super::command::WorkflowContinuationTarget::Exchange(source) => source,
-                    super::command::WorkflowContinuationTarget::Questions(
-                        super::command::QuestionContinuationSelection {
-                            workflow: super::command::QuestionWorkflow::Exchange(source),
-                            ..
-                        },
-                    ) => source,
-                    _ => return Err(TaskSynchronizationFailure::TargetChanged),
-                };
-                let store = crate::storage::HistoryReader::current(&services.root)
-                    .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?;
-                let exchange = store
-                    .load_exchange(source.id().as_str())
+                return super::question_input::pending_explicit_continuation(services)
                     .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
-                    .ok_or(TaskSynchronizationFailure::TargetChanged)?;
-                source
-                    .validate(&exchange, None)
-                    .map_err(|_| TaskSynchronizationFailure::TargetChanged)?;
-            }
-            let mut updates = Vec::new();
-            if !workflow {
-                match super::task_input::reconcile(services)
-                    .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
-                {
-                    super::task_input::TaskInputProduction::Updated(produced) => {
-                        updates.extend(produced)
-                    }
-                    super::task_input::TaskInputProduction::Idle => {}
-                    super::task_input::TaskInputProduction::ContinuationCancelled { .. }
-                    | super::task_input::TaskInputProduction::Superseded => {
-                        return Err(TaskSynchronizationFailure::TargetChanged);
-                    }
-                }
+                    .filter(|message| message.id == expected_input.as_str())
+                    .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable);
             }
             let snapshot = services
                 .input
                 .snapshot()
                 .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?;
-            let selected = snapshot
-                .messages
-                .iter()
-                .find(|message| {
-                    message.id == expected_input.as_str()
-                        && (workflow || matches!(&message.purpose,
-                    crate::input::InputPurpose::TaskEntry { revision, id, .. }
-                    | crate::input::InputPurpose::TaskContinuation { revision, id, .. }
-                    if expected_task.as_ref().is_some_and(|task| revision == task.revision()) && id.as_str() == expected_input.as_str()))
-                })
-                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)?;
-            let message = services
-                .input
-                .claim(
-                    &selected.id,
-                    selected.revision,
-                    crate::input::InputRoute::Turn,
-                )
+            super::task_input::pending(services, current.as_ref(), &snapshot)
                 .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
-                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)?
-                .message;
-            Ok((message, updates))
+                .filter(|message| message.id == expected_input.as_str())
+                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)
         })();
-        let (message, updates) = match prepared {
+        let message = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => return Ok(self.failed(failure)),
         };
@@ -1755,7 +1696,6 @@ impl TaskCommandRun {
             TaskInputStart {
                 message,
                 capabilities,
-                updates,
             },
         )))
     }
@@ -2053,7 +1993,6 @@ pub(super) struct TaskDeliveryCapabilities {
 pub(super) struct TaskInputStart {
     pub(super) message: crate::input::InputMessage,
     pub(super) capabilities: TaskDeliveryCapabilities,
-    pub(super) updates: Vec<crate::input::InputUpdate>,
 }
 
 /// Identify whether a saved-plan mutation also owns the current task lifecycle.

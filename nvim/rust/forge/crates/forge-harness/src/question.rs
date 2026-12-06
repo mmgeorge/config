@@ -264,7 +264,7 @@ enum ReplyGrouping {
     ByTask,
 }
 
-/// Retain user input until the independent input journal acknowledges admission.
+/// Retain the exact committed user reply until its provider receipt confirms delivery.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct QuestionOutbox {
     pub(crate) id: String,
@@ -277,6 +277,19 @@ pub(crate) struct QuestionOutbox {
     pub(crate) additional_replies: Vec<forge_provider_api::QuestionReply>,
 }
 
+/// Preserve the one-off input authorized by an explicit question Continue.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct QuestionContinuationInput {
+    pub(crate) id: crate::exchange::command::InputId,
+    pub(crate) exchange: crate::exchange::command::ExchangeContinuationSelection,
+    pub(crate) instruction: forge_provider_api::forge::TurnInput,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TargetedClarification {
+    message: crate::input::InputMessage,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct QuestionState {
     #[serde(skip)]
@@ -286,6 +299,10 @@ struct QuestionState {
     #[serde(skip)]
     opening_tool: Option<crate::exchange::QuestionToolCall>,
     outbox: Vec<QuestionOutbox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explicit_continuation: Option<QuestionContinuationInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clarification_outbox: Vec<crate::input::InputMessage>,
     /// Exact completed tool-wait answers, keyed by their immutable ordered question identities.
     #[serde(default)]
     wait_results: BTreeMap<String, Vec<QuestionRecord>>,
@@ -372,10 +389,78 @@ impl QuestionController {
         journal::exchange_questions(&connection, &self.session_id, exchange_id)
     }
 
-    /// Get user messages that have not yet entered the input journal.
+    /// Get committed replies that have not yet been acknowledged by the provider.
     pub(crate) fn outbox(&self) -> Result<Vec<QuestionOutbox>> {
         let connection = self.writer.connection()?;
-        Ok(journal::load_state(&connection, &self.session_id)?.outbox)
+        Ok(journal::continuation_state(&connection, &self.session_id)?.1.outbox)
+    }
+
+    /// Read the durable result of a clarification submitted through targeted input intake.
+    pub(crate) fn has_clarification_operation(&self, id: &str) -> Result<bool> {
+        let connection = self.writer.connection()?;
+        let Some(receipt) = journal::operation(&connection, &self.session_id, id)? else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_str::<TargetedClarification>(&receipt.request).is_ok()
+            || serde_json::from_str::<QuestionCommand>(&receipt.request)
+                .is_ok_and(|command| matches!(command.action, QuestionAction::Clarify { .. })))
+    }
+
+    /// Commit a plan or exchange clarification and its retry receipt in the question ledger.
+    pub(crate) fn submit_targeted_clarification(
+        &self,
+        operation_id: &str,
+        message: &crate::input::InputMessage,
+    ) -> Result<()> {
+        let request = serde_json::to_string(&TargetedClarification { message: message.clone() })?;
+        let mut connection = self.writer.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)? {
+            ensure!(receipt.request == request, "clarification operation was reused with different input");
+            return Ok(());
+        }
+        let mut state = journal::load_state(&transaction, &self.session_id)?;
+        ensure!(
+            !state.clarification_outbox.iter().any(|entry| entry.id == message.id),
+            "clarification input identity is already in use",
+        );
+        state.clarification_outbox.push(message.clone());
+        let revision = advance_revision(&mut state)?;
+        journal::save(&transaction, &self.session_id, &state)?;
+        journal::record_operation(&transaction, &self.session_id, operation_id, &request, revision)?;
+        transaction.commit()?;
+        self.changed.send_replace(revision);
+        Ok(())
+    }
+
+    pub(crate) fn clarification_outbox(&self) -> Result<Vec<crate::input::InputMessage>> {
+        let connection = self.writer.connection()?;
+        Ok(journal::continuation_state(&connection, &self.session_id)?.1.clarification_outbox)
+    }
+
+    pub(crate) fn retire_targeted_clarification(&self, id: &str) -> Result<()> {
+        self.update(|state| {
+            state.clarification_outbox.retain(|message| message.id != id);
+            Ok(())
+        })
+    }
+
+    /// Replies retained by a Stop can join the next turn once it accepts steering.
+    pub(crate) fn outbox_for_delivery(&self, can_steer: bool) -> Result<Vec<QuestionOutbox>> {
+        if can_steer {
+            return self.outbox();
+        }
+        let connection = self.writer.connection()?;
+        let (_, mut state) = journal::continuation_state(&connection, &self.session_id)?;
+        if state.outbox.is_empty() || state.cancelled_exchanges.is_empty() {
+            return Ok(state.outbox);
+        }
+        let snapshot = journal::snapshot(&connection, &self.session_id)?;
+        state.outbox.retain(|message| !snapshot.questions.iter().any(|question| {
+            question.id == message.question_id
+                && state.cancelled_exchanges.contains(&question.exchange_id)
+        }));
+        Ok(state.outbox)
     }
 
     /// Reject queued answer delivery after its originating execution was cancelled.
@@ -402,10 +487,41 @@ impl QuestionController {
         )?)
     }
 
-    /// Acknowledge durable input admission; provider delivery remains independently tracked.
+    /// Remove the reply after its provider receipt confirms acceptance.
     pub(crate) fn admitted(&self, id: &str) -> Result<()> {
         self.update(|state| {
             state.outbox.retain(|message| message.id != id);
+            Ok(())
+        })
+    }
+
+    /// Reserve exact question work in the same transaction that consumes its question set.
+    pub(crate) fn reserve_explicit_continuation(
+        transaction: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        input: QuestionContinuationInput,
+    ) -> Result<()> {
+        let mut state = journal::load_state(transaction, session_id)?;
+        ensure!(
+            state.explicit_continuation.is_none(),
+            "an explicit question continuation already awaits delivery",
+        );
+        state.explicit_continuation = Some(input);
+        advance_revision(&mut state)?;
+        journal::save(transaction, session_id, &state)
+    }
+
+    pub(crate) fn explicit_continuation(&self) -> Result<Option<QuestionContinuationInput>> {
+        let connection = self.writer.connection()?;
+        Ok(journal::continuation_state(&connection, &self.session_id)?.1.explicit_continuation)
+    }
+
+    /// Retire only the exact question continuation that settled or lost its authority.
+    pub(crate) fn retire_explicit_continuation(&self, id: &str) -> Result<()> {
+        self.update(|state| {
+            if state.explicit_continuation.as_ref().is_some_and(|input| input.id.as_str() == id) {
+                state.explicit_continuation = None;
+            }
             Ok(())
         })
     }
@@ -432,7 +548,9 @@ impl QuestionController {
                 .chat_continuation
                 .get_mut(exchange_id)
                 .context("chat continuation is missing")?;
-            *continuation = ChatContinuation::Admitted;
+            if matches!(continuation, ChatContinuation::Waiting) {
+                *continuation = ChatContinuation::Admitted;
+            }
             Ok(())
         })
     }
@@ -499,7 +617,23 @@ impl QuestionController {
     /// Returns the required questions this retired, whose waiting tool can no longer return an
     /// answer; the provider keeps no pending tool call once its turn has stopped.
     pub(crate) fn cancel_chat(&self, active_exchange: Option<&str>) -> Result<Vec<QuestionRecord>> {
+        self.cancel_chat_with_replies(active_exchange, false)
+    }
+
+    pub(crate) fn interrupt_chat(&self, active_exchange: &str) -> Result<Vec<QuestionRecord>> {
+        self.cancel_chat_with_replies(Some(active_exchange), true)
+    }
+
+    fn cancel_chat_with_replies(
+        &self,
+        active_exchange: Option<&str>,
+        preserve_replies: bool,
+    ) -> Result<Vec<QuestionRecord>> {
         self.update(|state| {
+            state.explicit_continuation = None;
+            if !preserve_replies {
+                state.clarification_outbox.clear();
+            }
             let mut cancelled = std::collections::BTreeSet::new();
             for (exchange_id, continuation) in &mut state.chat_continuation {
                 if matches!(
@@ -528,9 +662,9 @@ impl QuestionController {
                     }
                 }
             }
-            state
-                .outbox
-                .retain(|message| !retired.contains(message.question_id.as_str()));
+            if !preserve_replies {
+                state.outbox.retain(|message| !retired.contains(message.question_id.as_str()));
+            }
             Ok(unanswered)
         })
     }
@@ -1224,6 +1358,10 @@ impl QuestionController {
                 question
                     .previous
                     .push(std::mem::replace(&mut question.content, next));
+                state.outbox.retain(|message| {
+                    message.reply.question_id != question.id.as_str()
+                        && message.additional_replies.iter().all(|reply| reply.question_id != question.id.as_str())
+                });
             }
             QuestionAction::Withdraw { reason } => {
                 ensure!(question.pending(), "question is no longer pending");
@@ -2913,7 +3051,7 @@ mod tests {
         );
         assert_eq!(before, serde_json::to_value(controller.snapshot()?)?);
         assert_eq!(controller.snapshot()?.questions[0].discussion.len(), 2);
-        assert_eq!(controller.outbox()?.len(), 1);
+        assert!(controller.outbox()?.is_empty());
         Ok(())
     }
 }

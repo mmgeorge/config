@@ -1,5 +1,5 @@
 {
-  "version": 62,
+  "version": 63,
   "node": {
     "kind": [
       "exchange",
@@ -1320,6 +1320,12 @@
       "recovery": "none"
     },
     "session.turn.cancel": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "control",
+      "recovery": "session_command"
+    },
+    "session.turn.interrupt": {
       "session_context": "required",
       "readiness": "runtime",
       "admission": "control",

@@ -17,12 +17,6 @@ T["questions"] = function()
   -- The case types into question pickers as soon as they open or close; the settle guard that
   -- discards those keys is covered by the picker's own cases.
   dofile("nvim/lua/forge/tests/support/stub.lua")(picker, "focus_taking_settle_ms", nil)
-  local input_state = require("forge.views.harness.input_state")
-  local submitted = {}
-  input_state.submit = function(target_state, text, attachments, intent, configuration, callback, retracted, target)
-    submitted[#submitted + 1] = { state = target_state, text = text, attachments = attachments,
-      intent = intent, target = target, callback = callback }
-  end
   local sent = mock_client.record()
   local function question(id, requirement)
     return { id = id, requirement = requirement, content = { revision = 1, header = id, question = "Which layout?", options = {
@@ -120,7 +114,7 @@ T["questions"] = function()
     eq(vim.api.nvim_get_current_win(), instance.win)
     eq(instance.input_buf, nil)
     eq(instance.frame.asking, false)
-    eq(#submitted, 0)
+    eq(#sent, 0)
     eq(next(state.question_answer_state.answers), nil)
   end
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
@@ -318,23 +312,22 @@ T["questions"] = function()
   local clarification = "Show one example before I choose."
   buffer.set(instance.input_buf, { clarification })
   keymap.invoke("<C-s>", { buffer = picker._state_for_test().input_buf })
-  local clarification_request = submitted[#submitted]
-  eq(clarification_request.text, "Option: Sidebar\n\n" .. clarification)
-  eq(clarification_request.intent, "auto")
+  local clarification_request = sent[#sent]
+  eq(clarification_request.spec.method, "session.question.answer")
+  local clarification_command = clarification_request.spec.params.command
+  eq(clarification_command.action, { kind = "clarify", text = "Option: Sidebar\n\n" .. clarification })
   eq(state.question_answer_state.answers["clarify-then-answer"], nil)
-  assert(clarification_request.target.owner == "question"
-    and clarification_request.target.question_id == "clarify-then-answer"
-    and clarification_request.target.revision == 1)
+  eq(clarification_command.question_id, "clarify-then-answer")
+  eq(clarification_command.revision, 1)
   local explanation = vim.deepcopy(state.questions)
   explanation.revision = 17
   explanation.questions[1].discussion = { { kind = "reply", text = "Tabs are compact; a sidebar is wide." } }
-  clarification_request.callback(nil)
-  questions.receive(state, explanation)
+  clarification_request.callback(explanation)
   instance = picker._state_for_test()
   assert(instance.input_kind == "ask" and instance.input_buf,
     "clarification response discarded the retained Ask editor")
   eq(buffer.line(instance.input_buf, 1), clarification)
-  local before_answer = #sent
+  local before_second_clarification = #sent
   local editor = instance.input_buf
   local input_hints = (instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line])
     or vim.api.nvim_win_get_config(instance.win).footer[1][1]
@@ -349,9 +342,10 @@ T["questions"] = function()
   select_answer("tabs")
   eq(instance.input_kind, "ask")
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  eq(submitted[#submitted].text, "Option: Tabs\n\n" .. clarification)
-  eq(#sent, before_answer)
-  submitted[#submitted].callback(nil)
+  eq(sent[#sent].spec.params.command.action.text, "Option: Tabs\n\n" .. clarification)
+  eq(#sent, before_second_clarification + 1)
+  sent[#sent].callback(state.questions)
+  local before_answer = #sent
   keymap.invoke("C", { buffer = instance.buf })
   eq(instance.input_buf, editor)
   eq(buffer.text(editor), clarification)
@@ -389,9 +383,9 @@ T["questions"] = function()
   eq(buffer.text(instance.input_buf), "Keep the compact layout.")
   buffer.set(instance.input_buf, { "Could you suggest different options?" })
   keymap.invoke("<C-s>", { buffer = instance.input_buf })
-  eq(submitted[#submitted].text, "Could you suggest different options?")
+  eq(sent[#sent].spec.params.command.action.text, "Could you suggest different options?")
   eq(state.question_answer_state.answers["answer-with-feedback"], nil)
-  submitted[#submitted].callback(nil)
+  sent[#sent].callback(state.questions)
   keymap.invoke("<Esc>", { buffer = instance.input_buf })
   select_answer("tabs")
   keymap.invoke("C", { buffer = instance.buf })

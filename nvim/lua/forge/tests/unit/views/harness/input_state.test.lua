@@ -49,10 +49,10 @@ T["input_state"] = function()
   local a, b = queued(first), queued(second)
   update(1, { a })
   update(2, { b })
-  -- Only the explicitly queued message waits visibly; the automatic one awaits the host's claim.
-  assert(#state.queue == 1 and state.queue[1].id == b.id and #state.pending_submit == 1 and #state.pending_steer == 0)
+  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { a.id, b.id })
+  eq({ #state.pending_submit, #state.pending_steer }, { 0, 0 })
   second.callback({ revision = 2, operation_id = second.spec.params.id, upsert = {}, removed = {} })
-  local identity = state.pending_submit[1]
+  local identity = state.queue[1]
   a.delivery, a.route, a.revision = "delivering", "steering", 2
   update(3, { a })
   assert(#state.pending_steer == 1 and state.pending_steer[1] == identity,
@@ -259,22 +259,21 @@ local function placement_fixture(session_id, status_kind)
   return fixture
 end
 
-T["idle_submission_never_renders_a_queue_row"] = function()
-  local fixture = placement_fixture("idle-submission", "idle")
-  fixture.input.submit(fixture.state, "Explain the module", {}, "auto")
+T["editor_waits_for_host_claim_before_classifying_a_submission"] = function()
+  local fixture = placement_fixture("input-claims", "working")
+  local state, input = fixture.state, fixture.input
+  input.submit(state, "Steer the essay", {}, "auto")
+  eq({ #state.queue, #state.pending_steer, #state.pending_submit }, { 0, 0, 1 })
   local message = fixture.commit()
-  -- The host's hand-off phase can report working before the editor hears of the claim.
-  fixture.state.status = { kind = "working" }
-  fixture.deliver(message, "queued")
-  fixture.deliver(message, "delivering", "turn")
-  fixture.deliver(message, "accepted", "turn")
-  for _, render in ipairs(fixture.renders) do
-    eq(render, { queue = 0, handoff = 0, steering = 0 })
-  end
-  eq(#fixture.state.pending_submit, 0)
+  local identity = state.queue[1]
+  eq({ identity.id, #state.pending_steer }, { message.id, 0 })
+  fixture.deliver(message, "delivering", "steering")
+  eq(state.pending_steer, { identity })
+  fixture.deliver(message, "accepted", "steering")
+  eq({ #state.queue, #state.pending_steer, #state.pending_submit }, { 0, 0, 0 })
 end
 
-T["follow_up_stays_staged_until_its_turn_is_accepted"] = function()
+T["follow_up_keeps_its_edit_identity_through_host_claim"] = function()
   local fixture = placement_fixture("follow-up-hand-off", "working")
   local state = fixture.state
   fixture.input.submit(state, "Then summarize it", {}, "queue")
@@ -289,56 +288,11 @@ T["follow_up_stays_staged_until_its_turn_is_accepted"] = function()
   eq(#state.pending_submit, 0)
   fixture.deliver(message, "accepted", "turn")
   eq(#state.pending_handoff, 0)
-  eq(state.input.follow_up, {})
-end
-
-T["unanswered_submission_surfaces_after_the_notice_delay"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
-  local fixture = placement_fixture("unanswered-submission", "idle")
-  local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
-  local staging = require("forge.views.harness.queue_editor").staging
-
-  -- A submission the host answers within the delay never gains a row, even after the delay.
-  input.submit(state, "Answered promptly", {}, "auto")
-  local prompt = fixture.commit()
-  fixture.deliver(prompt, "delivering", "turn")
-  fixture.deliver(prompt, "accepted", "turn")
-  local settled = #fixture.renders
-  timers.fire(input.submission_notice_delay_ms)
-  eq(#fixture.renders, settled)
-  for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
-
-  -- An owner holding commands leaves the request unanswered; the prompt must not stay hidden.
-  input.submit(state, "Held by a stop", {}, "auto")
-  eq(#state.queue, 0)
-  eq(#state.pending_submit, 1)
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(vim.tbl_map(function(staged) return staged.text end, staging(state, nil, state.queue)),
-    { "[submitting] Held by a stop" })
-  eq(#state.pending_submit, 0)
-  -- The row then follows the prompt until its turn shows it in the transcript.
-  local held = fixture.commit()
-  eq(vim.tbl_map(function(staged) return staged.text end, staging(state, nil, state.queue)), { "Held by a stop" })
-  fixture.deliver(held, "delivering", "turn")
-  eq(#state.queue, 0)
-  eq(#state.pending_handoff, 1)
-  fixture.deliver(held, "accepted", "turn")
-  eq(#state.pending_handoff, 0)
-
-  -- A committed prompt that no owner claims is as hidden as an unanswered one.
-  input.submit(state, "Committed but unclaimed", {}, "auto")
-  fixture.commit()
-  eq(#state.queue, 0)
-  timers.fire(input.submission_notice_delay_ms)
-  eq(#state.queue, 1)
 end
 
 T["host_produced_input_never_appears_in_the_user_queue"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
   local fixture = placement_fixture("host-produced-input", "idle")
   local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
   local revision = 0
   local function publish(message, suspended)
     revision = revision + 1
@@ -355,7 +309,6 @@ T["host_produced_input_never_appears_in_the_user_queue"] = function()
   publish(planning)
   planning.delivery = "accepted"
   publish(planning)
-  timers.fire(input.submission_notice_delay_ms)
   for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
 
   local continuation = { id = "task-input:continue", text = "Goal continued", revision = 1, delivery = "queued",
@@ -363,7 +316,6 @@ T["host_produced_input_never_appears_in_the_user_queue"] = function()
       completed_turn_id = "turn", reason = "budget" } }
   publish(continuation)
   eq(#state.queue, 0)
-  timers.fire(input.submission_notice_delay_ms)
   eq(#state.queue, 0)
   eq(#state.pending_submit, 0)
 
@@ -381,128 +333,6 @@ T["host_produced_input_never_appears_in_the_user_queue"] = function()
     eq(#state.pending_steer, 0)
   end
   eq(#state.input.confirmed, 3)
-end
-
-T["submission_after_a_cancellation_never_renders_a_queue_row"] = function()
-  local fixture = placement_fixture("after-cancellation", "idle")
-  local state, input = fixture.state, fixture.input
-  -- A cancellation leaves the stopped prompt as a failed follow-up and the status not yet idle.
-  local stopped = { id = "retracted:stopped", revision = 1, text = "Stopped prompt", attachments = {},
-    purpose = { kind = "user" }, intent = "queue", delivery = "failed", error = "Interrupted before the model replied." }
-  input.receive(state, { revision = 1, suspended = false, upsert = { stopped }, removed = {} })
-  state.status = { kind = "stopping" }
-  local before = #fixture.renders
-  input.submit(state, "Start over", {}, "auto")
-  local message = fixture.commit()
-  state.status = { kind = "working" }
-  fixture.deliver(message, "delivering", "turn")
-  fixture.deliver(message, "accepted", "turn")
-  for index = before + 1, #fixture.renders do
-    eq(fixture.renders[index], { queue = 1, handoff = 0, steering = 0 })
-  end
-end
-
-T["steering_never_renders_as_a_queued_follow_up"] = function()
-  local fixture = placement_fixture("steering-placement", "working")
-  local state, input = fixture.state, fixture.input
-  input.submit(state, "Steer the essay", {}, "auto")
-  local message = fixture.commit()
-  fixture.deliver(message, "queued")
-  fixture.deliver(message, "delivering", "steering")
-  eq(#state.pending_steer, 1)
-  for _, render in ipairs(fixture.renders) do eq(render.queue, 0) end
-end
-
--- While the provider is still starting its turn the host keeps a steer unclaimed, so the notice
--- delay used to draw it under "Queued follow-up inputs". A steer the running turn will take waits
--- in the "Steering active turn" section instead; an approval, a wait for children, and a paused
--- queue hold input, so those still list it as a queued follow-up.
-T["unclaimed_steer_waits_under_steering_after_the_notice_delay"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
-  local fixture = placement_fixture("waiting-steer", "working")
-  local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
-  local staging = require("forge.views.harness.queue_editor").staging
-
-  input.submit(state, "Reply with alpha", {}, "auto")
-  local steer = fixture.commit()
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(#state.queue, 0)
-  eq(vim.tbl_map(function(staged) return staged.text end, staging(state, nil, state.pending_steer)),
-    { "Reply with alpha" })
-  local identity = state.pending_steer[1]
-  fixture.deliver(steer, "delivering", "steering")
-  eq(state.pending_steer, { identity })
-  eq(vim.tbl_map(function(staged) return staged.text end, staging(state, nil, state.pending_steer)),
-    { "Reply with alpha" })
-  fixture.deliver(steer, "accepted", "steering")
-  eq(state.pending_steer, { identity })
-  for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
-
-  -- A turn that ended before the steer reached it starts the steer as its own turn, keeping its row.
-  input.submit(state, "Then summarize", {}, "auto")
-  local late = fixture.commit()
-  timers.fire(input.submission_notice_delay_ms)
-  local late_identity = state.pending_steer[#state.pending_steer]
-  eq(late_identity.id, late.id)
-  state.status = { kind = "idle" }
-  fixture.deliver(late, "delivering", "turn")
-  eq(state.pending_handoff, { late_identity })
-
-  for _, holding in ipairs({ { kind = "awaiting_approval" }, { kind = "waiting_for_agent", agent_count = 2 } }) do
-    state.status = holding
-    input.submit(state, "Held prompt", {}, "auto")
-    local held = fixture.commit()
-    timers.fire(input.submission_notice_delay_ms)
-    eq(state.queue[#state.queue].id, held.id)
-    for _, staged in ipairs(state.pending_steer) do assert(staged.id ~= held.id, "a held prompt was drawn as steering") end
-  end
-
-  -- An interrupt that pauses the queue moves a waiting steer into the paused queue.
-  state.status = { kind = "working" }
-  input.submit(state, "Paused prompt", {}, "auto")
-  local paused = fixture.commit()
-  timers.fire(input.submission_notice_delay_ms)
-  eq(state.pending_steer[#state.pending_steer].id, paused.id)
-  input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = {}, removed = {} })
-  eq(state.queue[#state.queue].id, paused.id)
-  for _, staged in ipairs(state.pending_steer) do assert(staged.id ~= paused.id, "a paused prompt stayed in steering") end
-end
-
--- A stop holds every unclaimed submission, so a steer still waiting when the user stops the turn
--- moves into the queue at once and stays there, unsent, after the stop settles.
-T["waiting_steer_moves_to_the_queue_when_the_turn_stops"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
-  local fixture = placement_fixture("stopped-steer", "working")
-  local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
-  input.submit(state, "Also mention the word anchor once.", {}, "auto")
-  local steer = fixture.commit()
-  timers.fire(input.submission_notice_delay_ms)
-  eq(state.pending_steer[1].id, steer.id)
-  state.status = { kind = "stopping" }
-  input.status_changed(state)
-  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { steer.id })
-  eq(#state.pending_steer, 0)
-  state.status = { kind = "idle" }
-  input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = {}, removed = {} })
-  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { steer.id })
-end
-
--- The host reports a steer accepted before its exchange holds the acknowledged copy, so dropping
--- the staged row at acceptance left the "Steering active turn" section without it for a frame.
-T["accepted_steer_stays_staged_until_the_turn_that_took_it_ends"] = function()
-  local fixture = placement_fixture("accepted-steer", "working")
-  local state, input = fixture.state, fixture.input
-  input.submit(state, "Steer the essay", {}, "auto")
-  local message = fixture.commit()
-  fixture.deliver(message, "delivering", "steering")
-  local first = #fixture.renders
-  fixture.deliver(message, "accepted", "steering")
-  for index = first, #fixture.renders do eq(fixture.renders[index].steering, 1) end
-  local activity = require("forge.views.harness.activity")
-  activity.receive(state, { phase = "idle", revision = state.activity.revision + 1 }, state.runtime_epoch)
-  eq(#state.pending_steer, 0)
 end
 
 T["withdrawn_entries_leave_the_queue_before_the_host_answers"] = function()
@@ -580,74 +410,13 @@ T["unknown_submission_stays_out_of_an_empty_composer"] = function()
   eq(vim.tbl_map(function(entry) return entry.draft_state end, state.queue), { "unknown" })
 end
 
-T["input_during_idle_compaction_waits_as_a_follow_up"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
-  local fixture = placement_fixture("compaction-placement", "working")
-  local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
-  state.status = { kind = "compacting", turn_waiting = false }
-  input.submit(state, "After compaction", {}, "auto")
-  fixture.commit()
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(#state.pending_steer, 0)
-  eq(vim.tbl_map(function(entry) return entry.text end, state.queue), { "After compaction" })
-end
-
--- A steer sent while the provider is still starting its turn cannot be claimed yet. Held undrawn for
--- the notice delay, it was in neither the composer nor the status split for half a second. A running
--- turn takes the message as steering, so the steering section lists it from the start. Progress
--- labels still wait for the delay, so a submission that settles promptly never shows one for a frame.
-T["steer_text_stays_unchanged_after_the_notice_delay"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
-  local fixture = placement_fixture("early-steer", "working")
-  local state, input = fixture.state, fixture.input
-  local timers = deferred.install({ input.submission_notice_delay_ms })
-  local staging = require("forge.views.harness.queue_editor").staging
-  local function texts(entries)
-    return vim.tbl_map(function(staged) return staged.text end, staging(state, nil, entries))
-  end
-
-  input.submit(state, "Also mention cache locality.", {}, "auto")
-  eq(texts(state.pending_steer), { "Also mention cache locality." })
-  eq(#state.pending_submit, 0)
-  local steer = fixture.commit()
-  eq(texts(state.pending_steer), { "Also mention cache locality." })
-  -- The heading already explains that delivery is pending.
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
-  eq(texts(state.pending_steer), { "Also mention cache locality." })
-  fixture.deliver(steer, "delivering", "steering")
-  eq(texts(state.pending_steer), { "Also mention cache locality." })
-  for _, render in ipairs(fixture.renders) do eq(render.queue + render.handoff, 0) end
-
-  -- A follow-up the host confirms within the delay never reads `[submitting]`.
-  input.submit(state, "Confirmed follow-up", {}, "queue")
-  eq(texts(state.queue), { "Confirmed follow-up" })
-  fixture.commit()
-  eq(texts(state.queue), { "Confirmed follow-up" })
-  -- One the host has not answered when the delay passes does.
-  input.submit(state, "Unanswered follow-up", {}, "queue")
-  eq(texts(state.queue), { "Confirmed follow-up", "Unanswered follow-up" })
-  timers.fire(input.submission_notice_delay_ms)
-  eq(texts(state.queue), { "Confirmed follow-up", "[submitting] Unanswered follow-up" })
-  local draft = state.input.drafts[1]
-  input.received(state, { id = draft.id, operation_id = "another-operation" })
-  eq(texts(state.queue), { "Confirmed follow-up", "[submitting] Unanswered follow-up" })
-  input.received(state, { id = draft.id, operation_id = draft.operation_id })
-  eq(texts(state.queue), { "Confirmed follow-up", "Unanswered follow-up" })
-  eq(draft.draft_state, "pending")
-  fixture.commit()
-  eq(#state.input.drafts, 0)
-end
-
 -- A prompt the owner claimed for its own turn is shown by that turn's exchange. Staging it as a
 -- follow-up once the notice delay passed gave the host a row it hid only while the exchange
 -- existed, so a Stop that removed the exchange to return the prompt drew the row under "Queued
 -- follow-up inputs" for a frame. Every input render is sampled, because the row lived one frame.
 T["claimed_prompt_stays_unstaged_through_an_early_stop"] = function()
-  local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
   local fixture = placement_fixture("early-stop", "idle")
   local state, input, requests = fixture.state, fixture.input, fixture.requests
-  local timers = deferred.install({ input.submission_notice_delay_ms })
   local function texts(entries)
     return vim.tbl_map(function(entry) return entry.text end, entries)
   end
@@ -657,7 +426,6 @@ T["claimed_prompt_stays_unstaged_through_an_early_stop"] = function()
   local returned = fixture.commit()
   state.status = { kind = "working" }
   fixture.deliver(returned, "delivering", "turn")
-  eq(timers.fire(input.submission_notice_delay_ms), 1)
   eq({ texts(state.queue), texts(state.pending_handoff) }, { {}, {} })
   fixture.deliver(returned, "queued")
   eq(texts(state.queue), { "Returned unsent" })
@@ -673,8 +441,6 @@ T["claimed_prompt_stays_unstaged_through_an_early_stop"] = function()
   end)
   local message = fixture.commit()
   fixture.deliver(message, "delivering", "turn")
-  -- The provider is still starting the turn when the notice delay passes.
-  timers.fire(input.submission_notice_delay_ms)
   -- The Stop retracts the prompt and then pauses the queue. The host's unsent copy is the only
   -- copy: the editor sends nothing more and leaves the composer alone.
   local unsent = { id = "retracted:early-stop", revision = 1, text = "Stop me early", attachments = {},

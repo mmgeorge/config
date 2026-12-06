@@ -11,8 +11,8 @@ use crate::{
     trace::TraceStore,
 };
 use forge_provider_api::{
-    InvocationScope, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
-    turn::TurnOutcome,
+    InvocationScope, ItemEvent, ItemId, ItemStart, ProviderEvent, TurnEvent, UserMessageStart,
+    turn::{TurnOutcome, TurnStarted},
 };
 
 use super::super::super::{
@@ -48,7 +48,7 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
         turn.observe_timing(&transaction, 30, TurnTiming {
             native_started_at_ms: Some(30), observed_duration_ms: None, access_label: None,
         })?;
-        SqliteStore::save_event_prompt_queue(&transaction, directory.path(), &exchange.session_id, &snapshot, &Default::default(), None)?;
+        SqliteStore::save_event_prompt_queue(&transaction, directory.path(), &exchange.session_id, &snapshot, &Default::default(), None, &Default::default())?;
         transaction.commit()?;
     }
     let mut exchange = store.load_exchange(&exchange.id)?.context("running exchange")?;
@@ -152,6 +152,15 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
 
 #[test]
 fn resume_persists_the_carried_steers_until_the_exact_replacement_consumes_them() -> Result<()> {
+    verify_restarted_steering_confirmation(false)
+}
+
+#[test]
+fn replacement_start_confirms_the_existing_steer_rows_without_an_echo() -> Result<()> {
+    verify_restarted_steering_confirmation(true)
+}
+
+fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open_event_history(root.path())?;
     store.save_session(&session("session", "workspace"))?;
@@ -306,15 +315,17 @@ fn resume_persists_the_carried_steers_until_the_exact_replacement_consumes_them(
     };
     let transaction = store.connection.transaction()?;
     resumed_turn.request(&transaction, 6)?;
-    resumed_turn.observe_timing(
-        &transaction,
-        6,
-        TurnTiming {
-            native_started_at_ms: Some(6),
-            observed_duration_ms: None,
-            access_label: None,
-        },
-    )?;
+    if !confirm_on_start {
+        resumed_turn.observe_timing(
+            &transaction,
+            6,
+            TurnTiming {
+                native_started_at_ms: Some(6),
+                observed_duration_ms: None,
+                access_label: None,
+            },
+        )?;
+    }
     bind_dispatch(&transaction, resumed_turn, &replacement.record()?, 6)?;
     transaction.commit()?;
     replacement.sending(None)?;
@@ -324,6 +335,30 @@ fn resume_persists_the_carried_steers_until_the_exact_replacement_consumes_them(
         thread_id: resumed.thread_id.clone(),
         turn_id: resumed.turn_id.clone(),
     };
+    if confirm_on_start {
+        let start = recovered.observe_provider_evidence(
+            &resumed.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(6)),
+            },
+            6,
+            Vec::new(),
+        )?.turn_start.context("replacement did not start")?;
+        assert_eq!(store.save_root_native_turn_start(&mut recovered, &start, None)?, (true, true));
+        let saved = store.load_exchange(&exchange.id)?.context("replacement exchange disappeared")?;
+        for retained in [&recovered, &saved] {
+            assert!(retained.turn_by_address(&address).is_some());
+            assert_eq!(retained.input_nodes().count(), steers.len());
+            for (id, _, _) in steers {
+                let prompt = retained.input_node(id).context("carried steer lost its row")?;
+                assert_eq!(prompt.consumption, InputConsumption::Consumed);
+                assert!(prompt.restarted_submission.is_none());
+            }
+        }
+        return Ok(());
+    }
     recovered.start_turn(address.clone(), 6)?;
     let echo_id = ItemId::new("replacement-echo")?;
     let observed = recovered.observe_provider_evidence(

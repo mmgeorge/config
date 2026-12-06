@@ -1,6 +1,39 @@
 local M = {}
 local attachment = require("forge.views.harness.attachment")
 
+---Prepend restored input to the draft present when Stop replies.
+---@param buffer integer?
+---@param drafts ForgePromptDraft[]
+---@return boolean applied
+function M.prepend_restored(buffer, drafts)
+  if not buffer or not vim.api.nvim_buf_is_valid(buffer) or #drafts == 0 then return false end
+  local current = attachment.capture(buffer)
+  local selection, text, offset = {}, {}, 0
+  local function append_attachments(draft)
+    for _, file in ipairs(draft.attachments or {}) do
+      local moved = vim.deepcopy(file)
+      moved.start, moved["end"] = moved.start + offset, moved["end"] + offset
+      selection[#selection + 1] = moved
+    end
+  end
+
+  for _, draft in ipairs(drafts) do
+    append_attachments(draft)
+    text[#text + 1] = draft.text
+    offset = offset + #draft.text + 2
+  end
+  local lines = vim.split(table.concat(text, "\n\n"), "\n", { plain = true })
+  if current.text == "" and #current.attachments == 0 then
+    vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+  else
+    append_attachments(current)
+    lines[#lines + 1] = ""
+    vim.api.nvim_buf_set_lines(buffer, 0, 0, false, lines)
+  end
+  attachment.restore(buffer, selection)
+  return true
+end
+
 ---Append a quoted excerpt without replacing draft text or attachment marks.
 ---@param buffer integer
 ---@param window integer

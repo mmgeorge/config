@@ -130,8 +130,8 @@ impl BrokerObserver {
     /// Keep an idle phase working while the next turn or check run is about to start.
     ///
     /// The finished exchange resolves to idle a few owner steps before the next queued message
-    /// is claimed and admitted, and before a task's reserved continuation becomes queued input or
-    /// its verification checks start. Publishing that idle phase closed the status row and
+    /// is claimed and admitted or the owner starts a successor directly from task state.
+    /// Publishing that idle phase closed the status row and
     /// reopened it at every hand-off. The substitute carries no running clock, so it reads
     /// `Working` without one: the successor may continue an open exchange whose clock already
     /// stands well past zero, and publishes that clock itself once admitted. Its `HandingOff`

@@ -59,7 +59,7 @@ mod task;
 mod terminal;
 pub(crate) use state::{bootstrap_lock, exclusive_file_lock};
 pub(crate) use task::{
-    ImplementationReportHistory, PlanAmendmentHistory, PlanArtifactGuard, PlanSubmissionHistory,
+    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAmendmentHistory, PlanArtifactGuard, PlanSubmissionHistory,
     TaskEffects,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition};

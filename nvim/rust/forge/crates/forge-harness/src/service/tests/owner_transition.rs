@@ -9,6 +9,852 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[tokio::test]
+async fn idle_stop_returns_queued_drafts_and_keeps_unobserved_copies() -> Result<()> {
+    stop_returns_queued_drafts(StopDrafts::Idle).await
+}
+
+#[tokio::test]
+async fn active_stop_returns_queued_drafts_without_replaying_them() -> Result<()> {
+    stop_returns_queued_drafts(StopDrafts::Queued).await
+}
+
+#[tokio::test]
+async fn active_stop_returns_acknowledged_steer_without_an_echo() -> Result<()> {
+    stop_returns_queued_drafts(StopDrafts::UnreadSteer).await
+}
+
+#[tokio::test]
+async fn active_stop_keeps_a_steer_that_echoes_during_interrupt() -> Result<()> {
+    stop_returns_queued_drafts(StopDrafts::LateEcho).await
+}
+
+#[tokio::test]
+async fn active_stop_returns_a_dispatched_steer_without_an_acknowledgment() -> Result<()> {
+    stop_returns_queued_drafts(StopDrafts::UnacknowledgedSteer).await
+}
+
+#[tokio::test]
+async fn committed_question_reply_steers_past_a_paused_followup_without_a_queue_copy() -> Result<()> {
+    question_reply_uses_outbox(false).await
+}
+
+#[tokio::test]
+async fn stop_preserves_committed_question_reply_for_the_next_native_turn() -> Result<()> {
+    question_reply_uses_outbox(true).await
+}
+
+async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
+    use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider};
+    use crate::question::{QuestionAction, QuestionAnswer, QuestionCommand, QuestionDraft,
+        QuestionOrigin, QuestionRequirement};
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (steered, mut steers) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finished = release.clone();
+    let coverage = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let delivered = coverage.clone();
+    let mut descriptor = forge_providers::registry::descriptor(
+        &forge_providers::registry::nonselectable_id().unwrap(),
+    )?;
+    descriptor.capability.native_conversation_rewind = false;
+    let provider = EventFixtureProvider::new(
+        descriptor,
+        move |request, _, start, mut cancelled| {
+            let started = started.clone();
+            let finished = finished.clone();
+            let delivered = delivered.clone();
+            async move {
+                start.observed(1).await?;
+                let _ = started.send(request.scope.exchange_id.clone());
+                let outcome = tokio::select! {
+                    _ = finished.notified() => TurnOutcome::Completed {
+                        stop_reason: TurnCompletionReason::Normal,
+                    },
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => TurnOutcome::Interrupted,
+                };
+                let mut input = request.input_coverage();
+                input.extend(std::mem::take(&mut *delivered.lock().unwrap()));
+                Ok(forge_provider_api::TurnResult::new(
+                    outcome, 2, None, input, Vec::new(), None,
+                ).expect("fixture coverage"))
+            }
+        },
+    );
+    provider.with_steering(move |request| {
+        let steered = steered.clone();
+        let coverage = coverage.clone();
+        async move {
+            let receipt = request.delivery.receipt().expect("question delivery receipt");
+            coverage.lock().unwrap().push(forge_provider_api::CoveredInput::new(
+                receipt.id().clone(), receipt.attempt_id()?,
+            ));
+            let _ = steered.send((request.scope.exchange_id, request.input));
+            Ok(())
+        }
+    });
+    let provider = host_fixture_provider(
+        &controller.data_root, controller.permission.clone(), controller.trace.clone(), provider,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
+    controller.broker.lock().await.set_provider_for_test(provider);
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while frames.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    submit_input(&service, &controller, &session, 1, "opening", "Opening prompt", &sink).await?;
+    let exchange = starts.recv().await.context("provider did not start")?;
+    while !controller.parent_input.is_active() {
+        tokio::task::yield_now().await;
+    }
+    let paused = controller.coordinator.submissions.suspend(true, None)?;
+    controller.input_request(
+        Request {
+            id: 2, method: "session.input.apply".into(), params: json!({
+                "id":"held-followup", "control_revision":paused.control_revision,
+                "action":{"kind":"submit","message":{"id":"held-followup","text":"Later","intent":"queue"}}
+            }),
+        },
+        crate::protocol::RuntimeMethod::SessionInputApply,
+        &sink,
+    ).await?;
+    let questions = controller.questions.ask(
+        "outbox-question", exchange.as_str(), QuestionOrigin::Tool(None), vec![QuestionDraft {
+            header: "Scope".into(), question: "Which scope?".into(),
+            requirement: QuestionRequirement::Optional, options: Vec::new(),
+        }],
+    )?;
+    let control = if stop_before_delivery {
+        Some(controller.coordinator.control.acquire().await?)
+    } else {
+        None
+    };
+    controller.questions.apply(QuestionCommand {
+        operation_id: "outbox-answer".into(), question_id: questions[0].clone(), revision: 1,
+        action: QuestionAction::Answer {
+            answer: QuestionAnswer::Other { text: "Workspace".into() },
+        },
+    })?;
+    let receiving_exchange = if let Some(control) = control {
+        let request = Request {
+            id: 3,
+            method: "session.turn.cancel".into(),
+            params: json!({"operation_id":"stop-with-question", "restore_prompt_if_no_output":true}),
+        };
+        let mut stop = std::pin::pin!(super::super::cancellation::apply(&controller, &request, &sink));
+        assert!(futures_util::poll!(stop.as_mut()).is_pending());
+        drop(control);
+        stop.await?;
+        assert_eq!(controller.questions.outbox()?[0].id, "outbox-answer");
+        assert!(steers.try_recv().is_err());
+        submit_input(&service, &controller, &session, 4, "next-prompt", "Next prompt", &sink).await?;
+        let next = starts.recv().await.context("provider did not start the next prompt")?;
+        assert_ne!(next, exchange);
+        next
+    } else {
+        exchange
+    };
+    let (target, reply) = steers.recv().await.context("provider did not receive the outbox reply")?;
+    assert_eq!(target, receiving_exchange);
+    assert!(matches!(
+        reply.kind(),
+        forge_provider_api::forge::TurnKind::QuestionResponse { response }
+            if response.question_id == questions[0].as_str() && response.revision == 1
+    ));
+    assert_eq!(reply.label(), "Workspace");
+    while !controller.questions.outbox()?.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let queued = controller.coordinator.submissions.snapshot()?;
+    assert!(!controller.coordinator.submissions.owns("outbox-answer")?);
+    if !stop_before_delivery {
+        assert!(queued.suspended);
+        assert_eq!(queued.messages.iter()
+            .filter(|message| message.delivery() == crate::input::InputDelivery::Queued)
+            .map(|message| message.id.as_str()).collect::<Vec<_>>(), ["held-followup"]);
+    }
+    release.notify_one();
+    let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+    while !history.load_exchange(receiving_exchange.as_str())?
+        .is_some_and(|exchange| exchange.is_finished())
+    {
+        tokio::task::yield_now().await;
+    }
+    controller.input_stopping.store(true, Ordering::Release);
+    controller.coordinator.submissions.changed.notify_one();
+    controller.finish_exchange_owner().await?;
+    reader.abort();
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopDrafts {
+    Idle,
+    Queued,
+    UnreadSteer,
+    UnacknowledgedSteer,
+    LateEcho,
+}
+
+async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
+    use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, wait_gate};
+
+    let active = scenario != StopDrafts::Idle;
+    let steer = matches!(
+        scenario,
+        StopDrafts::UnreadSteer | StopDrafts::UnacknowledgedSteer | StopDrafts::LateEcho
+    );
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let release_steer = Arc::new(tokio::sync::Semaphore::new(0));
+    let (interrupting, mut interrupts) = tokio::sync::mpsc::unbounded_channel();
+    let (echo_sent, mut echoes) = tokio::sync::mpsc::unbounded_channel();
+    if active {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let (steering, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        let coverage = Arc::new(std::sync::Mutex::new(Vec::<forge_provider_api::CoveredInput>::new()));
+        let covered = coverage.clone();
+        let mut descriptor = forge_providers::registry::descriptor(
+            &forge_providers::registry::nonselectable_id().unwrap(),
+        )?;
+        // This fixture implements native interruption and leaves the stopped exchange in history.
+        descriptor.capability.native_conversation_rewind = false;
+        let native = EventFixtureProvider::new(
+            descriptor,
+            move |request, sink, start, mut cancelled| {
+                let started = started.clone();
+                let covered = covered.clone();
+                let echo_sent = echo_sent.clone();
+                async move {
+                    start.observed(1).await?;
+                    let _ = started.send(request.scope.exchange_id.clone());
+                    let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                    let steered = std::mem::take(&mut *covered.lock().unwrap());
+                    if scenario == StopDrafts::LateEcho {
+                        let receipt = steered.first().expect("acknowledged steer").submission_id().clone();
+                        let echo = forge_provider_api::ProviderEvent::Item {
+                            thread_id: request.thread_id.clone(),
+                            turn_id: request.turn_id.clone(),
+                            item_id: forge_provider_api::ItemId::new("late-user-steer")?,
+                            event: forge_provider_api::ItemEvent::Started(
+                                forge_provider_api::ItemStart::UserMessage(forge_provider_api::UserMessageStart {
+                                    text: "Unread steer".into(),
+                                    submission_id: Some(receipt),
+                                }),
+                            ),
+                        };
+                        sink.send_wait(crate::provider::test_support::activity(echo)?).await?;
+                        let _ = echo_sent.send(());
+                    }
+                    let mut input = request.input_coverage();
+                    input.extend(steered);
+                    Ok(forge_provider_api::TurnResult::new(
+                        forge_provider_api::turn::TurnOutcome::Interrupted, 2, None, input,
+                        Vec::new(), None,
+                    ).expect("fixture coverage"))
+                }
+            },
+        );
+        let steering_gate = release_steer.clone();
+        native.with_steering(move |request| {
+            let coverage = coverage.clone();
+            let steering = steering.clone();
+            let steering_gate = steering_gate.clone();
+            async move {
+                let _ = steering.send(());
+                if scenario == StopDrafts::UnacknowledgedSteer {
+                    wait_gate(&steering_gate).await?;
+                    return Err(crate::provider::ProviderError::Observation(
+                        forge_provider_api::ObservationFailure::Protocol,
+                    ));
+                }
+                let receipt = request.delivery.receipt().expect("steering receipt");
+                coverage.lock().unwrap().push(forge_provider_api::CoveredInput::new(
+                    receipt.id().clone(), receipt.attempt_id()?,
+                ));
+                Ok(())
+            }
+        });
+        let gate = release.clone();
+        native.with_interrupt_settlement(move |_| {
+            let interrupting = interrupting.clone();
+            let gate = gate.clone();
+            async move {
+                let _ = interrupting.send(());
+                wait_gate(&gate).await
+            }
+        });
+        let provider = host_fixture_provider(
+            &controller.data_root, controller.permission.clone(), controller.trace.clone(), native,
+        );
+        *controller.provider.write().unwrap() = provider.clone();
+        controller.broker.lock().await.set_provider_for_test(provider);
+        submit_input(&service, &controller, &session, 1, "opening", "Opening prompt", &sink).await?;
+        let exchange = starts.recv().await.context("provider did not start the opening prompt")?;
+        while !controller.parent_input.is_active() {
+            tokio::task::yield_now().await;
+        }
+        if steer {
+            submit_input(&service, &controller, &session, 5, "unread-steer", "Unread steer", &sink).await?;
+            sends.recv().await.context("provider did not receive the steer")?;
+            if scenario != StopDrafts::UnacknowledgedSteer {
+                let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+                loop {
+                    if history.load_exchange(exchange.as_str())?.is_some_and(|exchange| {
+                        exchange.awaiting_inputs().any(|input| input.id == "unread-steer")
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+    let paused = controller.coordinator.submissions.suspend(true, None)?;
+    for (index, id, text) in [(2, "first", "First queued draft"), (3, "second", "Second queued draft")] {
+        controller.input_request(
+            Request { id: index, method: "session.input.apply".into(), params: json!({
+                "id": id, "control_revision": paused.control_revision,
+                "action": {"kind": "submit", "message": {"id": id, "text": text, "intent": "queue"}}
+            }) },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &sink,
+        ).await?;
+    }
+    let request = Request {
+        id: 4,
+        method: "session.turn.cancel".into(),
+        params: json!({"operation_id": "idle-stop", "restore_prompt_if_no_output": true}),
+    };
+    let mut stop = std::pin::pin!(super::super::cancellation::apply(&controller, &request, &sink));
+    if active {
+        assert!(futures_util::poll!(stop.as_mut()).is_pending());
+        interrupts.recv().await.context("Stop did not interrupt the provider")?;
+        while controller.observer.activity.read().unwrap().phase != crate::exchange::ActivityPhase::Idle {
+            tokio::task::yield_now().await;
+        }
+        assert!(futures_util::poll!(stop.as_mut()).is_pending(), "Stop returned drafts before collection settled");
+        if scenario == StopDrafts::LateEcho {
+            echoes.recv().await.context("provider did not publish its late echo")?;
+        }
+        release_steer.add_permits(1);
+        release.add_permits(1);
+    }
+    stop.await?;
+    let response = loop {
+        let frame = frames.recv().await?.context("Stop transport closed")?;
+        let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+        if value["id"] == 4 {
+            break value;
+        }
+    };
+    let mut expected = vec!["First queued draft", "Second queued draft"];
+    if matches!(scenario, StopDrafts::UnreadSteer | StopDrafts::UnacknowledgedSteer) {
+        expected.insert(0, "Unread steer");
+    }
+    assert_eq!(response["result"]["restored_drafts"], json!(expected.iter().map(|text| {
+        json!({"text": text, "attachments": []})
+    }).collect::<Vec<_>>()));
+    let recovered = controller.coordinator.submissions.snapshot()?;
+    let drafts = recovered.restored_stop_drafts("idle-stop").collect::<Vec<_>>();
+    assert_eq!(drafts.len(), expected.len());
+    assert!(drafts.iter().all(|draft| draft.delivery() == crate::input::InputDelivery::Failed));
+    assert!(recovered.messages.iter().all(|draft| !matches!(draft.id.as_str(), "first" | "second" | "unread-steer")));
+    if scenario == StopDrafts::UnacknowledgedSteer {
+        assert!(recovered.messages.iter().all(|draft| !draft.awaits_resend()));
+    }
+    if !active {
+        assert!(!controller.coordinator.submissions.has_pending()?.1);
+    }
+    let identities = drafts.iter().map(|draft| {
+        json!({"id": draft.id, "revision": draft.revision})
+    }).collect::<Vec<_>>();
+    assert_eq!(response["result"]["restored_draft_ids"], json!(identities));
+    if scenario == StopDrafts::LateEcho {
+        let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+        let exchanges = history.list_exchange(&session)?;
+        let input = exchanges.last().and_then(|exchange| exchange.input_node("unread-steer"))
+            .context("echoed steer disappeared from the interrupted exchange")?;
+        assert!(input.consumption.is_consumed(), "late echo was not recorded in the interrupted exchange");
+    }
+    // Disconnect without acknowledging the drafts, then end the owner that could update them.
+    drop(frames);
+    controller.finish_exchange_owner().await?;
+    let receipts = crate::provider::submission::SubmissionStore::open(
+        &controller.data_root, controller.trace.clone(),
+    )?;
+    let reopened = crate::input::SessionInputQueue::open(
+        &controller.data_root, &session, &receipts, &Default::default(),
+    )?.snapshot()?;
+    let texts = reopened.restored_stop_drafts("idle-stop")
+        .map(|draft| draft.text.as_str()).collect::<Vec<_>>();
+    assert_eq!(texts, expected);
+    if scenario == StopDrafts::UnacknowledgedSteer {
+        assert!(reopened.messages.iter().all(|draft| !draft.awaits_resend()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
+    use forge_buffer::{identity::{DocumentId, DocumentRevision, ViewId}, width::WidthProfile};
+
+    let fixture = owner_transition_fixture().await?;
+    let document = DocumentId("pending-composer-input".into());
+    let opened = fixture.service.document(Some(fixture.session.clone()), PresentationRequest::Open {
+        document: document.clone(), view: ViewId("pending-composer-view".into()), width: WidthProfile::default(),
+    }, &fixture.sink).await?;
+    let revision = DocumentRevision(opened["transcript"]["revision"].as_u64().context("transcript revision")?);
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let owner_busy = fixture.controller.broker.lock().await;
+    let submit = |id, prompt: &'static str, intent| fixture.controller.input_request(
+        Request { id, method: "session.input.apply".into(), params: json!({
+            "id": prompt, "action": {"kind":"submit","message":{"id":prompt,"text":prompt,"intent":intent}}
+        }) },
+        crate::protocol::RuntimeMethod::SessionInputApply,
+        &sink,
+    );
+    let mut first = std::pin::pin!(submit(3, "first follow-up", "queue"));
+    let mut steer = std::pin::pin!(submit(4, "pending steer", "auto"));
+    let mut follow_up = std::pin::pin!(submit(5, "pending follow-up", "queue"));
+    for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
+        assert!(futures_util::poll!(wait).is_pending());
+        let frame = frames.recv().await?.context("admission transport closed")?;
+        let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(event["event"], "input_received");
+    }
+    assert!(!fixture.controller.coordinator.submissions.snapshot()?.messages.iter()
+        .any(|message| message.id == "pending follow-up"));
+    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+        let mut admitted = connection.prepare(
+            "SELECT id, state FROM prompt WHERE session_id = ?1
+             AND id IN ('first follow-up', 'pending steer', 'pending follow-up') ORDER BY recall_order",
+        )?;
+        let saved = admitted.query_map([&fixture.session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(saved, ["first follow-up", "pending steer", "pending follow-up"]
+            .map(|id| (id.to_owned(), "queued".to_owned())),
+            "acknowledged drafts must survive a crash before the owner applies them");
+    }
+    let synced = fixture.service.document(Some(fixture.session.clone()), PresentationRequest::Sync {
+        document, revision,
+    }, &sink).await?;
+    assert_eq!(synced["can_interrupt_steering"], true);
+    let status = synced["status"]["block"].as_array().context("status blocks")?;
+    let lines: Vec<_> = status.iter().flat_map(|block| block["text"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str).collect();
+    let steering = lines.iter().position(|line| *line == "Steering active turn").context("steering heading")?;
+    let queue = lines.iter().position(|line| *line == "Queued follow-up inputs").context("follow-up heading")?;
+    assert!(lines[steering + 1..queue].iter().any(|line| line.contains("pending steer")), "{lines:?}");
+    assert_eq!(lines[queue + 1..].iter().filter(|line| line.contains("pending follow-up")).count(), 1, "{lines:?}");
+    let interrupt = super::super::cancellation::capture_steering_interrupt(&fixture.controller)?
+        .context("Ctrl-I could not find the admitted steer while the owner was busy")?;
+    assert_eq!(interrupt.steering.iter().map(|id| id.as_str()).collect::<Vec<_>>(), ["pending steer"]);
+    drop(owner_busy);
+    let (first, steer, follow_up) = tokio::join!(first, steer, follow_up);
+    first?;
+    steer?;
+    follow_up?;
+    fixture.service.shutdown(Duration::from_secs(5)).await?;
+    fixture.reader.abort();
+    Ok(())
+}
+
+/// A steer admitted during collection belongs to the replacement's initial input.
+#[tokio::test]
+async fn steering_interrupt_carries_input_admitted_during_collection() -> Result<()> {
+    steering_interrupt_during_collection(ReplacementStart::Success).await
+}
+
+#[tokio::test]
+async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
+    use crate::provider::test_support::{EventFixtureProvider, activity, host_fixture_provider};
+    use forge_provider_api::{
+        CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let covered = Arc::new(std::sync::Mutex::new(Vec::<CoveredInput>::new()));
+    let steering = covered.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let native = EventFixtureProvider::new(
+        forge_providers::registry::descriptor(&forge_providers::registry::nonselectable_id().unwrap())?,
+        move |request, sink, start, mut cancelled| {
+            let started = started.clone();
+            let covered = covered.clone();
+            let opening = first.swap(false, Ordering::AcqRel);
+            async move {
+                start.observed(1).await?;
+                let _ = started.send(request.clone());
+                let mut input = request.input_coverage();
+                let outcome = if opening {
+                    let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                    let received = std::mem::take(&mut *covered.lock().unwrap());
+                    let receipt = received.first().expect("old turn received the steer").submission_id();
+                    sink.send_wait(activity(ProviderEvent::Item {
+                        thread_id: request.thread_id.clone(),
+                        turn_id: request.turn_id.clone(),
+                        item_id: ItemId::new("echo-during-interrupt")?,
+                        event: ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                            text: "Use the verified approach".into(),
+                            submission_id: Some(receipt.clone()),
+                        })),
+                    })?).await?;
+                    input.extend(received);
+                    TurnOutcome::Interrupted
+                } else {
+                    TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal }
+                };
+                Ok(forge_provider_api::TurnResult::new(outcome, 2, None, input, Vec::new(), None)
+                    .expect("fixture coverage"))
+            }
+        },
+    );
+    native.with_steering(move |request| {
+        let steering = steering.clone();
+        async move {
+            let receipt = request.delivery.receipt().expect("steer receipt");
+            steering.lock().unwrap().push(CoveredInput::new(receipt.id().clone(), receipt.attempt_id()?));
+            Ok(())
+        }
+    });
+    let provider = host_fixture_provider(
+        &controller.data_root, controller.permission.clone(), controller.trace.clone(), native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
+    controller.broker.lock().await.set_provider_for_test(provider);
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while frames.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    submit_input(&service, &controller, &session, 1, "opening", "Opening request", &sink).await?;
+    let opening = starts.recv().await.context("opening turn did not start")?;
+    while !controller.parent_input.is_active() {
+        tokio::task::yield_now().await;
+    }
+    submit_input(&service, &controller, &session, 2, "echoed-steer", "Use the verified approach", &sink).await?;
+    let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+    while !history.load_exchange(opening.scope.exchange_id.as_str())?.is_some_and(|exchange| {
+        exchange.awaiting_inputs().any(|input| input.id == "echoed-steer")
+    }) {
+        tokio::task::yield_now().await;
+    }
+    super::super::cancellation::apply(&controller, &Request {
+        id: 3, method: "session.turn.interrupt".into(), params: json!({}),
+    }, &sink).await?;
+    let replacement = starts.recv().await.context("interrupted exchange did not resume")?;
+    assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
+    assert!(replacement.input.restarted_steering_ids().next().is_none());
+    assert!(!replacement.input.label().contains("Use the verified approach"));
+    let exchange = history.load_exchange(opening.scope.exchange_id.as_str())?.context("resumed exchange")?;
+    let steer = exchange.input_node("echoed-steer").context("original steer row disappeared")?;
+    assert!(steer.consumption.is_consumed());
+    assert_eq!(exchange.node_list.iter().filter(|node| {
+        matches!(node, crate::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "echoed-steer")
+    }).count(), 1);
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn steering_interrupt_keeps_drafts_when_replacement_fails_before_start() -> Result<()> {
+    steering_interrupt_during_collection(ReplacementStart::Failed).await
+}
+
+#[tokio::test]
+async fn active_stop_returns_steers_claimed_by_a_replacement_that_has_not_started() -> Result<()> {
+    steering_interrupt_during_collection(ReplacementStart::Stopped).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplacementStart {
+    Success,
+    Failed,
+    Stopped,
+}
+
+async fn steering_interrupt_during_collection(replacement_start: ReplacementStart) -> Result<()> {
+    use crate::buffer::session::PresentationRequest;
+    use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, native_result, wait_gate};
+    use forge_buffer::{identity::{DocumentId, DocumentRevision, ViewId}, width::WidthProfile};
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let service = super::bootstrap::service();
+    service.open_session(1, initialize(&root, "mock")).await?;
+    let registry = service.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (interrupting, mut interrupts) = tokio::sync::mpsc::unbounded_channel();
+    let (replacement_pending, mut pending_starts) = tokio::sync::mpsc::unbounded_channel();
+    let collect = Arc::new(tokio::sync::Semaphore::new(0));
+    let start_replacement = Arc::new(tokio::sync::Semaphore::new(0));
+    let replacement_gate = start_replacement.clone();
+    let finish_replacement = Arc::new(tokio::sync::Semaphore::new(0));
+    let replacement_completion = finish_replacement.clone();
+    let opened = std::sync::atomic::AtomicBool::new(false);
+    let native = EventFixtureProvider::new(
+        forge_providers::registry::descriptor(&forge_providers::registry::nonselectable_id().unwrap()).unwrap(),
+        move |request, _sink, start, mut cancelled| {
+            let started = started.clone();
+            let replacement_pending = replacement_pending.clone();
+            let replacement_gate = replacement_gate.clone();
+            let replacement_completion = replacement_completion.clone();
+            let opening = !opened.swap(true, Ordering::AcqRel);
+            async move {
+                let replacement = request.input.restarted_steering_ids().next().is_some();
+                if replacement {
+                    let _ = replacement_pending.send(());
+                    tokio::select! {
+                        result = wait_gate(&replacement_gate) => result?,
+                        _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                            return Err(crate::provider::ProviderError::NotConsumed);
+                        }
+                    }
+                    if replacement_start == ReplacementStart::Failed {
+                        return Err(crate::provider::ProviderError::NotConsumed);
+                    }
+                }
+                start.observed(1).await?;
+                let _ = started.send(request.clone());
+                if replacement {
+                    wait_gate(&replacement_completion).await?;
+                }
+                let outcome = if opening {
+                    let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                    TurnOutcome::Interrupted
+                } else {
+                    TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal }
+                };
+                Ok(native_result(&request, outcome))
+            }
+        },
+    );
+    native.with_steering(|_| async { Err(crate::provider::ProviderError::NotConsumed) });
+    let collect_after_interrupt = collect.clone();
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    native.with_interrupt_settlement(move |_| {
+        let interrupting = interrupting.clone();
+        let collect = collect_after_interrupt.clone();
+        let first = !interrupted.swap(true, Ordering::AcqRel);
+        async move {
+            if first {
+                let _ = interrupting.send(());
+                wait_gate(&collect).await?;
+            }
+            Ok(())
+        }
+    });
+    let provider = host_fixture_provider(
+        &controller.data_root, controller.permission.clone(), controller.trace.clone(), native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
+    controller.broker.lock().await.set_provider_for_test(provider);
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while frames.recv().await?.is_some() {}
+        Ok::<_, anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    submit_input(&service, &controller, &session, 1, "opening", "Opening request", &sink).await?;
+    let opening = starts.recv().await.context("provider did not start the opening turn")?;
+    while !controller.parent_input.is_active() {
+        tokio::task::yield_now().await;
+    }
+
+    let document = DocumentId("replacement-pending".into());
+    let opened = service.document(Some(session.clone()), PresentationRequest::Open {
+        document: document.clone(),
+        view: ViewId("replacement-pending-view".into()),
+        width: WidthProfile::default(),
+    }, &sink).await?;
+    let revision = DocumentRevision(opened["transcript"]["revision"].as_u64().context("transcript revision")?);
+
+    let (intake_sink, mut intake_frames) = forge_protocol::outbound::channel();
+    let file = root.path().join("new-steer.txt");
+    std::fs::write(&file, "attachment submitted during the interrupt")?;
+    let attachment = crate::attachment::Attachment::import(&controller.data_root, &file)?.selection(0)?;
+    let attachment = serde_json::to_value(&attachment)?;
+    let submit = |id, prompt: &'static str, intent| controller.input_request(
+        Request { id, method: "session.input.apply".into(), params: json!({
+            "id":prompt, "action":{"kind":"submit","message":{"id":prompt,"text":prompt,"intent":intent,
+                "attachments": if prompt == "during interrupt" { vec![attachment.clone()] } else { Vec::new() }
+            }}
+        }) },
+        crate::protocol::RuntimeMethod::SessionInputApply,
+        &intake_sink,
+    );
+    let held_owner = controller.broker.lock().await;
+    let mut first = std::pin::pin!(submit(2, "before interrupt", "auto"));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    let frame = intake_frames.recv().await?.context("first steer intake closed")?;
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(frame.bytes())?["event"], "input_received");
+    let request = Request { id: 3, method: "session.turn.interrupt".into(), params: json!({}) };
+    let mut interrupt = std::pin::pin!(super::super::cancellation::apply(&controller, &request, &sink));
+    assert!(futures_util::poll!(interrupt.as_mut()).is_pending());
+    drop(held_owner);
+    first.await?;
+    interrupts.recv().await.context("Ctrl-I did not reach native interrupt")?;
+
+    let mut queued = std::pin::pin!(submit(4, "separate exchange", "queue"));
+    let mut later = std::pin::pin!(submit(5, "during interrupt", "auto"));
+    for input in [queued.as_mut(), later.as_mut()] {
+        assert!(futures_util::poll!(input).is_pending());
+        loop {
+            let frame = intake_frames.recv().await?.context("handoff intake closed")?;
+            if serde_json::from_slice::<serde_json::Value>(frame.bytes())?["event"] == "input_received" {
+                break;
+            }
+        }
+    }
+    collect.add_permits(1);
+    pending_starts.recv().await.context("provider did not receive a replacement")?;
+    let pending = service.document(Some(session.clone()), PresentationRequest::Sync {
+        document: document.clone(),
+        revision,
+    }, &sink).await?;
+    assert_ne!(pending["can_interrupt_steering"], true, "claimed steers are already in the replacement");
+    let status = pending["status"]["block"].as_array().context("status blocks")?;
+    let lines: Vec<_> = status.iter()
+        .flat_map(|block| block["text"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str).collect();
+    for steer in ["before interrupt", "during interrupt"] {
+        assert_eq!(lines.iter().filter(|line| line.contains(steer)).count(), 1, "{lines:?}");
+    }
+    if replacement_start == ReplacementStart::Stopped {
+        let (stop_sink, mut stop_frames) = forge_protocol::outbound::channel();
+        let request = Request {
+            id: 6,
+            method: "session.turn.cancel".into(),
+            params: json!({"operation_id": "replacement-stop", "restore_prompt_if_no_output": true}),
+        };
+        let stop = super::super::cancellation::apply(&controller, &request, &stop_sink);
+        let (interrupt, queued, later, stop) = tokio::join!(interrupt, queued, later, stop);
+        interrupt?;
+        queued?;
+        later?;
+        stop?;
+        let response = loop {
+            let frame = stop_frames.recv().await?.context("replacement Stop response missing")?;
+            let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+            if value["id"] == 6 {
+                break value;
+            }
+        };
+        assert_eq!(response["result"]["restored_drafts"], json!([
+            {"text": "before interrupt", "attachments": []},
+            {"text": "during interrupt", "attachments": [attachment]},
+            {"text": "separate exchange", "attachments": []}
+        ]));
+        service.shutdown(Duration::from_secs(5)).await?;
+        reader.abort();
+        return Ok(());
+    }
+    start_replacement.add_permits(1);
+    if replacement_start == ReplacementStart::Failed {
+        let (interrupt, queued, later) = tokio::join!(interrupt, queued, later);
+        interrupt?;
+        queued?;
+        later?;
+        let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+        loop {
+            if history.load_exchange(opening.scope.exchange_id.as_str())?
+                .is_some_and(|exchange| exchange.is_finished())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(controller.broker.lock().await);
+        let snapshot = controller.coordinator.submissions.snapshot()?;
+        let drafts = snapshot.messages.iter()
+            .filter(|message| message.delivery() == crate::input::InputDelivery::Failed)
+            .map(|message| (message.text.as_str(), message.attachments.as_slice()))
+            .collect::<Vec<_>>();
+        let expected: [(&str, &[serde_json::Value]); 2] =
+            [("before interrupt", &[]), ("during interrupt", std::slice::from_ref(&attachment))];
+        assert_eq!(drafts, expected);
+        // The failed native owner has already closed its mock engine.
+        reader.abort();
+        return Ok(());
+    }
+    let (interrupt, queued, later, replacement) = tokio::join!(interrupt, queued, later, starts.recv());
+    interrupt?;
+    queued?;
+    later?;
+    let replacement = replacement.context("provider did not start a replacement")?;
+    assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
+    assert_eq!(replacement.input.restarted_steering_ids().collect::<Vec<_>>(),
+        ["before interrupt", "during interrupt"]);
+    let [attachment] = replacement.attachments.as_ref() else {
+        anyhow::bail!("replacement must retain the later steer's attachment once");
+    };
+    assert_eq!(std::fs::read_to_string(&attachment.path)?, "attachment submitted during the interrupt");
+    let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let exchange = loop {
+        if let Some(exchange) = history.load_exchange(replacement.scope.exchange_id.as_str())?
+            && exchange.turn.iter().any(|turn| turn.provider().scope == replacement.scope)
+        {
+            break exchange;
+        }
+        tokio::task::yield_now().await;
+    };
+    for steer in ["before interrupt", "during interrupt"] {
+        let prompt = exchange.input_node(steer).context("replacement lost a steer row")?;
+        assert!(prompt.consumption.is_consumed(), "{steer} is still pending after native start");
+    }
+    // The owner can still be publishing the live projection after the history write.
+    drop(controller.broker.lock().await);
+    let started = service.document(Some(session.clone()), PresentationRequest::Sync {
+        document,
+        revision,
+    }, &sink).await?;
+    let status = started["status"]["block"].as_array().context("status blocks")?;
+    let lines: Vec<_> = status.iter()
+        .flat_map(|block| block["text"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str).collect();
+    assert!(!lines.iter().any(|line| line.contains("Steering active turn")), "{lines:?}");
+    finish_replacement.add_permits(1);
+    let follow_up = starts.recv().await.context("the queued follow-up did not start")?;
+    assert_ne!(follow_up.scope.exchange_id, opening.scope.exchange_id);
+    settle_exchanges(&controller, &session, 2).await?;
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A deferred follow-up must admit check requests under its successor invocation's identity.
 #[tokio::test]
 async fn deferred_followup_can_start_checks() -> Result<()> {

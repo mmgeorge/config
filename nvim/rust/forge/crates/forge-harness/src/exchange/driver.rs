@@ -34,7 +34,6 @@ use super::queue::{CommandAdmission, CommandQueue};
 use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::OwnerServices;
 use super::task_command::TaskCommandProgress;
-use super::task_input::TaskInputProduction;
 use super::transition::{RetainedTransition, TransitionFailure, TurnStatus};
 use crate::broker::{
     DispatchResult, ForegroundAction, ForegroundJob, ForegroundSignal, HarnessBroker,
@@ -438,6 +437,11 @@ impl ExchangeDriver {
                 );
             }
         }
+        match super::task_input::retire_queue_copies(services) {
+            Ok(Some(update)) => publish_input_observation(update, None, services, trace, session_id, step),
+            Ok(None) => {}
+            Err(error) => self.startup_fail(services, "Retire old task queue copies", &error.into()),
+        }
         loop {
             if !continuing_event_phase {
                 step = step.checked_add(1).expect("exchange update step exhausted");
@@ -609,6 +613,18 @@ impl ExchangeDriver {
         };
         match update {
             Ok(update) => {
+                if matches!(&run.command.record.request.command,
+                    super::command::Command::Input(super::command::InputCommand::Submit(input))
+                        if !matches!(input.target, super::command::InputSubmissionTarget::Conversation
+                            | super::command::InputSubmissionTarget::StatusDiff { .. }))
+                {
+                    self.question_inputs.request();
+                    if let Err(error) = super::question_input::present_question_change(services) {
+                        trace.record(session, "exchange.question.presentation_failed", serde_json::json!({
+                            "operation_id": run.command.record.request.id.as_str(), "reason": format!("{error:#}"),
+                        }));
+                    }
+                }
                 // Explain a submission that stays in a paused queue: `operation_id` is the
                 // queue control the client says it follows, `route` whether the submission
                 // resumed the queue, and `state` the queue's state after the commit.
@@ -629,27 +645,6 @@ impl ExchangeDriver {
                         "error_code": update.error.as_deref(),
                     }),
                 );
-                if update.error.is_none()
-                    && !update.suspended
-                    && update
-                        .upsert
-                        .iter()
-                        .any(|message| matches!(message.purpose, crate::input::InputPurpose::User))
-                {
-                    let cancelled = (|| -> Result<()> {
-                        let mut store =
-                            crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
-                        let now =
-                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-                        services
-                            .tasks
-                            .cancel_continuation(&mut store, i64::try_from(now.as_millis())?)?;
-                        Ok(())
-                    })();
-                    if let Err(error) = cancelled {
-                        trace.record(session, "exchange.input.continuation_failed", serde_json::json!({"command_id":run.command.record.request.id.as_str(),"update_step":step,"reason":error.to_string()}));
-                    }
-                }
                 publish_input_observation(update.clone(), messages, services, trace, session, step);
                 // The change can withdraw or supply the message an idle status predicts, so the
                 // status is re-projected before the command completes.
@@ -756,14 +751,24 @@ impl ExchangeDriver {
             .parent_input
             .capture()
             .is_some_and(|parent| parent.is_open());
-        let checks_running = checks_pending || ready.checks_running;
+        let checks_running = checks_pending || ready.checks_running || view.parked_for_check_results;
         let policy = if checks_running || services.execution.available_permits() == 0 && steerable {
             InputQueuePolicy::AllowSteering
         } else {
             InputQueuePolicy::Ordered
         };
-        let message = match select_pending_input(
-            services.input.snapshot().map_err(InputOfferError::Queue)?,
+        let at_task_boundary = matches!(policy, InputQueuePolicy::Ordered) && view.selection.is_none();
+        let reply_scope = if steerable && services.execution.available_permits() == 0
+            && matches!(steering_admission, SteeringAdmission::Open)
+            && services.observer.native_steer_supported().map_err(InputOfferError::Queue)?
+        {
+            view.steering_scope.as_ref()
+        } else {
+            None
+        };
+        let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
+        let queued = match select_pending_input(
+            snapshot.clone(),
             &services.questions,
             policy,
         )? {
@@ -772,26 +777,54 @@ impl ExchangeDriver {
                 if command.is_some() {
                     return Ok(CandidateAdmission::Waiting);
                 }
-                message
+                Some(message)
             }
-            PendingInput::Empty | PendingInput::Waiting => return Ok(CandidateAdmission::Waiting),
+            PendingInput::Empty | PendingInput::Waiting => None,
+            PendingInput::WaitExecution if reply_scope.is_some() => None,
             PendingInput::WaitExecution if checks_running => {
                 return Ok(CandidateAdmission::Waiting);
             }
             PendingInput::WaitExecution => return Ok(CandidateAdmission::WaitExecution),
         };
-        if !crate::input::input_purpose_is_current(
-            &services.tasks,
-            &services.questions,
-            &message.purpose,
-            &services.root,
-            services.observer.session_id(),
-        )
-        .map_err(InputOfferError::Authority)?
-            || checks_running && !message.is_direct_prompt() && !message.reports_check_failure()
-            || ready.has_approval
-            || message.intent == crate::input::InputIntent::Queue && ready.has_elicitation
+        let after_steers = queued.as_ref().is_none_or(|message| {
+            matches!(message.purpose, crate::input::InputPurpose::User) && !message.is_direct_prompt()
+        });
+        let reply_turn_available = !checks_running && services.execution.available_permits() > 0;
+        let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
+            let reply = super::question_input::pending_reply(services, reply_scope, |id| {
+                self.steering.keys().any(|input| input.as_str() == id)
+            }).map_err(InputOfferError::Queue)?;
+            if reply.is_none() && reply_turn_available {
+                super::question_input::pending_clarification(services)
+                    .map_err(InputOfferError::Queue)?
+            } else {
+                reply
+            }
+        } else {
+            None
+        };
+        let direct = if reply.is_some() {
+            reply
+        } else if at_task_boundary
+            && after_steers
+            && !snapshot.messages.iter().any(|input| input.delivery() == crate::input::InputDelivery::Unknown)
         {
+            let continuation = super::question_input::pending_continuation(services, &snapshot)
+                .map_err(InputOfferError::Queue)?;
+            if continuation.is_some() {
+                continuation
+            } else {
+                let current = services.tasks.current().map_err(InputOfferError::Queue)?;
+                super::task_input::pending(services, current.as_ref(), &snapshot)?
+            }
+        } else {
+            None
+        };
+        let Some(message) = direct.as_ref().or(queued.as_ref()) else {
+            return Ok(CandidateAdmission::Waiting);
+        };
+        if !super::question_input::delivery_is_current(services, message, direct.is_some())
+            .map_err(InputOfferError::Queue)? {
             return Ok(CandidateAdmission::Waiting);
         }
         let input = super::command::InputRevision {
@@ -804,13 +837,23 @@ impl ExchangeDriver {
         // Install root or captured steering admission without lending permits to the readiness observer.
         match services.execution.clone().try_acquire_owned() {
             Ok(execution) => {
+                let gates = super::input_readiness::TurnOfferGates {
+                    checks_running,
+                    ..ready.turn_offer_gates()
+                };
+                if !gates.admit(message) {
+                    return Ok(CandidateAdmission::Waiting);
+                }
                 if matches!(message.purpose, crate::input::InputPurpose::User)
+                    && !(view.parked_for_check_results
+                        && message.steering_kind() == Some(crate::input::SteeringInputKind::User))
                     && broker.exchange_waits_for_check_results().map_err(InputOfferError::Queue)?
                 {
                     return Ok(CandidateAdmission::Waiting);
                 }
                 return Ok(CandidateAdmission::Foreground(InputDeliveryOffer {
                     input,
+                    direct: direct.map(Box::new),
                     execution,
                     control,
                 }));
@@ -820,7 +863,7 @@ impl ExchangeDriver {
         }
         if !steerable
             || !steering_admission.admits(&message.purpose)
-            || !steering_input_eligible(&message, services)?
+            || !steering_input_eligible(message, services, direct.is_some())?
         {
             return Ok(CandidateAdmission::WaitExecution);
         }
@@ -829,6 +872,7 @@ impl ExchangeDriver {
         };
         Ok(CandidateAdmission::Steering(SteeringDeliveryOffer {
             input,
+            direct: direct.map(Box::new),
             control,
             order,
         }))
@@ -1023,48 +1067,29 @@ pub(super) enum InputOfferReply {
 fn steering_input_eligible(
     message: &crate::input::InputMessage,
     services: &OwnerServices,
+    outbox_reply: bool,
 ) -> Result<bool, InputOfferError> {
-    use crate::input::{InputDelivery, InputIntent, InputPurpose};
-    if message.intent != InputIntent::Auto
-        || message.config.is_some()
-        || message.delivery() != InputDelivery::Queued
+    use crate::input::{InputDelivery, InputPurpose};
+    if message.steering_kind().is_none() || message.delivery() != InputDelivery::Queued
         || message.reservation().is_some()
-        || message.text.trim().is_empty()
-        || message.text == "/compact"
         || crate::task::command::SessionCommand::queued_input(message)
             .map_err(InputOfferError::Queue)?
             .is_some()
     {
         return Ok(false);
     }
-    let task = services.tasks.current().map_err(InputOfferError::Queue)?;
     Ok(match &message.purpose {
         InputPurpose::User => true,
         InputPurpose::CheckResult { .. } => services
             .observer
             .native_steer_supported()
             .map_err(InputOfferError::Queue)?,
-        InputPurpose::Clarification { .. } => false,
-        InputPurpose::TaskEntry { .. } => {
-            // Recovered entries may have been queued before review decisions became queue-only.
-            !message
-                .turn()
-                .is_some_and(crate::plan::PlanPrompt::is_review_decision)
-                && services
-                    .observer
-                    .native_steer_supported()
-                    .map_err(InputOfferError::Queue)?
-                && task
-                    .as_ref()
-                    .and_then(|task| task.entry.as_ref())
-                    .is_some_and(|entry| entry.execution.is_none())
-        }
         InputPurpose::Question { task_id, .. } => {
-            task.as_ref().map(|task| task.id.as_str()) == task_id.as_deref()
+            let task = services.tasks.current().map_err(InputOfferError::Queue)?;
+            outbox_reply && task_id.is_none()
+                || task.as_ref().map(|task| task.id.as_str()) == task_id.as_deref()
         }
-        InputPurpose::QuestionContinuation { .. }
-        | InputPurpose::TaskContinuation { .. }
-        | InputPurpose::WorkflowContinuation { .. } => false,
+        _ => false,
     })
 }
 
@@ -1421,6 +1446,7 @@ struct FailedForeground {
     /// Why a Stop's native interrupt did not settle, worded for the user.
     stop_failure: Option<String>,
     stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
+    stop_drafts: Option<crate::input::StopDraftCollection>,
     collected_children: Vec<(crate::provider::ThreadOwner, String)>,
 }
 
@@ -1594,6 +1620,7 @@ enum ForegroundRetirement {
         quiescence: crate::agent::AgentQuiescence,
         /// Carries the warning for an interrupt that is slow to settle.
         publications: Arc<super::publication::SessionPublications>,
+        drafts: Option<crate::input::StopDraftCollection>,
     },
 }
 
@@ -1601,7 +1628,7 @@ enum ForegroundRetirement {
 async fn collect_failed_foreground(
     mut runtime: Option<ActiveTurn>,
     original: anyhow::Error,
-    retirement: ForegroundRetirement,
+    mut retirement: ForegroundRetirement,
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     session: String,
     trace: Arc<TraceStore>,
@@ -1620,6 +1647,10 @@ async fn collect_failed_foreground(
     let owner = crate::provider::ThreadOwner::root(&session);
     let mut stop = None;
     let mut stop_failure = None;
+    let stop_drafts = match &mut retirement {
+        ForegroundRetirement::Interrupt => None,
+        ForegroundRetirement::Stop { drafts, .. } => drafts.take(),
+    };
     let stopped_settlement = match &retirement {
         ForegroundRetirement::Interrupt => None,
         ForegroundRetirement::Stop { settlement, .. } => settlement.clone(),
@@ -1895,6 +1926,7 @@ async fn collect_failed_foreground(
         stop,
         stop_failure,
         stopped_settlement,
+        stop_drafts,
         collected_children,
     }
 }

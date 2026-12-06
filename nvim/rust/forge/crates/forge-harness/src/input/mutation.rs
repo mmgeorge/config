@@ -74,9 +74,10 @@ impl<'queue> QueueMutation<'queue> {
         self.undo.push(Undo::Remove(index));
     }
 
-    pub(super) fn replace(&mut self, index: usize, message: InputMessage) {
+    pub(super) fn replace(&mut self, index: usize, message: InputMessage) -> &mut InputMessage {
         let previous = std::mem::replace(&mut self.snapshot.messages[index], message);
         self.undo.push(Undo::Replace(index, Box::new(previous)));
+        &mut self.snapshot.messages[index]
     }
 
     pub(super) fn remove(&mut self, index: usize) -> &InputMessage {

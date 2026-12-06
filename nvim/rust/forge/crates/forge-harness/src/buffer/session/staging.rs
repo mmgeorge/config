@@ -7,19 +7,21 @@ use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
 
-use super::{StagedContent, StagedInput};
+#[cfg(test)]
+use super::tests::{StagedContent, StagedInput};
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
+use crate::exchange::command::AdmittedPrompt;
 use crate::exchange::{Exchange, ExchangeInput, InputIntent};
-use crate::input::UserInputContent;
+use crate::input::{InputDelivery, InputIntent as QueueIntent, InputMessage, InputPurpose, InputRoute, InputSnapshot, UserInputContent};
 use crate::timeline::{
     TimelineEntry,
     stream::{EntryDetail, EntryPublication, TimelineOperation, TimelineStream},
 };
 
-/// Own the editor queue and the root exchanges that can affect its visible rows.
+/// Project pending host input alongside accepted steers waiting for consumption.
 #[derive(Default)]
 pub(super) struct Staging {
-    editor: Option<EditorStaging>,
+    pending: Option<PendingInputRows>,
     inputs_by_exchange: HashMap<String, HashSet<String>>,
     input_owner_count: HashMap<String, usize>,
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
@@ -28,7 +30,7 @@ pub(super) struct Staging {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct EditorStaging {
+pub(super) struct PendingInputRows {
     queue: Vec<PresentedInput>,
     steering: Vec<PresentedInput>,
     queue_paused: Option<String>,
@@ -46,12 +48,27 @@ struct PresentedInput {
 struct WaitingInput {
     id: String,
     text: String,
+    awaiting_echo: bool,
 }
 
 struct StagingRow<'source> {
-    id: Option<&'source str>,
     text: Cow<'source, str>,
     failed: bool,
+}
+
+impl From<&ExchangeInput> for WaitingInput {
+    fn from(input: &ExchangeInput) -> Self {
+        Self {
+            id: input.id.clone(),
+            text: input.text.clone(),
+            awaiting_echo: awaits_steer_echo(input),
+        }
+    }
+}
+
+fn awaits_steer_echo(input: &ExchangeInput) -> bool {
+    input.is_awaiting_consumption()
+        && matches!(&input.intent, InputIntent::User { content: UserInputContent::UserText { .. } })
 }
 
 impl Staging {
@@ -71,6 +88,11 @@ impl Staging {
             staging.refresh_waiting(id, Some(exchange));
         }
         staging
+    }
+
+    pub(super) fn has_awaiting_steer(&self, exchange: &str) -> bool {
+        self.waiting_by_exchange.get(exchange)
+            .is_some_and(|waiting| waiting.iter().any(|input| input.awaiting_echo))
     }
 
     /// Apply the final ownership of affected entries once, even when a move is remove-plus-insert.
@@ -94,7 +116,7 @@ impl Staging {
                         unreachable!("an accepted input requires a root exchange");
                     };
                     let prompt = exchange.input_node(&input.id).expect("published input node");
-                    dirty |= self.record_input_acceptance(id, prompt, &mut previous_visibility);
+                    dirty |= self.record_input_acceptance(id, exchange, prompt, &mut previous_visibility);
                 }
                 TimelineOperation::Replace { entry, .. } if !entry.adopted_inputs.is_empty() => {
                     let TimelineEntry::Exchange { exchange, .. } =
@@ -105,7 +127,7 @@ impl Staging {
                     for id in &entry.adopted_inputs {
                         let prompt = exchange.input_node(id).expect("published steering row");
                         dirty |= self.record_input_acceptance(
-                            &entry.id, prompt, &mut previous_visibility,
+                            &entry.id, exchange, prompt, &mut previous_visibility,
                         );
                     }
                 }
@@ -172,9 +194,9 @@ impl Staging {
     fn finish_visibility_change(&mut self, previous: HashMap<String, bool>) -> bool {
         let mut dirty = false;
         if !previous.is_empty()
-            && let Some(editor) = &self.editor
+            && let Some(pending) = &self.pending
         {
-            for id in editor.input_ids() {
+            for id in pending.input_ids() {
                 if let Some(&before) = previous.get(id) {
                     let after = self.input_owner_count.contains_key(id);
                     if before && !after {
@@ -191,6 +213,7 @@ impl Staging {
     fn record_input_acceptance(
         &mut self,
         owner: &str,
+        exchange: &Exchange,
         prompt: &ExchangeInput,
         previous_visibility: &mut HashMap<String, bool>,
     ) -> bool {
@@ -199,35 +222,32 @@ impl Staging {
             previous_visibility.entry(prompt.id.clone()).or_insert(*count != 0);
             *count += 1;
         }
-        if prompt.is_awaiting_consumption() {
-            self.waiting_by_exchange.entry(owner.to_owned()).or_default().push(WaitingInput {
-                id: prompt.id.clone(),
-                text: prompt.text.clone(),
-            });
+        if exchange.input_waits_in_status(prompt) {
+            self.waiting_by_exchange.entry(owner.to_owned()).or_default().push(prompt.into());
             return true;
         }
         false
     }
 
-    pub(super) fn replace_editor(
+    pub(super) fn replace_pending(
         &mut self,
-        editor: Option<EditorStaging>,
+        pending: Option<PendingInputRows>,
         timeline: &TimelineStream,
         width: &WidthProfile,
         status: &mut StatusDocument,
     ) -> Result<()> {
-        if self.editor == editor {
+        if self.pending == pending {
             return Ok(());
         }
-        let block = self.render(editor.as_ref(), timeline, width)?;
+        let block = self.render(pending.as_ref(), timeline, width)?;
         status.set_staging(block)?;
-        if let Some(editor) = &editor {
-            let ids: HashSet<&str> = editor.input_ids().collect();
+        if let Some(pending) = &pending {
+            let ids: HashSet<&str> = pending.input_ids().collect();
             self.retired.retain(|id| ids.contains(id.as_str()));
         } else {
             self.retired.clear();
         }
-        self.editor = editor;
+        self.pending = pending;
         Ok(())
     }
 
@@ -237,7 +257,7 @@ impl Staging {
         width: &WidthProfile,
         status: &mut StatusDocument,
     ) -> Result<()> {
-        status.set_staging(self.render(self.editor.as_ref(), timeline, width)?)
+        status.set_staging(self.render(self.pending.as_ref(), timeline, width)?)
     }
 
     fn replace_inputs(
@@ -278,46 +298,29 @@ impl Staging {
 
     fn refresh_waiting(&mut self, owner: &str, exchange: Option<&Exchange>) -> bool {
         let next = exchange
-            .filter(|exchange| !exchange.is_finished())
             .into_iter()
-            .flat_map(Exchange::awaiting_inputs)
-            .filter(|prompt| !matches!(
-                &prompt.intent,
-                InputIntent::User { content }
-                    if content.is_question_reply() || matches!(content, UserInputContent::CheckResult { .. })
-            ))
-            .collect::<Vec<&ExchangeInput>>();
+            .flat_map(Exchange::pending_status_inputs)
+            .collect::<Vec<_>>();
         let before = self
             .waiting_by_exchange
             .get(owner)
             .map_or(&[][..], Vec::as_slice);
-        if before.len() == next.len()
-            && before
-                .iter()
-                .zip(&next)
-                .all(|(before, after)| before.id == after.id && before.text == after.text)
-        {
+        if before.len() == next.len() && before.iter().zip(&next).all(|(before, after)| {
+            before.id == after.id && before.text == after.text && before.awaiting_echo == awaits_steer_echo(after)
+        }) {
             return false;
         }
         if next.is_empty() {
             self.waiting_by_exchange.remove(owner);
         } else {
-            self.waiting_by_exchange.insert(
-                owner.to_owned(),
-                next.into_iter()
-                    .map(|input| WaitingInput {
-                        id: input.id.clone(),
-                        text: input.text.clone(),
-                    })
-                    .collect(),
-            );
+            self.waiting_by_exchange.insert(owner.to_owned(), next.into_iter().map(WaitingInput::from).collect());
         }
         true
     }
 
     fn render(
         &self,
-        editor: Option<&EditorStaging>,
+        pending: Option<&PendingInputRows>,
         timeline: &TimelineStream,
         width: &WidthProfile,
     ) -> Result<Option<BufferBlock>> {
@@ -334,44 +337,36 @@ impl Staging {
             })
             .collect::<Vec<_>>();
         waiting.sort_unstable_by_key(|(position, _)| *position);
-        let queue = editor.map_or(&[][..], |editor| editor.queue.as_slice());
-        let steering = editor.map_or(&[][..], |editor| editor.steering.as_slice());
+        let queue = pending.map_or(&[][..], |pending| pending.queue.as_slice());
+        let steering = pending.map_or(&[][..], |pending| pending.steering.as_slice());
         let mut rows = Vec::new();
         let mut decoration = Vec::new();
-        let mut steering_ids = Vec::new();
         let waiting_rows = waiting
             .into_iter()
             .flat_map(|(_, inputs)| inputs.iter())
             .map(|input| StagingRow {
-                id: Some(&input.id),
                 text: Cow::Borrowed(&input.text),
                 failed: false,
             });
         let steering_rows = steering
             .iter()
             .filter(|input| !input.question_reply)
-            .filter_map(|input| self.editor_row(input));
+            .filter_map(|input| self.pending_row(input));
         append_section(
             &mut rows,
             "Steering active turn",
-            waiting_rows.chain(steering_rows).inspect(|row| {
-                if !row.failed
-                    && let Some(id) = row.id
-                {
-                    steering_ids.push(id.to_owned());
-                }
-            }),
+            waiting_rows.chain(steering_rows),
             width,
             false,
             &mut decoration,
         )?;
         append_section(
             &mut rows,
-            &queue_heading(editor.and_then(|editor| editor.queue_paused.as_deref())),
+            &queue_heading(pending.and_then(|pending| pending.queue_paused.as_deref())),
             queue
                 .iter()
                 .filter(|input| !input.question_reply)
-                .filter_map(|input| self.editor_row(input)),
+                .filter_map(|input| self.pending_row(input)),
             width,
             true,
             &mut decoration,
@@ -383,7 +378,7 @@ impl Staging {
                 .iter()
                 .chain(queue)
                 .filter(|input| input.question_reply)
-                .filter_map(|input| self.editor_row(input)),
+                .filter_map(|input| self.pending_row(input)),
             width,
             false,
             &mut decoration,
@@ -396,7 +391,6 @@ impl Staging {
             text: BufferText::from_rows(rows)?,
             metadata: Default::default(),
         };
-        block.metadata.steering_input_ids = steering_ids;
         block.metadata.decoration.push(Decoration {
             range: row_range(0, block.text.row_count()),
             capture: "ForgeStatusHint".into(),
@@ -406,7 +400,7 @@ impl Staging {
         Ok(Some(block))
     }
 
-    fn editor_row<'source>(&self, input: &'source PresentedInput) -> Option<StagingRow<'source>> {
+    fn pending_row<'source>(&self, input: &'source PresentedInput) -> Option<StagingRow<'source>> {
         let mut text = Cow::Borrowed(input.text.as_str());
         let id = input.id.as_deref();
         if let Some(id) = id {
@@ -426,14 +420,77 @@ impl Staging {
             }
         }
         Some(StagingRow {
-            id,
             text,
             failed: input.failed,
         })
     }
 }
 
-impl EditorStaging {
+impl PendingInputRows {
+    /// Project admitted and applied composer prompts through the same status document.
+    pub(super) fn from_input(
+        admitted: Vec<AdmittedPrompt>,
+        input: &InputSnapshot,
+        automatic_route: Option<InputRoute>,
+    ) -> Option<Self> {
+        let mut rows = Self {
+            queue: Vec::new(),
+            steering: Vec::new(),
+            queue_paused: input.suspended.then(String::new),
+        };
+        let mut applied_ids = HashSet::new();
+        for message in &input.messages {
+            applied_ids.insert(message.id.clone());
+            let question_reply = matches!(message.purpose, InputPurpose::Question { .. } | InputPurpose::Clarification { .. });
+            if (!question_reply && !matches!(message.purpose, InputPurpose::User))
+                || message.delivery() == InputDelivery::Accepted || message.resend_unsettled()
+            {
+                continue;
+            }
+            let claimed_steer = message.delivery() == InputDelivery::Delivering
+                && message.route() == Some(InputRoute::Steering);
+            let destination = if claimed_steer && !question_reply {
+                Some(InputRoute::Steering)
+            } else if question_reply || input.suspended || message.reservation().is_some()
+                || message.error().is_some() || message.intent == QueueIntent::Queue
+            {
+                Some(InputRoute::Turn)
+            } else if message.delivery() == InputDelivery::Delivering {
+                None
+            } else {
+                automatic_route
+            };
+            if let Some(destination) = destination {
+                rows.push(destination, PresentedInput::from_message(message, question_reply));
+            }
+        }
+        for prompt in admitted {
+            if !applied_ids.insert(prompt.id.clone()) {
+                continue;
+            }
+            let destination = if prompt.intent == QueueIntent::Queue || input.suspended {
+                Some(InputRoute::Turn)
+            } else {
+                automatic_route
+            };
+            if let Some(destination) = destination {
+                rows.push(destination, PresentedInput {
+                    id: Some(prompt.id), text: prompt.text, failed: false,
+                    failure_notice: None, question_reply: false,
+                });
+            }
+        }
+        (!rows.queue.is_empty() || !rows.steering.is_empty()).then_some(rows)
+    }
+
+    fn push(&mut self, destination: InputRoute, row: PresentedInput) {
+        match destination {
+            InputRoute::Steering => self.steering.push(row),
+            InputRoute::Turn => self.queue.push(row),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn resolve(
         queue: Vec<StagedInput>,
         steering: Vec<StagedInput>,
@@ -465,6 +522,25 @@ impl EditorStaging {
 }
 
 impl PresentedInput {
+    fn from_message(message: &InputMessage, question_reply: bool) -> Self {
+        let error = message.error();
+        let text = if let Some(error) = error {
+            let label = if message.delivery() == InputDelivery::Unknown { "delivery unknown" } else { "failed" };
+            format!("[{label}] {} — {error}", message.text)
+        } else if message.reservation().is_some() {
+            format!("[editing] {}", message.text)
+        } else if message.awaits_resend() {
+            format!("[delivery unknown · queued for resend] {}", message.text)
+        } else {
+            message.text.clone()
+        };
+        Self {
+            id: Some(message.id.clone()), text, failed: error.is_some(),
+            failure_notice: error.map(str::to_owned), question_reply,
+        }
+    }
+
+    #[cfg(test)]
     fn resolve(input: StagedInput, questions: &crate::question::QuestionSnapshot) -> Result<Self> {
         match input {
             StagedInput::Text(text) => Ok(Self {

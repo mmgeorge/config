@@ -26,33 +26,19 @@ async fn answer(
     Ok(())
 }
 
-/// Observe the actual durable admission rather than treating a notification as proof of dispatch.
-async fn await_input(
-    controller: &SessionController,
-    message: &str,
-) -> Result<crate::input::InputUpdate> {
-    async {
-        loop {
-            if let Some(receipt) = controller
-                .coordinator
-                .submissions
-                .admission_receipt(&format!("question:{message}"))?
-                && controller.questions.outbox()?.is_empty()
-            {
-                break Ok::<_, anyhow::Error>(receipt);
-            }
-            tokio::task::yield_now().await;
+/// Observe the reply recovered after the owner retires an abandoned wait.
+async fn await_outbox(controller: &SessionController, message: &str) -> Result<()> {
+    loop {
+        if controller.questions.outbox()?.iter().any(|reply| reply.id == message) {
+            return Ok(());
         }
+        tokio::task::yield_now().await;
     }
-    .await
 }
 
-/// An answer moved to the outbox by a later abandonment is admitted without another request.
-///
-/// The owner reconciles question input once after the answer, while the wait still owns it.
-/// Only the committed question change from the later abandonment can then admit the answer.
+/// An abandoned wait recovers its answer into the outbox without another request.
 #[tokio::test]
-async fn late_abandonment_admits_its_answer_without_an_unrelated_request() -> Result<()> {
+async fn late_abandonment_recovers_its_answer_without_an_unrelated_request() -> Result<()> {
     let (_root, controller, exchange) = fixture().await?;
     let wait = controller
         .exchange_owner
@@ -68,8 +54,7 @@ async fn late_abandonment_admits_its_answer_without_an_unrelated_request() -> Re
     controller.exchange_owner.reconcile_questions(None).await?;
     assert!(controller.questions.outbox()?.is_empty());
     drop(wait);
-    let receipt = await_input(&controller, "answer-before-late-abandonment").await?;
-    assert!(receipt.error_code.is_none());
+    await_outbox(&controller, "answer-before-late-abandonment").await?;
     controller.finish_exchange_owner().await?;
     Ok(())
 }
@@ -99,27 +84,10 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
             .is_empty()
     );
     drop(wait);
-    let receipt = await_input(&controller, "answer-before-abandonment").await?;
-    assert!(receipt.error_code.is_none());
-    assert_eq!(
-        controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .len(),
-        1
-    );
+    await_outbox(&controller, "answer-before-abandonment").await?;
     controller.exchange_owner.reconcile_questions(None).await?;
-    assert_eq!(
-        controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .len(),
-        1
-    );
+    assert_eq!(controller.questions.outbox()?.len(), 1);
+    assert!(controller.coordinator.submissions.snapshot()?.messages.is_empty());
     controller.finish_exchange_owner().await?;
     Ok(())
 }

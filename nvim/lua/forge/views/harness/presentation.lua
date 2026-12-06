@@ -42,13 +42,13 @@ function M.open(options, callback)
   local identity = "harness:" .. options.session_id .. ":" .. tostring(vim.uv.hrtime())
   ---@class HarnessPresentation
   ---@field status_view HarnessStatusView
+  ---@field can_interrupt_steering? boolean
   ---@field runtime_epoch? string Runtime epoch of the host session owner that holds the documents,
   ---  when `options.runtime_epoch` reports one.
   local owner = { document = identity, closed = false, syncing = false, pending = false, output = {},
     session_id = options.session_id, host_generation = client.host_get_generation(), views = {},
     runtime_epoch = options.runtime_epoch and options.runtime_epoch() or nil,
-    timeline_key = "main", timeline_view = {}, timeline_history = {}, epoch = 0,
-    staging = { queue = {}, steering = {} }, applied_staging = { queue = {}, steering = {} } }
+    timeline_key = "main", timeline_view = {}, timeline_history = {}, epoch = 0 }
   ---Whether the host can still hold this presentation's documents. They live in the session owner
   ---that opened them. A new host generation starts without them, and so does the owner that
   ---replaces a failed one when its session is reopened, which reports a new runtime epoch. That
@@ -81,7 +81,6 @@ function M.open(options, callback)
     if options.notice then options.notice(message) end
   end
   local queued, active, retrying = {}, false, false
-  local flush_staging
   local flush_diff
   local function fail(message)
     if startup then startup.finish("failed", { error = tostring(message) }) end
@@ -176,7 +175,7 @@ function M.open(options, callback)
       local retryable = not owner.session_missing and (code == "not_admitted"
         or (read and code ~= "invalid_state" and code ~= "invalid_request" and code ~= -32602)
         or ((not detail or code == "outcome_unknown")
-          and (operation == "staging" or operation == "node" or operation == "select_agent")))
+          and (operation == "node" or operation == "select_agent")))
       if failure and retryable and valid_request(current) then
         diagnostic.set(owner, "sync_failure", "Retrying transcript " .. operation .. ": " .. tostring(failure),
           { owner = identity, category = "presentation", severity = "info" })
@@ -273,7 +272,6 @@ function M.open(options, callback)
           fail("Harness snapshot could not be adopted: " .. tostring(result.kind))
         else
           if snapshot.diff_view and snapshot.diff_view ~= vim.NIL then owner.diff_view = snapshot.diff_view end
-          flush_staging()
           if options.on_update then options.on_update() end
         end
         dispatch_next()
@@ -346,49 +344,6 @@ function M.open(options, callback)
   owner.transcript.fold_loading = {}
   owner.view = input.open(owner.transcript, options.transcript_window, transcript_options)
   owner.views[options.transcript_window] = owner.view
-  flush_staging = function()
-    if not alive() or not owner.ready or owner.failure or owner.selecting or owner.applying
-      or owner.staging_inflight or vim.deep_equal(owner.staging, owner.applied_staging) then return end
-    local pending = vim.deepcopy(owner.staging)
-    owner.staging_inflight = true
-    owner.staging_sequence = (owner.staging_sequence or 0) + 1
-    request({ operation = "staging", document = identity, sequence = owner.staging_sequence,
-      queue = pending.queue, steering = pending.steering, queue_paused = pending.paused }, function(_, failure)
-      owner.staging_inflight = false
-      if failure then fail("Staging update failed: " .. tostring(failure)) return end
-      owner.applied_staging = pending
-      flush_staging()
-      owner.sync()
-    end, nil, function()
-      owner.staging_inflight = false
-      owner.applied_staging = nil
-    end)
-  end
-
-  ---Replace transient staged messages without changing the composer or durable history.
-  ---@param queue (string|ForgeStagedInput)[]?
-  ---@param steering ForgeStagedInput[]?
-  ---@param paused? string Resume hint shown with the queue heading while delivery is paused.
-  function owner.set_staging(queue, steering, paused)
-    if not alive() then return end
-    local staged = { queue = {}, steering = {}, paused = paused }
-    for _, entry in ipairs(queue or {}) do
-      staged.queue[#staged.queue + 1] = type(entry) == "table" and entry.id
-        and { id = entry.id, text = entry.text, failed = entry.failed == true, failure_notice = entry.failure_notice,
-          content = entry.content } or type(entry) == "table" and entry.text or entry
-    end
-    for _, entry in ipairs(steering or {}) do
-      staged.steering[#staged.steering + 1] = entry.id
-        and { id = entry.id, text = entry.text, failed = entry.failed == true, failure_notice = entry.failure_notice,
-          content = entry.content } or entry.text or ""
-    end
-    -- Staged steering publishes at once: the host keeps an acknowledged message in the same status
-    -- section until its provider reports consumption, so the message has one visible place
-    -- from submission onward.
-    owner.staging = staged
-    flush_staging()
-  end
-
   request({ operation = "open", document = identity, view = owner.view.id,
     width = require("forge.width").capture(options.transcript_window) }, function(opened, failure)
     if startup then startup.mark("document.open.received", { error = failure, rust = opened and opened.startup_timing }) end
@@ -413,12 +368,12 @@ function M.open(options, callback)
     end
     owner.status_view:apply(opened.status, guard(function(applied)
     if not applied then reject_open("Harness status could not be adopted") return end
+    owner.can_interrupt_steering = opened.can_interrupt_steering == true
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
     owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
-    flush_staging()
     clamp_preview()
     vim.schedule(function() if alive() then owner.observe_sections() end end)
     if not options.read_only then owner.terminals = require("forge.views.harness.terminals").watch({
@@ -681,6 +636,7 @@ function M.open(options, callback)
       end
       owner.status_view:apply(result.status, guard(function(applied)
         status_applied = applied
+        if applied then owner.can_interrupt_steering = result.can_interrupt_steering == true end
         if transcript_settled then complete() end
       end))
       local snapshot = type(result.snapshot) == "table" and result.snapshot or nil
@@ -1183,11 +1139,10 @@ function M.open(options, callback)
       run_id = target ~= "main" and target or vim.NIL }, function(_, failure)
       owner.selecting = false
       if not alive() then settle("Harness presentation closed") return end
-      if failure then notice(failure) flush_staging() settle(failure) return end
+      if failure then notice(failure) settle(failure) return end
       owner.save_timeline = owner.timeline_key
       owner.timeline_navigation = navigation
       owner.timeline_key, owner.restore_timeline = target, target
-      flush_staging()
       owner.sync()
       settle(nil)
     end, nil, function()

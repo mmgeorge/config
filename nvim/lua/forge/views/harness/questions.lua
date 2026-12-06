@@ -77,15 +77,9 @@ local function submit(state, question, action)
       apply_answer_reply(state, result)
     end
   end
-  if action.kind == "clarify" then
-    require("forge.views.harness.input_state").submit(state, action.text, {}, "auto", nil,
-      function(failure) receive(nil, failure) end, nil,
-      { owner = "question", question_id = question.id, revision = question.content.revision })
-  else
-    client.request({ session_id = session_id, method = "session.question.answer", params = {
-      command = { operation_id = operation, question_id = question.id, revision = question.content.revision, action = action },
-    } }, receive)
-  end
+  client.request({ session_id = session_id, method = "session.question.answer", params = {
+    command = { operation_id = operation, question_id = question.id, revision = question.content.revision, action = action },
+  } }, receive)
 end
 
 ---@class ForgeQuestionAnswerState

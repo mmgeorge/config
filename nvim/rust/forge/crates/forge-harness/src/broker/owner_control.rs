@@ -255,8 +255,8 @@ impl HarnessBroker {
         let events = self.drain_session_events()?;
         let current = self.owner_current_exchange()?;
         let parked_for_check_results = match &current {
-            Some(exchange) if exchange.is_parked() => !self.store
-                .pending_event_check_results(&exchange.session_id, &exchange.id)?.is_empty(),
+            Some(exchange) if exchange.is_parked() => !self.check_runner
+                .pending_exchange_checks(&self.store, exchange)?.is_empty(),
             _ => false,
         };
         Ok(ExchangeControlView {
@@ -479,7 +479,7 @@ impl HarnessBroker {
             self.cancel_observed_children_of(&parent);
         }
         let outcome = if let Some(mut exchange) = self.owner_current_exchange()? {
-            self.retire_stopped_questions(Some(&exchange.id))?;
+            self.interrupt_chat_questions(&exchange.id)?;
             self.cancel_observed_children_of(&exchange.id);
             let outcome = if restored_input.is_some()
                 && exchange.input_message_id.as_deref() == restored_input

@@ -491,15 +491,6 @@ T["presentation"] = function()
   end, "transcript read did not retry", { timeout_ms = 2000 })
   retried.callback({ patch = {}, status = { document = owner.document .. ":status", revision = 0, block = {} } })
   assert(not owner.failure and not owner.sync_failure, "successful retry retained its diagnostic")
-  owner.set_staging({ "queued draft" }, {})
-  local staging = requests[#requests]
-  assert(staging.params.operation == "staging" and staging.params.sequence)
-  previous = #requests
-  staging.callback(nil, "response lost after application", { code = "outcome_unknown" })
-  wait_until(function() return #requests > previous end, "unknown staging outcome was not retried", { timeout_ms = 2000 })
-  assert(requests[#requests].params.sequence == staging.params.sequence, "staging retry changed mutation identity")
-  requests[#requests].callback({})
-  assert(not owner.failure)
   local retained_lines = buffer.lines(transcript)
   local retained_cursor = vim.api.nvim_win_get_cursor(window)
   local retained_view = vim.api.nvim_win_call(window, vim.fn.winsaveview)
@@ -664,43 +655,47 @@ T["presentation"] = function()
   end
   assert(owner.close())
 
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  window = vim.api.nvim_get_current_win()
+end
+
+T["pending_input_is_read_from_the_status_snapshot"] = function()
+  local client = require("forge.client")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(client, "host_is_accepting", function() return true end)
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local transcript, composer = buffer.scratch(), buffer.scratch()
+  local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(window, transcript)
-  local staged_request = {}
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
-    transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
-    is_alive = function() return true end, read_only = true,
-    request = function(params, callback)
-      if params.operation == "open" then
-        callback({ transcript = snapshot(params.document, "Working"), status = { document = params.document .. ":status", revision = 0, block = {} } })
-      else
-        if params.operation == "staging" then staged_request[#staged_request + 1] = params end
-        callback({ patch = {}, status = { document = params.document .. ":status", revision = 0, block = {} } })
-      end
-    end,
-  }, function(value, error_message) assert(value and not error_message) end)
-  owner.sync = function() end
-  local first = { id = "first", text = "first direction" }
-  local second = { id = "second", text = "second direction" }
-  -- The host keeps acknowledged steering in its status section until consumption, so the editor
-  -- publishes staged steering at once instead of delaying it behind a reveal timer.
-  owner.set_staging({}, { first })
-  assert(#staged_request == 1 and staged_request[1].steering[1].id == first.id,
-    "new steering was not published immediately")
-  owner.set_staging({}, { second, first })
-  assert(#staged_request == 2 and #staged_request[2].steering == 2, "a steering update was delayed")
-  owner.set_staging({}, { second, first })
-  assert(#staged_request == 2, "unchanged staging was published again")
-  owner.set_staging({}, { { id = first.id, text = "failed direction", failed = true } })
-  assert(#staged_request == 3 and staged_request[3].steering[1].failed, "a steering failure was delayed")
-  owner.set_staging({ first }, {})
-  assert(#staged_request == 4 and #staged_request[4].steering == 0 and #staged_request[4].queue == 1,
-    "accepted steering was not removed with the queue update")
+  local owner = require("forge.views.harness.presentation").open({
+    session_id = "pending-input", transcript_buffer = transcript, composer_buffer = composer,
+    transcript_window = window, is_alive = function() return true end, read_only = true,
+    notice = function(message) error(message) end,
+  }, function(value, failure) assert(value and not failure, failure) end)
+  local initial = requests[1]
+  local document = initial.spec.params.document
+  local status = { document = document .. ":status", revision = 0, block = {} }
+  initial.callback({ transcript = { document = document, revision = 0, block = {} }, status = status })
+  wait_until(function() return owner.ready end, "pending input presentation did not open")
+  eq(owner.can_interrupt_steering, false)
+  owner.sync()
+  eq(#requests, 2)
+  eq(requests[2].spec.params.operation, "sync")
+  local pending = { document = status.document, revision = 1, block = {
+    { id = "harness:staging", text = { "Steering active turn", "• first direction" },
+      metadata = { target = {}, decoration = {}, editable_region = {} } },
+  } }
+  requests[2].callback({ patch = {}, status = pending, can_interrupt_steering = true })
+  wait_until(function()
+    return owner.status_view.snapshot and owner.status_view.snapshot.revision == 1
+  end, "the host's pending steering row did not arrive")
+  eq(owner.status_view.snapshot.block[1].text[2], "• first direction")
+  eq(owner.status_view.content.lines[2], "  • first direction")
+  assert(owner.can_interrupt_steering)
+  owner.sync()
+  eq(requests[3].spec.params.operation, "sync")
+  requests[3].callback({ patch = {}, status = pending })
+  wait_until(function() return owner.can_interrupt_steering == false end, "the host did not clear the interrupt hint")
+  eq(owner.status_view.snapshot.block[1].text[2], "• first direction")
   assert(owner.close())
-  owner.set_staging({}, { second })
-  assert(#staged_request == 4, "closed presentation published steering")
 end
 
 T["publication"] = function()

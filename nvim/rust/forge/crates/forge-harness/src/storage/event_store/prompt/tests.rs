@@ -3,7 +3,7 @@ use crate::storage::event_store::schema;
 use rusqlite::Connection;
 
 #[test]
-fn generated_workflow_reservation_is_session_local_and_survives_restart() -> anyhow::Result<()> {
+fn legacy_generated_continuation_recovers_through_its_original_receipt() -> anyhow::Result<()> {
     use std::sync::Arc;
     use crate::input::{InputDelivery, InputDraft, InputMessage, InputPurpose};
     use crate::provider::submission::SubmissionStore;
@@ -23,14 +23,12 @@ fn generated_workflow_reservation_is_session_local_and_survives_restart() -> any
         intent: InputIntent::Auto,
     });
     let transaction = connection.transaction()?;
-    SqliteStore::reserve_event_workflow_input(&transaction, "root", &message)?;
-    SqliteStore::reserve_event_workflow_input(&transaction, "root", &message)?;
+    SqliteStore::save_event_generated_queue(
+        &transaction, root.path(), "root", false, std::slice::from_ref(&message), None, &Default::default(),
+    )?;
     SqliteStore::save_event_generated_queue(
         &transaction, root.path(), "root", false, &[], None, &Default::default(),
     )?;
-    let live = SqliteStore::event_workflow_reservation(&transaction, "root", &message.id, 70)?
-        .expect("an unrelated queue save preserves a committed reservation");
-    assert_eq!(live.revision, 70);
     transaction.commit()?;
     let transaction = connection.transaction()?;
     let restored = SqliteStore::restore_event_generated_queue(&transaction, "root", false, 71, &submissions)?;
@@ -92,9 +90,12 @@ fn retracted_copy_keeps_committed_source_and_only_original_is_recalled() -> anyh
         intent: InputIntent::Auto,
     });
     let transaction = connection.transaction()?;
-    for message in [message.clone(), message.retracted_copy("retracted:copy".into())] {
-        let snapshot = InputSnapshot { messages: vec![message], ..Default::default() };
-        SqliteStore::save_event_prompt_queue(&transaction, root.path(), "root", &snapshot, &Default::default(), None)?;
+    for (entry, removed) in [
+        (message.clone(), Default::default()),
+        (message.retracted_copy("retracted:copy".into()), [message.id.as_str()].into()),
+    ] {
+        let snapshot = InputSnapshot { messages: vec![entry], ..Default::default() };
+        SqliteStore::save_event_prompt_queue(&transaction, root.path(), "root", &snapshot, &Default::default(), None, &removed)?;
     }
     transaction.commit()?;
     let transaction = connection.transaction()?;
@@ -154,7 +155,7 @@ fn event_attachment_round_trip_shares_bytes_and_recalls_without_opening_them() -
     });
     let snapshot = InputSnapshot { messages: vec![message.clone()], ..Default::default() };
     let transaction = store.connection.transaction()?;
-    SqliteStore::save_event_prompt_queue(&transaction, &root, "first", &snapshot, &Default::default(), None)?;
+    SqliteStore::save_event_prompt_queue(&transaction, &root, "first", &snapshot, &Default::default(), None, &Default::default())?;
     let counts: (i64, i64) = transaction.query_row(
         "SELECT (SELECT count(*) FROM artifact), (SELECT count(*) FROM artifact_reference)",
         [], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -745,14 +746,14 @@ fn prepared_prompt_receipt_keeps_the_prompt_queued_until_turn_admission() -> any
         ..Default::default()
     };
     SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None,
+        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
     )?;
     snapshot.messages[0] = InputMessage::restore_prompt(
         draft, 1, None, InputDelivery::Delivering, Some(InputRoute::Turn),
         Some(receipt.receipt_id().clone()), None,
     )?;
     SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None,
+        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
     )?;
     let key = PromptKey { session_id: &session, id: &id };
     let saved = key.get(&transaction)?.expect("authored prompt is retained");
@@ -762,7 +763,7 @@ fn prepared_prompt_receipt_keeps_the_prompt_queued_until_turn_admission() -> any
 
     receipt.sending(None)?;
     let error = SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None,
+        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
     ).expect_err("a dispatched prompt requires an exchange");
     assert!(error.to_string().contains("dispatched prompt requires an exchange"));
     transaction.commit()?;
@@ -789,15 +790,15 @@ fn live_prompt_adapter_round_trips_queue_and_admission_on_event_schema() -> anyh
     let root = std::path::Path::new(".");
     let transaction = connection.transaction()?;
     assert!(!SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message)?);
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None)?;
+    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None, &Default::default())?;
     assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message)?);
     assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "fork", &message).is_err());
     message.text = "edited".into();
     snapshot.messages[0] = message.clone();
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &["live-prompt"].into_iter().collect(), None)?;
+    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &["live-prompt"].into_iter().collect(), None, &Default::default())?;
     assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message).is_err());
     snapshot.messages.clear();
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None)?;
+    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None, &["live-prompt"].into_iter().collect())?;
     assert!(restore_queue(&transaction, &SessionId::from("root"))?.is_empty());
     let entries = recall(&transaction, None, 10)?;
     assert_eq!(entries[0].draft(&transaction)?.text, "original");

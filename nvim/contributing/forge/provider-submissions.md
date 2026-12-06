@@ -90,7 +90,7 @@ During steering, Antigravity can keep streaming prose from the original prompt a
 
 ## Acceptance and consumption
 
-Acceptance proves that the provider owns an input, so the journal never replays it. It does not prove that the model read the input: a provider can hold steering until its current model call ends. Harness therefore keeps accepted steering in the status area as `AwaitingConsumption` until the adapter reports consumption, and the meaning of `Accepted` does not change. An adapter reports consumption by publishing a completed native user item whose `UserMessageStart::submission_id` is the steering submission, on the turn of the invocation that steered, at the point where the input joined processing and before any output that uses it.
+Acceptance proves that the provider owns an input, so the journal leaves that attempt settled. The provider can hold the steer until its current model call ends. Harness keeps accepted steering in the status area as `AwaitingConsumption` until the adapter reports consumption. The adapter publishes a native user item on the original invocation with `UserMessageStart::submission_id` set to the steering receipt. Harness uses that echo to place the steer in the transcript.
 
 | Adapter | Consumption report |
 | --- | --- |
@@ -98,9 +98,13 @@ Acceptance proves that the provider owns an input, so the journal never replays 
 | Copilot | Root `user.message` with the accepted `messageId`, published by `EventDecoder::consumed_input`. |
 | Claude Code stream-json | `command_lifecycle started` for the steering frame `uuid`, published by `ClaudeSessionState::command_lifecycle`. |
 | Mock | One user item per journaled steer when the held response begins. |
-| Antigravity ACP v1 | The wire does not correlate a live user-message observation to the steering attempt. Accepted steering uses the unconfirmed-read presentation. |
+| Antigravity ACP v1 | The adapter publishes a correlated user item when the steering request's own non-cancelled reply commits acceptance. |
 
-A covered input in a terminal result is not a consumption report, because coverage lists accepted attempts and a terminal result can describe interruption or failure. An exchange that settles without a report, and recovery that detaches the invocation, settle the input as `Unconfirmed`. Its transcript row keeps the user's text. On restart the host includes outstanding user steers in the replacement submission without reopening their accepted journal entries. A consumption report for that submission confirms the included messages; sending it does not.
+Antigravity ACP v1 has no live user-message observation that identifies the steering attempt. The adapter uses the matching terminal reply as its echo and preserves the native stream's response boundaries, because Antigravity can still stream the original prompt's prose after that reply. A cancelled reply can settle the delivery receipt without publishing an echo.
+
+A terminal result's covered inputs list accepted attempts, including when the turn ends with interruption or failure. Harness settles steering as `Unconfirmed` if the exchange ends without an echo or recovery detaches the invocation. Its transcript row keeps the user's text.
+
+When Ctrl-I replaces a turn, the host includes user steers still awaiting an echo in one new submission and keeps each steer bound to its original transcript identity. The provider's confirmed start establishes consumption for the included steers. If the provider processed an earlier send without an echo Forge could match, it may see that steer again.
 
 Before native steering dispatch, Forge records the receipt's attempt and host invocation and binds a queued user prompt to that invocation's exchange. A continuation that sends the steer as its prompt records the successor invocation in that receipt. The queue retains accepted steering until the exchange owner commits its transcript append. If the host stops first, recovery restores the text to the named exchange before removing the queue copy. Repeating recovery matches the same submission in history and leaves one row. When shutdown returns an unsent receipt to the queue, the receipt records that intent in the retirement transaction. A restart recognizes the intent even if the queue write did not commit.
 

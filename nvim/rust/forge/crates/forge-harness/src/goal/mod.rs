@@ -93,8 +93,6 @@ pub(crate) fn observe(
     if *state != GoalState::Active {
         return ContinuationDecision::Stop;
     }
-    let progress = evidence.workspace_changed;
-    let may_continue = continuation.observe(progress);
     if evidence.structured_complete {
         *state = GoalState::Complete;
         return ContinuationDecision::Complete;
@@ -103,6 +101,8 @@ pub(crate) fn observe(
         *state = GoalState::Blocked;
         return ContinuationDecision::Blocked;
     }
+    let progress = evidence.workspace_changed;
+    let may_continue = continuation.observe(progress);
     if !may_continue {
         *state = GoalState::Stalled;
         return ContinuationDecision::Stalled;

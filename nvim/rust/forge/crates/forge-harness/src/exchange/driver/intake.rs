@@ -187,61 +187,6 @@ impl ExchangeDriver {
                 let _ = reply.send(result);
             }
 
-            OwnerEvent::TaskInputReady {
-                id,
-                messages: output,
-                reply,
-            } => {
-                trace.record(session, "exchange.event.read", serde_json::json!({"source":"task_input_readiness","readiness_id":id.0.to_string(),"update_step":step}));
-                if messages.is_none() {
-                    *messages = Some(output.clone());
-                }
-                let production = (|| {
-                    if self.commands.storage_unavailable() {
-                        return Err(InputOfferError::StateUnavailable);
-                    }
-                    if self.receiver.is_closed()
-                        || active.is_some()
-                        || self.commands.has_pending()
-                        || services.tasks.configuration_is_uncertain()
-                        || !matches!(self.execution_state, ExecutionState::Ready)
-                    {
-                        return Ok(None);
-                    }
-                    let Ok(_control) = services.control.clone().try_acquire_owned() else {
-                        return Ok(None);
-                    };
-                    crate::exchange::task_input::reconcile(services).map(Some)
-                })();
-                let disposition = production.as_ref().ok().map(|production| match production {
-                    None => "blocked",
-                    Some(TaskInputProduction::Idle) => "idle",
-                    Some(TaskInputProduction::Updated(_)) => "updated",
-                    Some(TaskInputProduction::ContinuationCancelled { .. }) => {
-                        "continuation_cancelled"
-                    }
-                    Some(TaskInputProduction::Superseded) => "superseded",
-                });
-                let result = production.map(|production| match production {
-                    Some(TaskInputProduction::Updated(updates)) => updates.into_iter().for_each(|update| publish_input_observation(update, Some(&output), services, trace, session, step)),
-                    Some(TaskInputProduction::ContinuationCancelled { task, input }) => {
-                        trace.record(session, "exchange.task_input.continuation_cancelled", serde_json::json!({"readiness_id":id.0.to_string(),"task_id":task.as_str(),"input_id":input.as_str(),"update_step":step}));
-                        let publication = services.observer.snapshot().and_then(|snapshot| {
-                            retain_publication(forge_protocol::message::SessionEvent {
-                                session_id: session.into(), event: "session_changed".into(), payload: serde_json::json!({"snapshot":snapshot}),
-                            }, Some(&output), services, trace, session, step)?;
-                            Ok(())
-                        });
-                        if let Err(error) = publication {
-                            trace.record(session, "exchange.task_input.publication_failed", serde_json::json!({"readiness_id":id.0.to_string(),"update_step":step,"reason":error.to_string()}));
-                        }
-                    }
-                    None | Some(TaskInputProduction::Idle | TaskInputProduction::Superseded) => {}
-                });
-                let code = result.as_ref().err().map(InputOfferError::code);
-                let observed = reply.send(result).is_ok();
-                trace.record(session, "exchange.task_input.response", serde_json::json!({"readiness_id":id.0.to_string(),"update_step":step,"disposition":disposition,"error_code":code,"observed":observed}));
-            }
             OwnerEvent::LocalInputSettled {
                 input,
                 outcome,
@@ -310,6 +255,7 @@ impl ExchangeDriver {
             } => {
                 let SteeringDeliveryOffer {
                     input,
+                    direct,
                     control,
                     order,
                 } = offer;
@@ -335,17 +281,24 @@ impl ExchangeDriver {
                     }
                     let store = services.input_store(input.id.as_str()).map_err(InputOfferError::Queue)?;
                     let snapshot = store.snapshot().map_err(InputOfferError::Queue)?;
-                    if snapshot.messages.iter().any(|message| message.delivery() == crate::input::InputDelivery::Unknown) { return Ok(false); }
-                    let Some(message) = snapshot.messages.iter().find(|message| message.id == input.id.as_str() && message.revision == input.revision).cloned() else { return Ok(false); };
+                    let outbox_reply = direct.is_some();
+                    let Some(message) = direct.map(|message| *message).or_else(|| {
+                        snapshot.messages.iter().find(|message| message.id == input.id.as_str() && message.revision == input.revision).cloned()
+                    }) else { return Ok(false); };
+                    if !outbox_reply && snapshot.messages.iter().any(|pending| {
+                        pending.delivery() == crate::input::InputDelivery::Unknown
+                            && pending.steering_kind() == message.steering_kind()
+                    }) {
+                        return Ok(false);
+                    }
                     if !steering_admission.admits(&message.purpose)
-                        || !steering_input_eligible(&message, services)?
+                        || !steering_input_eligible(&message, services, outbox_reply)?
                         || snapshot.suspended && !matches!(message.purpose, crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
                         || *services.cancellation.subscribe().borrow() {
                         return Ok(false);
                     }
-                    if !crate::input::input_purpose_is_current(&services.tasks, &services.questions, &message.purpose, &services.root, services.observer.session_id()).map_err(InputOfferError::Authority)? { return Ok(false); }
-                    let ready = services.observer.input_readiness().map_err(InputOfferError::Queue)?;
-                    if !ready.turn_offer_gates().admit(&message) { return Ok(false); }
+                    if !crate::exchange::question_input::delivery_is_current(services, &message, outbox_reply)
+                        .map_err(InputOfferError::Queue)? { return Ok(false); }
                     let mut broker = broker.lock().await;
                     let Some(parent) = broker.parent_input.capture().filter(crate::provider::SteeringTarget::is_open) else {
                         return Ok(false);
@@ -359,6 +312,10 @@ impl ExchangeDriver {
                     let view = broker.owner_control_view().map_err(InputOfferError::Queue)?;
                     publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
                     let target = SteeringDispatchTarget::parent(parent, broker.execution_registry(), crate::provider::ThreadOwner::root(session));
+                    if outbox_reply {
+                        self.steering.insert(input.id.clone(), InputDeliveryRun::start_steering(message, control, order, target, output.clone(), services));
+                        return Ok(true);
+                    }
                     let Some(claim) = store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Steering).map_err(InputOfferError::Queue)? else { return Ok(false); };
                     let message = claim.message;
                     let claimed_revision = message.revision;
@@ -379,6 +336,7 @@ impl ExchangeDriver {
             } => {
                 let InputDeliveryOffer {
                     input,
+                    direct,
                     execution,
                     control,
                 } = offer;
@@ -399,6 +357,50 @@ impl ExchangeDriver {
                     drop(control);
                     drop(execution);
                     notify_input_offer(reply, Ok(false), trace, session, &input, step);
+                    return;
+                }
+                if let Some(selected) = direct {
+                    let result = async {
+                        let view = broker.lock().await.owner_control_view().map_err(InputOfferError::Queue)?;
+                        let open = view.selection.is_some();
+                        publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
+                        if checks_pending || open && !matches!(selected.purpose,
+                            crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
+                        {
+                            return Ok(false);
+                        }
+                        let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
+                        let current = match &selected.purpose {
+                            crate::input::InputPurpose::Question { .. } =>
+                                crate::exchange::question_input::pending_reply(services, None, |_| false)
+                                    .map_err(InputOfferError::Queue)?,
+                            crate::input::InputPurpose::Clarification { .. } =>
+                                crate::exchange::question_input::pending_clarification(services)
+                                    .map_err(InputOfferError::Queue)?,
+                            crate::input::InputPurpose::QuestionContinuation { .. }
+                            | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } =>
+                                crate::exchange::question_input::pending_continuation(services, &snapshot)
+                                    .map_err(InputOfferError::Queue)?,
+                            _ => {
+                                let current = services.tasks.current().map_err(InputOfferError::Queue)?;
+                                crate::exchange::task_input::pending(services, current.as_ref(), &snapshot)?
+                            }
+                        };
+                        let Some(current) = current else {
+                            return Ok(false);
+                        };
+                        if current.id != selected.id || !crate::exchange::question_input::delivery_is_current(
+                            services, &current, true,
+                        ).map_err(InputOfferError::Queue)? {
+                            return Ok(false);
+                        }
+                        services.cancellation.arm();
+                        self.input_delivery = Some(InputDeliveryRun::start(
+                            current, execution, control, Some(output.clone()), None, services,
+                        ));
+                        Ok(true)
+                    }.await;
+                    notify_input_offer(reply, result, trace, session, &input, step);
                     return;
                 }
                 let selected =
@@ -435,10 +437,16 @@ impl ExchangeDriver {
                     })();
                 match selected {
                     Ok(Some(message)) => {
+                        let mut check_owner = None;
                         if matches!(message.purpose, crate::input::InputPurpose::User) {
-                            let gate = broker.lock().await.exchange_waits_for_check_results();
+                            let gate = broker.lock().await.exchange_waiting_for_check_results();
                             match gate {
-                                Ok(false) => {}
+                                Ok(None) => {}
+                                Ok(Some(owner)) if foreground_target.is_none()
+                                    && message.steering_kind() == Some(crate::input::SteeringInputKind::User) =>
+                                {
+                                    check_owner = Some(owner);
+                                }
                                 other => {
                                     let outcome = other.map(|_| false).map_err(InputOfferError::Queue);
                                     notify_input_offer(reply, outcome, trace, session, &input, step);
@@ -489,11 +497,12 @@ impl ExchangeDriver {
                                 return;
                             }
                         };
-                        let claim = match store.claim(
-                            input.id.as_str(),
-                            input.revision,
-                            crate::input::InputRoute::Turn,
-                        ) {
+                        let claim = if check_owner.is_some() {
+                            store.claim_steering_turn(input.id.as_str(), input.revision)
+                        } else {
+                            store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Turn)
+                        };
+                        let claim = match claim {
                             Ok(Some(claim)) => claim,
                             Ok(None) => {
                                 drop(control);
@@ -538,6 +547,7 @@ impl ExchangeDriver {
                             execution,
                             control,
                             Some(output.clone()),
+                            check_owner,
                             services,
                         ));
                         trace.record(session, "exchange.event.applied", serde_json::json!({
@@ -720,7 +730,7 @@ impl ExchangeDriver {
                 {
                     Some(follower)
                 } else {
-                    active.map(ActiveCommand::queued_mut)
+                    active.map(|command| command.observer_command(&request.id))
                 };
                 let stop_target = if matches!(request.command, Command::CancelExchange(_)) {
                     foreground_target

@@ -56,6 +56,7 @@ pub(super) struct QueueEntry {
     pub(super) intent: InputIntent,
     pub(super) delivery: InputDelivery,
     pub(super) error: Option<String>,
+    pub(super) returned_by_stop: bool,
 }
 
 impl QueueEntry {
@@ -81,6 +82,7 @@ pub(super) struct ExchangeView {
     pub(super) prompt: String,
     /// Words of every input row in the exchange, such as accepted steering.
     pub(super) inputs: Vec<String>,
+    pub(super) unconfirmed_steers: Vec<String>,
     pub(super) has_output: bool,
 }
 
@@ -726,6 +728,7 @@ impl Run {
                     intent: message.intent.clone(),
                     delivery: message.delivery(),
                     error: message.error().map(str::to_owned),
+                    returned_by_stop: message.is_stop_return(),
                 })
                 .collect(),
             suspended: input.suspended,
@@ -744,6 +747,10 @@ impl Run {
                             ExchangeNode::ExchangeInput { prompt } => Some(prompt.text.clone()),
                             _ => None,
                         })
+                        .collect(),
+                    unconfirmed_steers: exchange.input_nodes()
+                        .filter(|prompt| prompt.consumption == crate::exchange::InputConsumption::Unconfirmed)
+                        .map(|prompt| prompt.text.clone())
                         .collect(),
                     has_output: exchange
                         .turn

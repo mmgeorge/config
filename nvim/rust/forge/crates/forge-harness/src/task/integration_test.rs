@@ -125,7 +125,7 @@ fn a_stalled_goal_records_why_it_is_blocked() -> Result<()> {
     assert_eq!(
         rows,
         vec![
-            "Goal blocked: 5 consecutive turns changed no files. Run /task resume to continue \
+            "Goal blocked: 5 consecutive exchanges changed no files. Run /task resume to continue \
              with a new allowance, or /task clear to end it."
                 .to_owned()
         ]

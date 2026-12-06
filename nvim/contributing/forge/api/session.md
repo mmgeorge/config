@@ -368,7 +368,6 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `open_view`, `node`, `select_agent` | Empty object after committing the local selection or expansion. An indexed transcript fold reads its addressed content and supplies all direct children through document synchronization. Nested folds load on expansion. |
 | `resize` | `{ "updated": true }` after view width and resulting projection are retained. |
 | `close`, `close_view` | `{ "closed": true }` after the corresponding local document/view lifecycle ends. |
-| `staging` | `{ "updated": true }` after newer composer queue/steering state is retained. This projects pending text; it does not submit it to the provider. |
 | `input` | [TranscriptAction](runtime-schemas.md#transcriptaction), or `{ "kind": "diff" }` for a saved diff target. |
 | `status_action` | The action captured by the separate status document, after status revision and input-sequence validation. |
 | `navigate_prompt` | Navigation result from the captured transcript input and requested direction. |
@@ -672,6 +671,8 @@ Review clarification preserves answers and approval evidence and never executes
 the plan; execution requires a later explicit execute or continue command.
 
 For a submitted message, the submitting connection receives `input_received` after the owner admits the command and hands it to the exchange driver. The receipt contains the operation ID, input ID, and sequence within that owner. The driver can apply the input later, including reporting a rejection.
+The editor uses this event to refresh the host's status document. The document
+combines admitted submits and applied input using the same message identity.
 
 Returns [InputUpdate](runtime-schemas.md#inputupdate). Inspect its optional `error` even when the transport succeeded. Validation failures can be recorded as unsuccessful updates without changing messages. Successful admission publishes `input_changed` before the final response and wakes the input worker afterward. The worker may later publish delivering, accepted, failed, or unknown delivery state. Admission acknowledgement is not provider acceptance.
 
@@ -1168,7 +1169,7 @@ receive their resolved records through their existing destination.
 
 ## `session.question.answer`
 
-Commit an answer to a pending question.
+Commit an answer or ask for clarification about a pending question.
 
 - **Context:** Explicit existing session; coordinator handles control methods.
 - **Input:** The question target, answer payload, and ordering/operation identity.
@@ -1182,11 +1183,13 @@ Commit an answer to a pending question.
 
 For ordinary questions, supply `command` with `operation_id`, `question_id`,
 `revision`, and `action`. An answer action is `{kind:"answer",answer:{kind:"selected",
-option_id,feedback?}}` or `{kind:"answer",answer:{kind:"other",text}}`. The transaction
+option_id,feedback?}}` or `{kind:"answer",answer:{kind:"other",text}}`. Use
+`{kind:"clarify",text}` to ask for more information while the decision stays pending. The transaction
 returns the current question snapshot and publishes `questions_changed`. The same
 operation may be retried with identical content. Stale revisions and invalid choices
-fail without changing the question. The committed answer enters the durable input
-journal independently of this response. Plan review continues to use its captured
+fail without changing the question. A waiting tool receives its committed answer
+directly. Other answers and clarifications stay in the question outbox until the
+provider acknowledges them. Plan review continues to use its captured
 `target` and explicit execution confirmation.
 
 For target-form plan/workflow questions, supply `operation_id`,
@@ -1216,7 +1219,7 @@ operation identity and payload to retrieve its receipt.
 Continue after required answers have committed.
 
 - **Context:** Explicit existing session; coordinator handles control methods.
-- **Input:** Optional captured question target with owner, id, set_id, and revision.
+- **Input:** A captured question target with owner, ID, set ID, and revision, or an active task.
 - **Result and effects:** Returns continuation/session state.
 - **Boundary:** The handler captures the question identity and routes through ContinueWorkflow. The owner rejects stale targets, revalidates revision-scoped answers, and either commits AwaitingInput or dispatches the approved work once. Retrying a command resolves its original receipt.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
@@ -1225,7 +1228,7 @@ Continue after required answers have committed.
 
 ### Contract
 
-Accepts optional captured `target` ([QuestionTarget](runtime-schemas.md#questiontarget)) and stable `operation_id`. The target must still identify the active elicitation and all required answers must have committed. For plan acceptance, normalization routes through the canonical acceptance command and returns its durable receipt. For an ordinary plan/interaction question set, it consumes the committed feedback and runs the corresponding provider continuation, returning the resulting snapshot. Continuation is a separate action from saving an answer. Missing answers, stale identity/revision, failed admission, and provider errors fail explicitly; already consumed feedback is not made pending again merely because a later provider turn fails.
+Supply a captured `target` and stable `operation_id` for a question set. The target must identify the active elicitation and all required answers must have committed. Without a question target, Continue requires an active task. A plan awaiting review uses the canonical acceptance command. The owner consumes the committed feedback and schedules the continuation through task state or, for a taskless interaction, the question system. Continuation is a separate action from saving an answer. Missing answers, stale targets, failed admission, and provider errors fail explicitly. A later turn failure leaves previously committed answers intact. [QuestionTarget](runtime-schemas.md#questiontarget)
 
 ## `session.question.skip`
 
@@ -1363,6 +1366,14 @@ Resource collection continues after acknowledgement.
 
 The retired `session.turn.restart` method is unsupported. Configuration commands
 own any required collection and replacement dispatch through the session FIFO.
+
+## `session.turn.interrupt`
+
+Send with an explicit session ID and no action fields. The host captures the
+active root invocation and selects the pending user steers. If it finds none,
+the command reports no work. Otherwise it interrupts the root invocation and
+continues its exchange. The result reports the interrupt outcome. The
+replacement's provider start confirms the steers it carries into that turn.
 
 ## `session.turn.steer`
 

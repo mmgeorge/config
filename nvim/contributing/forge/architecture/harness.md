@@ -53,7 +53,7 @@ into outbound payloads with the same sequence.
 
 `goal_complete`, `goal_blocked`, and `plan_complete` acknowledge intent during the current invocation. They leave the workflow unchanged while the provider delivers its final response. A host-owned terminal receipt binds intent to the dispatched task revision and invocation. The shared mutation seal closes new task mutations, native permission requests, check starts, and child work; read-only inspection, exact retries, final output, collection, and explicit cancellation remain available.
 
-The finalizer requires normal native completion, successful collection, reconciled callbacks, current task authority, and current workflow evidence. It records Goal workspace evidence, progress accounting, and terminal disposition in one task transaction. A Goal completion that Harness cannot certify is refused, not failed: when another owner (typically a check run the model started and left collecting) holds the workspace reservation when the turn ends, the finalizer settles the request with an ordinary continuation decision. The goal stays active, the terminal receipt records that decision, and the continuation input carries a `GoalCompletionRefused` notice with the reason, so the model learns why on its next turn. The next goal continuation waits for a running check. A direct user prompt can steer or start another turn while the check owner collects its result. A Goal or Implement task that becomes blocked or stalls records a `TaskAdvancement` row naming the cause and the `/task resume` and `/task clear` commands. While it stays blocked, `SessionPhase::blocked_by` replaces the idle phase with `SessionPhase::Blocked`, whose reason comes from `Task::blocked_cause`; both texts use `SuspensionReason::blocked_cause`, so the status split and the row name the same cause. Only an idle phase yields, so a stopping turn or queued input handing off to its turn keeps its own status. `SessionPhase::paused` follows the same rule for a paused task: only a phase in which nothing runs becomes `Paused`, so a turn that runs while its task is paused, such as an ordinary prompt in a session whose plan a restart paused, keeps `Working` with its clock and interrupt hint, and running children keep `WaitingForAgent`. Both status projections, `HarnessBroker::live_interaction_status` and the observation snapshot, name running children before they apply the pause, so they agree. A busy workspace still yields unprotected progress evidence, so the check result that is about to arrive starts the next turn instead of being retired with a failed exchange. Implement settlement commits conformance, the implementation report, and task retirement together. A stale completion receipt leaves the task available to continue under its current accepted revision. Goal receipts retain the committed projection so a lost publication acknowledgement can restore the effect ledger without replaying the task mutation.
+The finalizer requires normal native completion, successful collection, reconciled callbacks, current task authority, and current workflow evidence. It records Goal workspace evidence and any explicit terminal disposition in the task observation transaction. Automatic allowance accounting uses the later exchange close. A Goal completion that Harness cannot certify is refused, not failed: when another owner (typically a check run the model started and left collecting) holds the workspace reservation when the turn ends, the finalizer settles the request with an ordinary continuation decision. The goal stays active, the terminal receipt records that decision, and the continuation input carries a `GoalCompletionRefused` notice with the reason, so the model learns why on its next turn. The next goal continuation waits for its owning exchange to close. A direct user prompt can steer or start another turn while the check owner collects its result. A Goal or Implement task that becomes blocked or stalls records a `TaskAdvancement` row naming the cause and the `/task resume` and `/task clear` commands. While it stays blocked, `SessionPhase::blocked_by` replaces the idle phase with `SessionPhase::Blocked`, whose reason comes from `Task::blocked_cause`; both texts use `SuspensionReason::blocked_cause`, so the status split and the row name the same cause. Only an idle phase yields, so a stopping turn or queued input handing off to its turn keeps its own status. `SessionPhase::paused` follows the same rule for a paused task: only a phase in which nothing runs becomes `Paused`, so a turn that runs while its task is paused, such as an ordinary prompt in a session whose plan a restart paused, keeps `Working` with its clock and interrupt hint, and running children keep `WaitingForAgent`. Both status projections, `HarnessBroker::live_interaction_status` and the observation snapshot, name running children before they apply the pause, so they agree. A busy workspace still yields unprotected progress evidence, so the check result that is about to arrive starts the next turn instead of being retired with a failed exchange. Implement settlement commits conformance, the implementation report, and task retirement together. A stale completion receipt leaves the task available to continue under its current accepted revision. Goal receipts retain the committed projection so a lost publication acknowledgement can restore the effect ledger without replaying the task mutation.
 
 Manual and automatic approval use the same Plan-to-Execute path. A ready approval records one reviewed revision and its execution choices, then waits outside the command lane for any planning response to settle. The timeline shows this wait. Cancellation, pause, replacement, and shutdown can supersede it. Idle approval uses the same commit path immediately. Approval never requests a provider stop. Source and review guards are checked again before installation; later edits require fresh approval.
 
@@ -141,7 +141,7 @@ for the commit result.
 
 For commands handled by the transport coordinator, the first response from the matching attempt shares its immutable outcome with the receipt. A repeated request gets a response with its own request ID and the same outcome. Status reads serialize the receipt with the original response ID.
 
-Settings, permission, model, resource, compaction, and cancellation commands enter the exchange owner's FIFO in admission order. It stops conflicting execution, collects the provider attempt, finishes checkpoint finalization, applies the latest intent, and resumes the same exchange if its task is still active. The turn that runs again receives the stopped turn's own input: `HarnessBroker::restarted_turn_input` reads it back from the submission journal by the exchange's `input_message_id` and adds a `Notice::TurnRestarted` that says why the turn runs again, such as which permissions changed, so a plan revision keeps its review request, comments, and edits, a check turn keeps its check results, and every input keeps its notices and attachments. Only an exchange whose input the journal does not hold continues from its first prompt; a generic continuation built from that prompt alone once sent a revision stopped by `/compact` back to the model without the review. A later pause prevents an earlier change from restarting work. Permission toggles resolve against the preceding pending selection, so rapid commands compose. An approval-mode change alone stops nothing: `ConfigurationCandidate::effect` classifies it as local, and its commit calls `PermissionCoordinator::apply_approval_mode`, which updates the mode the root owner's bound callbacks read and decides that owner's pending mode-governed requests as new ones would be (Allow approves once, Deny rejects with the reject-all reason, Ask leaves them waiting). Proposal reviews are not mode-governed and keep waiting. The interrupted attempt of a configuration restart is not a model turn: it never records goal or execution evidence, so restarts neither spend the total-turn budget nor advance the no-progress count, and only the replayed turn that completes normally counts.
+Settings, permission, model, resource, compaction, and cancellation commands enter the exchange owner's FIFO in admission order. It stops conflicting execution, collects the provider attempt, finishes checkpoint finalization, applies the latest intent, and resumes the same exchange if its task is still active. The turn that runs again receives the stopped turn's own input: `HarnessBroker::restarted_turn_input` reads it back from the submission journal by the exchange's `input_message_id` and adds a `Notice::TurnRestarted` that says why the turn runs again, such as which permissions changed, so a plan revision keeps its review request, comments, and edits, a check turn keeps its check results, and every input keeps its notices and attachments. Only an exchange whose input the journal does not hold continues from its first prompt; a generic continuation built from that prompt alone once sent a revision stopped by `/compact` back to the model without the review. A later pause prevents an earlier change from restarting work. Permission toggles resolve against the preceding pending selection, so rapid commands compose. An approval-mode change alone stops nothing: `ConfigurationCandidate::effect` classifies it as local, and its commit calls `PermissionCoordinator::apply_approval_mode`, which updates the mode the root owner's bound callbacks read and decides that owner's pending mode-governed requests as new ones would be (Allow approves once, Deny rejects with the reject-all reason, Ask leaves them waiting). Proposal reviews are not mode-governed and keep waiting. An interrupted configuration attempt contributes no task progress. The resumed attempt can contribute progress when it completes normally, and the exchange spends its allowance once at close.
 
 `Admission::evaluate` (`exchange/driver/admission.rs`) holds every rule for what the driver may start: commands, turns, turn effects, question and check tools, automatic and task checks, task delivery, deferred configuration retries, restarts, and shutdown. It is a pure function of an `AdmissionFacts` snapshot that each phase gathers fresh, so no phase applies its own copy of a rule, and a table test pins the dispatch race cases. Its `start_command` rule decides when the owner starts its next queued command, and the effect phase and the step-restart gate both read it. Execution commands wait while a provider restart or internal stop runs, while the session's observation stream is closed, or while the current turn's send was lost (`DispatchStage::Lost`), except in a failed owner, whose commands start only to be rejected. A failed observation stream reports its failure to every later reader until a restart replaces it, so a command started then would fail on evidence that belongs to the failed turn. Commands other than cancellation also wait while the turn's send is unsettled, from host admission until the provider reports the native start of the turn the adapter dispatched (`TurnTransaction::dispatch_stage`). Stopping a turn whose send is in flight leaves its delivery unknown. Stopping it before the journal records `Sending` prevents the send, after which both the restarted exchange and the input queue would deliver the prompt again. The adapter's dispatch confirmation alone does not settle the send: Copilot confirms when it hands the input to its runtime, which begins the turn a moment later, and a thinking-level change in that moment aborted the runtime before the turn it then ran anyway. The adapter had already settled the input as stopped, so its observer rejected the late turn as unexpected execution, the binding closed under the pending abort, the stop failed, and the change was lost with the exchange failed or left `Stopping`. A model or thinking change made at the start of a turn therefore waits, marked `*` in the winbar, until the provider has started the turn, then restarts the turn on the new setting. Explicit Stop and input admission can bypass that wait. It retires unsent input before dispatch, preserves accepted input, and queues a new attempt when delivery is unknown. A queue-only command is exempt as well. `NextCommand::classify` gives that class to every input command except a retry: `Submit`, `ResumeDelivery`, `BeginEdit`, `CommitEdit`, `CancelEdit`, `ReleaseInput`, and `Remove` commit only to the input queue, which neither stops nor replaces the send. Holding a submission left the editor's request unanswered until the provider confirmed the send, so a prompt meant to steer a turn whose start the provider was slow to accept read as an unconfirmed submission for that whole time. The queued prompt still steers only once the send is confirmed, because steering needs the provider's running turn. A queue-only command needs no provider either, so it also starts while execution is `Stopping`, `Retiring`, or `Restarting`, unless another command is active or owner storage failed. The editor removes the unsent copy of a prompt that Stop returned before it restores the composer, and when that `Remove` waited for the replacement provider the prompt was nowhere on screen for the length of the restart, 1.6 s on Codex; text typed in that window kept the composer, and the prompt stayed in the queue as a rejected draft instead. `Retry` remains an execution command, because `prepare_retry` asks the provider whether an uncertain send arrived before it re-enables the input, and that provider is the one being collected or replaced. Cancellation that arrives after a failing turn has closed its engine pins no invocation.
 
@@ -602,6 +602,25 @@ Sessions and preferences decode at the current format, defined by `SESSION_FORMA
 
 ## Input delivery
 
+The exchange owner reads pending task entry and continuation work directly from
+the current task revision. It admits at most one successor after the current
+exchange closes and revalidates that revision before dispatch. Pending direct
+input and question work keep their priority, and a ready task step runs before
+queued follow-ups. A paused or otherwise waiting task lets follow-ups advance.
+The submission journal still tracks the provider receipt for each task step.
+
+Each turn can contribute progress to its owning task exchange. When that
+exchange closes, the task evaluates the accumulated progress, charges its
+continuation budget once, and records a successor if work remains. Replies to
+checks can add turns to the same exchange, so the close transaction owns the
+decision. Replaying that close leaves the task's recorded decision in place.
+
+Once the required answers for an interrupted chat have reached the provider, the
+question state can authorize one automatic continuation. The exchange owner
+selects it at the exchange boundary and rebuilds its instruction from the
+original question's exchange. The provider receipt guards dispatch and leaves
+the user follow-up queue available for composer drafts.
+
 Editor prompts capture an absolute source path and the selected text or cursor
 line before collecting the request. They pin an existing active session at
 invocation. If a submission needs a session, commands confirmed while creation
@@ -673,7 +692,24 @@ the same boundary. Replay keeps the original entry and leaves any newer wait
 in place. A review-only entry records acceptance and releases the wait without
 adding a transcript notice.
 
-Lua owns the unsent draft, and typing sends nothing to Rust. Ctrl-S captures the draft and sends one `session.prompt.submit` with its text, typed attachments, and a monotonically increasing token. `composer_draft.take` clears the captured draft at submission, for prompts and for task commands such as `/plan` and `/goal`, because `session.command.apply` replies only after the task starts its provider turn. A rejection restores the draft only into an untouched or empty composer, so newer typing always survives. `CommandIntake` records the command and hands it to the exchange driver before the submitting transport receives `input_received`. This lets Lua clear `[submitting]` while the driver finishes earlier work. The driver applies queue control and resolves delivery in command order. The timeline chapter describes how Lua places drafts during that interval. Rust publishes a durable running exchange before provider preparation. Editing a queued prompt reserves its entry, so the queue drains only up to that entry.
+Lua owns the unsent draft, and typing sends nothing to Rust. Ctrl-S and Ctrl-Q
+capture the draft and send one `session.input.apply` with the text and typed
+attachments. `composer_draft.take` clears the captured draft for prompt submits
+and for task commands such as `/plan` and `/goal`. A rejection restores it if
+the composer is free. Otherwise Lua keeps it available for recovery alongside
+the newer draft. `CommandIntake` records the command and hands it to the exchange
+driver before sending `input_received`. Document sync reads those admitted
+commands and the applied input snapshot independently of the exchange driver.
+The driver applies queue control and resolves delivery in command order. Rust
+publishes a durable running exchange before provider preparation. Editing a
+queued prompt reserves its entry.
+
+Steering selection and claim validation use the same ordering from the input
+snapshot. They take eligible user steers in submission order, then question
+feedback for the active invocation. A queued follow-up can be reserved for an
+edit or waiting on a retry while those messages go out. The adapter's ordered
+handoff still controls when the next native send can begin. An unresolved
+steering send can hold its own class while Forge reconciles the receipt.
 
 Pasted file paths import through `session.attachment.import` into the object store. The composer keeps attachments separate from the text, so text never carries a hidden attachment URL.
 
@@ -695,6 +731,13 @@ Admission owns the staged exchange until foreground setup succeeds. The
 foreground driver then takes the exchange and its runtime together. Setup
 errors leave both with admission so failure handling can settle the same
 exchange.
+
+Ctrl-C collects the stopped invocation before deciding whether to undo a
+user-started opening exchange. Reasoning alone leaves it eligible. Assistant
+prose or tool activity, including activity received during collection, keeps the
+exchange in the transcript as cancelled. Early undo reuses the conversation
+boundary and transcript update from `/undo`. This keeps the task paused and
+resumes input admission after the provider settles the rewind.
 
 An exchange indexes turns by their original invocation. Each turn indexes native
 items and local message IDs. The exchange indexes source nodes, visible entry
@@ -977,11 +1020,11 @@ Changing workflow mode interrupts the provider and pauses the exchange, which ke
 
 The controller validates candidate updates before replacing the task and committing its dependent artifacts. Artifact snapshots remain available for the plan, timeline, and transport adapters, but consumers cannot obtain a mutable borrow of the live task. Loading a task also validates its workflow against the serialized phase and lifecycle summary.
 
-Gate phases contain an `ExecutionContract` whose private construction requires an accepted revision and a workspace baseline. Verify additionally requires accepted manual actions and passing automated evidence for that revision. `SuspensionReason` distinguishes user pause, no progress, total turn exhaustion, provider limits, and reported failures while retaining the workflow variant.
+Gate phases contain an `ExecutionContract` whose private construction requires an accepted revision and a workspace baseline. Verify additionally requires accepted manual actions and passing automated evidence for that revision. `SuspensionReason` distinguishes user pause, no progress, total exchange exhaustion, provider limits, and reported failures while retaining the workflow variant.
 
 Goal completion and blocking tools acknowledge a pending request in the invocation's retained host-effect batch. They do not change the task during live publication. The collected-result path requires normal native completion and current task authority before applying Goal evidence; explicit stop or non-normal completion cannot authorize a terminal Goal transition. The observation receipt deduplicates the finishing turn and retains the reported explanation. Disposable state version 21 separates this meaning from older live Goal receipts.
 
-Control mutations require the exact `TaskPermit` revision. Completed-turn accounting uses a separate observation fence that survives legal phase handoffs and changes on user control or explicit recovery. This lets a turn consume its allowance after advancing the phase while preventing its late callback from affecting a resumed task. `TaskTurnId` deduplicates observations, and terminal outcomes retain the stable task identity.
+Control mutations require the exact `TaskPermit` revision. Turn progress uses a separate observation fence that survives legal phase handoffs and changes on user control or explicit recovery. This lets turns contribute to the exchange across phase changes while preventing late callbacks from affecting a resumed task. `TaskTurnId` deduplicates observations, and terminal outcomes retain the stable task identity.
 
 `TaskNextAction` derives provider work, local checks, or a wait from the current lifecycle and phase. Durable continuations use a `TaskWork` enum: Provider carries an instruction, and Checks carries no synthetic prompt. A continuation identifies its exact completed source exchange, so a newer chat exchange cannot strand it. Resuming Check reserves local work instead of starting a provider turn.
 
@@ -995,11 +1038,16 @@ After exclusive runtime ownership is acquired, recovery also settles detached ba
 
 ## Plan generation
 
-The broker owns plan generation as one bounded continuation loop for every backend. Each turn applies plan edits to the canonical document and either submits the plan or reserves another bounded turn. Every question a planning turn asks is required: `question_ask` waits for its answers in Plan mode whatever its `wait` argument, and the tool watchdog gives that wait no deadline. An asynchronous question let the planner end its turn with the question unanswered, and continuation turns with nothing to plan from then ran the loop into its no-progress limit. A required question stops execution while preserving the continuation, and the stop does not count as a failed progress attempt, even when the user answers before the turn finishes settling. A typed prompt after the loop has stopped at a limit runs as a conversation turn, so the model reads it, and `/plan retry` resumes planning with it in the conversation. A prompt that admission still refuses, such as a bare permission command or a typed answer while a question needs its explicit source, raises `PromptRefused` from `normalize_foreground_interaction`; `admit_prepared_foreground` answers it as a rejected command with the `prompt_refused` code, so no turn starts, fails, or restarts the provider, and `InputExecutionResult::Refused` leaves the queue entry failed with the refusal's reason instead of `Provider did not confirm message acceptance`. The refusal does not pause the task. An interrupt or host stop ends a waiting question with its turn, because the provider keeps no pending tool call across either; `HarnessBroker::retire_stopped_questions` retires it and adds a `Question lost` transcript row that names the question and says to type the answer and run `/task resume`. It adds the row only for a question whose task is still current: a control that clears the task, such as `/plan cancel`, ends the question with the task, and advice to resume would name a task that no longer exists. `ContinuationBudget` uses a default total allowance of 20 model turns and stops after five consecutive turns without observable progress. Plan acceptance carries consumed allowance into Execute; review revisions do not replenish the total allowance. Explicit resume or retry resets the continuation allowance while retaining task history.
+The broker owns plan generation as one bounded continuation loop for every backend. Each turn can apply plan edits to the canonical document or submit the plan. An eligible exchange that closes without a submission can reserve another exchange. Every question a planning turn asks is required: `question_ask` waits for its answers in Plan mode whatever its `wait` argument, and the tool watchdog gives that wait no deadline. An asynchronous question let the planner end its turn with the question unanswered, and successor exchanges with nothing to plan from then ran the loop into its no-progress limit. A required question stops execution while preserving the continuation, and the stop does not count as a failed progress attempt, even when the user answers before the turn finishes settling. A typed prompt after the loop has stopped at a limit runs as a conversation turn, so the model reads it, and `/plan retry` resumes planning with it in the conversation. A prompt that admission still refuses, such as a bare permission command or a typed answer while a question needs its explicit source, raises `PromptRefused` from `normalize_foreground_interaction`; `admit_prepared_foreground` answers it as a rejected command with the `prompt_refused` code, so no turn starts, fails, or restarts the provider, and `InputExecutionResult::Refused` leaves the queue entry failed with the refusal's reason instead of `Provider did not confirm message acceptance`. The refusal does not pause the task. An interrupt or host stop ends a waiting question with its turn, because the provider keeps no pending tool call across either; `HarnessBroker::retire_stopped_questions` retires it and adds a `Question lost` transcript row that names the question and says to type the answer and run `/task resume`. It adds the row only for a question whose task is still current: a control that clears the task, such as `/plan cancel`, ends the question with the task, and advice to resume would name a task that no longer exists. `ContinuationBudget` uses a default total allowance of 20 exchanges and stops after five consecutive exchanges without observable progress. Plan acceptance carries consumed allowance into Execute; review revisions do not replenish the total allowance. Explicit resume or retry resets the continuation allowance while retaining task history.
 
-Execution compares saved workspace checkpoints and plan document versions when observing progress. Phase changes, reads, failed edits, and repeated findings do not reset its no-progress count; new completed verification evidence can advance a manual verification attempt. Local check operations and human waits do not consume model turns. The native task summary supplies workflow, phase, and status to the winbar, so Lua does not reconstruct lifecycle state from artifact records.
+Execution compares saved workspace checkpoints and plan document versions when observing progress. Phase changes, reads, failed edits, and repeated findings do not reset its no-progress count; new completed verification evidence can advance a manual verification attempt. Local check operations and human waits do not spend the exchange allowance. The native task summary supplies workflow, phase, and status to the winbar, so Lua does not reconstruct lifecycle state from artifact records.
 
 `PlanStateMachine` validates plan transitions. `PlanQuestionLedger` records answers, skips, and withdrawals by both provider ID and content digest, so a resolved decision cannot reopen when a provider retries with a different ID. Automatic retries and goal continuations admit new exchanges without synthetic user prompts, so each attempt keeps its own metrics.
+
+The scheduler checks that the source exchange is complete before offering its
+recorded task successor. Once eligible, the successor can start before queued
+follow-ups. Adding or editing a follow-up leaves the task's reserved instruction
+intact, so it can still act on the completed exchange's evidence.
 
 ## Context and compaction
 
@@ -1075,18 +1123,28 @@ transaction. It retains one exact retry receipt and publishes one question snaps
 A stale or invalid entry rolls back
 the entire set. Clarification and historical corrections retain their separate paths.
 
-Batch commits group message-delivered replies by task attribution. Each group enters
-the input journal once and renders all its question identities and answers in a
-single provider turn. Database bootstrap creates and validates the question tables
+Batch commits group message-delivered replies by task attribution. Each group retains
+all its question identities and answers in one outbox entry and sends them together
+to the provider. Database bootstrap creates and validates the question tables
 before starting owners; opening a question controller never repairs missing schema.
 Waiting tools observe the committed set through their existing
 answer destination and do not also receive message delivery.
 
-The input worker transfers each outbox entry into the existing input journal using
-a stable operation ID, then acknowledges that transfer. Provider acknowledgment
-remains owned by the submission journal. A crash before transfer repeats admission;
-a crash after admission reuses its receipt. Unknown provider delivery requires
-reconciliation and never authorizes blind replay.
+The exchange owner considers the question outbox after eligible user steers. It sends
+each reply under its original operation ID and removes the entry after the submission
+journal confirms provider acceptance. A deferred or paused follow-up can stay in the
+user queue while a reply steers the active turn. On recovery the owner checks the
+same receipt before sending, so unknown provider delivery never authorizes blind
+replay. Ctrl-C ends the waiting tool and preserves replies the user already
+committed for the next eligible turn.
+
+The question picker sends Ask through the question command with the question's
+identity and revision. An Ask tied to a planning or interaction question set keeps
+its selected discussion model and source. The question system records that input
+and its retry receipt before delivering it. When an explicit Continue consumes
+an interaction's answered set, it commits the reserved instruction alongside
+the consumed feedback. Taskless Continue uses that reservation for a single
+provider start. An active task keeps its continuation in task state.
 
 The question tools own their usage guidance; general prompts do not duplicate it.
 `question_ask` defaults to returning Harness-generated question IDs immediately,
@@ -1094,8 +1152,7 @@ while answers arrive through normal user-input delivery; in a planning turn it a
 waits, as with `wait: true`. With `wait: true`, it
 keeps the tool call pending until every requested question is answered or withdrawn.
 These questions appear as required, but do not trigger provider cleanup or a second
-chat continuation. The tool returns their resolved records, without also sending
-the answers through the input journal. Its live registration ends on completion or
+chat continuation. The tool returns their resolved records directly. Its live registration ends on completion or
 cancellation; a later answer without a waiting tool uses ordinary message delivery.
 The transcript reads question rows from the question store and places them after
 the call that asked them. A live update fetches current question records by
@@ -1108,9 +1165,8 @@ updates once carried the previous frame's rows forward, and `Questions · 0/1 an
 stood beside a turn that was already using the answer until the next full snapshot.
 When a wait ends without returning its answers, because the tool was cancelled, including
 after it reported them, or because the owner closed, the owner moves every unreturned
-answer to the outbox. A committed question change requests outbox admission, so a live
-owner admits those answers at once; a closing owner leaves them for the next owner, which
-admits the outbox at startup.
+answer to the outbox. A committed question change wakes delivery. A closing owner
+leaves the replies in the outbox for its successor to reconcile.
 The model supplies neither question IDs nor mutation operation IDs. Existing IDs
 and revisions select questions for replies, revisions, and withdrawals.
 

@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, ensure};
+use forge_provider_api::SubmissionId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::exchange::{Exchange, ExchangeNode, ExchangeState, NativeTurnStart};
+use crate::exchange::{Exchange, ExchangeNode, ExchangeState, NativeTurnStart, PreparedInput};
 use crate::provider::{ScopeOwner, TurnAddress};
 use crate::turn::TurnState;
 
-use super::{SqliteStore, history_message, tool_output};
+use super::{SqliteStore, history_input, history_message, tool_output};
 
 struct StoredPredecessor {
     id: String,
@@ -24,6 +25,40 @@ impl SqliteStore {
         exchange: &Exchange,
         start: &NativeTurnStart,
     ) -> Result<bool> {
+        self.commit_native_turn_start(exchange, start, false, None).map(|(saved, ..)| saved)
+    }
+
+    /// Commit root start and its carried input rows before updating the live exchange.
+    pub(crate) fn save_root_native_turn_start(
+        &mut self,
+        exchange: &mut Exchange,
+        start: &NativeTurnStart,
+        receipt: Option<&SubmissionId>,
+    ) -> Result<(bool, bool)> {
+        let (saved, confirmed, dispatched) = self.commit_native_turn_start(exchange, start, true, receipt)?;
+        if !saved && !self.uses_event_history()
+            && let Some(receipt) = receipt
+            && exchange.restarted_steering_inputs(receipt).next().is_some()
+        {
+            // The full exchange write also commits the native turn and its steer confirmation.
+            exchange.commit_restarted_steering(receipt, |updated| self.commit_exchange_history(updated))?;
+            return Ok((true, true));
+        }
+        let changed = confirmed.is_some_and(|receipt| !exchange.confirm_restarted_steering(&receipt).is_empty());
+        let added = dispatched.is_some();
+        if let Some(dispatched) = dispatched {
+            exchange.apply_prepared_input(dispatched);
+        }
+        Ok((saved, changed || added))
+    }
+
+    fn commit_native_turn_start(
+        &mut self,
+        exchange: &Exchange,
+        start: &NativeTurnStart,
+        confirm_steering: bool,
+        receipt: Option<&SubmissionId>,
+    ) -> Result<(bool, Option<SubmissionId>, Option<PreparedInput>)> {
         let indexed = self.uses_event_history();
         let collecting = indexed && exchange.collection.is_some();
         let continuation = indexed
@@ -33,7 +68,7 @@ impl SqliteStore {
             || (exchange.collection.is_some() && !collecting)
             || start.address.scope.exchange_id.as_str() != exchange.id
         {
-            return Ok(false);
+            return Ok((false, None, None));
         }
         let (turn, preceding) = exchange.turn.split_last().context("native start lost its turn")?;
         ensure!(
@@ -62,8 +97,16 @@ impl SqliteStore {
             if !collecting {
                 Self::write_event_exchange_clock(&transaction, exchange, start.observation.started_at_ms)?;
             }
+            let (confirmed, dispatched) = if confirm_steering {
+                super::event_store::confirm_resumed_steering_at_start(
+                    &transaction, &self.data_root, exchange, &start.address.scope,
+                    start.observation.started_at_ms,
+                )?
+            } else {
+                (None, None)
+            };
             transaction.commit()?;
-            return Ok(true);
+            return Ok((true, confirmed, dispatched));
         }
         let ordinal = i64::try_from(preceding.len())?;
         let source_tail = exchange.source_node_count().checked_sub(1)
@@ -101,7 +144,7 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         if !compatible {
-            return Ok(false);
+            return Ok((false, None, None));
         }
 
         let previous = transaction.query_row(
@@ -134,10 +177,10 @@ impl SqliteStore {
                 let address: TurnAddress = super::decode(&previous.address)?;
                 let state: TurnState = super::decode(&previous.state)?;
                 if turn.provider() != &address || turn.state() != state {
-                    return Ok(false);
+                    return Ok((false, None, None));
                 }
             }
-            _ => return Ok(false),
+            _ => return Ok((false, None, None)),
         }
 
         history_message::insert_turn_address(&transaction, exchange, turn)?;
@@ -161,8 +204,15 @@ impl SqliteStore {
             )?;
             ensure!(changes == 1, "accepted start lost its exchange owner");
         }
+        let confirmed = if let Some(receipt) = receipt
+            && history_input::confirm_restarted_inputs(&transaction, exchange, receipt)?
+        {
+            Some(receipt.clone())
+        } else {
+            None
+        };
         transaction.commit()?;
-        Ok(true)
+        Ok((true, confirmed, None))
     }
 }
 

@@ -1195,51 +1195,82 @@ preserving queued follow-ups. If the active turn ends before dispatch, the messa
 keeps its priority for the next eligible interaction. Harness never automatically
 resends a message whose delivery is uncertain.
 `Ctrl-S` submits the prompt and returns the focused composer to Normal mode.
-Consecutive messages sent to an active steering queue are handed off in order
-without waiting for earlier acknowledgments. Each keeps its own delivery status;
-explicitly queued follow-ups still wait for the active work to finish.
+When the session is idle, the prompt appears as the opening of its exchange.
+`Ctrl-Q` puts the prompt under **Queued follow-up inputs**. The host can show
+a pending row while it handles earlier work. If submission fails, Forge
+restores the draft when the composer is free or keeps it under **Drafts to
+recover** while you continue typing.
+Forge hands consecutive steers to the provider in submission order. When the
+adapter confirms handoff separately, Forge can send the next steer while an
+earlier acknowledgment is pending. Each steer keeps its own delivery status.
 **Queued follow-up inputs** lists only messages you send. Forge schedules its
 own task continuations without adding them to that list.
-While a tool approval is pending, every message you send, including one sent with
-`Ctrl-S`, waits under "Queued follow-up inputs" until the approval is answered or
-expires, on every provider; it is neither steered nor sent while the request is open.
-An explicitly queued follow-up likewise waits while a question is pending. After an
-approval expires, a waiting message steers into the automatic continuation turn when
-the provider accepts steering, or runs after it.
+While a tool approval is pending, `Ctrl-S` can steer the active turn. The steer stays
+under **Steering active turn** while the provider handles it. The approval still governs
+its own tool request. An explicitly queued follow-up waits for the exchange to finish
+and for any pending question to be answered.
+If a native turn has finished and its exchange is still waiting for check results,
+`Ctrl-S` can start another turn in that exchange. `Ctrl-Q` waits to start a separate
+exchange after the results have reached the provider and the exchange closes.
 A message sent while the parent waits for its children (`Waiting for agents`) waits
 under "Queued follow-up inputs", because the parent has no running turn to steer. When
 the children report, it steers into the turn that continues the parent with their
 results, or, if that turn has already ended, runs once after it as a follow-up. Either
 way, on every provider, the parent's report and the message both reach the transcript.
 `Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
-It stops the current attempt and continues the same exchange. The new turn receives
-the selected, unread messages together in order. Each message appears once, and
-the original prompt, earlier work and composer draft stay in place. Ordinary
-queued follow-ups wait. `Ctrl-C` during this handoff stops without continuing.
+It stops the current root attempt and continues the same exchange, while checks and
+child agents keep running. Forge sends the steers still awaiting an echo together
+in the replacement turn, in order. A steer that echoes while the old turn is settling
+stays under that turn. The provider's confirmed replacement start confirms the
+carried steers together, and each steer keeps one transcript row. If the old turn received a
+steer without an echo Forge could match, the provider may see that steer again.
+If sending the replacement fails before the provider reports a start, the carried
+steers become recoverable drafts with their attachments. Use the queue's
+retry or edit controls to recover them.
+Ordinary queued follow-ups wait. If `Ctrl-C` stops the replacement before it starts,
+the steers reserved for it return to the composer ahead of those follow-ups.
+For example, if **Show the failing test** has echoed and **Keep the fix local**
+is still in status when you press Ctrl-I, the replacement starts with
+**Keep the fix local**. The first steer stays in the interrupted turn.
 
-`Ctrl-C` (**Cancel**) only interrupts active work. It never submits or steers the composer,
-including while editing a queued message. Interrupting active work pauses the
-queue: drafts and queued follow-ups remain unsent, and the status split shows
+`Ctrl-C` (**Cancel**) interrupts active work and returns queued user drafts
+to the composer, including when the session is idle. Returned drafts appear
+in order ahead of the current composer text. A steer still awaiting an echo
+returns ahead of queued follow-ups, whether or not the provider acknowledged it.
+Forge waits for the interrupt to settle before deciding which steers to return.
+A steer that echoes during the interrupt stays in the interrupted exchange.
+Attachments stay with their drafts, and Forge leaves one blank line between
+entries. Interrupting active work pauses queue delivery, and the status split shows
 `Queued follow-up inputs · paused · <M-r> resume`, with the configured retry key. Press
 it to resume the queue in its order. Submitting a new prompt also resumes the queue;
 that prompt runs first, ahead of the explicitly queued follow-ups and of any message the
 interrupt returned to the queue. If you interrupt that prompt too, it joins the queue behind
 the messages earlier interrupts returned: they wait in the order you sent them, ahead of
-the explicitly queued follow-ups, and a resume runs the oldest first. Ctrl-C with nothing running leaves the queue in its current state, including a steer an earlier Ctrl-C returned to it unsent. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. Each press retries one failed message: with two failed messages in the queue, press the key once for each, and the queue heading reads `retry` until none is left and `resume` after that. With a child
+the explicitly queued follow-ups, and a resume runs the oldest first. A queued message that is interrupted before the provider takes it stays at its place in the queue marked `[failed]`, ahead of the messages queued after it, and the retry key sends it first. Each press retries one failed message: with two failed messages in the queue, press the key once for each, and the queue heading reads `retry` until none is left and `resume` after that. With a child
 timeline selected, Ctrl-C interrupts that child and leaves the composer draft in place.
 A message sent to a selected child returns to the composer if the child rejects it.
 
+For example, if **Keep the fix local** still awaits an echo, **Explain the
+result** is queued, and the composer contains **Add a note**, Ctrl-C puts
+those three drafts in that order, with a blank line between each.
+
 If Forge can prove the opening prompt never reached the provider, it removes the
-provisional exchange and keeps the prompt in the paused queue as an unsent entry you
-can retry or edit, without waiting for the provider to restart. The composer keeps
-whatever you typed meanwhile. A prompt the provider accepted stays in the
-cancelled exchange. When the delivery of a prompt or steer is unknown, Forge queues
-one copy marked `delivery unknown · queued for resend`. The provider can still confirm
-the stopped turn's own prompt while it handles the interrupt, so the copy of that prompt
-appears only once the interrupt has settled without a confirmation. A prompt the
-provider confirms by then is part of the cancelled exchange, and no copy is shown.
-Sending a new prompt or resuming the queue also releases a copy that remains. You can
-edit or remove it first.
+provisional exchange and returns the opening draft ahead of the other drafts from
+Ctrl-C. The composer also keeps whatever you typed meanwhile.
+
+During the opening turn of an exchange you started, Ctrl-C also tries to undo
+that exchange if the agent has yet to produce commentary, answer text, or a tool
+call. Reasoning leaves it eligible. Forge collects the interrupt first, so activity
+that arrives during the interrupt still counts. Ctrl-C on a later turn cancels the exchange normally.
+An early undo uses the same native conversation checkpoint as `/undo`. If the
+provider can rewind to it, Forge removes the exchange from the visible transcript
+and returns the opening draft to the composer. If the provider cannot rewind to
+that boundary or the rewind fails, the exchange stays cancelled.
+
+If delivery of an opening prompt remains unknown after the interrupt settles,
+Forge keeps a draft with its delivery receipt. The queue shows **Delivery unknown**.
+Use the retry key to send it again, or edit or remove the draft. New prompts can
+start while that draft waits for your decision.
 
 Ctrl-C sends the provider's own interrupt and keeps the provider process and its
 conversation, whatever the turn was doing: answering, running a tool or a shell command,
@@ -1312,6 +1343,8 @@ a steered message stays visible directly below that heading. An unsent message s
 queued messages remain visible while execution is paused or idle. Sending a prompt
 clears the composer immediately. The prompt appears in the transcript as soon as
 the local host admits it into an exchange, while the provider may still be starting.
+For Antigravity, Forge moves a steer into the transcript on the steer request's own
+non-cancelled reply. ACP v1 has no separate live report that Forge can match to the steer.
 The lower prompt buffer contains only the draft being edited.
 The prompt grows with visual wrapped rows up to its configured maximum height.
 Longer drafts scroll through wrapped rows without inserting newlines into the text.
@@ -1333,8 +1366,10 @@ opens **Unconfirmed input**. Choose **Reconcile delivery** to check receipt and 
 only if the provider confirms it never received the message. Choose **Discard queue
 entry** to let later prompts proceed. An unconfirmed editor
 submission stays in the queue until the host confirms it or you discard it.
-During checks, a direct message steers the active turn or starts a new one alongside the run.
-Explicitly queued messages wait for checks to finish.
+While checks run, a direct message steers the active turn or starts another turn
+in the open exchange. Each completed check reports to the exchange that started
+it, even while other checks are running. Queued follow-ups wait for the exchange
+to close after its last check result and follow-up turn.
 The prompt inherits ordinary text-buffer editing and navigation mappings. Harness
 adds submission, queueing, steering, cancellation, mode, and effort controls there.
 Normal mode also supports session commands, including `oe` to reopen a pending
@@ -1665,19 +1700,20 @@ produces under automatic acceptance, goes straight from `plan · draft` to
 starting a model response. Plan acceptance keeps the same task identity as it
 starts Implement. The implementer runs relevant checks and uses `plan_complete` to request semantic conformance.
 
-Automatic continuation stops after five consecutive model turns without
-observable progress or the configured total allowance, which defaults to 20 turns.
+Automatic continuation stops after five consecutive exchanges without
+observable progress or the configured total allowance, which defaults to 20 exchanges.
+Forge counts an exchange once when it closes, after its checks and follow-up turns settle.
 Reads and phase changes do not replenish the allowance. Explicit task resume
 starts a new allowance while retaining the phase, accepted artifact, and findings.
 A goal or execution that stops this way, or because the model reported that it cannot
 continue, shows `· blocked` in the winbar and adds a transcript row that names the
-cause, such as `Execution blocked: 5 consecutive turns changed no files`, followed by
+cause, such as `Execution blocked: 5 consecutive exchanges changed no files`, followed by
 `/task resume` and `/task clear`. The status split names the same cause while the task
-stays blocked: `Blocked · 5 consecutive turns changed no files · /task resume · /task clear`.
+stays blocked: `Blocked · 5 consecutive exchanges changed no files · /task resume · /task clear`.
 After a host restart, unfinished tasks require explicit resume before work starts.
 A review decision is an explicit resume: accepting a paused plan with `oY` or requesting
 changes with `oN` resumes the task, so an execution question appears at once.
-A revision that ends without resubmitting, after five turns without progress or at the
+A revision that ends without resubmitting, after five exchanges without progress or at the
 total allowance, returns the plan to review at its last submitted revision with a
 `Plan revision stopped` row; the plan never fails, and the comments sent with the request
 stay in the review.

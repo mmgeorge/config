@@ -47,35 +47,6 @@ struct DispatchBinding<'receipt> {
 }
 
 impl SqliteStore {
-    /// Commit generated input in its originating task or question transaction.
-    pub(crate) fn reserve_event_workflow_input(
-        transaction: &Connection,
-        session: &str,
-        message: &InputMessage,
-    ) -> Result<()> {
-        ensure!(!is_check(message), "check input requires its check inbox");
-        admit(transaction, session, &message.id, message)
-    }
-
-    pub(crate) fn event_workflow_reservation(
-        connection: &Connection,
-        session: &str,
-        input: &str,
-        revision: u64,
-    ) -> Result<Option<InputMessage>> {
-        for delivery in pending_inputs(connection, session)? {
-            if delivery.identity.delivery_id != input || latest_phase(connection, session, &delivery)?.is_some() {
-                continue;
-            }
-            let mut message = read_message(connection, &delivery)?;
-            ensure!(matches!(message.purpose, InputPurpose::WorkflowContinuation { .. } | InputPurpose::QuestionContinuation { .. }),
-                "reservation belongs to another input purpose");
-            message.revision = revision;
-            return Ok(Some(message));
-        }
-        Ok(None)
-    }
-
     /// Persist one channel's generated queue changes without recording an editor notification.
     pub(crate) fn save_event_generated_queue(
         connection: &Connection,
@@ -123,7 +94,7 @@ impl SqliteStore {
             }
             let message = read_message(connection, existing)?;
             if !belongs_to_channel(&message, checks)
-                || matches!(message.purpose, InputPurpose::WorkflowContinuation { .. } | InputPurpose::QuestionContinuation { .. })
+                || matches!(message.purpose, InputPurpose::ExplicitQuestionContinuation { .. } | InputPurpose::QuestionContinuation { .. })
                     && !removed.contains(id)
             {
                 continue;
@@ -472,7 +443,7 @@ fn admit(connection: &Connection, session: &str, operation: &str, message: &Inpu
         InputPurpose::Question { question_id, .. } => (
             Source::QuestionAnswer { question_ids: vec![question_id.as_str().to_owned()] }, None,
         ),
-        InputPurpose::WorkflowContinuation { exchange } => (Source::Continuation, Some(exchange.id().as_str())),
+        InputPurpose::ExplicitQuestionContinuation { exchange } => (Source::Continuation, Some(exchange.id().as_str())),
         InputPurpose::QuestionContinuation { exchange_id } => (Source::Continuation, Some(exchange_id.as_str())),
         InputPurpose::Clarification { .. } | InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. } => (
             Source::Continuation, None,
@@ -544,7 +515,7 @@ fn owns_destination(
         return Ok(true);
     }
     if route != InputRoute::Turn || !matches!(read_message(connection, delivery)?.purpose,
-        InputPurpose::WorkflowContinuation { .. } | InputPurpose::QuestionContinuation { .. })
+        InputPurpose::ExplicitQuestionContinuation { .. } | InputPurpose::QuestionContinuation { .. })
     {
         return Ok(false);
     }

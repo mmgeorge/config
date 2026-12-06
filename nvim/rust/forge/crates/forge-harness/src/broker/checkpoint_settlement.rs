@@ -274,7 +274,7 @@ impl HarnessBroker {
         captured: FinalCheckpointResult,
     ) -> Result<FinalCheckpointCommit> {
         let outcome = captured.outcome;
-        self.commit_final_checkpoint_as(interaction, captured, outcome)
+        self.commit_final_checkpoint_as(interaction, captured, outcome, None)
     }
 
     /// Commit the capture with the outcome established by final owner settlement.
@@ -283,6 +283,7 @@ impl HarnessBroker {
         interaction: &mut Exchange,
         captured: FinalCheckpointResult,
         outcome: crate::exchange::ExchangeOutcome,
+        task_events: Option<&mut Vec<SessionEvent>>,
     ) -> Result<FinalCheckpointCommit> {
         let Some(captured) = self.stage_final_checkpoint(interaction, captured)? else {
             return Ok(FinalCheckpointCommit::Stale);
@@ -298,9 +299,19 @@ impl HarnessBroker {
             finalization_error: None,
         };
         let now = self.clock.now_ms();
+        let task_close = task_events.is_some() && self.task_owns_exchange_progress(interaction)?;
+        let mut decision = None;
         fields.swap_into(interaction);
         let committed = interaction.commit_finish(outcome, now, |settled, receipt| {
-            if self.store.uses_event_history() {
+            if task_close {
+                decision = self.store.save_foreground_task_close(settled, Some(crate::storage::ForegroundCloseCheckpoint {
+                    checkpoint: &captured.checkpoint,
+                    previous_before: fields.before.as_deref(),
+                    previous_after: fields.after.as_deref(),
+                    settlement: receipt,
+                }))?;
+                Ok(())
+            } else if self.store.uses_event_history() {
                 self.store.save_event_final_checkpoint(
                     &captured.checkpoint,
                     settled,
@@ -323,7 +334,61 @@ impl HarnessBroker {
             fields.swap_into(interaction);
         }
         committed?;
-        self.store.publish_checkpoint_exchange(interaction)?;
+        if !task_close {
+            self.store.publish_checkpoint_exchange(interaction)?;
+        }
+        if let Some(events) = task_events {
+            self.publish_task_close(decision, events)?;
+        }
         Ok(FinalCheckpointCommit::Committed(checkpoint_id))
+    }
+
+    pub(super) fn task_owns_exchange_progress(&self, exchange: &Exchange) -> Result<bool> {
+        Ok(self.task_controller.current()?.is_some_and(|task| task.owns_exchange_progress(&exchange.id)))
+    }
+
+    /// Close the root exchange and commit its task decision without a closing checkpoint.
+    pub(super) fn close_foreground_without_checkpoint(
+        &mut self,
+        exchange: &mut Exchange,
+        outcome: crate::exchange::ExchangeOutcome,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<()> {
+        let task_close = self.task_owns_exchange_progress(exchange)?;
+        let mut decision = None;
+        exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
+            if task_close {
+                decision = self.store.save_foreground_task_close(closed, None)?;
+                Ok(())
+            } else if self.store.uses_event_history() {
+                self.store.save_event_exchange_close(closed)
+            } else {
+                self.store.save_exchange(closed)
+            }
+        })?;
+        self.publish_task_close(decision, events)
+    }
+
+    pub(super) fn publish_task_close(&self, decision: Option<crate::task::TaskKind>, events: &mut Vec<SessionEvent>) -> Result<()> {
+        match decision {
+            Some(crate::task::TaskKind::Plan) => {
+                if let Some(task) = self.task_controller.current()?
+                    && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
+                    && plan.artifact.state == PlanState::Failed
+                {
+                    events.push(self.event("plan_generation_failed", json!({
+                        "plan":plan.artifact,
+                        "reason":"planning stopped without submitting the canonical plan",
+                    }))?);
+                }
+            }
+            Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {
+                if let Some(goal) = self.current_goal()? {
+                    events.push(self.event("goal_changed", serde_json::to_value(goal)?)?);
+                }
+            }
+            None => {}
+        }
+        Ok(())
     }
 }

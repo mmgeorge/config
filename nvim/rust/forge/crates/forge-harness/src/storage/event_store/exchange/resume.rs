@@ -54,7 +54,19 @@ impl SqliteStore {
         exchange: &Exchange,
         previous: &ExchangeResumePredecessor<'_>,
     ) -> Result<()> {
-        self.save_indexed_resume(exchange, previous, None)
+        self.save_indexed_resume(exchange, previous, None, None)
+    }
+
+    /// Resume a live interaction for clarification while keeping its decision set open.
+    pub(crate) fn save_question_discussion_resume(
+        &mut self,
+        exchange: &Exchange,
+        previous: &ExchangeResumePredecessor<'_>,
+    ) -> Result<()> {
+        let question = exchange.elicitation()
+            .filter(|question| question.clarification_active)
+            .context("clarification has no active question set")?;
+        self.save_indexed_resume(exchange, previous, None, Some(question))
     }
 
     /// Recheck the addressed decision and retain the resumed cycle before it can dispatch.
@@ -65,7 +77,7 @@ impl SqliteStore {
         decision: TerminalExchangeDecision<'_>,
         submission: &SubmissionRecord,
     ) -> Result<()> {
-        self.save_indexed_resume(exchange, previous, Some((decision, submission)))
+        self.save_indexed_resume(exchange, previous, Some((decision, submission)), None)
     }
 
     fn save_indexed_resume(
@@ -73,6 +85,7 @@ impl SqliteStore {
         exchange: &Exchange,
         previous: &ExchangeResumePredecessor<'_>,
         terminal: Option<(TerminalExchangeDecision<'_>, &SubmissionRecord)>,
+        question: Option<&crate::plan::PlanElicitation>,
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let owner = ExchangeOwner {
@@ -89,7 +102,7 @@ impl SqliteStore {
                 || terminal.is_some() && predecessor == ExchangeState::Complete,
             "resume lost its durable exchange predecessor"
         );
-        verify_predecessor(&transaction, owner, exchange, previous, predecessor)?;
+        verify_predecessor(&transaction, owner, exchange, previous, predecessor, question)?;
         let decision_identity = if let Some((decision, submission)) = terminal {
             ensure!(previous.submission.as_str() == submission.id
                 && submission.delivery == SubmissionState::Prepared,
@@ -152,7 +165,7 @@ impl SqliteStore {
         Self::write_event_task_exchange(&transaction, owner.session_id, exchange, now)?;
         Self::write_event_exchange_clock(&transaction, exchange, now)?;
         transaction.commit()?;
-        self.publish_admission_exchange(owner.session_id, owner.exchange_id, Some(false))
+        self.publish_admission_exchange(owner.session_id, owner.exchange_id, Some(question.is_some()))
     }
 }
 
@@ -309,6 +322,7 @@ fn verify_predecessor(
     exchange: &Exchange,
     previous: &ExchangeResumePredecessor<'_>,
     state: ExchangeState,
+    question: Option<&crate::plan::PlanElicitation>,
 ) -> Result<()> {
     let retained = runtime::clock_observation(connection, owner, i64::MAX)?
         .context("resume has no durable exchange clock")?;
@@ -355,8 +369,7 @@ fn verify_predecessor(
                 owner.session_id,
                 owner.exchange_id,
                 i64::MAX
-            )?
-            .is_none(),
+            )?.as_ref().map(|(_, elicitation)| elicitation) == question,
         "resume lost its durable exchange predecessor"
     );
     Ok(())

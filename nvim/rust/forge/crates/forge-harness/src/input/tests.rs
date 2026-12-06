@@ -1,5 +1,21 @@
 use super::*;
 
+/// Preserve the stored purpose tag when reading and rewriting a continuation receipt.
+#[test]
+fn explicit_question_continuation_keeps_its_stored_purpose_tag() -> Result<()> {
+    let exchange = crate::storage::test::running_exchange("question-exchange");
+    let purpose = InputPurpose::ExplicitQuestionContinuation {
+        exchange: crate::exchange::command::ExchangeContinuationSelection::capture(&exchange, None)?,
+    };
+    let stored = serde_json::to_value(purpose)?;
+    assert_eq!(stored["kind"], "workflow_continuation");
+    assert!(matches!(
+        serde_json::from_value::<InputPurpose>(stored)?,
+        InputPurpose::ExplicitQuestionContinuation { .. }
+    ));
+    Ok(())
+}
+
 #[test]
 fn recovery_hold_accepts_only_its_own_resume_receipt() -> Result<()> {
     let input = SessionInputQueue::default();

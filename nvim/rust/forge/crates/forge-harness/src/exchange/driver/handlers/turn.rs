@@ -286,7 +286,7 @@ impl ExchangeDriver {
         match wake {
             Some(Ok(collected)) => {
                 let FailedForeground {
-                    runtime,
+                    mut runtime,
                     original,
                     cleanup,
                     catalog,
@@ -294,6 +294,7 @@ impl ExchangeDriver {
                     stop,
                     stop_failure,
                     stopped_settlement,
+                    stop_drafts,
                     collected_children,
                 } = collected;
                 if let Some(settlement) = stopped_settlement
@@ -352,6 +353,33 @@ impl ExchangeDriver {
                         tracing::error!(session_id, %error, "could not publish stop cleanup result");
                     }
                 }
+                if let (Some(drafts), Some(runtime)) = (&stop_drafts, &mut runtime) {
+                    let recovered = broker.lock().await.return_stopped_steers(
+                        &mut runtime.transaction, drafts, stop == Some(StopCollection::Interrupted),
+                    );
+                    match recovered {
+                        Ok((events, rewind)) => {
+                            if let Err(error) = services.publications.publish_batch(events) {
+                                tracing::error!(session_id, %error, "could not publish returned Stop drafts");
+                            }
+                            if let Some(mut rewind) = rewind {
+                                match rewind.run().await {
+                                    Ok(()) => {
+                                        let updates = broker.lock().await.commit_stopped_opening_rewind(
+                                            rewind, drafts.operation(),
+                                        );
+                                        match updates.and_then(|events| Ok(services.publications.publish_batch(events)?)) {
+                                            Ok(()) => {}
+                                            Err(error) => tracing::error!(session_id, %error, "could not commit early Stop rewind"),
+                                        }
+                                    }
+                                    Err(error) => tracing::debug!(session_id, %error, "early Stop kept the cancelled exchange"),
+                                }
+                            }
+                        }
+                        Err(error) => tracing::error!(session_id, %error, "could not return stopped steers"),
+                    }
+                }
                 let error = match cleanup {
                     Ok(()) => original,
                     Err(error) => original.context(error),
@@ -375,6 +403,26 @@ impl ExchangeDriver {
                     }
                     FailedWork::Turn(_) | FailedWork::Unknown => Ok(None),
                 };
+                if stop_drafts.is_some() && let FailedWork::Turn(runtime) = &failed {
+                    let held = (|| -> anyhow::Result<_> {
+                        if let Some(receipt) = runtime.transaction.unconfirmed_opening_send()?
+                            && let Some(update) = services.input.hold_stopped_opening(&receipt)?
+                        {
+                            services.publications.publish(
+                                forge_protocol::message::SessionEvent {
+                                    session_id: session_id.clone(),
+                                    event: "input_changed".into(),
+                                    payload: serde_json::to_value(update)?,
+                                },
+                                None,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = held {
+                        tracing::error!(session_id, %error, "could not hold the stopped opening draft");
+                    }
+                }
                 settle_stop_resend(env, step, acknowledged);
                 if stop == Some(StopCollection::Interrupted) {
                     // The Stop sent the provider's own interrupt, and nothing is restarted

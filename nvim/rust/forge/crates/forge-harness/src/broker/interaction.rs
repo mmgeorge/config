@@ -438,17 +438,27 @@ impl HarnessBroker {
         }))
     }
 
-    /// Read whether the current indexed exchange must still receive its tool check results.
+    /// Read whether the current exchange must still receive its tool check results.
     pub(crate) fn exchange_waits_for_check_results(&self) -> Result<bool> {
+        Ok(self.exchange_waiting_for_check_results()?.is_some())
+    }
+
+    /// Get the current exchange that still owns an undelivered check result.
+    pub(crate) fn exchange_waiting_for_check_results(&self) -> Result<Option<crate::provider::ExchangeId>> {
         if !self.store.uses_event_history() {
-            return Ok(false);
+            let Some(exchange) = self.store.exchange_in_state(&self.session.id, ExchangeState::Running)? else {
+                return Ok(None);
+            };
+            return Ok((!self.check_runner.pending_exchange_checks(&self.store, &exchange)?.is_empty())
+                .then(|| exchange.id.into()));
         }
         let current = self.store.current_exchange_state(&self.session.id)?;
         let Some(exchange) = &current.latest else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(exchange.state == ExchangeState::Running
+        Ok((exchange.state == ExchangeState::Running
             && !self.store.pending_event_check_results(&self.session.id, &exchange.id)?.is_empty())
+            .then(|| crate::provider::ExchangeId::from(exchange.id.as_str())))
     }
 
     /// Apply interaction admission and retain all presentation for ordered delivery.
@@ -487,7 +497,7 @@ impl HarnessBroker {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
-        // The legacy store joins user prompts to a closed exchange that still owes check results.
+        // A saved legacy exchange can already be closed with check results still outstanding.
         let waiting = if !self.store.uses_event_history() && selected.is_none()
             && matches!(self.input_purpose, crate::input::InputPurpose::User)
             && let Some(crate::exchange::ExchangeOpening::User { content }) = opening
@@ -526,16 +536,34 @@ impl HarnessBroker {
         };
         let continuing = !new_interaction && !joined;
         let continuing_completed = decision.is_some() && interaction.is_finished();
-        let selected_check_resume = self.store.uses_event_history()
-            && matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::CheckResult { .. });
+        let delivers_check = matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::CheckResult { .. });
+        let question_discussion = self.store.uses_event_history()
+            && selected.is_some()
+            && matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::PendingQuestions {
+                scope: forge_provider_api::forge::PendingScope::Conversation, ..
+            })
+            && interaction.elicitation().is_some_and(|question| question.clarification_active);
+        let selected_user_resume = selected.is_some() && !delivers_check && !question_discussion
+            && submission_record.is_user_input() && input_message_id.is_some();
+        let selected_check_resume = if self.store.uses_event_history() {
+            selected_user_resume || delivers_check
+        } else {
+            selected_user_resume && self.exchange_waiting_for_check_results()?.as_ref() == selected
+        };
         if selected_check_resume {
             anyhow::ensure!(
                 selected.is_some_and(|owner| owner.as_str() == interaction.id)
                     && interaction.session_id == self.session.id
                     && interaction.is_parked()
                     && interaction.disposition() == crate::exchange::HistoryDisposition::Current,
-                "check result requires its original parked exchange"
+                "check delivery or steering requires its original parked exchange"
             );
+            if selected_user_resume {
+                anyhow::ensure!(
+                    self.exchange_waiting_for_check_results()?.as_ref() == selected,
+                    "steering lost its exchange waiting for checks"
+                );
+            }
         }
         let selected_workflow_resume = selected.is_some()
             && admission.is_none()
@@ -544,7 +572,8 @@ impl HarnessBroker {
                 || (matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                     && interaction.is_parked()));
         let resume = (continuing
-            && (mode == PromptMode::Chat || selected_workflow_resume || selected_check_resume || decision.is_some())
+            && (mode == PromptMode::Chat || selected_workflow_resume || selected_check_resume
+                || question_discussion || decision.is_some())
             && !automatic_repair
             && admission.is_none_or(|admission| {
                 admission.plan_event_id.is_none()
@@ -623,6 +652,8 @@ impl HarnessBroker {
         if let Some(decision) = decision {
             let previous = resume.as_ref().context("missing decision predecessor")?;
             self.store.save_terminal_exchange_resume(&interaction, previous, decision, &submission_record)?;
+        } else if let Some(previous) = &resume && question_discussion {
+            self.store.save_question_discussion_resume(&interaction, previous)?;
         } else if let Some(previous) = &resume
             && (interaction.elicitation().is_none() || selected_check_resume)
         {

@@ -373,6 +373,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_task_decision_commits_once_per_close_across_reopen() -> Result<()> {
+        use crate::task::{SessionTaskController, Task, TaskKind, TaskTurnId, WorkflowSnapshot};
+        use crate::timeline::TimelineOwner;
+        use super::super::turn::{TurnFinish, TurnOwner, TurnTiming};
+
+        let directory = tempfile::tempdir()?;
+        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let session = session("session", "/workspace");
+        store.save_session(&session)?;
+        store.lock_session(&session.id, "owner")?;
+        let controller = SessionTaskController::new(store.session_admission(&session.id)?)?;
+        let task = Task::goal("Review the evidence".into(), Default::default(), 1);
+        store.commit_task_change(&session.id, None, 1, |active| {
+            *active = Some(task);
+            Ok(())
+        })?;
+        let exchange = running_exchange("goal");
+        store.save_event_exchange_opening(&exchange)?;
+        let owner = ExchangeOwner { session_id: &session.id, exchange_id: &exchange.id };
+        let charged = |store: &SqliteStore| {
+            let task = store.load_active_task(&session.id)?.context("goal task")?;
+            let WorkflowSnapshot::Goal { goal } = &task.workflow else {
+                anyhow::bail!("active task is not a goal");
+            };
+            let continuation = task.turn.as_ref().and_then(|turn| turn.continuation.clone());
+            Ok::<_, anyhow::Error>((goal.continuation.turn_count, continuation))
+        };
+        let first_turn = "goal-first";
+        let second_turn = "goal-second";
+        let finish_turn = |store: &mut SqliteStore, turn_id, now_ms| -> Result<_> {
+            let turn = TurnOwner { session_id: &session.id, exchange_id: &exchange.id, turn_id };
+            let transaction = store.connection.transaction()?;
+            turn.request(&transaction, now_ms)?;
+            turn.observe_timing(&transaction, now_ms, TurnTiming {
+                native_started_at_ms: Some(now_ms), observed_duration_ms: None, access_label: None,
+            })?;
+            turn.finish(&transaction, now_ms + 1, &TurnFinish {
+                outcome: forge_provider_api::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                checkpoint_id: None, observed_duration_ms: None, reported_duration_ms: None, cause: None,
+            })?;
+            transaction.commit()?;
+            let mut exchange = store.load_exchange(&exchange.id)?.context("goal exchange")?;
+            let active = store.load_active_task(&session.id)?.context("active goal")?;
+            controller.observe_goal_with_workspace(
+                store, &active.permit(), None,
+                (TaskTurnId {
+                    exchange_ordinal: exchange.ordinal, turn_ordinal: exchange.turn.len(),
+                }, TimelineOwner::exchange(&exchange)),
+                crate::goal::TurnEvidence { workspace_changed: true, ..Default::default() },
+                now_ms + 1,
+            )?;
+            exchange.begin_finalization(ExchangeOutcome::Complete, now_ms + 2)?;
+            store.save_event_finalization(&exchange, now_ms + 2)?;
+            exchange.finish(ExchangeOutcome::Complete, now_ms + 3)?;
+            Ok(exchange)
+        };
+        let first = finish_turn(&mut store, first_turn, 2)?;
+        store.connection.execute_batch(
+            "CREATE TEMP TRIGGER reject_close_task BEFORE UPDATE OF task ON session
+             BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
+        )?;
+        let failure = store.save_foreground_task_close(&first, None).unwrap_err();
+        assert!(format!("{failure:#}").contains("task close rejected"));
+        assert_eq!(charged(&store)?.0, 0);
+        assert_eq!(owner.state(&store.connection)?, ExchangeState::Finalizing);
+        assert!(super::super::exchange::latest_local_close(&store.connection, &session.id)?.is_none());
+        store.connection.execute_batch("DROP TRIGGER reject_close_task")?;
+        assert_eq!(store.save_foreground_task_close(&first, None)?, Some(TaskKind::Goal));
+        let first_close = super::super::exchange::latest_local_close(&store.connection, &session.id)?
+            .context("first close")?;
+        let (count, successor) = charged(&store)?;
+        assert_eq!(count, 1);
+        let successor = successor.context("first close successor")?;
+
+        drop(store);
+        let mut store = SqliteStore::open_event_history(directory.path())?;
+        store.lock_session(&session.id, "replacement-owner")?;
+        assert!(store.save_foreground_task_close(&first, None)?.is_none());
+        let (count, retained) = charged(&store)?;
+        assert_eq!(count, 1);
+        assert_eq!(retained.context("retained successor")?.id, successor.id);
+        let transaction = store.connection.transaction()?;
+        owner.continue_completed(&transaction, 6, &serde_json::json!({
+            "previous_close_event_id": first_close.event_id,
+        }).to_string())?;
+        transaction.commit()?;
+        let second = finish_turn(&mut store, second_turn, 7)?;
+        let stale = store.save_foreground_task_close(&first, None).unwrap_err();
+        assert!(format!("{stale:#}").contains("lost its final native turn"));
+        assert_eq!(charged(&store)?.0, 1);
+        assert_eq!(store.save_foreground_task_close(&second, None)?, Some(TaskKind::Goal));
+        let second_close = super::super::exchange::latest_local_close(&store.connection, &session.id)?
+            .context("second close")?;
+        assert!(second_close.event_id > first_close.event_id);
+        assert!(store.save_foreground_task_close(&second, None)?.is_none());
+        assert_eq!(charged(&store)?.0, 2);
+        Ok(())
+    }
+
+    #[test]
     fn resumed_exchange_preserves_the_original_close_at_its_cutoff() -> Result<()> {
         use super::super::{exchange::hydrate, exchange_summary, turn::{TurnOwner, TurnTiming}};
 

@@ -36,7 +36,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, Value)>
 
 async fn question_output(controller: &SessionController) -> Result<(MessageSender, MessageReceiver)> {
     let (sink, output) = forge_protocol::outbound::channel();
-    tokio::time::timeout(OWNER_TEST_BOUND, controller.exchange_owner.reconcile_task_input(sink.clone()))
+    tokio::time::timeout(OWNER_TEST_BOUND, controller.exchange_owner.input_ready(sink.clone()))
         .await.context("the plan question owner did not attach outbound delivery")??;
     Ok((sink, output))
 }

@@ -36,12 +36,19 @@ pub struct SessionPresentation {
     session_id: String,
     timeline: TimelineStream,
     open: Option<OpenPresentation>,
+    pending_input: Option<staging::PendingInputRows>,
+    steering_availability: Option<SteeringAvailability>,
     show_token_usage: bool,
     /// Supplies one presentation time to elapsed labels and the activity refresh cadence.
     clock: Arc<dyn crate::broker::Clock>,
     /// The instant at which a running elapsed label next shows a new value, measured at each
     /// synchronization; `None` while no label clock runs.
     activity_due_ms: Option<i64>,
+}
+
+struct SteeringAvailability {
+    exchange: forge_provider_api::ExchangeId,
+    pending: bool,
 }
 
 struct OpenPresentation {
@@ -64,7 +71,6 @@ struct OpenPresentation {
     pending_submission: Option<u64>,
     accepted_submission: Option<u64>,
     staging: staging::Staging,
-    staging_sequence: u64,
     selection_sequence: u64,
     entry: HashMap<String, EntryPresentation>,
     action: HashMap<TargetId, TranscriptAction>,
@@ -90,42 +96,6 @@ struct IndexedBodyPrefix {
     next_offset: Option<usize>,
 }
 
-/// Preserve input meaning separately from queue or steering delivery.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StagedContent {
-    Message,
-    QuestionResponse {
-        responses: Vec<forge_provider_api::QuestionReply>,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum StagedInput {
-    Text(String),
-    Message {
-        id: String,
-        text: String,
-        content: StagedContent,
-        #[serde(default)]
-        failed: bool,
-        failure_notice: Option<String>,
-    },
-}
-
-impl From<&str> for StagedInput {
-    fn from(text: &str) -> Self {
-        Self::Text(text.into())
-    }
-}
-
-impl From<String> for StagedInput {
-    fn from(text: String) -> Self {
-        Self::Text(text)
-    }
-}
-
 struct EntryPresentation {
     prompt: Vec<forge_buffer::identity::BlockId>,
     response: Vec<forge_buffer::identity::BlockId>,
@@ -142,6 +112,8 @@ struct EntryPresentation {
 
 #[derive(Serialize)]
 pub struct PresentationOpen {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_interrupt_steering: bool,
     /// Throughput for the newest exchange on this timeline, independent of heading verbosity.
     pub exchange_speed: Option<String>,
     pub diff_view: forge_diff::view::DiffViewOptions,
@@ -158,6 +130,8 @@ pub struct PresentationOpen {
 /// Borrow a contiguous set of retained patches until the sync handler serializes it.
 #[derive(Serialize)]
 pub struct PresentationSync<'presentation> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_interrupt_steering: bool,
     /// Current exchange throughput, absent until the provider reports complete timing.
     pub exchange_speed: Option<String>,
     pub diff_view: forge_diff::view::DiffViewOptions,
@@ -254,18 +228,6 @@ pub enum PresentationRequest {
     Sync {
         document: DocumentId,
         revision: DocumentRevision,
-    },
-    Staging {
-        document: DocumentId,
-        sequence: u64,
-        #[serde(default)]
-        queue: Vec<StagedInput>,
-        #[serde(default)]
-        steering: Vec<StagedInput>,
-        /// Resume hint the editor shows with the queue heading while delivery is paused,
-        /// empty when no key resumes it; absent while delivery runs.
-        #[serde(default)]
-        queue_paused: Option<String>,
     },
     Snapshot {
         document: DocumentId,
@@ -808,7 +770,6 @@ impl SessionPresentation {
     pub(crate) fn dispatch(
         &mut self,
         request: PresentationRequest,
-        questions: &crate::question::QuestionSnapshot,
     ) -> Result<serde_json::Value> {
         use serde_json::{json, to_value};
         let now_ms = self.clock.now_ms();
@@ -1038,23 +999,6 @@ impl SessionPresentation {
             PresentationRequest::Sync { document, revision } => {
                 Ok(to_value(self.sync(&document, revision)?)?)
             }
-            PresentationRequest::Staging {
-                document,
-                sequence,
-                queue,
-                steering,
-                queue_paused,
-            } => {
-                self.set_staging(
-                    &document,
-                    sequence,
-                    queue,
-                    steering,
-                    queue_paused,
-                    questions,
-                )?;
-                Ok(json!({"updated":true}))
-            }
             PresentationRequest::Snapshot { document } => {
                 let mut snapshot = to_value(self.snapshot(&document)?)?;
                 if let Some(open) = &self.open
@@ -1119,6 +1063,8 @@ impl SessionPresentation {
             timeline: TimelineStream::new(session_id.clone()),
             session_id,
             open: None,
+            pending_input: None,
+            steering_availability: None,
             show_token_usage: true,
             clock,
             activity_due_ms: None,
@@ -1131,6 +1077,40 @@ impl SessionPresentation {
 
     pub fn revision(&self) -> u64 {
         self.timeline.revision()
+    }
+
+    /// Reconcile status from host input ownership, independently of the execution owner.
+    pub(crate) fn replace_pending_input(
+        &mut self,
+        admitted: Vec<crate::exchange::command::AdmittedPrompt>,
+        input: &crate::input::InputSnapshot,
+        automatic_route: Option<crate::input::InputRoute>,
+        steering_exchange: Option<forge_provider_api::ExchangeId>,
+    ) -> Result<()> {
+        self.steering_availability = steering_exchange.filter(|_| !input.suspended).map(|exchange| {
+            SteeringAvailability {
+                exchange,
+                pending: admitted.iter().any(|prompt| prompt.can_steer)
+                    || input.messages.iter().any(crate::input::InputMessage::is_pending_steering),
+            }
+        });
+        let pending = staging::PendingInputRows::from_input(admitted, input, automatic_route);
+        if let Some(open) = self.open.as_mut() {
+            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            open.staging.replace_pending(pending, &self.timeline, width, &mut open.status)?;
+        } else {
+            self.pending_input = pending;
+        }
+        Ok(())
+    }
+
+    fn can_interrupt_steering(
+        availability: Option<&SteeringAvailability>,
+        open: &OpenPresentation,
+    ) -> bool {
+        open.agent_scope.is_none() && availability.is_some_and(|available| {
+            available.pending || open.staging.has_awaiting_steer(available.exchange.as_str())
+        })
     }
 
     pub(crate) fn update_checks(
@@ -1966,6 +1946,7 @@ impl SessionPresentation {
             open.sections.register(view.clone());
             open.input.entry(view).or_insert(InputSequence(0));
             return Ok(PresentationOpen {
+                can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), open),
                 exchange_speed: timeline_speed(&self.timeline, open.agent_scope.as_deref()),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
@@ -2114,7 +2095,6 @@ impl SessionPresentation {
             transcript_id: document,
             history,
             submission_sequence: 0,
-            staging_sequence: 0,
             selection_sequence: 0,
             pending_submission: None,
             accepted_submission: None,
@@ -2127,11 +2107,13 @@ impl SessionPresentation {
             input: HashMap::from([(view, InputSequence(0))]),
             failure: None,
         };
-        // A reopened presentation shows steering still waiting for its provider, which no
-        // editor staging describes anymore.
+        open.staging.replace_pending(
+            self.pending_input.take(), &self.timeline, &open.last_width, &mut open.status,
+        )?;
         open.refresh_staging(&self.timeline)?;
         self.activity_due_ms = activity_label_due(&open, self.timeline.ticking_entries(), now_ms);
         let opened = PresentationOpen {
+            can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), &open),
             exchange_speed: timeline_speed(&self.timeline, None),
             diff_view: forge_diff::view::DiffViewOptions::default(),
             status: open.status.snapshot(),
@@ -2203,6 +2185,7 @@ impl SessionPresentation {
             Some(open.sections.document.snapshot()?)
         };
         Ok(PresentationSync {
+            can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), open),
             exchange_speed,
             diff_view: open.diff.view.committed(),
             status: open.status.snapshot(),
@@ -2212,34 +2195,6 @@ impl SessionPresentation {
             history_has_older: open.history_has_older(),
             activity_due_in_ms,
         })
-    }
-
-    fn set_staging(
-        &mut self,
-        document: &DocumentId,
-        sequence: u64,
-        queue: Vec<StagedInput>,
-        steering: Vec<StagedInput>,
-        queue_paused: Option<String>,
-        questions: &crate::question::QuestionSnapshot,
-    ) -> Result<()> {
-        let open = self
-            .open
-            .as_mut()
-            .context("session presentation is not open")?;
-        ensure!(
-            open.transcript_id == *document,
-            "transcript document identity changed"
-        );
-        if sequence <= open.staging_sequence {
-            return Ok(());
-        }
-        let candidate = staging::EditorStaging::resolve(queue, steering, queue_paused, questions)?;
-        let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-        open.staging
-            .replace_editor(candidate, &self.timeline, width, &mut open.status)?;
-        open.staging_sequence = sequence;
-        Ok(())
     }
 
     /// Capture one syntax source while keeping asynchronous work outside the presentation lock.
@@ -6290,8 +6245,57 @@ fn retain_patches(open: &mut OpenPresentation, _source_patches: Vec<BufferPatch>
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    /// Preserve input meaning separately from queue or steering delivery.
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum StagedContent {
+        Message,
+        QuestionResponse {
+            responses: Vec<forge_provider_api::QuestionReply>,
+        },
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+    #[serde(untagged)]
+    pub enum StagedInput {
+        Text(String),
+        Message {
+            id: String,
+            text: String,
+            content: StagedContent,
+            #[serde(default)]
+            failed: bool,
+            failure_notice: Option<String>,
+        },
+    }
+
+    impl From<&str> for StagedInput {
+        fn from(text: &str) -> Self {
+            Self::Text(text.into())
+        }
+    }
+
+    impl From<String> for StagedInput {
+        fn from(text: String) -> Self {
+            Self::Text(text)
+        }
+    }
+
+    fn set_staging(
+        owner: &mut SessionPresentation,
+        document: &DocumentId,
+        queue: Vec<StagedInput>,
+        steering: Vec<StagedInput>,
+        paused: Option<String>,
+        questions: &crate::question::QuestionSnapshot,
+    ) -> Result<()> {
+        let rows = staging::PendingInputRows::resolve(queue, steering, paused, questions)?;
+        let open = OpenPresentation::document_mut(&mut owner.open, document)?;
+        let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+        open.staging.replace_pending(rows, &owner.timeline, width, &mut open.status)
+    }
 
     #[test]
     fn indexed_history_keeps_its_position_when_the_live_entries_change() -> Result<()> {
@@ -6477,7 +6481,6 @@ mod tests {
                 sequence: 1,
                 run_id: Some(run_id),
             },
-            &Default::default(),
         )?;
 
         let read_root = crate::provider::test_support::native_event(
@@ -6571,7 +6574,6 @@ mod tests {
                 sequence: 2,
                 run_id: None,
             },
-            &Default::default(),
         )?;
         assert!(
             owner
@@ -9455,7 +9457,6 @@ mod tests {
                     width: WidthProfile::default(),
                 },
             },
-            &Default::default(),
         )?;
         let preview = BlockId(format!("{display}:preview"));
         let has_row = |presentation: &SessionPresentation, text: &str| {
@@ -9696,7 +9697,6 @@ mod tests {
                         ..Default::default()
                     },
                 },
-                &Default::default(),
             )?;
             assert_eq!(
                 owner.open.as_ref().unwrap().diff.view.committed(),
@@ -9711,7 +9711,6 @@ mod tests {
             }));
             let recovered = owner.dispatch(
                 PresentationRequest::Snapshot { document },
-                &Default::default(),
             )?;
             assert_eq!(
                 recovered["diff_view"],
@@ -10141,7 +10140,6 @@ mod tests {
                                 width: WidthProfile::default(),
                             },
                         },
-                        &Default::default(),
                     )?;
                 }
                 ensure!(sequence < 64, "expansion never settled");
@@ -11032,9 +11030,9 @@ mod tests {
             ViewId("timeline:unresolved-input:view".into()),
             WidthProfile::default(),
         )?;
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            1,
             vec![StagedInput::Message {
                 id: "failed".into(),
                 content: StagedContent::Message,
@@ -11121,9 +11119,9 @@ mod tests {
             }]
         };
 
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            1,
             Vec::new(),
             staged(),
             None,
@@ -11199,9 +11197,9 @@ mod tests {
             (1, 0),
             "acknowledgement duplicated or dropped"
         );
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            2,
             Vec::new(),
             Vec::new(),
             None,
@@ -11345,9 +11343,9 @@ mod tests {
         let document = DocumentId("timeline:retained-staging".into());
         let view = ViewId("view:retained-staging".into());
         owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            1,
             vec![StagedInput::Text("queued text".into())],
             Vec::new(),
             None,
@@ -11438,9 +11436,9 @@ mod tests {
 ",
                 ))
         };
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            1,
             queued()?,
             Vec::new(),
             Some("<M-r> resume".into()),
@@ -11451,9 +11449,9 @@ mod tests {
             paused.contains("Queued follow-up inputs · paused · <M-r> resume"),
             "{paused}"
         );
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            2,
             queued()?,
             Vec::new(),
             None,
@@ -11517,9 +11515,9 @@ mod tests {
 ",
                 ))
         };
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            1,
             staged(&["north", "south"])?,
             Vec::new(),
             None,
@@ -11536,9 +11534,9 @@ mod tests {
         assert!(!stopped.contains("Reply north"), "{stopped}");
 
         // Staging the editor sent before it heard of the Stop still lists the row.
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            2,
             staged(&["north", "south"])?,
             Vec::new(),
             Some("<M-r> resume".into()),
@@ -11549,17 +11547,17 @@ mod tests {
         assert!(!paused.contains("Reply north"), "{paused}");
 
         // Once the editor stops listing the identity, a later entry that carries it is drawn.
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            3,
             staged(&["south"])?,
             Vec::new(),
             None,
             &Default::default(),
         )?;
-        owner.set_staging(
+        set_staging(
+            &mut owner,
             &document,
-            4,
             staged(&["north", "south"])?,
             Vec::new(),
             None,
@@ -11605,7 +11603,7 @@ mod tests {
                 "previous":[], "resolution":{"kind":"pending"}, "discussion":[]
             }]
         }))?;
-        owner.set_staging(&document, 1, Vec::new(), vec![staged], None, &questions)?;
+        set_staging(&mut owner, &document, Vec::new(), vec![staged], None, &questions)?;
         let snapshot = owner.open.as_ref().context("open")?.status.snapshot();
         let text = snapshot
             .block

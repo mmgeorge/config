@@ -4,7 +4,7 @@ use forge_provider_api::SubmissionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{InputDelivery, InputIntent, InputPurpose, InputRoute};
+use super::{InputDelivery, InputIntent, InputPurpose, InputRoute, SteeringInputKind};
 
 /// Author input content without granting delivery, reservation, or receipt authority.
 #[derive(Clone, Debug)]
@@ -290,21 +290,31 @@ impl InputMessage {
         self.intent == InputIntent::Auto && matches!(self.purpose, InputPurpose::User)
     }
 
+    /// Classify input that can target an invocation independently of queued follow-ups.
+    pub(crate) fn steering_kind(&self) -> Option<SteeringInputKind> {
+        if self.intent != InputIntent::Auto || self.config.is_some()
+            || self.text.trim().is_empty() || self.text == "/compact"
+        {
+            return None;
+        }
+        match &self.purpose {
+            InputPurpose::User => Some(SteeringInputKind::User),
+            InputPurpose::Question { .. } => Some(SteeringInputKind::Question),
+            InputPurpose::CheckResult { .. } => Some(SteeringInputKind::CheckResult),
+            _ => None,
+        }
+    }
+
     /// Identify a user steer the queue can still retain or return to the next turn.
     pub(crate) fn is_pending_steering(&self) -> bool {
         self.is_direct_prompt()
+            && self.config.is_none()
+            && is_user_steering_text(&self.text)
             && match self.delivery() {
                 InputDelivery::Queued => self.reservation().is_none(),
                 InputDelivery::Delivering => self.route() == Some(InputRoute::Steering),
                 InputDelivery::Accepted | InputDelivery::Failed | InputDelivery::Unknown => false,
             }
-    }
-
-    /// Create the first committed revision for input reserved in a workflow transaction.
-    pub(crate) fn admitted(draft: InputDraft) -> Self {
-        let mut message = Self::queued(draft);
-        message.revision = 1;
-        message
     }
 
     /// Report whether a Stop that retracts this message leaves its unsent copy at its position.
@@ -326,6 +336,10 @@ impl InputMessage {
     /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
     /// instead of steering active work, and a newer prompt must not wait behind it.
     pub(crate) fn retracted_copy(&self, id: String) -> Self {
+        self.recoverable_copy(id, "Interrupted before the model replied. Retry to send it again.")
+    }
+
+    pub(super) fn recoverable_copy(&self, id: String, reason: &str) -> Self {
         let Self {
             id: _,
             revision: _,
@@ -358,7 +372,7 @@ impl InputMessage {
                 route: None,
                 submission: None,
                 reservation: None,
-                error: "Interrupted before the model replied. Retry to send it again.".into(),
+                error: reason.into(),
             },
         }
     }
@@ -383,6 +397,18 @@ impl InputMessage {
         self.source_prompt.as_deref()
     }
 
+    /// A Stop receipt can be recovered explicitly while later prompts remain eligible.
+    pub(crate) fn is_stop_return(&self) -> bool {
+        self.id.starts_with(super::STOP_DRAFT_PREFIX)
+            && self.error() == Some(super::STOP_DRAFT_RESTORED)
+    }
+
+    /// Keep Stop recovery available while later input is eligible for automatic delivery.
+    pub(crate) fn requires_explicit_stop_recovery(&self) -> bool {
+        self.is_stop_return()
+            || self.resend_receipt().is_some() && self.error() == Some(super::STOP_OPENING_UNKNOWN)
+    }
+
     /// Get the former provider receipt while this entry represents an uncertain resend.
     pub(crate) fn resend_receipt(&self) -> Option<&SubmissionId> {
         self.resend_of.as_ref()
@@ -395,12 +421,12 @@ impl InputMessage {
     }
 
     /// Get whether this entry is the unsent copy a Stop queued for a prompt of unknown delivery.
-    pub(super) fn awaits_resend(&self) -> bool {
+    pub(crate) fn awaits_resend(&self) -> bool {
         self.resend_of.is_some() && matches!(self.state, DeliveryState::Queued { .. })
     }
 
     /// Get whether the Stop that queued this resend copy has not settled its interrupt yet.
-    pub(super) fn resend_unsettled(&self) -> bool {
+    pub(crate) fn resend_unsettled(&self) -> bool {
         self.resend_unsettled && self.awaits_resend()
     }
 
@@ -564,6 +590,14 @@ impl InputMessage {
         };
         Ok(())
     }
+}
+
+/// Identify literal authored text that a steering interrupt can carry.
+pub(crate) fn is_user_steering_text(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && text != "/compact"
+        && (!text.starts_with('/')
+            || crate::task::command::SessionCommand::parse_text(text, None).is_ok_and(|command| command.is_none()))
 }
 
 impl TryFrom<InputRecord> for InputMessage {

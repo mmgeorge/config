@@ -1006,7 +1006,6 @@ impl HarnessBroker {
             .store
             .terminal_disposition(&self.session.id, pending.request_id())?
         {
-            self.reconcile_phase_continuation(pending.proposal.permit.task_id(), interaction)?;
             return Ok(result);
         }
         anyhow::ensure!(
@@ -1047,35 +1046,13 @@ impl HarnessBroker {
         pending.proposal.exchange =
             ExecutionControlExchange::capture(interaction, &pending.proposal.exchange.scope);
         pending.proposal.now_ms = self.clock.now_ms();
-        let task_id = pending.proposal.permit.task_id().clone();
         let result = self.commit_execution_control(
             *pending.proposal,
             pending.report,
             interaction,
             Some(workspace),
         )?;
-        self.reconcile_phase_continuation(&task_id, interaction)?;
         Ok(result.value)
-    }
-
-    /// A committed transition may have lost its reservation acknowledgement. The turn journal
-    /// makes this repair idempotent and the task identity keeps it off replacement tasks.
-    fn reconcile_phase_continuation(
-        &mut self,
-        task_id: &crate::task::TaskId,
-        interaction: &Exchange,
-    ) -> Result<()> {
-        if self
-            .task_controller
-            .current()?
-            .is_some_and(|task| task.id == *task_id)
-        {
-            self.reserve_execution_continuation(crate::task::TaskTurnId {
-                exchange_ordinal: interaction.ordinal,
-                turn_ordinal: interaction.turn.len(),
-            })?;
-        }
-        Ok(())
     }
 
     /// Commit a completed report only if the captured control authority is still current.

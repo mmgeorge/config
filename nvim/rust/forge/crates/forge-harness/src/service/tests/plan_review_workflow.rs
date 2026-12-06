@@ -2426,18 +2426,9 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
         "the submitting turn can still pause the accepted amendment"
     );
     let entry = task.entry.as_ref().context("accepted entry missing")?;
-    let entry_id = entry.id.as_str();
-    fixture
-        .settled_while_running("queued review decision", |fixture| {
-            let queue = fixture.controller.coordinator.submissions.snapshot()?;
-            let Some(message) = queue.messages.iter().find(|message| message.id == entry_id) else {
-                return Ok(false);
-            };
-            assert_eq!(message.intent, crate::input::InputIntent::Queue);
-            assert_eq!(message.delivery(), crate::input::InputDelivery::Queued);
-            Ok(true)
-        })
-        .await?;
+    assert_eq!(entry.delivery, crate::task::TaskInputDelivery::Pending);
+    let queue = fixture.controller.coordinator.submissions.snapshot()?;
+    assert!(queue.messages.iter().all(|message| message.id != entry.id.as_str()));
     control
         .dispatch(
             &fixture.session_id,

@@ -9,6 +9,7 @@ pub(crate) struct ForegroundFailure {
     original: anyhow::Error,
     cleanup: Option<ProviderError>,
     secondary: Vec<String>,
+    steer_recovery_attempted: bool,
     checkpoint_pending: bool,
     checkpoint_done: bool,
     retraction_waiting: bool,
@@ -657,6 +658,7 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 admission.failure = Some(ForegroundFailure {
+                    steer_recovery_attempted: false,
                     original: error,
                     cleanup: None,
                     secondary: Vec::new(),
@@ -1090,6 +1092,7 @@ impl HarnessBroker {
                 FailureSettlementCommit::Closed
             };
             transaction.failure = Some(ForegroundFailure {
+                steer_recovery_attempted: false,
                 original,
                 cleanup: cleanup.err(),
                 secondary: std::mem::take(&mut transaction.failure_secondary),
@@ -1118,6 +1121,35 @@ impl HarnessBroker {
                 .push(format!("foreground observation drain failed: {error:#}"));
         }
         self.advance_foreground_failure(dispatch)
+    }
+
+    /// Recover only the drafts still bound to this failed replacement.
+    fn recover_failed_replacement_steers(
+        &self,
+        exchange: &Exchange,
+        request: &ProviderRequest,
+    ) -> Result<Option<crate::input::InputUpdate>> {
+        use crate::provider::submission::SubmissionState;
+
+        let Some(receipt) = &request.submission else {
+            return Ok(None);
+        };
+        let retained = request.input.turn().restarted_steering_ids()
+            .filter(|id| exchange.input_node(id).is_some_and(|input| {
+                input.restarted_submission.as_ref() == Some(receipt.receipt_id())
+                    && !input.consumption.is_consumed()
+            }))
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return Ok(None);
+        }
+        let reason = match receipt.record()?.delivery {
+            SubmissionState::Prepared | SubmissionState::Cancelled => {
+                "Replacement failed before it started. Retry to send this steer."
+            }
+            _ => "Replacement delivery unconfirmed. Retrying may send this steer again.",
+        };
+        self.observer.input.recover_restart_steering(receipt.receipt_id(), &retained, reason)
     }
 
     /// Advance to failure publication after retained observations have been applied.
@@ -1153,6 +1185,22 @@ impl HarnessBroker {
             || transaction.observation_publication_in_flight
         {
             return Ok(ForegroundAction::Wait);
+        }
+        let failure = transaction.failure.as_mut().expect("foreground failure was checked above");
+        if transaction.collection.is_none() && !failure.steer_recovery_attempted {
+            failure.steer_recovery_attempted = true;
+            match self.recover_failed_replacement_steers(
+                &transaction.state.interaction, &transaction.request,
+            ) {
+                Ok(Some(update)) => {
+                    let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::None)?;
+                    delivery.events.push(self.event("input_changed", serde_json::to_value(update)?)?);
+                    transaction.observation_publication_in_flight = true;
+                    return Ok(ForegroundAction::Effect(ForegroundJob::ObservationPublication(delivery)));
+                }
+                Ok(None) => {}
+                Err(error) => failure.secondary.push(format!("recover failed replacement steers: {error:#}")),
+            }
         }
         if let Some(action) = self.collect_failed_exchange_children(transaction)? {
             return Ok(action);
@@ -1277,7 +1325,11 @@ impl HarnessBroker {
             }
             let interaction = &mut transaction.state.interaction;
             let settled = (|| {
-                self.retire_stopped_questions(Some(&interaction.id))?;
+                if cancelled {
+                    self.interrupt_chat_questions(&interaction.id)?;
+                } else {
+                    self.retire_stopped_questions(Some(&interaction.id))?;
+                }
                 interaction.set_awaiting_input(false);
                 interaction.finalization_error = match &failure.cleanup {
                     Some(cleanup) => Some(format!(

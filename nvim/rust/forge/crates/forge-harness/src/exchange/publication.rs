@@ -18,8 +18,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize)]
 #[serde(tag = "kind", content = "identity", rename_all = "snake_case")]
 pub(super) enum PublicationOrigin {
-    /// The canonical admission receipt for this question reply or chat-continuation message.
-    QuestionInput(super::command::InputId),
     /// The committed question snapshot at this session-local revision.
     Questions(u64),
     /// The immutable result of this revision-scoped answer, independently of caller observation.

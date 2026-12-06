@@ -1669,6 +1669,15 @@ picker.close(false)
 require("forge.views.harness.workspace").release(state)
 assert(host.stop(), "Harness host was not collected")
 end
+local function slow_check_config(name)
+  return vim.json.encode({ checks = { {
+    name = name,
+    command = { type = "custom", run = { select = {
+      { type = "all", argv = { "nu", "--no-config-file", "-c", "sleep 30sec" } },
+    } } },
+  } } })
+end
+
 -- requires-forge-host
 T["check_shortcuts"] = function()
 local check_tool = dofile(check_tool_path)
@@ -1694,9 +1703,9 @@ local function status_rows()
   return table.concat(status and status.content and status.content.lines or {}, "\n")
 end
 local function start_check()
-  local run_id = check_tool.start(request, { check = { "slow" } }).run_id
+  local run_id = check_tool.start(request, { check = "shortcut-check", operation = "run", select = { type = "all" } }).run_id
   wait_until(function()
-    return state.checks_running and state.active_check_run == run_id and status_rows():find("Shortcut check", 1, true)
+    return state.checks_running and state.active_check_run == run_id and status_rows():find("shortcut-check", 1, true)
   end, "check did not become active", { timeout_ms = 4000, context = function()
     return vim.inspect({ run_id = run_id, checks_running = state.checks_running,
       active_check_run = state.active_check_run, errors = errors, status = status_rows(), transcript = rows() })
@@ -1711,9 +1720,8 @@ end
 local function compose(text)
   buffer.set(state.composer_buf, { text })
 end
-vim.fn.writefile({ vim.json.encode({ checks = {
-["slow"] = { trigger = { auto = false }, action = { command = "sleep 30sec", label = "Shortcut check", category = "custom" } }
-} }) }, workspace .. "/.forge.json")
+vim.fn.mkdir(workspace .. "/.forge", "p")
+vim.fn.writefile({ slow_check_config("shortcut-check") }, workspace .. "/.forge/checks.json")
 vim.api.nvim_set_current_dir(workspace)
 require("forge").setup({ diff_logging = false, harness_logging = false,
   harness = { provider = "mock", providers = { mock = { command = { "mock" }, selectable = true } } } })
@@ -1731,8 +1739,7 @@ wait_until(function() return rows():find("Mock response: Report progress without
 eq(request("session.check.status", { run_id = run_id }).state, "running")
 compose("")
 keymap.invoke("<C-c>", { window = state.composer_win })
--- Track the pending Stop request while the next input is submitted.
-assert(state.stop_request_id, "Ctrl-C did not start a pause")
+-- Submit immediately after Stop. Both shortcuts pass through the same scheduled intake.
 local text = "Replacement during pause"
 compose(text)
 keymap.invoke("<C-s>", { window = state.composer_win })
@@ -1747,7 +1754,10 @@ wait_until(function() return settled() and rows():find(text, 1, true) end,
       steering = state.pending_steer, submitting = state.pending_submit, errors = errors,
       transcript = rows() })
   end })
-assert(request("session.check.status", {run_id = run_id}).state == "interrupted", "Ctrl-C did not interrupt check history")
+local stopped_run = request("session.check.status", {
+  run_id = run_id, wait_for_completion = true, wait_ms = 1000,
+})
+assert(stopped_run.state == "interrupted", vim.inspect(stopped_run))
 assert(buffer.line(state.composer_buf, 1) == "", "Ctrl-S left the submitted draft")
 require("forge.views.harness.workspace").release(state)
 if state.presentation then state.presentation.close() end
@@ -1757,9 +1767,8 @@ end
 -- requires-forge-host
 T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
   local workspace = temp.directory("checks")
-  vim.fn.writefile({ vim.json.encode({ checks = { slow = {
-    trigger = { auto = false }, action = { command = "sleep 30sec", category = "custom" },
-  } } }) }, workspace .. "/.forge.json")
+  vim.fn.mkdir(workspace .. "/.forge", "p")
+  vim.fn.writefile({ slow_check_config("slow") }, workspace .. "/.forge/checks.json")
   local client = host.start({ config = true }).client
   vim.fn.chdir(workspace)
   require("forge").setup({ harness = { provider = "mock" } })
@@ -1776,7 +1785,7 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
     return value
   end
   request("session.configure", { shell = "nushell" })
-  local run = dofile(check_tool_path).start(request, { check = "slow" }).run_id
+  local run = dofile(check_tool_path).start(request, { check = "slow", operation = "run", select = { type = "all" } }).run_id
   local controller = require("forge.views.harness.controller")
   local receipt_by_id = {}
   local input_by_text = {}
@@ -1822,47 +1831,6 @@ T["steer_during_checks_and_cancel_from_a_later_turn"] = function()
     "agent cancellation did not collect the original run")
   wait_until(function() return buffer.text(state.transcript_buf):find("Mock response: " .. queued, 1, true) end,
     "queued follow-up did not run after the check")
-  eq(host.stop(), true)
-end
--- requires-forge-host
-T["direct_prompt_during_automatic_completion_checks"] = function()
-  local repository = git_repository.create({ files = {
-    ["input.txt"] = { "before" },
-    [".forge.json"] = { vim.json.encode({ checks = { slow = {
-      trigger = { auto = true }, action = { command = "sleep 30sec", category = "custom" },
-    } } }) },
-  } })
-  local client = host.start({ config = true }).client
-  vim.fn.chdir(repository.path)
-  require("forge").setup({ harness = { provider = "mock" } })
-  require("forge.views.harness").open()
-  local state = require("forge.session").harness
-  wait_until(function() return state.ready and state.session and state.presentation.ready end, "Harness did not start", { timeout_ms = 4000 })
-  local function request(method, params)
-    local value, failure, done
-    client.request({ session_id = state.session.id, method = method, params = params }, function(result, error)
-      value, failure, done = result, error, true
-    end)
-    wait_until(function() return done end, method .. " did not finish")
-    eq(failure, nil)
-    return value
-  end
-  request("session.configure", { automatic_checks = true, check_timing = "between_work", shell = "nushell" })
-  local hold = request("session.provider.mock_response", { operation = "hold" })
-  request("session.prompt.submit", { text = "Update the file" })
-  request("session.provider.mock_response", { operation = "wait", id = hold.id })
-  buffer.set(state.composer_buf, { "Review after validation" })
-  require("forge.views.harness.controller").queue_submit()
-  wait_until(function() return #state.queue > 0 end, "follow-up did not enter the queue")
-  vim.fn.writefile({ "after" }, repository.path .. "/input.txt")
-  request("session.provider.mock_response", { operation = "release", id = hold.id })
-  wait_until(function() return state.checks_running and state.active_check_run end, "automatic check did not start")
-  local run = state.active_check_run
-  request("session.prompt.submit", { text = "Explain the edit" })
-  wait_until(function() return buffer.text(state.transcript_buf):find("Mock response: Explain the edit", 1, true) end,
-    "model did not answer during automatic checks")
-  eq(request("session.check.status", { run_id = run }).state, "running")
-  eq(buffer.text(state.transcript_buf):find("Mock response: Review after validation", 1, true), nil)
   eq(host.stop(), true)
 end
 T["control_responsiveness"] = function()
@@ -2044,7 +2012,9 @@ local completion_visible = false
 package.loaded["blink.cmp"] = { hide = function() completion_visible = false end }
 client.host_is_accepting = function() return true end
 local state = session.harness
-local generation, submitted, receive, navigated, sync_count = 1, nil, nil, nil, 0
+local generation, receive, navigated, sync_count = 1, nil, nil, 0
+---@type table?
+local submitted
 local initial = {}
 local goal_request = {}
 local status_thought_request = {}
@@ -2052,8 +2022,12 @@ local configuration_request = {}
 local timeline_source = { "Native transcript" }
 local model_source = {}
 local exchange_speed
-local staged_response, staged_request
-local hold_staging, staging_reply, staging_count, fail_selection = false, nil, 0, false
+local staged_response
+local host_status, status_revision = { "Idle" }, 0
+local function publish_status(lines)
+  host_status, status_revision = lines, status_revision + 1
+  state.presentation.sync()
+end
 local agent_timeline_fixture
 local submitted_callback, cancellation_callback
 local function snapshot(document, text, composer)
@@ -2105,29 +2079,6 @@ client.request = function(request_specification, callback)
   elseif params.operation == "navigate_prompt" then
     navigated = params.input
     vim.schedule(function() callback({ anchor = { block = "body", position = { row = 0, column = 0 } } }) end)
-  elseif params.operation == "staging" then
-    staging_count = staging_count + 1
-    staged_request = vim.deepcopy(params)
-    staged_response = snapshot(params.document, timeline_source)
-    staged_response.revision = state.presentation.transcript.revision + 1
-    local lines = {}
-    if #params.steering > 0 then
-      lines[#lines + 1] = "Steering active turn"
-      for _, entry in ipairs(params.steering) do lines[#lines + 1] = type(entry) == "table" and entry.text or entry end
-    end
-    if #params.queue > 0 then
-      lines[#lines + 1] = "Queued follow-up inputs"
-      for _, entry in ipairs(params.queue) do lines[#lines + 1] = type(entry) == "table" and entry.text or entry end
-    end
-    if #lines > 0 then
-      staged_response.block[#staged_response.block + 1] = { id = "harness:staging", text = lines,
-        metadata = { target = {}, decoration = {}, editable_region = {} } }
-    end
-    if hold_staging then staging_reply = callback
-    else vim.schedule(function() callback({ updated = true }) end) end
-  elseif params.operation == "select_agent" and fail_selection then
-    fail_selection = false
-    vim.schedule(function() callback(nil, "selection unavailable", { code = "request_failed" }) end)
   elseif agent_timeline_fixture and params.operation == "input" then
     vim.schedule(function() callback({ kind = "agent", run_id = "child" }) end)
   elseif agent_timeline_fixture and params.operation == "select_agent" then
@@ -2137,7 +2088,8 @@ client.request = function(request_specification, callback)
     sync_count = sync_count + 1
     local result = staged_response and { snapshot = staged_response } or { patch = {} }
     result.exchange_speed = exchange_speed
-    result.status = snapshot(params.document .. ":status", "Idle")
+    result.status = snapshot(params.document .. ":status", host_status)
+    result.status.revision = status_revision
     staged_response = nil
     vim.schedule(function() callback(result) end)
   else vim.schedule(function() callback({ patch = {} }) end) end
@@ -2208,7 +2160,7 @@ do
     assert(elicitation == approval.elicitation)
     opened = (opened or 0) + 1
     approval_callbacks = callbacks
-  end }
+  end, close = function() end }
   local live_request = client.request
   client.request = function(specification, callback)
     assert(specification.method == "session.document", "approval dialog dismissal sent a lifecycle RPC: " .. specification.method)
@@ -2217,7 +2169,8 @@ do
   state.active_elicitation = approval
   controller.present_plan_question(true)
   assert(state.plan_question_open and opened == 1)
-  receive("document_changed", { session_id = "native-controller", revision = state.timeline_revision or 0,
+  receive("document_changed", { session_id = "native-controller",
+    revision = math.max(state.timeline_revision or 0, state.status_revision or 0) + 1,
     status = { kind = "awaiting_plan_review" } }, "native-controller")
   assert(state.plan_question_open and state.active_elicitation == approval, "answered review status discarded its explicit confirmation UI")
   approval_callbacks.closed()
@@ -2366,7 +2319,9 @@ do
           assert(not displayed:find("check editing", 1, true), "check editing retained a separate field")
           assert(not displayed:find(" · " .. approval .. " · ", 1, true), "approval retained a separate field")
           assert((displayed:find("YOLO · ", 1, true) ~= nil) == yolo, displayed)
-          assert(winbar:find("%#ForgeStatusLabel#" .. policy_label .. "%*", 1, true), "policy lost its gray status capture")
+          local policy_capture = access:find("w", 1, true) and "ForgeHarnessPrompt" or "ForgeHarnessReadOnlyPrompt"
+          assert(winbar:find("%#" .. policy_capture .. "#" .. policy_label .. "%*", 1, true),
+            "policy lost its access highlight")
           assert((winbar:find("ForgeHarnessYoloIndicator", 1, true) ~= nil) == yolo)
           assert(not displayed:find("•", 1, true), "winbar mixed separator sizes")
           local _, dots = displayed:gsub("·", "")
@@ -2447,34 +2402,17 @@ do
   vim.api.nvim_set_current_win(state.composer_win)
   state.presentation.follow_tail()
   local staging_cursor = vim.api.nvim_win_get_cursor(state.transcript_win)
-  state.queue = { { text = "queued follow-up" } }
-  for index = 1, vim.api.nvim_win_get_height(state.transcript_win) + 5 do
-    state.queue[#state.queue + 1] = { text = "queued extra " .. index }
-  end
-  state.pending_steer = { { text = "steering update" } }
-  hold_staging = true
-  controller.refresh_winbar()
-  wait_until(function() return staging_reply ~= nil end, "staging request did not reach the host")
   local composer_height = vim.api.nvim_win_get_height(state.composer_win)
   local queue_namespace = vim.api.nvim_create_namespace("ForgeHarnessQueue")
+  local function status_has(text)
+    return buffer.text(state.presentation.status_view.buffer):find(text, 1, true) ~= nil
+  end
+  publish_status({ "Steering active turn", "steering update", "Queued follow-up inputs", "queued follow-up" })
+  wait_until(function() return status_has("queued follow-up") end, "pending rows did not appear in status")
   assert(#vim.api.nvim_buf_get_extmarks(state.composer_buf, queue_namespace, 0, -1, {}) == 0,
-    "staging remained in the editable composer")
-  buffer.set(state.composer_buf, { "typing draft" })
-  state.queue[#state.queue].text = "latest queued update"
-  controller.refresh_winbar()
-  assert(staging_count == 1, "staging changes were not coalesced during an active request")
-  fail_selection = true
-  state.presentation.select_agent("missing-child")
-  hold_staging = false
-  staging_reply({ updated = true })
+    "pending status rows entered the editable composer")
   assert(vim.api.nvim_win_get_height(state.composer_win) == composer_height,
-    "refreshing staging resized the composer")
-  wait_until(function()
-    return vim.api.nvim_buf_get_lines(state.transcript_buf, -2, -1, false)[1] == state.queue[#state.queue].text
-  end, "timeline staging is missing")
-  assert(staged_request.queue[1] == "queued follow-up" and staged_request.steering[1] == "steering update",
-    "staging request lost its messages")
-  assert(staging_count == 2, "selection failure did not flush the latest staged messages")
+    "refreshing status resized the composer")
   assert(vim.deep_equal(vim.api.nvim_win_get_cursor(state.transcript_win), staging_cursor),
     "passive queue refresh moved the transcript cursor")
   assert(vim.api.nvim_get_current_win() == state.composer_win,
@@ -2483,23 +2421,20 @@ do
   vim.api.nvim_win_set_cursor(state.transcript_win, { 1, 2 })
   vim.api.nvim_win_call(state.transcript_win, function() vim.cmd("normal! zt") end)
   local reading_view = vim.api.nvim_win_call(state.transcript_win, vim.fn.winsaveview)
-  state.queue[#state.queue].text = "queue update while reading history"
-  controller.refresh_winbar()
-  wait_until(function()
-    return vim.api.nvim_buf_get_lines(state.transcript_buf, -2, -1, false)[1] == state.queue[#state.queue].text
-  end, "queue refresh did not publish while reading history")
+  publish_status({ "Queued follow-up inputs", "queue update while reading history" })
+  wait_until(function() return status_has("queue update while reading history") end,
+    "queue refresh did not publish while reading history")
   assert(vim.deep_equal(vim.api.nvim_win_get_cursor(state.transcript_win), { 1, 2 }),
     "staging refresh displaced intentional transcript browsing")
   assert(vim.deep_equal(vim.api.nvim_win_call(state.transcript_win, vim.fn.winsaveview), reading_view),
     "staging refresh scrolled a history reader")
   assert(vim.api.nvim_get_current_win() == state.transcript_win,
     "staging refresh moved focus from the history reader")
-  state.queue, state.pending_steer = {}, {}
   buffer.set(state.composer_buf, { "native draft" })
-  controller.refresh_winbar()
-  wait_until(function()
-    return vim.api.nvim_buf_line_count(state.transcript_buf) == #timeline_source
-  end, "cleared messages remained staged")
+  publish_status({ "Idle" })
+  wait_until(function() return status_has("Idle") and not status_has("Queued follow-up inputs") end,
+    "cleared messages remained in status")
+  eq(vim.api.nvim_buf_line_count(state.transcript_buf), #timeline_source)
   controller.configure({ status_thoughts = true })
   controller.configure({ status_thoughts = false })
   assert(#status_thought_request == 2 and #goal_request == 0,
@@ -2549,8 +2484,7 @@ do
   assert(require("forge.views.harness.activity").busy(state) and state.session.active_task.kind == "implement" and state.session.approval_mode == "ask")
   title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
-  assert(title:find(" · exec", 1, true))
-  assert(title:find("exec · implement", 1, true), "execution phase disappeared from the winbar")
+  assert(title:find(" · implement", 1, true), "implementation disappeared from the winbar")
   assert(not title:find("running", 1, true))
   state.access_abbreviation = "rxwx"
   for _, check_editing in ipairs({ false, true }) do
@@ -2574,9 +2508,7 @@ do
     controller.refresh_winbar()
     title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
       { use_winbar = true, maxwidth = 200 }).str
-    assert(title:find(" · exec", 1, true), "task disappeared from the winbar")
-    assert(title:find("exec · implement", 1, true), "execution phase disappeared from the winbar")
-    assert(title:find("exec · implement · " .. status, 1, true), "task suspension lost its phase")
+    assert(title:find("implement · " .. status, 1, true), "task suspension lost its phase")
   end
   state.session.active_task = nil
   controller.refresh_winbar()
@@ -2682,7 +2614,7 @@ do
     "direct submission lost the pending-input provider-switch guard")
   wait_until(function() return sync_count > sync_before_submission end,
     "submission did not refresh the native transcript", { timeout_ms = 2500 })
-  assert(#staged_request.queue == 0 and #staged_request.steering == 0, "idle submission flashed in the visual queue")
+  assert(not status_has("native draft"), "idle submission flashed in status")
   assert(buffer.line(state.composer_buf, 1) == "")
   -- Newer typing holds the composer, so the rejected prompt stays as a failed row to retry.
   buffer.set(state.composer_buf, { "newer unsent draft" })
@@ -2715,8 +2647,9 @@ do
     suspended = false, upsert = { steering_message }, removed = {} })
   assert(steering_message.intent == "auto" and #state.queue == 1 and #state.pending_steer == 1,
     "Ctrl-S behind a queued message joined the explicit queue")
+  publish_status({ "Steering active turn", "steer the current turn", "Queued follow-up inputs", "explicit queued followup" })
   wait_until(function()
-    local text = buffer.text(state.transcript_buf)
+    local text = buffer.text(state.presentation.status_view.buffer)
     local steering = text:find("Steering active turn", 1, true)
     local queue = text:find("Queued follow-up inputs", 1, true)
     return steering and queue and steering < queue and text:find("steer the current turn", 1, true)
@@ -2729,9 +2662,9 @@ do
   steering_message.delivery = "accepted"
   receive("input_changed", { revision = state.input.revision + 1, suspended = false,
     upsert = { steering_message }, removed = {} }, "native-controller")
-  -- An accepted steer stays staged while its turn runs, until the exchange's acknowledged copy
-  -- replaces it in the status section.
-  assert(#state.pending_steer == 1 and #state.queue == 1, "steering acceptance changed the explicit queue")
+  assert(#state.pending_steer == 0 and #state.queue == 1, "steering acceptance changed the explicit queue")
+  assert(status_has("steer the current turn"), "acceptance removed the host's pending row before echo")
+  publish_status({ "Idle" })
   receive("input_changed", { revision = state.input.revision + 1, suspended = false,
     upsert = {}, removed = { steering_message.id, queued_message.id } }, "native-controller")
   buffer.set(state.composer_buf, { "" })
@@ -2873,12 +2806,15 @@ do
   activity_fixture.set_busy(state, true)
   state.active_wait, state.selected_agent_run_id = {}, "child"
   state.queue = {}
+  submitted = nil
   buffer.set(state.composer_buf, { "explicit follow-up" })
   require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
   keymap.invoke("<C-q>", { mode = "i" })
   -- The queue key acts one scheduled step later, after any paste that preceded it.
-  wait_until(function() return state.queue[1] ~= nil end, "queue key did not act", { timeout_ms = 1000 })
-  assert(state.queue[1].text == "explicit follow-up", "queue key steered an active wait or selected child")
+  wait_until(function() return submitted ~= nil end, "queue key did not act", { timeout_ms = 1000 })
+  local queued = assert(submitted).action.message
+  eq({ queued.text, queued.intent }, { "explicit follow-up", "queue" })
+  eq(state.queue, {})
   assert(buffer.line(state.composer_buf, 1) == "")
   assert(keymap.get("<C-s>", { mode = "i" }).desc == "Submit the composer")
   state.active_wait = nil
@@ -4182,7 +4118,6 @@ client.request = function(request_specification, callback)
   controls[#controls + 1] = { method = method, parameters = parameters, callback = callback }
 end
 input.attach(state, function() end)
-local notice_timers = deferred.install({ input.submission_notice_delay_ms })
 local function compose(text)
   buffer.set(state.composer_buf, vim.split(text, "\n", { plain = true }))
 end
@@ -4224,18 +4159,14 @@ compose("first follow-up")
 controller.queue_submit()
 compose("second follow-up")
 controller.queue_submit()
-assert(#state.queue == 2 and #state.pending_submit == 1 and #host.requests == 3,
+assert(#state.queue == 0 and #state.pending_submit == 3 and #host.requests == 3,
   "queued drafts must submit independent host commands before earlier acknowledgements")
 compose("newer draft")
 current = false
 host.flush()
 assert(composer_text() == "newer draft", "retired capture overwrote the replacement composer")
-assert(#state.queue == 2 and #state.pending_submit == 1 and not state.pending_submit[1].local_only,
-  "host queued receipts must replace pending drafts")
--- This fixture host commits input and never claims it, so the direct prompt surfaces as waiting.
--- Each of the three submissions started a notice timer; the follow-ups' only end their label wait.
-eq(notice_timers.fire(input.submission_notice_delay_ms), 3)
-assert(#state.queue == 3 and #state.pending_submit == 0, "an unclaimed prompt stayed hidden past the notice delay")
+assert(#state.queue == 3 and #state.pending_submit == 0,
+  "host input updates must replace the captured drafts")
 host.complete(first)
 assert(#state.queue == 3 and #state.pending_submit == 0 and #host.messages == 3,
   "duplicate receipt removed another message or duplicated host input")
@@ -4758,8 +4689,7 @@ local function settled()
     return state.input and not drafts_pending() and not state.input.refreshing
       and not (reserving and next(reserving)) and not next(state.input.committing)
       and state.presentation and not state.presentation.syncing and not state.presentation.pending
-      and not state.presentation.staging_inflight and not state.presentation.applying
-      and vim.deep_equal(state.presentation.staging, state.presentation.applied_staging)
+      and not state.presentation.applying
   end, "queue presentation did not settle", wait_options)
 end
 local function compose(text)
@@ -4913,7 +4843,6 @@ client.request = function(request, callback)
     elseif params.operation == "background_terminals" then result = { supported = false }
     elseif params.operation == "sync" then
       result = { patch = {}, status = document_snapshot(params.document .. ":status", "Waiting") }
-    elseif params.operation == "staging" then result = { updated = true }
     elseif params.operation == "close" then result = { closed = true }
     else result = { patch = {} } end
   else error("Unexpected native request: " .. method) end
@@ -5365,7 +5294,7 @@ T["submitted_prompts_stage_without_a_flash_or_a_gap"] = function()
   end, "the admitted prompt did not reach the transcript")
   wait_until(function() return #state.pending_submit == 0 end, "the started prompt never left the input projection")
   for _, sample in ipairs(samples) do
-    eq({ sample.queue, sample.handoff }, { {}, {} })
+    eq(sample.handoff, {})
   end
   eq(status_text():find("Queued follow-up inputs", 1, true), nil)
 
@@ -5872,14 +5801,15 @@ T["steering_waits_for_consumption"] = function()
       and status:find(steer_text, section, true) ~= nil and not transcript_text():find(steer_text, 1, true)
   end
 
-  local function mock_response(params)
+  local function request(method, params)
     local result, failure, done
-    client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = params },
+    client.request({ session_id = state.session.id, method = method, params = params },
       function(value, error) result, failure, done = value, error, true end)
-    wait_until(function() return done end, "mock " .. params.operation .. " did not finish", wait_options)
+    wait_until(function() return done end, method .. " did not finish", wait_options)
     eq(failure, nil)
     return result
   end
+  local function mock_response(params) return request("session.provider.mock_response", params) end
   -- The response starts at the hold, where the mock consumes steering, and the scripted barrier
   -- then keeps the turn live so the consumed row is visible before the response exists.
   mock_response({ operation = "script", script = { steps = {
@@ -5890,20 +5820,22 @@ T["steering_waits_for_consumption"] = function()
   buffer.set(state.composer_buf, { "Start the task" })
   controller.submit()
   eq(hold:wait().prompt, "Start the task")
-  -- The steer is drawn as steering or not at all; it never passes through the follow-up queue.
-  local queued_steer = false
-  local changed = state.input.changed
-  state.input.changed = function()
-    for _, entry in ipairs(state.queue) do queued_steer = queued_steer or entry.text == steer_text end
-    changed()
-  end
   buffer.set(state.composer_buf, { steer_text })
   controller.steer_submit()
-  wait_until(waiting_in_status, "acknowledged steering left the status section before consumption", wait_options)
+  wait_until(function()
+    if not waiting_in_status() then return false end
+    -- The status row can appear before the provider has received the steer.
+    for _, exchange in ipairs(request("session.exchange.list", {})) do
+      for _, node in ipairs(exchange.node_list or {}) do
+        if node.kind == "exchange_input" and node.prompt.text == steer_text
+          and type(node.prompt.consumption) == "table" and node.prompt.consumption.awaiting_consumption then return true end
+      end
+    end
+    return false
+  end, "the provider did not acknowledge the steer before consumption", wait_options)
   local status = status_text()
   eq(assert(status:find("Steering active turn", 1, true)) < assert(status:find("Working", 1, true)), true)
-  eq(queued_steer, false)
-  state.input.changed = changed
+  eq(status:find("Queued follow-up inputs", 1, true), nil)
 
   -- Closing the panes and reopening the retained session keeps the steer waiting.
   vim.cmd("aboveleft new")
@@ -6049,7 +5981,6 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
   local workspace = temp.directory("cancel-steering-restart")
   vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
   local client = host.start({ config = true }).client
-  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   vim.fn.chdir(workspace)
   require("forge").setup({ harness = { provider = "mock" } })
@@ -6070,16 +6001,18 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
   local function mock(params) return rpc("session.provider.mock_response", params) end
   mock({ operation = "script", script = { steps = {
     { kind = "collection_barrier", id = "collect" },
+    { kind = "message", content = "commentary", text = "Started the original request." },
+    { kind = "barrier", id = "running" },
   }, terminal = "completed" } })
-  local running = mock_provider.hold(state.session.id)
   buffer.set(state.composer_buf, { "Original request" })
   controller.submit()
-  running:wait()
+  mock({ operation = "wait", id = "running" })
+  wait_until(function() return buffer.text(state.transcript_buf):find("Started the original request.", 1, true) end,
+    "the opening turn did not publish commentary")
   buffer.set(state.composer_buf, { "Pending clarification" })
   controller.steer_submit()
-  wait_until(function() return #state.pending_steer == 0 and controller.interrupt_steering_ids(state) ~= nil end, "no acknowledged steer")
+  wait_until(function() return #state.pending_steer == 0 and controller.can_interrupt_steering(state) end, "no acknowledged steer")
   buffer.set(state.composer_buf, { "My draft" })
-  controller.interrupt_turn()
   controller.interrupt_turn()
   mock({ operation = "wait", id = "collect" })
   controller.cancel_turn()
@@ -6089,7 +6022,7 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
   local history = rpc("session.exchange.list", {})
   eq(#history, 1)
   eq(history[1].state, "cancelled")
-  eq(buffer.text(state.composer_buf), "My draft")
+  eq(buffer.text(state.composer_buf), "Pending clarification\n\nMy draft")
   eq(host.stop(), true)
 end
 

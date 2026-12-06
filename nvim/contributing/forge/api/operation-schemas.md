@@ -862,21 +862,6 @@ Use the applied transcript revision. The summary-backed transcript responds to t
 | `document` | `DocumentId` | Required |
 | `revision` | `DocumentRevision` | Required |
 
-## session.document / PresentationRequest / staging
-
-Select `operation = "staging"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"staging"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `sequence` | `u64` | Required |
-| `queue` | `Vec<StagedInput>` | Optional, declared default |
-| `steering` | `Vec<StagedInput>` | Optional, declared default |
-| `queue_paused` | `Option<String>` | Optional, declared default. Present while queued delivery is paused: the resume hint the queue heading shows, or empty when no key resumes the queue |
-
-Producer: [nvim/lua/forge/views/harness/presentation.lua:289](../../../../nvim/lua/forge/views/harness/presentation.lua).
-
 ## session.document / PresentationRequest / snapshot
 
 Select `operation = "snapshot"`. The native declaration is in [PresentationRequest](../../../rust/forge/crates/forge-harness/src/buffer/session.rs).

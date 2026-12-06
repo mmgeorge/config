@@ -73,9 +73,8 @@ if vim.g.forge_attachments_grid then
     buffer.set(state.composer_buf, { image_prompt })
     attachment.restore(state.composer_buf, captured.attachments)
     controller.queue_submit()
-    assert(#state.queue == 1 and state.queue[1].text == image_prompt and #state.queue[1].attachments == 1, "queued prompt lost the attachment")
-    wait_until(function() return state.queue[1] and not state.queue[1].local_only end,
-      "queued attachment was not acknowledged", wait_options)
+    wait_until(function() return #state.queue == 1 end, "queued attachment was not acknowledged", wait_options)
+    assert(state.queue[1].text == image_prompt and #state.queue[1].attachments == 1, "queued prompt lost the attachment")
     buffer.set(state.composer_buf, { "Unsent draft" })
     controller.edit_queued(-1)
     vim.api.nvim_buf_set_text(state.composer_buf, 0, 0, 0, 0, { "Edited: " })

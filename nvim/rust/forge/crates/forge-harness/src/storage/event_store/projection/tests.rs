@@ -406,7 +406,6 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
                 "node": identity.0, "generation": generation, "action": action,
                 "expanded": true, "rows": 48, "width": width,
             }))?,
-            &Default::default(),
         )?;
     }
     let complete = presentation.snapshot(&document)?;
@@ -550,7 +549,6 @@ fn session_compaction_keeps_its_opening_and_fetches_summary_on_demand() -> Resul
                 "node": node, "generation": generation, "action": action, "expanded": true,
                 "rows": 48, "width": width,
             }))?,
-            &Default::default(),
         )?;
         Ok(())
     };

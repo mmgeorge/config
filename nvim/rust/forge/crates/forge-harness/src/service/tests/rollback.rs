@@ -685,6 +685,27 @@ async fn a_rewind_failure_after_restoring_files_says_what_changed() -> Result<()
     scene.finish(scenario).await
 }
 
+/// An untargeted Continue cannot turn the latest ordinary exchange into a workflow.
+#[tokio::test]
+async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
+    let scene = RollbackScene::start().await?;
+    let scenario = async {
+        scene.exchange(10, "An ordinary prompt", 1).await?;
+        let result = scene
+            .request(20, "session.question.continue", json!({"operation_id":"untargeted"}))
+            .await;
+        let message = match result {
+            Ok(response) => response["error"].to_string(),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(message.contains("Continue requires a question target or a plan awaiting review"), "{message}");
+        assert_eq!(scene.exchanges()?.len(), 1);
+        Ok(())
+    }
+    .await;
+    scene.finish(scenario).await
+}
+
 /// The first exchange names an unnamed session after its prompt. Rolling back every exchange
 /// returns the session to unnamed, so no title describes a prompt the transcript no longer shows;
 /// a name the user chose survives the same rollback.

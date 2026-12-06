@@ -370,7 +370,9 @@ impl SqliteStore {
             };
             turn.request(transaction, occurred_at_ms)?;
             super::exchange::resume::bind_dispatch(transaction, turn, &record, occurred_at_ms)?;
-            if let Some(input_id) = record.input_message_id.as_deref().filter(|_| record.is_user_input()) {
+            if let Some(input_id) = record.input_message_id.as_deref()
+                .filter(|_| record.is_user_input() && record.task_receipt.is_none())
+            {
                 let input_id = InputId::new(input_id)?;
                 let key = prompt::PromptKey { session_id, id: &input_id };
                 if let Some(retained) = key.get(transaction)? {

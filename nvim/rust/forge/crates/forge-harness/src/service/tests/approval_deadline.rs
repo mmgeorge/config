@@ -230,7 +230,6 @@ fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
     let document = DocumentId("approval-test-document".into());
     let view = ViewId("approval-test-view".into());
     let width = WidthProfile::default();
-    let questions = controller.questions.snapshot()?;
     let mut presentation = crate::buffer::session::SessionPresentation::new(
         controller.observer.session_id().to_owned(),
     );
@@ -253,7 +252,7 @@ fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
             "operation": "node", "document": document, "view": view, "sequence": sequence,
             "node": node.id.0, "generation": node.generation, "action": "set_expansion",
             "expanded": true, "rows": 64, "width": width,
-        }))?, &questions).with_context(|| format!("expand {:?} {:?}", node.kind, node.id))?;
+        }))?).with_context(|| format!("expand {:?} {:?}", node.kind, node.id))?;
         snapshot = presentation.snapshot(&document)?;
     }
     Ok(snapshot.block.iter().flat_map(|block| block.text.wire_rows()).map(str::to_owned).collect())
@@ -639,7 +638,7 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
                     id: 901,
                     method: "session.input.apply".into(),
                     params: json!({"id":"follow-up","action":{"kind":"submit","message":{
-                        "id":"follow-up","text":FOLLOW_UP,"intent":"auto","attachments":[],
+                        "id":"follow-up","text":FOLLOW_UP,"intent":"queue","attachments":[],
                     }}}),
                 },
                 RuntimeMethod::SessionInputApply,
@@ -699,6 +698,103 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
     let teardown = stop_controller(controller, provider, reader).await;
     drop(root);
     scenario?;
+    teardown
+}
+
+/// A pending approval gates its tool while native steering can reach the same invocation.
+#[tokio::test(start_paused = true)]
+async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let descriptor = forge_providers::registry::descriptor(
+        &forge_providers::registry::nonselectable_id().unwrap(),
+    )
+    .unwrap();
+    let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let finish_turn = Arc::new(tokio::sync::Notify::new());
+    let finish_fixture = finish_turn.clone();
+    let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let turn_steered = steered.clone();
+    let native = crate::provider::test_support::EventFixtureProvider::new(
+        descriptor,
+        move |request, _sink, start, _cancelled| {
+            let turn_steered = turn_steered.clone();
+            let finish = finish_fixture.clone();
+            async move {
+                start.observed(1).await?;
+                tokio::select! {
+                    _ = finish.notified() => {},
+                    _ = request.permissions.authorize(&request.scope, PermissionRequest {
+                        id: "steering-approval".into(),
+                        provider: forge_providers::registry::nonselectable_id().unwrap(),
+                        subject: PermissionSubject::Unattached,
+                        reason: None,
+                        target_list: vec![PermissionTarget::Tool { target: "fixture-approval".into() }],
+                    }) => {},
+                }
+                let covered = std::mem::take(&mut *turn_steered.lock().unwrap());
+                completed_turn(&request, covered)
+            }
+        },
+    )
+    .with_steering(move |request| {
+        let delivered = delivered.clone();
+        let steered = steered.clone();
+        async move {
+            let receipt = request.delivery.receipt().expect("user steer has a receipt");
+            steered.lock().unwrap().push(forge_provider_api::CoveredInput::new(
+                receipt.id().clone(),
+                receipt.attempt_id()?,
+            ));
+            let _ = delivered.send(receipt.id().clone());
+            Ok(())
+        }
+    });
+    let (controller, provider, sink, reader) = start_controller(&root, native).await?;
+    let scenario = async {
+        prompt::apply(
+            &controller,
+            Request {
+                id: 920,
+                method: "session.prompt.submit".into(),
+                params: json!({"operation_id":"approval-steering-root","text":"Run the gated tool"}),
+            },
+            &sink,
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while controller.permission.pending_list()?.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("the gated tool opened no approval")??;
+        controller
+            .input_request(
+                Request {
+                    id: 921,
+                    method: "session.input.apply".into(),
+                    params: json!({"id":"approval-steering","action":{"kind":"submit","message":{
+                        "id":"approval-steering","text":"Use a read-only approach","intent":"auto","attachments":[],
+                    }}}),
+                },
+                RuntimeMethod::SessionInputApply,
+                &sink,
+            )
+            .await?;
+        let delivered = tokio::time::timeout(Duration::from_millis(500), deliveries.recv())
+            .await
+            .context("the pending approval blocked native steering")?;
+        ensure!(delivered.is_some(), "the provider did not see the steer");
+        ensure!(controller.permission.pending_list()?.len() == 1, "steering cleared the approval");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    finish_turn.notify_one();
+    let settled = require_settled_history(&controller, &[], crate::exchange::ExchangeState::Complete).await;
+    let teardown = stop_controller(controller, provider, reader).await;
+    scenario?;
+    settled?;
     teardown
 }
 

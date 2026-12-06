@@ -706,6 +706,172 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
     fixture.finish(scenario).await
 }
 
+#[tokio::test]
+async fn stop_rewinds_an_opening_exchange_that_only_produced_reasoning() -> Result<()> {
+    stop_during_opening(OpeningActivity::Reasoning).await
+}
+
+#[tokio::test]
+async fn stop_keeps_an_opening_exchange_that_produced_commentary() -> Result<()> {
+    stop_during_opening(OpeningActivity::Commentary).await
+}
+
+#[tokio::test]
+async fn early_stop_returns_the_steer_its_rewind_removed() -> Result<()> {
+    stop_during_opening(OpeningActivity::ReasoningWithSteer).await
+}
+
+#[tokio::test]
+async fn early_stop_keeps_the_exchange_when_the_native_rewind_fails() -> Result<()> {
+    stop_during_opening(OpeningActivity::RewindRejected).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningActivity {
+    Reasoning,
+    Commentary,
+    ReasoningWithSteer,
+    RewindRejected,
+}
+
+async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
+        TestPromptTerminal,
+    };
+
+    let fixture = MockOwnerFixture::start("stop-rewind").await?;
+    let reasoning_only = activity != OpeningActivity::Commentary;
+    fixture.submit("Keep this exchange")?;
+    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    let control = fixture.control()?;
+    let previous = control.dispatch(&fixture.session, MockResponseCommand::History).await?;
+    let hold = if activity == OpeningActivity::ReasoningWithSteer {
+        let armed = control.dispatch(&fixture.session, MockResponseCommand::Hold {
+            mode: None, any_session: false,
+        }).await?;
+        Some(armed["id"].as_str().context("missing opening hold")?.to_owned())
+    } else {
+        None
+    };
+    let boundary = TestHoldId::new("after-reasoning")?;
+    control.dispatch(&fixture.session, MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: TestInputAcceptance::BeforeResponse,
+            steps: vec![
+                TestPromptStep::Message {
+                    content: if reasoning_only {
+                        TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary)
+                    } else {
+                        TestMessageContent::Commentary
+                    },
+                    text: "Thinking through the request".into(),
+                },
+                TestPromptStep::Barrier { id: boundary.clone() },
+            ],
+            terminal: TestPromptTerminal::Completed,
+        },
+    }).await?;
+    let revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
+    fixture.controller.input_request(
+        Request { id: 801, method: "session.input.apply".into(), params: json!({
+            "id": "rewound-opening",
+            "control_revision": revision,
+            "action": {"kind": "submit", "message": {
+                "id": "rewound-opening", "text": "Return this draft", "intent": "auto"
+            }}
+        }) },
+        crate::protocol::RuntimeMethod::SessionInputApply,
+        &fixture.sink,
+    ).await?;
+    let mut drafts = vec![json!({"text": "Return this draft", "attachments": []})];
+    if let Some(hold) = hold {
+        control.dispatch(&fixture.session, MockResponseCommand::Wait { id: hold.clone() }).await?;
+        let file = fixture.root.path().join("opening-steer.txt");
+        std::fs::write(&file, "Remember this file")?;
+        let text = "Open [File #0]";
+        let mut attachment = crate::attachment::Attachment::import(&fixture.controller.data_root, &file)?
+            .selection(0)?;
+        attachment.start = "Open ".len();
+        attachment.end += attachment.start;
+        let revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
+        fixture.controller.input_request(
+            Request { id: 803, method: "session.input.apply".into(), params: json!({
+                "id": "opening-steer",
+                "control_revision": revision,
+                "action": {"kind": "submit", "message": {
+                    "id": "opening-steer", "text": text, "intent": "auto", "attachments": [attachment]
+                }}
+            }) },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &fixture.sink,
+        ).await?;
+        while !fixture.exchanges()?.iter().any(|exchange| {
+            exchange.awaiting_inputs().any(|input| input.id == "opening-steer")
+        }) {
+            tokio::task::yield_now().await;
+        }
+        control.dispatch(&fixture.session, MockResponseCommand::Release { id: hold }).await?;
+        drafts.push(json!({"text": text, "attachments": [attachment]}));
+    }
+    control.dispatch(&fixture.session, MockResponseCommand::Wait {
+        id: boundary.into(),
+    }).await?;
+    let target = loop {
+        if let Some(exchange) = fixture.exchanges()?.into_iter().nth(1)
+            && exchange.turn.iter().flat_map(|turn| turn.messages())
+                .any(|message| message.kind() == if reasoning_only {
+                    crate::turn::MessageKind::ReasoningSummary
+                } else {
+                    crate::turn::MessageKind::Assistant
+                })
+        {
+            break exchange.id;
+        }
+        tokio::task::yield_now().await;
+    };
+    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let request = Request {
+        id: 802,
+        method: "session.turn.cancel".into(),
+        params: json!({"operation_id":"rewind-stop", "restore_prompt_if_no_output":true}),
+    };
+    let stop = super::super::cancellation::apply(&fixture.controller, &request, &sink);
+    if activity == OpeningActivity::RewindRejected {
+        let held = control.dispatch(&fixture.session, MockResponseCommand::HoldRewind).await?;
+        let id = held["id"].as_str().context("missing native rewind hold")?.to_owned();
+        let (stopped, refused) = tokio::join!(stop, async {
+            control.dispatch(&fixture.session, MockResponseCommand::Wait { id: id.clone() }).await?;
+            control.dispatch(&fixture.session, MockResponseCommand::Cancel { id }).await
+        });
+        refused?;
+        stopped?;
+    } else {
+        stop.await?;
+    }
+    let response = loop {
+        let frame = frames.recv().await?.context("Stop response missing")?;
+        let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+        if value["id"] == 802 {
+            break value;
+        }
+    };
+    let exchange = fixture.exchanges()?.into_iter().find(|exchange| exchange.id == target)
+        .context("Stop lost the stopped exchange record")?;
+    if matches!(activity, OpeningActivity::Reasoning | OpeningActivity::ReasoningWithSteer) {
+        assert_eq!(response["result"]["restored_drafts"], json!(drafts));
+        assert_eq!(exchange.disposition(), crate::exchange::HistoryDisposition::RolledBack);
+        let native = control.dispatch(&fixture.session, MockResponseCommand::History).await?;
+        assert_eq!(native["checkpoints"], previous["checkpoints"]);
+    } else {
+        assert_eq!(exchange.state(), crate::exchange::ExchangeState::Cancelled);
+        assert_eq!(exchange.disposition(), crate::exchange::HistoryDisposition::Current);
+        assert!(response["result"]["restored_drafts"].is_null());
+    }
+    fixture.finish().await
+}
+
 /// Stopping the first native open still lets the next prompt open a conversation.
 /// A later Stop preserves the identity of that conversation and the accepted prompt.
 #[tokio::test]
@@ -1017,12 +1183,13 @@ async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Resul
             snapshot.suspended,
             "Stop acknowledged with the queue still running"
         );
+        let stop = snapshot.control_operation_id.as_deref().context("Stop control receipt missing")?;
         ensure!(
-            snapshot.messages.iter().any(|message| {
+            snapshot.restored_stop_drafts(stop).any(|message| {
                 message.text == "First prompt"
                     && message.delivery() == crate::input::InputDelivery::Failed
             }),
-            "the unsent draft did not survive Stop"
+            "Stop did not return the unsent opening draft"
         );
         let reported = loop {
             let changed = fixture.events_changed.notified();
@@ -1070,13 +1237,11 @@ async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Resul
 /// Keep the queue running when `Ctrl-C` arrives with nothing to stop.
 ///
 /// The status row can still read `Working` for a moment after a turn ends, so an idle session
-/// receives interrupts. With no exchange running and no task to pause, such a cancel has nothing
-/// to stop; pausing the queue there stranded a message held for editing, which nothing resent
-/// once the edit was saved.
+/// receives interrupts. An idle Stop returns a follow-up held for editing and leaves admission
+/// open for the next submission.
 #[tokio::test]
-async fn idle_cancel_leaves_a_held_follow_up_deliverable() -> Result<()> {
+async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
     use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
-    use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let controller =
@@ -1085,7 +1250,6 @@ async fn idle_cancel_leaves_a_held_follow_up_deliverable() -> Result<()> {
             "provider":{"kind":"mock","command":[]},
         }))?)?)
         .await?;
-    let session = controller.observer.session_id().to_owned();
     // Queue and reserve the follow-up before input dispatch starts, as an editor holding it
     // open in the composer does.
     let input = &controller.coordinator.submissions;
@@ -1114,25 +1278,7 @@ async fn idle_cancel_leaves_a_held_follow_up_deliverable() -> Result<()> {
             reservation: "editor".into(),
         },
     })?;
-    let control = controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock control")?;
-    let hold = control
-        .dispatch(
-            &session,
-            MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            },
-        )
-        .await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
-    controller.attach_input(&sink).await?;
     super::super::cancellation::apply(
         &controller,
         &Request {
@@ -1143,48 +1289,27 @@ async fn idle_cancel_leaves_a_held_follow_up_deliverable() -> Result<()> {
         &sink,
     )
     .await?;
-    ensure!(
-        !input.snapshot()?.suspended,
-        "a cancel with nothing running paused the queue"
+    let snapshot = input.snapshot()?;
+    assert!(!snapshot.suspended);
+    assert!(snapshot.messages.iter().all(InputMessage::is_stop_return));
+    let restored = snapshot.restored_stop_drafts("idle-cancel").next().context("missing held draft")?;
+    assert_eq!(restored.source_prompt(), Some("held"));
+    let response = loop {
+        let frame = output.recv().await?.context("missing Stop response")?;
+        let response: serde_json::Value = serde_json::from_slice(frame.bytes())?;
+        if response["id"] == 1 {
+            break response;
+        }
+    };
+    assert_eq!(
+        response["result"]["restored_draft_ids"],
+        json!([{"id":restored.id,"revision":restored.revision}])
     );
-    let revision = input.snapshot()?.messages[0].revision;
-    controller
-        .input_request(
-            Request {
-                id: 2,
-                method: "session.input.apply".into(),
-                params: json!({"id":"commit-held","action":{"kind":"commit","reservation":"editor",
-                    "edits":[{"id":"held","revision":revision,"text":"Edited follow-up","config":null}]}}),
-            },
-            crate::protocol::RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-    let delivered = control
-        .dispatch(
-            &session,
-            MockResponseCommand::Wait {
-                id: hold["id"].as_str().context("hold identity")?.into(),
-            },
-        )
-        .await?;
-    ensure!(
-        delivered["prompt"]
-            .as_str()
-            .is_some_and(|prompt| prompt.contains("Edited follow-up")),
-        "the saved follow-up never reached the provider: {delivered}"
+    assert_eq!(
+        response["result"]["restored_drafts"],
+        json!([{"text":"Original follow-up","attachments":[]}])
     );
-    control
-        .dispatch(
-            &session,
-            MockResponseCommand::Release {
-                id: hold["id"].as_str().context("hold identity")?.into(),
-            },
-        )
-        .await?;
     controller.finish_exchange_owner().await?;
-    drop(sink);
-    reader.abort();
     Ok(())
 }
 

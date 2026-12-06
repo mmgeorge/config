@@ -85,6 +85,7 @@ impl ExchangeDriver {
         let event = match services.execution.clone().try_acquire_owned() {
             Ok(execution) => OwnerEvent::InputOffer {
                 offer: InputDeliveryOffer {
+                    direct: None,
                     input,
                     execution,
                     control,
@@ -113,6 +114,7 @@ impl ExchangeDriver {
                 };
                 OwnerEvent::SteeringOffer {
                     offer: SteeringDeliveryOffer {
+                        direct: None,
                         input,
                         control,
                         order,

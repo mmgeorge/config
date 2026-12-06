@@ -242,7 +242,11 @@ impl ForegroundFinalization {
             return self.settle_collected_restart(broker, exchange);
         }
         if outcome == crate::exchange::ExchangeOutcome::Cancelled {
-            broker.retire_stopped_questions(Some(&exchange.id))?;
+            if matches!(self.collection, Some(ForegroundCollection::Cancel(_))) {
+                broker.interrupt_chat_questions(&exchange.id)?;
+            } else {
+                broker.retire_stopped_questions(Some(&exchange.id))?;
+            }
         } else if outcome == crate::exchange::ExchangeOutcome::Complete
             && broker
                 .questions
@@ -267,7 +271,7 @@ impl ForegroundFinalization {
         }
         if exchange.state() == ExchangeState::Running
             && outcome != crate::exchange::ExchangeOutcome::Cancelled
-            && !broker.store.pending_event_check_results(&exchange.session_id, &exchange.id)?.is_empty()
+            && !broker.check_runner.pending_exchange_checks(&broker.store, exchange)?.is_empty()
         {
             // Release this native turn while the same exchange still owns check delivery.
             let patch = broker.present_clock_stop(exchange)?;
@@ -375,8 +379,7 @@ impl ForegroundFinalization {
             exchange.attributed_diff_text = changes.finish();
             exchange.attributed_matches_checkpoint = false;
             if !broker.store.uses_event_history() {
-                exchange.finish(outcome, broker.clock.now_ms())?;
-                broker.store.save_exchange(exchange)?;
+                broker.close_foreground_without_checkpoint(exchange, outcome, &mut self.events)?;
             }
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
@@ -413,7 +416,9 @@ impl ForegroundFinalization {
                 Box::new(broker.prepare_final_checkpoint(exchange, outcome)?),
             )));
         }
-        match broker.commit_final_checkpoint(exchange, result?)? {
+        let captured = result?;
+        let outcome = exchange.finalization_outcome().context("exchange has no finalization outcome")?;
+        match broker.commit_final_checkpoint_as(exchange, captured, outcome, Some(&mut self.events))? {
             checkpoint_settlement::FinalCheckpointCommit::Stale => {
                 let outcome = exchange
                     .finalization_outcome()
@@ -1329,23 +1334,25 @@ impl HarnessBroker {
                     };
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
                         anyhow::ensure!(
-                            matches!(self.commit_final_checkpoint_as(interaction, checkpoint, outcome)?,
+                            matches!(self.commit_final_checkpoint_as(interaction, checkpoint, outcome, Some(&mut admission.events))?,
                                 checkpoint_settlement::FinalCheckpointCommit::Committed(_)),
                             "closing checkpoint became stale after native settlement"
                         );
                     } else {
-                        interaction.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
-                            self.store.save_event_exchange_close(closed)
-                        })?;
+                        self.close_foreground_without_checkpoint(interaction, outcome, &mut admission.events)?;
                     }
                     admission.events.push(self.event("exchange_complete", json!({
                         "id": interaction.id, "state": interaction.state(),
                     }))?);
                     if let Some(response) = finalization.prepared_response.as_mut()
                         && let Some(mut result) = response.result().cloned()
-                        && let Some(state) = result.pointer_mut("/exchange/state")
                     {
-                        *state = json!(interaction.state());
+                        if let Some(state) = result.pointer_mut("/exchange/state") {
+                            *state = json!(interaction.state());
+                        }
+                        if let Some(session) = result.get_mut("session") {
+                            *session = json!(self.session_view()?);
+                        }
                         *response = Response::success(response.id, result)?;
                     }
                 }
@@ -1719,22 +1726,6 @@ impl HarnessBroker {
             finalization.admission_postprocessed = true;
         }
         let interaction = &transaction.state.interaction;
-        if !finalization.waiting_for_check_results && let Some(planning) = admission.planning.as_ref() {
-            let turn = crate::task::TaskTurnId {
-                exchange_ordinal: interaction.ordinal,
-                turn_ordinal: interaction.turn.len(),
-            };
-            let questions = self.questions.snapshot()?;
-            if !questions.required_pending()
-                && !questions.required_in_exchange(&interaction.id)
-                && finalization.planning_observed_turn.as_ref() != Some(&turn)
-            {
-                finalization
-                    .events
-                    .extend(self.finish_owned_planning_observation(planning, interaction)?);
-                finalization.planning_observed_turn = Some(turn);
-            }
-        }
         let value = json!({ "exchange": {"id": interaction.id, "state": interaction.state()},
             "session": self.session_view()?, "capability": self.capability });
         let mut events = std::mem::take(&mut finalization.events);
@@ -1897,6 +1888,19 @@ impl HarnessBroker {
             Err(ProviderError::Interrupted) => crate::exchange::ExchangeOutcome::Interrupted,
             Err(_) => crate::exchange::ExchangeOutcome::Failed,
         };
+        if outcome == crate::exchange::ExchangeOutcome::Complete
+            && let Some(planning) = admission.planning.as_ref()
+        {
+            let interaction = &transaction.state.interaction;
+            let turn = crate::task::TaskTurnId {
+                exchange_ordinal: interaction.ordinal,
+                turn_ordinal: interaction.turn.len(),
+            };
+            if finalization.planning_observed_turn.as_ref() != Some(&turn) {
+                self.retain_owned_planning_progress(planning, interaction)?;
+                finalization.planning_observed_turn = Some(turn);
+            }
+        }
         let runtime = transaction
             .state
             .runtime
@@ -2034,30 +2038,30 @@ impl HarnessBroker {
         ))
     }
 
-    /// Observe the recorded response, retaining any resulting presentation for delivery.
-    fn finish_owned_planning_observation(
+    /// Retain progress from the recorded planning response for exchange close.
+    fn retain_owned_planning_progress(
         &mut self,
         context: &foreground_dispatch::PlanningContext,
         interaction: &Exchange,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<()> {
         let Some(current) = self.task_controller.current()?.filter(|task| matches!(&task.workflow,
-            crate::task::WorkflowSnapshot::Plan { plan } if plan.artifact.id == context.plan_id && !plan.paused)) else { return Ok(Vec::new()) };
+            crate::task::WorkflowSnapshot::Plan { plan } if plan.artifact.id == context.plan_id && !plan.paused)) else { return Ok(()) };
         if context.permit.validate_observation(Some(&current)).is_err() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow else {
             unreachable!()
         };
         if context.discussion && plan.artifact.state == PlanState::AwaitingReview {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let snapshot = self.questions.snapshot()?;
         if snapshot.required_pending() || snapshot.required_in_exchange(&interaction.id) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Plan observation ignores these turns too; checking first keeps setup from advancing on them.
         if !crate::task::latest_turn_completed_normally(interaction) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let progressed = if context.configures_checks {
             // A setup turn that saved a validated configuration starts the retained planning
@@ -2077,7 +2081,7 @@ impl HarnessBroker {
                 != context.before_version
         };
         let Some(current) = self.task_controller.current()? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let document = self
             .plan_file
@@ -2085,32 +2089,16 @@ impl HarnessBroker {
         let (draft_changed, _) = self
             .plan_file
             .authoring_progress(&self.session.id, &document)?;
-        let observed = match self.task_controller.observe_plan_response(
+        match self.task_controller.retain_plan_progress(
             &mut self.store,
             &current.permit(),
             interaction,
             progressed || draft_changed,
             self.clock.now_ms(),
         ) {
-            Ok(observed) => observed,
-            Err(error) if error.is::<crate::task::StaleTask>() => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let Some((plan, _)) = observed else {
-            return Ok(Vec::new());
-        };
-        let mut events = Vec::new();
-        if plan.state == PlanState::Failed {
-            events.push(self.event(
-                "plan_generation_failed",
-                json!({"plan":plan,
-                "reason":"planning stopped without submitting the canonical plan"}),
-            )?);
+            Err(error) if error.is::<crate::task::StaleTask>() => Ok(()),
+            result => result,
         }
-        // Automatic acceptance of the submitted revision belongs to the input coordinator,
-        // which records the acceptance and starts execution once this turn settles. Accepting
-        // here as well would start execution beside that recorded acceptance and then refuse it.
-        Ok(events)
     }
 
     /// Schedule the terminal plan revision only after its ordered edits have committed.

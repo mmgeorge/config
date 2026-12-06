@@ -196,26 +196,20 @@ pub(super) fn apply_input(
                 Command::Input(InputCommand::Submit(input)) => Some(&input.target),
                 _ => None,
             };
-            let question = target
+            let committed_question = target
                 .map(|target| super::input_target::prepare(services, &mut operation, target))
                 .transpose()?
-                .flatten();
-            let update = services
+                .unwrap_or(false);
+            if committed_question {
+                return Ok(InputUpdate::question_committed(operation.id, policy));
+            }
+            services
                 .input
                 .apply(operation)
                 .map_err(|error| match error.downcast::<crate::input::InputRejection>() {
                     Ok(rejection) => InputCommandFailure::Rejected(rejection.into()),
                     Err(error) => InputCommandFailure::Domain(error),
-                })?;
-            if update.error.is_none()
-                && let Some(question) = question
-            {
-                services
-                    .questions
-                    .admitted(&question)
-                    .map_err(InputCommandFailure::Domain)?;
-            }
-            Ok(update)
+                })
         }
         PreparedInput::Reconciled {
             input,

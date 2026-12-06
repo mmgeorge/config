@@ -1260,11 +1260,13 @@ T["queued_model"] = function()
   input.attach(state, function() end)
   buffer.set(state.composer_buf, "/model chosen xhigh explain this\nand this")
   controller.queue_submit()
-  assert(state.session.model == "old" and #state.queue == 1, "queueing changed active model settings")
+  eq(state.session.model, "old")
+  eq(#state.queue, 0)
+  host.flush()
+  eq(#state.queue, 1)
   local queued = state.queue[1]
   assert(queued.config.model == "chosen" and queued.config.effort == "xhigh")
   eq(queued.text, "explain this\nand this")
-  host.flush()
   controller.edit_queued(-1)
   buffer.set(state.composer_buf, "/model another impossible never send")
   controller.submit()
@@ -1285,13 +1287,13 @@ T["queued_model"] = function()
   state.execution_busy = true
   buffer.set(state.composer_buf, "/model settings-only high")
   controller.queue_submit()
-  assert(#state.queue == 2 and configured == nil, "queueing a model-only selection configured the active turn")
+  assert(#state.queue == 1 and configured == nil, "queueing a model-only selection configured the active turn")
+  host.flush()
+  assert(#state.queue == 2 and configured == nil, "queue acknowledgement configured the active turn")
   local settings = state.queue[2]
   assert(settings.text == "" and settings.config.model == "settings-only" and settings.config.effort == "high")
   assert(settings.intent == "queue" and state.session.model == "old" and state.task_config == nil)
   assert(buffer.line(state.composer_buf, 1) == "", "queued command stayed in the composer")
-  host.flush()
-  assert(state.queue[2] == settings and configured == nil, "queue acknowledgement configured the active turn")
   local editor = require("forge.views.harness.queue_editor")
   assert(editor.staging(state)[2].text == "/model settings-only high", "queued configuration was invisible")
   controller.edit_queued(-1)
@@ -1507,7 +1509,7 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
     eq(spec.params.control_revision, 4)
   end
   eq(vim.tbl_map(function(entry) return entry.id end, state.input.drafts), { "pending" })
-  eq(vim.tbl_map(function(entry) return entry.id end, state.queue), { "pending" })
+  eq(state.queue, {})
   eq(vim.iter(state.input.confirmed):any(function(entry) return entry.id == "continuation" end), true)
   eq(state.input.suspended, true)
 end
@@ -1556,11 +1558,9 @@ T["deferred_submit_keeps_the_originating_composer"] = function()
   eq(buffer.text(destination.composer_buf), "Other draft")
 end
 
--- A composer send runs one main-loop turn after its key, while an interrupt runs at once, so the
--- keys `Ctrl-S Ctrl-C` reach the client as a cancel followed by the submission. The submission
--- still follows the pause the user saw when pressing its key: had it claimed the interrupt as the
--- pause it follows, the host would resume the queue with it and run it once the stop settled.
-T["submit_pressed_before_an_interrupt_stays_behind_its_pause"] = function()
+-- Composer submission and Stop cross the paste boundary in keypress order. A submit captures
+-- its queue control at the key, so an earlier draft still belongs to the Stop that follows it.
+T["submit_and_stop_cross_the_paste_boundary_in_keypress_order"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local input_state = require("forge.views.harness.input_state")
@@ -1571,6 +1571,7 @@ T["submit_pressed_before_an_interrupt_stays_behind_its_pause"] = function()
   state.session = { id = "interrupt-order", provider = "mock", model = "test" }
   state.runtime_epoch = "interrupt-order-owner"
   state.composer_buf = buffer.scratch()
+  vim.api.nvim_set_current_buf(state.composer_buf)
   state.capability = { native_steer = true }
   state.presentation = { capture_prompt = function()
     return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
@@ -1586,9 +1587,11 @@ T["submit_pressed_before_an_interrupt_stays_behind_its_pause"] = function()
   buffer.set(state.composer_buf, { "typed before the interrupt" })
   press("steer")
   press("cancel")
-  local cancellation = requests[#requests]
+  eq(#requests, 1)
+  wait_until(function() return #requests >= 3 end, "the deferred submission and Stop were not sent")
+  eq(requests[2].spec.method, "session.input.apply")
+  local cancellation = requests[3]
   eq(cancellation.spec.method, "session.turn.cancel")
-  wait_until(function() return #submissions() == 1 end, "the deferred submission was never sent")
   local early = submissions()[1].spec.params
   eq(early.action.message.text, "typed before the interrupt")
   eq({ early.control_revision, early.after_control }, { 4, nil })
@@ -1609,9 +1612,11 @@ T["paused_queue_heading_names_the_resume_key"] = function()
   local paused = {}
   state.session = { id = "paused-heading", provider = "mock", model = "test" }
   state.composer_buf = buffer.scratch()
+  state.transcript_win = vim.api.nvim_get_current_win()
   state.command_set = controller.command_set()
-  state.presentation = { transcript = {}, status_view = { render = function() end },
-    set_staging = function(_, _, hint) paused[#paused + 1] = hint or false end }
+  state.presentation = { transcript = {}, status_view = {
+    render = function(_, context) paused[#paused + 1] = context.queue_pause_hint or false end,
+  } }
   input.attach(state, function() end)
   requests[1].callback({ revision = 1, suspended = true, messages = {
     { id = "queued", revision = 1, text = "follow-up", delivery = "queued", intent = "queue", attachments = {} },
@@ -1621,6 +1626,61 @@ T["paused_queue_heading_names_the_resume_key"] = function()
   input.receive(state, { revision = 2, suspended = false, upsert = {}, removed = {} })
   controller.refresh_winbar()
   eq(paused[#paused], false)
+end
+
+T["stop_prepends_restored_drafts_with_attachment_offsets"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local attachment = require("forge.views.harness.attachment")
+  local input_state = require("forge.views.harness.input_state")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local requests = mock_client.record()
+  stub(controller, "render", function() end)
+  state.session = { id = "stop-draft", provider = "mock" }
+  input_state.attach(state, function() end)
+  requests[1].callback({ revision = 1, control_revision = 5, suspended = false, messages = {} })
+  state.composer_buf = buffer.scratch()
+  vim.api.nvim_set_current_buf(state.composer_buf)
+  attachment.attach(state.composer_buf, state.session.id)
+  buffer.set(state.composer_buf, { "text at keypress" })
+
+  controller.cancel_turn()
+  local stop = requests[#requests]
+  eq(stop.spec.method, "session.turn.cancel")
+  buffer.set(state.composer_buf, { "typed later @new" })
+  local current = { id = "new", label = "@new", name = "new.txt", media_type = "text/plain", start = 12, ["end"] = 16 }
+  attachment.restore(state.composer_buf, { current })
+  vim.api.nvim_win_set_cursor(0, { 1, 5 })
+  local steer = "λ first @old"
+  local follow_up = "queued next"
+  local carried = { id = "old", label = "@old", name = "old.txt", media_type = "text/plain", start = 9, ["end"] = 13 }
+  stop.callback({ input_control_revision = 6, restored_drafts = {
+    { text = steer, attachments = { carried } },
+    { text = follow_up, attachments = {} },
+  }, restored_draft_ids = { { id = "stop-copy-old", revision = 1 }, { id = "stop-copy-next", revision = 2 } } })
+
+  local restored = attachment.capture(state.composer_buf)
+  eq(restored.text, steer .. "\n\n" .. follow_up .. "\n\n" .. "typed later @new")
+  eq(vim.api.nvim_win_get_cursor(0), { 5, 5 })
+  local offset = #steer + #follow_up + 4
+  current.start, current["end"] = current.start + offset, current["end"] + offset
+  eq(restored.attachments, { carried, current })
+  eq(requests[3].spec.method, "session.input.apply")
+  eq(requests[3].spec.params.control_revision, 6)
+  eq(requests[3].spec.params.action, { kind = "remove", id = "stop-copy-old", revision = 1 })
+  eq(requests[4].spec.params.action, { kind = "remove", id = "stop-copy-next", revision = 2 })
+end
+
+T["steering_interrupt_uses_the_current_session_without_editor_input_ids"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local requests = mock_client.record()
+  state.session = { id = "interrupt", provider = "mock" }
+
+  controller.interrupt_turn()
+
+  eq(#requests, 1)
+  eq(requests[1].spec, { session_id = "interrupt", method = "session.turn.interrupt" })
 end
 
 -- Nothing sends a paused queue's messages until it is resumed, so every frame between the stop and

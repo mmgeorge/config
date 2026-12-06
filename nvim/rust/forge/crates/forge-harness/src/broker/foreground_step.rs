@@ -735,6 +735,142 @@ impl HarnessBroker {
         Ok(ForegroundAction::Wait)
     }
 
+    /// Recover steers only after the stopped invocation's remaining observations arrive.
+    pub(crate) fn return_stopped_steers(
+        &mut self,
+        dispatch: &mut TurnTransaction,
+        drafts: &crate::input::StopDraftCollection,
+        interrupted: bool,
+    ) -> Result<(Vec<SessionEvent>, Option<super::foreground_undo::StoppedOpeningRewind>)> {
+        let (TurnTransaction::Running { transaction, .. }
+            | TurnTransaction::Finalizing { transaction, .. }) = dispatch else {
+            return Ok((Vec::new(), None));
+        };
+        let mut echoed = Vec::new();
+        let mut events = Vec::new();
+        let mut late_output = false;
+        let mut prose = transaction.state.interaction.turn.iter()
+            .filter(|turn| turn.provider().scope == transaction.state.scope)
+            .flat_map(|turn| turn.messages())
+            .filter(|message| matches!(message.kind(), crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown))
+            .map(|message| message.id().to_owned())
+            .collect::<std::collections::HashSet<_>>();
+        loop {
+            self.collect_foreground_observations(transaction)?;
+            if transaction.pending_session_observations.is_empty() {
+                break;
+            }
+            for observation in transaction.pending_session_observations.drain(..) {
+                if let OwnerObservation::Event(native @ HarnessEvent::Native { scope, event, .. }) = &observation
+                    && scope.invocation() == Some(&transaction.state.scope)
+                    && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
+                {
+                    use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, MessageItemEvent};
+                    match event {
+                        ItemEvent::Started(ItemStart::UserMessage(message)) => {
+                            if let Some(receipt) = &message.submission_id
+                                && let Some(address) = native_turn_address(native)
+                            {
+                                echoed.push((receipt.clone(), address));
+                            }
+                        }
+                        ItemEvent::Started(ItemStart::AgentMessage(message)) => {
+                            prose.insert(item_id.as_str().to_owned());
+                            late_output |= !message.text.is_empty();
+                        }
+                        ItemEvent::Message { event: MessageItemEvent::Delta(text) } => {
+                            late_output |= prose.contains(item_id.as_str()) && !text.is_empty();
+                        }
+                        ItemEvent::Completed(ItemCompletion::AgentMessage(message)) => {
+                            late_output |= !message.text.is_empty();
+                        }
+                        event => late_output |= crate::exchange::tool_event(event),
+                    }
+                }
+                events.extend(self.observe_session_event(observation)?);
+            }
+        }
+        let Some(mut exchange) = self.store.load_exchange(transaction.state.scope.exchange_id.as_str())? else {
+            return Ok((events, None));
+        };
+        let mut confirmed = false;
+        echoed.retain(|(_, address)| exchange.turn_by_address(address).is_some());
+        for (receipt, address) in &echoed {
+            if !exchange.input_nodes().any(|input| {
+                input.submission_id.as_ref() == Some(receipt) && !input.consumption.is_consumed()
+            })
+            {
+                continue;
+            }
+            let record = self.submission_store.submission(receipt.as_str())?.record()?;
+            if !record.is_user_input()
+                || record.steering_target() != Some((&address.scope, crate::provider::session_execution::AcceptedInputDelivery::Steering))
+            {
+                continue;
+            }
+            let Some(id) = record.input_message_id.as_deref() else {
+                continue;
+            };
+            if exchange.confirm_stopped_steering(id, receipt) {
+                if self.store.uses_event_history() {
+                    let prompt = exchange.input_node(id).context("confirmed steer is missing")?;
+                    self.store.save_indexed_input_acceptance(
+                        &exchange, &address.scope, receipt, prompt, self.clock.now_ms(),
+                    )?;
+                }
+                confirmed = true;
+            }
+        }
+        // A replacement may own steers that had never reached the previous invocation.
+        // Its opening input is the authority for their order, even without original receipts.
+        let carried = transaction.request.input.turn().restarted_steering_ids()
+            .collect::<std::collections::HashSet<_>>();
+        let mut unread = transaction.request.input.turn().restarted_steering_ids()
+            .filter(|id| exchange.input_node(id).is_some_and(|input| !input.consumption.is_consumed()))
+            .collect::<Vec<_>>();
+        unread.extend(exchange.input_nodes().filter(|input| {
+            !input.consumption.is_consumed()
+                && matches!(&input.intent, crate::exchange::InputIntent::User {
+                    content: crate::input::UserInputContent::UserText { .. },
+                })
+                && input.submission_id.is_some()
+                && !carried.contains(input.id.as_str())
+        }).map(|input| input.id.as_str()));
+        for steer in drafts.steers() {
+            let consumed = exchange.input_node(&steer.id).is_some_and(|input| input.consumption.is_consumed());
+            let echoed = echoed.iter().any(|(receipt, _)| steer.submission_id() == Some(receipt.as_str()));
+            if !consumed && !echoed && !unread.contains(&steer.id.as_str()) {
+                unread.push(steer.id.as_str());
+            }
+        }
+        if let Some(update) = self.observer.input.return_stopped_steers(
+            drafts.operation(), &unread, drafts.steers(),
+        )? {
+            events.push(self.event("input_changed", serde_json::to_value(update)?)?);
+        }
+        if confirmed && !self.store.uses_event_history() {
+            self.store.save_exchange(&exchange)?;
+        }
+        let rewind = if interrupted && !late_output {
+            match self.prepare_stopped_opening_rewind(&exchange, &transaction.state.scope, &unread) {
+                Ok(rewind) => rewind,
+                Err(error) => {
+                    tracing::debug!(%error, "early Stop could not prepare a conversation rewind");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if confirmed {
+            let patch = self.present_owned_history(exchange, None)?;
+            if !patch.is_empty() {
+                events.push(self.event("document_changed", patch.notification())?);
+            }
+        }
+        Ok((events, rewind))
+    }
+
     /// Retain invocation events even if the subsequent session inbox reports failure.
     pub(super) fn collect_foreground_observations(
         &self,

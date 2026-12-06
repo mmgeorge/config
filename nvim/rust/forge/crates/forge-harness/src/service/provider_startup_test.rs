@@ -308,6 +308,7 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
         let mut store = SqliteStore::open(&data_root)?;
         let mut retained = store.acquire_session_lease(&session, "shutdown-open-fixture")?;
         retained.provider_session_id = Some("retained-native-thread".into());
+        retained.provider_checkpoint_id = Some("retained-native-checkpoint".into());
         store.save_owned_session(&retained, "shutdown-open-fixture")?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
@@ -336,6 +337,7 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     let mut store = SqliteStore::open(&data_root)?;
     let reopened = store.acquire_session_lease(&session, "after-shutdown")?;
     assert_eq!(reopened.provider_session_id.as_deref(), Some("retained-native-thread"));
+    assert_eq!(reopened.provider_checkpoint_id.as_deref(), Some("retained-native-checkpoint"));
     Ok(())
 }
 

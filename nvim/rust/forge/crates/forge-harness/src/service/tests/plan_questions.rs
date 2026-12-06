@@ -207,7 +207,7 @@ impl PlanSession {
             .filter(|exchange| {
                 exchange.opening
                     == crate::exchange::ExchangeOpening::task_continuation(
-                        "The planning turn ended without submitting a plan",
+                        "The planning exchange ended without submitting a plan",
                     )
             })
             .count())

@@ -117,6 +117,8 @@ impl HostFileChangeEdit {
 #[derive(Debug)]
 enum InputAppend {
     User,
+    /// An answered or clarified question can remain attached to a completed exchange.
+    QuestionFeedback,
     /// The provider acknowledged receipt under this invocation.
     Acknowledged(forge_provider_api::InvocationScope),
     /// The receipt survived its invocation and no further consumption evidence can arrive.
@@ -3741,6 +3743,27 @@ impl Exchange {
         Ok(())
     }
 
+    /// Confirm an acknowledged steer from evidence collected as Stop settles.
+    pub(crate) fn confirm_stopped_steering(
+        &mut self,
+        id: &str,
+        receipt: &forge_provider_api::SubmissionId,
+    ) -> bool {
+        let Some(position) = self.input_handle(id) else {
+            return false;
+        };
+        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
+            unreachable!("input index must point to an input node");
+        };
+        if prompt.submission_id.as_ref() != Some(receipt)
+            || prompt.consumption != InputConsumption::Unconfirmed
+        {
+            return false;
+        }
+        prompt.consumption = InputConsumption::Consumed;
+        true
+    }
+
     /// Recover the retained follow-up decision for this provider submission.
     pub(crate) fn restore_steering_source_marker(
         &mut self,
@@ -4015,6 +4038,10 @@ impl Exchange {
     ) -> anyhow::Result<PreparedInput> {
         let accepts_input = match admission {
             InputAppend::User => self.state() == ExchangeState::Running,
+            InputAppend::QuestionFeedback => matches!(
+                self.state(),
+                ExchangeState::Running | ExchangeState::Complete | ExchangeState::Interrupted
+            ),
             InputAppend::Acknowledged(_) | InputAppend::Dispatched(_) => matches!(
                 self.state(),
                 ExchangeState::Running | ExchangeState::Finalizing
@@ -4050,6 +4077,7 @@ impl Exchange {
                 Some(invocation)
             }
             InputAppend::User
+            | InputAppend::QuestionFeedback
             | InputAppend::Acknowledged(_)
             | InputAppend::RecoveredSteering(_) => None,
         };
@@ -4246,7 +4274,7 @@ impl Exchange {
 
     /// Report whether the transcript shows this node at its exchange position.
     ///
-    /// Ordinary steering awaiting consumption belongs to status. Typed question responses
+    /// Ordinary steering awaiting confirmation belongs to status. Typed question responses
     /// stay visible on acceptance; check inputs use the existing check categories instead.
     /// Consumption anchors reserve their eventual position. Interrupted responses remain
     /// in history without appearing as answers in the transcript.
@@ -4262,10 +4290,7 @@ impl Exchange {
             {
                 false
             }
-            ExchangeNode::ExchangeInput { prompt } => {
-                matches!(&prompt.intent, InputIntent::User { content } if content.is_question_reply())
-                    || !prompt.is_awaiting_consumption()
-            }
+            ExchangeNode::ExchangeInput { prompt } => !self.input_waits_in_status(prompt),
             ExchangeNode::TurnContent {
                 item: crate::turn::TurnItem::Message { .. },
                 ..
@@ -4307,6 +4332,25 @@ impl Exchange {
         self.content_index.input_positions.iter().map(|position| self.input_at(position.handle))
     }
 
+    pub(crate) fn pending_status_inputs(&self) -> impl Iterator<Item = &ExchangeInput> {
+        self.input_nodes().filter(|input| self.input_waits_in_status(input))
+    }
+
+    pub(crate) fn input_waits_in_status(&self, input: &ExchangeInput) -> bool {
+        if self.is_finished() || matches!(&input.intent, InputIntent::User { content }
+            if content.is_question_reply() || input.is_check_result())
+        {
+            return false;
+        }
+        // The old invocation can lose its ability to echo before a replacement starts.
+        // Keep ordinary steers in status across that gap and reveal unconfirmed rows at close.
+        input.is_awaiting_consumption()
+            || (input.consumption == InputConsumption::Unconfirmed
+                && matches!(&input.intent, InputIntent::User {
+                    content: crate::input::UserInputContent::UserText { .. },
+                }))
+    }
+
     pub(super) fn input_after(&self, position: usize) -> Option<&ExchangeInput> {
         let position = self.node_list.position(self.node_list.handle_at(position)?);
         self.input_position_after(&position).map(|position| self.input_at(position.handle))
@@ -4319,6 +4363,61 @@ impl Exchange {
 
     pub(crate) fn awaiting_inputs(&self) -> impl Iterator<Item = &ExchangeInput> {
         self.content_index.awaiting_input.iter().map(|position| self.input_at(position.handle))
+    }
+
+    pub(crate) fn restarted_steering_inputs(
+        &self,
+        submission: &forge_provider_api::SubmissionId,
+    ) -> impl Iterator<Item = &ExchangeInput> {
+        self.content_index.restarted_inputs.get(submission).into_iter().flatten()
+            .map(|&position| self.input_at(position))
+    }
+
+    /// Confirm the existing steer rows when their replacement invocation starts.
+    pub(crate) fn confirm_restarted_steering(
+        &mut self,
+        submission: &forge_provider_api::SubmissionId,
+    ) -> Vec<String> {
+        let Some(positions) = self.content_index.restarted_inputs.remove(submission) else {
+            return Vec::new();
+        };
+        positions.into_iter().map(|position| {
+            let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
+                unreachable!("restart index must point to an input node");
+            };
+            prompt.consumption = InputConsumption::Consumed;
+            prompt.restarted_submission = None;
+            let id = prompt.id.clone();
+            self.content_index.awaiting_input.remove(&self.node_list.position(position));
+            id
+        }).collect()
+    }
+
+    /// Stage steer confirmation for a full exchange write and restore it on failure.
+    pub(crate) fn commit_restarted_steering(
+        &mut self,
+        submission: &forge_provider_api::SubmissionId,
+        persist: impl FnOnce(&Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let previous = self.content_index.restarted_inputs.get(submission).into_iter().flatten()
+            .map(|&position| (position, self.input_at(position).consumption.clone()))
+            .collect::<Vec<_>>();
+        self.confirm_restarted_steering(submission);
+        if let Err(error) = persist(self) {
+            for (position, consumption) in previous {
+                let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
+                    unreachable!("restart index must point to an input node");
+                };
+                prompt.consumption = consumption;
+                prompt.restarted_submission = Some(submission.clone());
+                if prompt.is_awaiting_consumption() {
+                    self.content_index.awaiting_input.insert(self.node_list.position(position));
+                }
+                self.content_index.restarted_inputs.entry(submission.clone()).or_default().insert(position);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn bind_restarted_steering(
@@ -4404,17 +4503,7 @@ impl Exchange {
         edit: &mut NativeInputHistoryEdit,
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
-        if let Some(positions) = self.content_index.restarted_inputs.remove(submission) {
-            for position in positions {
-                let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
-                    unreachable!("restart index must point to an input node");
-                };
-                edit.restarted.push(prompt.id.clone());
-                prompt.consumption = InputConsumption::Consumed;
-                prompt.restarted_submission = None;
-                self.content_index.awaiting_input.remove(&self.node_list.position(position));
-            }
-        }
+        edit.restarted.extend(self.confirm_restarted_steering(submission));
         if let Some(position) = self.content_index.input_by_submission.get(submission)
             .and_then(|positions| positions.first()).map(|position| position.handle)
         {
@@ -4534,7 +4623,7 @@ impl Exchange {
             "question clarification requires a durable question target"
         );
         self.record_input(
-            InputAppend::User,
+            InputAppend::QuestionFeedback,
             None,
             None,
             intent,
@@ -6136,6 +6225,16 @@ mod test {
                 consumption(&exchange, &prompt.id),
                 InputConsumption::Unconfirmed
             );
+            assert_eq!(displayed(&exchange).len(), 1, "streamed={streamed}");
+            let completed = crate::turn::test_support::completed_event(
+                &address,
+                crate::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+                4,
+            );
+            assert!(exchange.observe_event(&completed, 4).unwrap());
+            exchange.finish(ExchangeOutcome::Complete, 5).unwrap();
             assert_eq!(displayed(&exchange).len(), 2, "streamed={streamed}");
         }
     }

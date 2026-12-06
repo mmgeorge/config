@@ -166,11 +166,57 @@ pub(super) fn runtime_state(connection: &Connection, session: &str) -> Result<Qu
             RuntimeFact::ToolMessageObserved { id } => { state.observed_tool_messages.insert(id); }
         }
     }
+    let continuation: Option<String> = connection.query_row(
+        "SELECT details FROM session_event WHERE session_id = ?1
+         AND kind = 'question_continuation_delivery' ORDER BY event_id DESC LIMIT 1",
+        [session],
+        |row| row.get(0),
+    ).optional()?;
+    state.explicit_continuation = continuation
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .flatten();
+    let mut statement = connection.prepare_cached(
+        "SELECT item_id, details FROM session_event
+         WHERE event_id IN (
+             SELECT MAX(event_id) FROM session_event WHERE session_id = ?1
+             AND kind = 'question_clarification_delivery' GROUP BY item_id
+         ) AND details != 'null' ORDER BY event_id",
+    )?;
+    let changes = statement.query_map([session], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    for change in changes {
+        let (id, details) = change?;
+        if let Some(details) = details
+            && let Some(message) = serde_json::from_str::<Option<crate::input::InputMessage>>(&details)?
+        {
+            ensure!(message.id == id, "clarification outbox event names another input");
+            state.clarification_outbox.push(message);
+        }
+    }
     Ok(state)
 }
 
 fn save_runtime(connection: &Connection, session: &str, state: &QuestionState) -> Result<()> {
     let previous = runtime_state(connection, session)?;
+    if previous.explicit_continuation.as_ref().map(|input| &input.id)
+        != state.explicit_continuation.as_ref().map(|input| &input.id)
+    {
+        append(connection, session, None, "question_continuation_delivery", &state.explicit_continuation)?;
+    }
+    let kind = "question_clarification_delivery";
+    for message in &previous.clarification_outbox {
+        if !state.clarification_outbox.iter().any(|entry| entry.id == message.id) {
+            append(connection, session, Some(&message.id), kind, &Option::<crate::input::InputMessage>::None)?;
+        }
+    }
+    for message in &state.clarification_outbox {
+        if !previous.clarification_outbox.iter().any(|entry| entry.id == message.id) {
+            append(connection, session, Some(&message.id), kind, &Some(message))?;
+        }
+    }
     let write = |fact: RuntimeFact| append(connection, session, None, "question_runtime_fact", &fact);
     for delivery in &previous.outbox {
         if !state.outbox.iter().any(|entry| entry.id == delivery.id) {

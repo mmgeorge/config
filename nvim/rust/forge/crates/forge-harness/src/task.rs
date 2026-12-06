@@ -2,6 +2,7 @@ use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 use serde::{Deserialize, Serialize};
 
 mod active;
+mod close;
 pub(crate) mod command;
 mod controller;
 mod event;
@@ -20,6 +21,7 @@ pub use active::{
 };
 pub(crate) use active::{StaleTask, TaskContinuationNotice};
 pub(crate) use active::{TaskReceiptInput, TaskReceiptPermit, TaskSnapshot};
+pub(crate) use close::settle_automatic_exchange;
 pub(crate) use controller::TaskChange;
 pub(crate) use controller::{
     OwnerTaskCommit, SessionTaskController, latest_turn_completed_normally,

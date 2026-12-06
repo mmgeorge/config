@@ -94,11 +94,11 @@ impl SuspensionReason {
     pub(crate) fn blocked_cause(&self, reported: Option<&str>) -> Option<String> {
         Some(match self {
             Self::TurnBudget { max_turn_count, .. } => {
-                format!("the allowance of {max_turn_count} automatic turns is used up")
+                format!("the allowance of {max_turn_count} automatic exchanges is used up")
             }
             Self::NoProgress {
                 consecutive_turn_count,
-            } => format!("{consecutive_turn_count} consecutive turns changed no files"),
+            } => format!("{consecutive_turn_count} consecutive exchanges changed no files"),
             Self::GoalReportedBlocked | Self::ExecutionBlocked { .. } => reported
                 .map(str::trim)
                 .filter(|message| !message.is_empty())

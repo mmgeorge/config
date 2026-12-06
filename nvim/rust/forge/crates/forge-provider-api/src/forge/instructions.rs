@@ -191,7 +191,7 @@ pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
             TaskStep::GoalResume => GOAL_RESUME.into(),
             TaskStep::PlanResume => PLAN_RESUME.into(),
             TaskStep::PlanContinue { turn, max_turns } => {
-                format!("{PLAN_CONTINUE}\n\nPlanning continuation: turn {turn} of {max_turns}.")
+                format!("{PLAN_CONTINUE}\n\nPlanning continuation: exchange {turn} of {max_turns}.")
             }
             TaskStep::ChecksSaved { revision } => CHECKS_SAVED.replace("{revision}", revision),
             TaskStep::AnswersResolved => ANSWERS_RESOLVED.into(),

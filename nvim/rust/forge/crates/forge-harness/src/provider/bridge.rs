@@ -2328,8 +2328,36 @@ impl ProviderBridge {
             .map_err(|_| rejected())?;
         let owner = request.owner().map_err(|_| rejected())?;
         let binding = self.binding_under_admission(&request).await?;
+        self.rewind_at_binding(owner, binding.id, after).await
+    }
+
+    /// Rewind only the existing binding that owned the interrupted invocation.
+    pub(crate) async fn rewind_live_thread(
+        &self,
+        owner: ThreadOwner,
+        binding: BindingId,
+        after: Option<String>,
+    ) -> Result<(), ProviderError> {
+        let _admission = self.admission.read().await;
+        self.ensure_admission(ProviderOperation::ThreadRewind)?;
+        if self.binding_source_status(&binding, &owner, None)? != NativeBindingStatus::Active {
+            return Err(failure(ProviderOperation::ThreadRewind, ProviderFailureKind::BindingClosed));
+        }
+        let after = after.map(forge_provider_api::CheckpointId::new).transpose()
+            .map_err(|_| failure(ProviderOperation::ThreadRewind, ProviderFailureKind::Rejected))?;
+        self.rewind_at_binding(owner, binding, after).await
+    }
+
+    async fn rewind_at_binding(
+        &self,
+        owner: ThreadOwner,
+        binding: BindingId,
+        after: Option<forge_provider_api::CheckpointId>,
+    ) -> Result<(), ProviderError> {
         // A rewind, even an uncertain one, may remove context delivered after its boundary.
-        self.session(owner.clone()).await.clear_context();
+        if let Some(host) = self.sessions.lock().await.get(&owner) {
+            host.clear_context();
+        }
         let control = OperationControl::fresh(ProviderOperation::ThreadRewind)?;
         let context = control.context();
         super::operation::observe(
@@ -2340,10 +2368,10 @@ impl ProviderBridge {
             forge_provider_api::EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(owner),
             },
-            Some(binding.id.clone()),
+            Some(binding.clone()),
             self.native.thread_rewind(
                 context.clone(),
-                &binding.id,
+                &binding,
                 forge_provider_api::ThreadRewindRequest { after },
             ),
         )

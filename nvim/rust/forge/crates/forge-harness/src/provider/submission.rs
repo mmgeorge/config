@@ -288,6 +288,7 @@ impl<'de> Deserialize<'de> for SubmissionRecord {
 enum PreparationIdentity {
     Unidentified,
     Task,
+    Question,
     EditableInput,
 }
 
@@ -297,6 +298,8 @@ pub(crate) enum SubmissionOrigin {
     QueuedInput(crate::exchange::command::InputId),
     /// Task-owned input with immutable content at its stable task input identity.
     TaskInput(crate::task::TaskInputId),
+    /// Question-owned input keeps its stable identity through provider receipt recovery.
+    QuestionInput(crate::exchange::command::InputId),
 }
 
 /// SQLite delivery journal. Commits complete before any corresponding provider write.
@@ -511,7 +514,11 @@ impl SubmissionStore {
             format_version: SUBMISSION_FORMAT_VERSION,
             revision: 0,
             attempt_id: DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())?,
-            origin: JournalOrigin::User,
+            origin: if matches!(identity, PreparationIdentity::Question) {
+                JournalOrigin::HostContinuation
+            } else {
+                JournalOrigin::User
+            },
             input_message_id,
             task_receipt: None,
             steering: None,
@@ -693,6 +700,14 @@ impl SubmissionStore {
         session_id: &str,
         input_message_id: &str,
     ) -> Result<Option<super::ProviderInput>> {
+        Ok(self.latest_input_record(session_id, input_message_id)?.map(|record| record.request.input))
+    }
+
+    pub(crate) fn latest_input_record(
+        &self,
+        session_id: &str,
+        input_message_id: &str,
+    ) -> Result<Option<SubmissionRecord>> {
         let connection = self
             .connection
             .lock()
@@ -706,11 +721,7 @@ impl SubmissionStore {
             )
             .optional()?;
         payload
-            .map(|payload| {
-                Ok(serde_json::from_str::<SubmissionRecord>(&payload)?
-                    .request
-                    .input)
-            })
+            .map(|payload| Ok(serde_json::from_str(&payload)?))
             .transpose()
     }
 
@@ -826,6 +837,9 @@ impl SubmissionStore {
             }
             SubmissionOrigin::TaskInput(id) => {
                 (Some(id.as_str().into()), PreparationIdentity::Task)
+            }
+            SubmissionOrigin::QuestionInput(id) => {
+                (Some(id.as_str().into()), PreparationIdentity::Question)
             }
         };
         self.prepare_record(request, provider, input_message_id, identity)

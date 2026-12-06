@@ -442,6 +442,19 @@ impl CheckSupervisor {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Register fixture evidence through the same result-source index as a live admission.
+    pub(crate) fn retain_admission(runner: &CheckSupervisor, payload: &[u8]) -> anyhow::Result<()> {
+        let receipt = crate::codec::from_slice::<CheckToolReceipt>(payload)?;
+        anyhow::ensure!(matches!(receipt.state, CheckToolReceiptState::Admitted));
+        runner.retain_result_source(&receipt);
+        Ok(())
+    }
+}
+
 impl CheckOwnerRuns {
     pub(crate) fn result_sources(&self) -> anyhow::Result<Vec<(String, String)>> {
         self.runner.read_result_sources(|source| {
@@ -591,10 +604,6 @@ impl CheckOwnerRuns {
                 .and_then(|()| authority.admit_mutation())
         {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
-            return Ok(());
-        }
-        if self.admitted.len() >= CAPACITY {
-            let _ = reply.send(Err(CheckOwnerFailure::Unavailable));
             return Ok(());
         }
         if *cancelled.borrow() {

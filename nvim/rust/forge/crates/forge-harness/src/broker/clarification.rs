@@ -17,6 +17,12 @@ impl HarnessBroker {
         self.report_lost_questions(&lost).map(drop)
     }
 
+    /// End the interrupted tool waits while keeping replies already committed by the user.
+    pub(crate) fn interrupt_chat_questions(&mut self, exchange_id: &str) -> Result<()> {
+        let lost = self.questions.interrupt_chat(exchange_id)?;
+        self.report_lost_questions(&lost).map(drop)
+    }
+
     /// Retire the questions of the running or latest exchange without reporting them yet.
     ///
     /// A task command revokes delivery before it collects the turn, but whether its task
@@ -167,11 +173,13 @@ impl HarnessBroker {
                 )?;
                 self.store.save_interaction_question(&exchange, self.clock.now_ms())?;
                 admission.clarification = Some(ClarificationContext::Interaction);
-                self.stage_foreground_interaction(
+                let source = crate::provider::ExchangeId::from(exchange.id);
+                self.stage_selected_foreground_interaction(
                     &text,
                     self.task_prompt_mode()?,
                     None,
                     ProviderInput::new(prompt),
+                    Some(&source),
                 )?
             }
             InputSubmissionTarget::PlanReview { id, .. } => {

@@ -679,6 +679,7 @@ impl ExchangeDriver {
         let mut broker = broker.lock().await;
         let mut stops_work = false;
         let mut quiescence = None;
+        let mut stopped_steers = Vec::new();
         // A Stop sends the provider's own interrupt and keeps the provider, in every state of
         // the turn: a command running or finished, a background terminal, a send the provider
         // has not answered, an unanswered steer, and an opening provider. What the interrupt
@@ -763,6 +764,15 @@ impl ExchangeDriver {
             let task = task?;
             let native_children = native_children?;
             let mut input = Vec::new();
+            if restore && !active && !stops_work && self.execution_state == ExecutionState::Ready
+                && let Some(update) = services.input.drain_idle_stop_drafts(id.as_str())?
+            {
+                return Ok((
+                    CommandOutcome::Cancelled(CancellationOutcome::Stopped),
+                    observed,
+                    vec![update],
+                ));
+            }
             if !stops_work
                 && pause.is_none()
                 && matches!(
@@ -801,9 +811,10 @@ impl ExchangeDriver {
                     .transpose()?
                     .flatten()
                 {
-                    if let Some(retracted) = services.input.retract(
+                    if let Some(retracted) = services.input.retract_for_stop(
                         &input_id,
                         crate::input::InputDeliveryGuard::Receipt(&submission),
+                        id.as_str(),
                     )? {
                         restored_input = Some(input_id);
                         input.push(retracted);
@@ -814,9 +825,10 @@ impl ExchangeDriver {
                         .as_ref()
                         .and_then(InputDeliveryRun::preparing_user_prompt)
                 {
-                    if let Some(retracted) = services.input.retract(
+                    if let Some(retracted) = services.input.retract_for_stop(
                         preparing.id.as_str(),
                         crate::input::InputDeliveryGuard::Claimed(preparing.revision),
+                        id.as_str(),
                     )? {
                         input.push(retracted);
                     }
@@ -853,11 +865,18 @@ impl ExchangeDriver {
                 } else {
                     None
                 };
-                input.push(services.input.suspend_for_stop(
-                    id.as_str(),
-                    unproven.as_deref(),
-                    interrupted.as_ref(),
-                )?);
+                let update = if restore {
+                    let (update, steers) = services.input.suspend_and_return_stop_drafts(
+                        id.as_str(), unproven.as_deref(), interrupted.as_ref(),
+                    )?;
+                    stopped_steers = steers;
+                    update
+                } else {
+                    services.input.suspend_for_stop(
+                        id.as_str(), unproven.as_deref(), interrupted.as_ref(),
+                    )?
+                };
+                input.push(update);
             }
             let (outcome, mut events) = if stops_work {
                 let unrecorded_provider_work = state
@@ -959,6 +978,8 @@ impl ExchangeDriver {
                     children,
                     quiescence,
                     publications: services.publications.clone(),
+                    drafts: (restore && result.is_ok())
+                        .then(|| services.input.collect_stop_drafts(id.as_str(), stopped_steers)),
                 },
                 services.permissions.clone(),
                 session_id.clone(),
@@ -1174,7 +1195,7 @@ impl ExchangeDriver {
             {
                 Ok(Some(progress)) => {
                     trace.record(session_id, "exchange.question_input.applied", serde_json::json!({
-                    "question_revision":progress.revision,"admitted":progress.admitted,"remaining":progress.remaining,"update_step":step,
+                    "question_revision":progress.revision,"acknowledged":progress.acknowledged,"update_step":step,
                 }));
                 }
                 Ok(None) => {}

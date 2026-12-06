@@ -63,6 +63,9 @@ pub struct TaskSnapshot {
     pub turn: Option<TaskTurn>,
     /// Deduplicate model observations independently of local-work reservation source turns.
     pub observed_turn: Option<TaskTurnId>,
+    /// Accumulate the current exchange's progress until its close spends the allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) exchange_progress: Option<super::close::TaskExchangeProgress>,
     #[serde(flatten)]
     pub workflow: WorkflowSnapshot,
 }
@@ -167,6 +170,12 @@ impl Task {
     /// Create an owned adapter draft; edits cannot affect committed state.
     pub(crate) fn draft(&self) -> TaskSnapshot {
         self.lifecycle.snapshot().clone()
+    }
+
+    /// Check whether this task has progress to settle at the exchange's close.
+    pub(crate) fn owns_exchange_progress(&self, exchange_id: &str) -> bool {
+        let task = self.lifecycle.snapshot();
+        task.exchange_progress.as_ref().is_some_and(|progress| progress.belongs_to(task, exchange_id))
     }
 
     /// Move an owned task into its editable snapshot.
@@ -573,6 +582,7 @@ impl TaskSnapshot {
             entry: None,
             turn: None,
             observed_turn: None,
+            exchange_progress: None,
             workflow: WorkflowSnapshot::Goal {
                 goal: GoalSnapshot {
                     objective,
@@ -598,6 +608,7 @@ impl TaskSnapshot {
             entry: None,
             turn: None,
             observed_turn: None,
+            exchange_progress: None,
             workflow: WorkflowSnapshot::Plan {
                 plan: Box::new(PlanSnapshot {
                     artifact,
@@ -625,6 +636,7 @@ impl TaskSnapshot {
             entry: None,
             turn: None,
             observed_turn: None,
+            exchange_progress: None,
             workflow: WorkflowSnapshot::Implement {
                 execution: Box::new(ExecutionSnapshot {
                     title,

@@ -39,6 +39,8 @@ use crate::{
 pub(crate) struct InputDeliveryOffer {
     /// Exact queued revision selected at the owner mutation boundary.
     pub(crate) input: InputRevision,
+    /// Pending work selected directly from its owning domain state.
+    pub(crate) direct: Option<Box<InputMessage>>,
     /// Exclude overlapping root execution before the owner claims the input.
     pub(crate) execution: ExecutionPermit,
     /// Preserve control-before-generation lock order during the remaining migration.
@@ -49,6 +51,7 @@ pub(crate) struct InputDeliveryOffer {
 pub(crate) struct SteeringDeliveryOffer {
     /// Exact queued revision selected at the owner mutation boundary.
     pub(crate) input: InputRevision,
+    pub(crate) direct: Option<Box<InputMessage>>,
     /// Preserve control-before-generation ordering throughout preparation.
     pub(crate) control: OwnedSemaphorePermit,
     /// Keep admission ordered until the selected queue owns this steering message.
@@ -120,7 +123,7 @@ impl SteeringDispatchTarget {
 }
 
 enum InputDestination {
-    Foreground,
+    Foreground { check_owner: Option<crate::provider::ExchangeId> },
     Steering {
         target: SteeringDispatchTarget,
         order: Option<OwnedSemaphorePermit>,
@@ -137,7 +140,7 @@ impl InputDestination {
             return Ok(InputDispatchActivity::Active);
         }
         Ok(match self {
-            Self::Foreground => InputDispatchActivity::Active,
+            Self::Foreground { .. } => InputDispatchActivity::Active,
             Self::Steering { target, .. } => {
                 if target.parent.is_open() {
                     InputDispatchActivity::Active
@@ -169,12 +172,35 @@ pub(super) struct InputDeliveryRun {
 }
 
 impl InputDeliveryRun {
+    pub(super) fn direct_task(&self) -> bool {
+        self.message.route().is_none()
+            && matches!(self.message.purpose, crate::input::InputPurpose::TaskEntry { .. }
+                | crate::input::InputPurpose::TaskContinuation { .. })
+    }
+
+    fn direct_source(&self) -> bool {
+        self.direct_task()
+            || self.message.route().is_none()
+                && matches!(self.message.purpose, crate::input::InputPurpose::QuestionContinuation { .. }
+                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
+                    | crate::input::InputPurpose::Clarification { .. }
+                    | crate::input::InputPurpose::Question { .. })
+    }
+
+    pub(super) fn fail_direct_source(&self, services: &OwnerServices) -> Result<(), super::input_receipts::InputReceiptError> {
+        if self.direct_source() {
+            super::input_receipts::fail_direct_source(services, &self.message.purpose, self.input.id.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Install identified delivery and owned capabilities before starting preparation I/O.
     pub(super) fn start(
         message: InputMessage,
         execution: ExecutionPermit,
         control: OwnedSemaphorePermit,
         messages: Option<MessageSender>,
+        check_owner: Option<crate::provider::ExchangeId>,
         services: &OwnerServices,
     ) -> Self {
         Self::start_preparation(
@@ -183,7 +209,7 @@ impl InputDeliveryRun {
             control,
             messages,
             services,
-            InputDestination::Foreground,
+            InputDestination::Foreground { check_owner },
         )
     }
 
@@ -293,7 +319,7 @@ impl InputDeliveryRun {
     pub(super) fn preparing_user_prompt(&self) -> Option<&InputRevision> {
         (self.preparing()
             && self.message.is_direct_prompt()
-            && matches!(self.destination, InputDestination::Foreground))
+            && matches!(self.destination, InputDestination::Foreground { .. }))
         .then_some(&self.input)
     }
 
@@ -633,7 +659,7 @@ impl InputDeliveryRun {
                     | crate::input::InputPurpose::User
                     | crate::input::InputPurpose::CheckResult { .. }
                     | crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::WorkflowContinuation { .. }
+                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                     | crate::input::InputPurpose::TaskEntry { .. }
                     | crate::input::InputPurpose::TaskContinuation { .. } => {
                         crate::provider::ProviderInput::from_message(&self.message)
@@ -648,12 +674,19 @@ impl InputDeliveryRun {
                     | crate::input::InputPurpose::TaskContinuation { id, .. } => {
                         SubmissionOrigin::TaskInput(id.clone())
                     }
+                    crate::input::InputPurpose::QuestionContinuation { .. }
+                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
+                    | crate::input::InputPurpose::Clarification { .. }
+                    | crate::input::InputPurpose::Question { .. }
+                        if self.direct_source() => {
+                        SubmissionOrigin::QuestionInput(self.input.id.clone())
+                    }
                     crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::User
                     | crate::input::InputPurpose::CheckResult { .. }
                     | crate::input::InputPurpose::Question { .. }
                     | crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::WorkflowContinuation { .. } => {
+                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } => {
                         SubmissionOrigin::QueuedInput(self.input.id.clone())
                     }
                 };
@@ -715,15 +748,24 @@ impl InputDeliveryRun {
                         services,
                     );
                 }
-                let input = receipts
-                    .apply(
+                let input = if self.direct_source() {
+                    receipts.register_direct(
+                        self.input.clone(), submission.clone(), self.message.clone(),
+                        if matches!(self.destination, InputDestination::Steering { .. }) {
+                            crate::input::InputRoute::Steering
+                        } else {
+                            crate::input::InputRoute::Turn
+                        }, services,
+                    )
+                } else {
+                    receipts.apply(
                         InputReceiptFact::Prepared {
                             input: self.input.clone(),
                             submission: submission.clone(),
                         },
                         services,
                     )
-                    .map_err(|error| OperationFailure::Domain(error.into()))?;
+                }.map_err(|error| OperationFailure::Domain(error.into()))?;
                 if matches!(
                     submission
                         .record()
@@ -805,7 +847,7 @@ impl InputDeliveryRun {
                         | crate::input::InputPurpose::CheckResult { .. }
                         | crate::input::InputPurpose::Question { .. }
                         | crate::input::InputPurpose::QuestionContinuation { .. }
-                        | crate::input::InputPurpose::WorkflowContinuation { .. }
+                        | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                         | crate::input::InputPurpose::TaskContinuation { .. } => {
                             crate::provider::SteeringInput::User {
                                 text: message.text,
@@ -835,12 +877,16 @@ impl InputDeliveryRun {
                     });
                 }
                 let (publication, stream) = crate::broker::publication::channel();
+                let InputDestination::Foreground { check_owner } = &self.destination else {
+                    unreachable!("steering retains its own delivery stage");
+                };
                 let transaction = broker
                     .begin_queued_input_dispatch(
                         message,
                         submission.clone(),
                         attachments,
                         publication,
+                        check_owner.clone(),
                     )
                     .map_err(OperationFailure::Domain)?;
                 let id = uuid::Uuid::new_v4();
@@ -1177,7 +1223,7 @@ impl InputDeliveryRun {
             {
                 target.engine.get().cloned()
             }
-            (InputDestination::Foreground, _) | (InputDestination::Steering { .. }, _) => None,
+            (InputDestination::Foreground { .. }, _) | (InputDestination::Steering { .. }, _) => None,
         };
         let mut retained = self
             .transition
@@ -1264,36 +1310,20 @@ impl InputDeliveryRun {
         &self,
         services: &OwnerServices,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
-        if matches!(self.destination, InputDestination::Foreground) {
+        if matches!(self.destination, InputDestination::Foreground { .. }) {
             return Ok(None);
         }
-        if !crate::input::input_purpose_is_current(
-            &services.tasks,
-            &services.questions,
-            &self.message.purpose,
-            &services.root,
-            services.observer.session_id(),
-        )
-        .map_err(|error| OperationFailure::Domain(error.into()))?
+        if !super::question_input::delivery_is_current(services, &self.message, self.direct_source())
+            .map_err(OperationFailure::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));
         }
-        let queue = services
-            .input_store(self.input.id.as_str())
-            .map_err(OperationFailure::Domain)?
-            .snapshot()
-            .map_err(OperationFailure::Domain)?;
-        let ready = services
-            .observer
-            .input_readiness()
-            .map_err(OperationFailure::Domain)?;
-        Ok((queue.suspended
-            && !matches!(
-                self.message.purpose,
-                crate::input::InputPurpose::Question { .. }
-            )
+        let suspended = !self.direct_source() && !self.message.purpose.runs_while_queue_paused()
+            && services.input_store(self.input.id.as_str())
+                .and_then(crate::input::SessionInputQueue::snapshot)
+                .map_err(OperationFailure::Domain)?.suspended;
+        Ok((suspended
             || *services.cancellation.subscribe().borrow()
-            || !ready.turn_offer_gates().admit(&self.message)
             || services.tasks.configuration_is_uncertain())
         .then_some(InputAbandonment::Paused))
     }
@@ -1311,7 +1341,7 @@ impl InputDeliveryRun {
             | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
             InputAbandonment::Cancelled | InputAbandonment::Superseded => None,
         };
-        let input = services
+        let input = if self.direct_source() { None } else { services
             .input_store(self.input.id.as_str())
             .map_err(OperationFailure::Domain)?
             .delivery_if_current(
@@ -1321,7 +1351,7 @@ impl InputDeliveryRun {
                 None,
                 None,
             )
-            .map_err(OperationFailure::Domain)?;
+            .map_err(OperationFailure::Domain)? };
         self.release_steering_order(services);
         Ok(InputDeliveryProgress::Finished {
             events: Vec::new(),
@@ -1348,6 +1378,8 @@ impl InputDeliveryRun {
                     services,
                 )
                 .map_err(|error| OperationFailure::Domain(error.into()))?
+        } else if self.direct_source() {
+            None
         } else {
             let store = services
                 .input_store(self.input.id.as_str())
@@ -1387,16 +1419,14 @@ impl InputDeliveryRun {
         services: &OwnerServices,
         owner_closed: bool,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
-        let snapshot = services
+        let snapshot = (!self.direct_source()).then(|| services
             .input_store(self.input.id.as_str())
-            .map_err(OperationFailure::Domain)?
-            .snapshot()
+            .and_then(crate::input::SessionInputQueue::snapshot))
+            .transpose()
             .map_err(OperationFailure::Domain)?;
-        let current = snapshot
-            .messages
-            .iter()
-            .find(|message| message.id == self.input.id.as_str());
-        if current.is_none_or(|message| message.delivery() != InputDelivery::Delivering) {
+        if snapshot.as_ref().is_some_and(|snapshot| !snapshot.messages.iter().any(|message| {
+            message.id == self.input.id.as_str() && message.delivery() == InputDelivery::Delivering
+        })) {
             return Ok(Some(InputAbandonment::Superseded));
         }
         if *services.cancellation.subscribe().borrow() {
@@ -1405,17 +1435,11 @@ impl InputDeliveryRun {
         if owner_closed {
             return Ok(Some(InputAbandonment::Shutdown));
         }
-        if snapshot.suspended && !self.message.purpose.runs_while_queue_paused() {
+        if snapshot.is_some_and(|snapshot| snapshot.suspended) && !self.message.purpose.runs_while_queue_paused() {
             return Ok(Some(InputAbandonment::Paused));
         }
-        if !crate::input::input_purpose_is_current(
-            &services.tasks,
-            &services.questions,
-            &self.message.purpose,
-            &services.root,
-            services.observer.session_id(),
-        )
-        .map_err(|error| OperationFailure::Domain(error.into()))?
+        if !super::question_input::delivery_is_current(services, &self.message, self.direct_source())
+            .map_err(OperationFailure::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));
         }
@@ -1448,7 +1472,7 @@ impl InputDeliveryRun {
             }
             DeliveryKind::ConfigurationOnly => self.stage = DeliveryStage::Local,
             DeliveryKind::Prompt => {
-                if matches!(self.destination, InputDestination::Foreground) && !self.collected {
+                if matches!(self.destination, InputDestination::Foreground { .. }) && !self.collected {
                     self.collect(ChildCollectionPolicy::Preserve, services);
                     return;
                 }

@@ -24,12 +24,28 @@ pub(crate) struct ConversationRewind {
     native: Option<NativeRewind>,
 }
 
+pub(crate) struct StoppedOpeningRewind {
+    conversation: ConversationRewind,
+    binding: forge_provider_api::BindingId,
+    inputs: Vec<String>,
+}
+
+impl StoppedOpeningRewind {
+    pub(crate) async fn run(&mut self) -> Result<()> {
+        self.conversation.run_on_binding(Some(&self.binding)).await
+    }
+}
+
 impl ConversationRewind {
     /// Rewind the provider conversation before host history records the rollback.
     ///
     /// The native request is idempotent, so a failed or uncertain attempt leaves the rollback
     /// uncommitted and a later attempt repeats the same rewind.
     pub(crate) async fn run(&mut self) -> Result<()> {
+        self.run_on_binding(None).await
+    }
+
+    async fn run_on_binding(&mut self, stopped: Option<&forge_provider_api::BindingId>) -> Result<()> {
         anyhow::ensure!(
             foreground_failure::same_retraction_task(
                 self.goal_controller.current()?.as_ref(),
@@ -38,12 +54,14 @@ impl ConversationRewind {
             "task changed before conversation rewind"
         );
         if let Some(native) = &self.native {
-            self.provider
-                .thread_rewind(native.request.clone(), native.after.clone())
-                .await
-                .map_err(|error| {
-                    anyhow::Error::new(error).context("provider conversation rewind failed")
-                })?;
+            let result = if let Some(binding) = stopped {
+                self.provider.rewind_live_thread(
+                    native.request.owner()?, binding.clone(), native.after.clone(),
+                ).await
+            } else {
+                self.provider.thread_rewind(native.request.clone(), native.after.clone()).await
+            };
+            result.context("provider conversation rewind failed")?;
         }
         Ok(())
     }
@@ -151,6 +169,76 @@ impl HarnessBroker {
         &mut self,
         rewind: ConversationRewind,
     ) -> Result<Vec<SessionEvent>> {
+        self.commit_conversation_rewind_with_task(rewind, true)
+    }
+
+    /// An early Stop removes provider history without changing the paused task.
+    pub(crate) fn commit_stopped_opening_rewind(
+        &mut self,
+        stopped: StoppedOpeningRewind,
+        operation: &str,
+    ) -> Result<Vec<SessionEvent>> {
+        let mut events = self.commit_conversation_rewind_with_task(stopped.conversation, false)?;
+        let inputs = stopped.inputs.iter().map(String::as_str).collect::<Vec<_>>();
+        let [opening, ..] = inputs.as_slice() else {
+            anyhow::bail!("early Stop rewind lost its opening input");
+        };
+        if let Some(update) = self.observer.input.return_rewound_opening(operation, opening, &inputs)? {
+            events.push(self.event("input_changed", serde_json::to_value(update)?)?);
+        }
+        Ok(events)
+    }
+
+    pub(super) fn prepare_stopped_opening_rewind(
+        &mut self,
+        exchange: &Exchange,
+        scope: &crate::provider::InvocationScope,
+        unread: &[&str],
+    ) -> Result<Option<StoppedOpeningRewind>> {
+        let [opening] = exchange.turn.as_slice() else {
+            return Ok(None);
+        };
+        if !self.capability.native_conversation_rewind
+            || exchange.state() != ExchangeState::Cancelled
+            || !matches!(exchange.opening, crate::exchange::ExchangeOpening::User { .. })
+            || &opening.provider().scope != scope
+            || exchange.tools().next().is_some()
+            || opening.messages().iter().any(|message| {
+                matches!(message.kind(), crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown)
+                    && !message.text.is_empty()
+            })
+        {
+            return Ok(None);
+        }
+        let Some(opening_id) = &exchange.input_message_id else {
+            return Ok(None);
+        };
+        let Some(binding) = self.provider.ready_binding(&scope.owner()) else {
+            return Ok(None);
+        };
+        let conversation = self.prepare_conversation_rewind(&json!({"rollback": {
+            "scope": "conversation", "exchange_id": exchange.id, "latest_exchange_id": exchange.id,
+        }}), false)?;
+        if conversation.native.is_none() {
+            return Ok(None);
+        }
+        let mut inputs = vec![opening_id.clone()];
+        inputs.extend(exchange.input_nodes().filter(|input| {
+            input.id != *opening_id && input.consumption.is_consumed()
+                && input.submission_id.is_some()
+                && matches!(&input.intent, crate::exchange::InputIntent::User {
+                    content: crate::input::UserInputContent::UserText { .. },
+                })
+        }).map(|input| input.id.clone()));
+        inputs.extend(unread.iter().map(|id| (*id).to_owned()));
+        Ok(Some(StoppedOpeningRewind { conversation, binding, inputs }))
+    }
+
+    fn commit_conversation_rewind_with_task(
+        &mut self,
+        rewind: ConversationRewind,
+        restore_task: bool,
+    ) -> Result<Vec<SessionEvent>> {
         anyhow::ensure!(
             self.session.id == rewind.session_id
                 && Arc::ptr_eq(&self.provider, &rewind.provider)
@@ -174,14 +262,24 @@ impl HarnessBroker {
             .context("rollback requires settled child work")?;
         let mut session = self.session.clone();
         self.apply_rewound_conversation(&mut session, rewind.native.as_ref())?;
-        self.task_controller.commit_rollback(
-            &mut self.store,
-            rewind.expected_task.as_ref().map(|task| &task.revision),
-            &session,
-            &exchanges,
-            &rewind.exchanges,
-            self.clock.now_ms(),
-        )?;
+        if restore_task {
+            self.task_controller.commit_rollback(
+                &mut self.store,
+                rewind.expected_task.as_ref().map(|task| &task.revision),
+                &session,
+                &exchanges,
+                &rewind.exchanges,
+                self.clock.now_ms(),
+            )?;
+        } else {
+            self.task_controller.with_task_snapshot(|task| {
+                anyhow::ensure!(
+                    foreground_failure::same_retraction_task(task.as_ref(), rewind.expected_task.as_ref()),
+                    "task changed during early Stop rewind"
+                );
+                self.store.record_rollback(&session, &rewind.exchanges)
+            })?;
+        }
         session.active_task = self.task_controller.current()?;
         self.session = session;
         self.context_usage_fresh = false;

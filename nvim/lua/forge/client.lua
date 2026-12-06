@@ -201,6 +201,22 @@ local function queue_ready_request(client, id)
   pump_admission(client)
 end
 
+local composer_input_method = {
+  ["session.input.apply"] = true, ["session.turn.cancel"] = true, ["session.turn.interrupt"] = true,
+}
+
+-- Stop uses reserved transport capacity, but it must follow any earlier composer submission
+-- for its session. Admission schedules the write, so the sender can release the next request
+-- without waiting for a reply to the earlier one.
+local function awaits_composer_write(client, id, pending)
+  if not pending.session_id or not composer_input_method[pending.method] then return false end
+  for earlier_id, earlier in pairs(client.pending) do
+    if earlier_id < id and earlier.session_id == pending.session_id and not earlier.admitted
+      and composer_input_method[earlier.method] then return true end
+  end
+  return false
+end
+
 pump_admission = function(client)
   if client.draining or exiting then return end
   local index = 1
@@ -212,7 +228,8 @@ pump_admission = function(client)
     local control = pending and contract.method_policy(pending.method).admission == "control"
     if not pending then
       table.remove(client.admission_queue, index)
-    elseif control or ordinary < max_active_requests - reserved_control_requests then
+    elseif (control or ordinary < max_active_requests - reserved_control_requests)
+      and not awaits_composer_write(client, id, pending) then
       table.remove(client.admission_queue, index)
       pending.admitted = true
       local start = pending.start

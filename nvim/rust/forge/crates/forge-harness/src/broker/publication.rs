@@ -73,6 +73,7 @@ pub(crate) enum LiveUpdate {
         event: Box<HarnessEvent>,
         read_source_start: Option<usize>,
         native_input: Option<crate::exchange::NativeInputHistoryEdit>,
+        confirmed_resumed_steering: bool,
         turn_metadata: Option<crate::turn::TurnMetadataEdit>,
         tool_output: Option<Box<crate::exchange::ToolOutputAppend>>,
         tool_output_replacement: Option<Box<crate::exchange::ToolOutputReplacement>>,

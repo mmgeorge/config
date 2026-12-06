@@ -4,21 +4,14 @@ use forge_protocol::{message::SessionEvent, outbound::MessageSender};
 use tokio::time::Instant;
 
 use super::services::OwnerServices;
-use crate::input::{
-    InputAction, InputIntent, InputMessage, InputOperation, InputPurpose, InputRejection,
-    InputUpdate,
-};
+use crate::input::{InputIntent, InputMessage, InputPurpose};
 
-const ADMISSION_BUDGET: usize = 8;
-
-/// Describe bounded internal scheduling progress, independently of native input delivery.
+/// Report which question revision and receipts the owner reconciled.
 pub(crate) struct QuestionInputProgress {
     /// Current committed question-list revision after this update step.
     pub(crate) revision: u64,
-    /// Number of durable reply/continuation admissions acknowledged in this step.
-    pub(crate) admitted: usize,
-    /// More eligible internal input remains; no caller command is enqueued to process it.
-    pub(crate) remaining: bool,
+    /// Number of accepted replies removed from the outbox during recovery.
+    pub(crate) acknowledged: usize,
 }
 
 /// Retain automatic question scheduling and notification deduplication on the exchange owner.
@@ -45,7 +38,7 @@ impl QuestionInputs {
         self.requested = true;
     }
 
-    /// Apply at most one bounded batch and retain retry policy without blocking native work.
+    /// Reconcile durable receipts and keep the retry deadline off the native delivery path.
     pub(super) fn update(
         &mut self,
         services: &OwnerServices,
@@ -60,8 +53,8 @@ impl QuestionInputs {
         }
         let result = self.reconcile(services, messages);
         match &result {
-            Ok(progress) => {
-                self.requested = progress.remaining;
+            Ok(_) => {
+                self.requested = false;
                 self.retry_at = None;
             }
             Err(_) => {
@@ -74,8 +67,7 @@ impl QuestionInputs {
     /// Observe changes and bounded retry readiness without retaining any domain lock while waiting.
     ///
     /// A committed question change requests reconciliation in the same poll that observes it.
-    /// Answers can enter the outbox without passing through owner intake, such as when a waiting
-    /// `question_ask` ends without returning them, and only this request admits them.
+    /// An abandoned `question_ask` can move an answer to the outbox outside owner intake.
     pub(super) async fn next(&mut self, changes: &mut tokio::sync::watch::Receiver<u64>) {
         if self.requested {
             match self.retry_at {
@@ -91,98 +83,78 @@ impl QuestionInputs {
         }
     }
 
-    /// Commit durable input before acknowledging its question source; recover retries through that receipt.
+    /// Reconcile the outbox with the provider receipts and publish the current question revision.
     fn reconcile(
         &mut self,
         services: &OwnerServices,
         messages: Option<&MessageSender>,
     ) -> Result<QuestionInputProgress, QuestionInputError> {
-        let mut admitted = 0;
+        let mut acknowledged = 0;
         for message in services
             .questions
             .outbox()
             .map_err(QuestionInputError::QuestionState)?
-            .into_iter()
-            .take(ADMISSION_BUDGET)
         {
-            let id = message.id.clone();
-            let update = admit(
-                services,
-                format!("question:{}", message.id),
-                InputMessage::queued(crate::input::InputDraft {
-                    id: message.id,
-                    text: message.text,
-                    purpose: InputPurpose::Question {
-                        content_revision: Some(message.reply.revision),
-                        question_id: message.question_id,
-                        task_id: message.task_id,
-                        message_kind: message.kind,
-                        reply: message.reply,
-                        additional_replies: message.additional_replies,
-                    },
-                    attachments: Vec::new(),
-                    config: None,
-                    intent: InputIntent::Auto,
-                }),
-            )?;
-            publish_input(services, messages, &id, update)?;
-            services
-                .questions
-                .admitted(&id)
-                .map_err(QuestionInputError::QuestionState)?;
-            admitted += 1;
+            let record = services
+                .submissions
+                .latest_input_record(services.observer.session_id(), &message.id)
+                .map_err(QuestionInputError::InputState)?;
+            if record.is_some_and(|record| {
+                matches!(
+                    record.delivery,
+                    crate::provider::submission::SubmissionState::Accepted { .. }
+                )
+            }) {
+                services
+                    .questions
+                    .admitted(&message.id)
+                    .map_err(QuestionInputError::QuestionState)?;
+                acknowledged += 1;
+            }
+        }
+        for message in services
+            .questions
+            .clarification_outbox()
+            .map_err(QuestionInputError::QuestionState)?
+        {
+            if directed_delivery_settled(services, &message.id)
+                .map_err(QuestionInputError::InputState)?
+                || !delivery_is_current(services, &message, false)
+                    .map_err(QuestionInputError::QuestionState)?
+            {
+                services
+                    .questions
+                    .retire_targeted_clarification(&message.id)
+                    .map_err(QuestionInputError::QuestionState)?;
+            }
+        }
+        if let Some(input) = services
+            .questions
+            .explicit_continuation()
+            .map_err(QuestionInputError::QuestionState)?
+        {
+            let settled = directed_delivery_settled(services, input.id.as_str())
+                .map_err(QuestionInputError::InputState)?;
+            if settled
+                || !services
+                    .questions
+                    .workflow_continuation_is_current(&input.exchange)
+                    .map_err(QuestionInputError::QuestionState)?
+            {
+                services
+                    .questions
+                    .retire_explicit_continuation(input.id.as_str())
+                    .map_err(QuestionInputError::QuestionState)?;
+            }
         }
 
-        // Required decisions and unacknowledged replies gate chat continuation admission.
-        for exchange in services
-            .questions
-            .ready_chat_continuations()
-            .map_err(QuestionInputError::QuestionState)?
-            .into_iter()
-            .take(ADMISSION_BUDGET - admitted)
-        {
-            let original = crate::storage::HistoryReader::current(&services.root)
-                .map_err(QuestionInputError::SourceState)?
-                .load_exchange(&exchange)
-                .map_err(QuestionInputError::SourceState)?
-                .ok_or(QuestionInputError::SourceMissing)?;
-            let id = format!("question-continuation:{exchange}");
-            // The original request is the user's own words; the fixed instruction says to
-            // continue it with the recorded answers.
-            let turn = forge_provider_api::forge::TurnInput::new(
-                forge_provider_api::forge::TurnKind::QuestionsResolved {
-                    original: crate::provider::parse_user_input(&original.prompt),
-                },
-            );
-            let update = admit(
-                services,
-                id.clone(),
-                InputMessage::queued(crate::input::InputDraft {
-                    id,
-                    text: turn.label(),
-                    purpose: InputPurpose::QuestionContinuation {
-                        exchange_id: exchange.clone(),
-                    },
-                    attachments: Vec::new(),
-                    config: None,
-                    intent: InputIntent::Queue,
-                })
-                .with_turn(turn),
-            )?;
-            let id = format!("question-continuation:{exchange}");
-            publish_input(services, messages, &id, update)?;
-            services
-                .questions
-                .chat_continuation_admitted(&exchange)
-                .map_err(QuestionInputError::QuestionState)?;
-            admitted += 1;
-        }
         let snapshot = services
             .questions
             .snapshot()
             .map_err(QuestionInputError::QuestionState)?;
         let revision = snapshot.revision;
         if self.published_revision != Some(revision) {
+            services.input.changed.notify_one();
             services.publications.publish_once(
                 super::publication::PublicationOrigin::Questions(revision),
                 SessionEvent {
@@ -194,22 +166,222 @@ impl QuestionInputs {
             )?;
             self.published_revision = Some(revision);
         }
-        let remaining = !services
-            .questions
-            .outbox()
-            .map_err(QuestionInputError::QuestionState)?
-            .is_empty()
-            || !services
-                .questions
-                .ready_chat_continuations()
-                .map_err(QuestionInputError::QuestionState)?
-                .is_empty();
         Ok(QuestionInputProgress {
             revision,
-            admitted,
-            remaining,
+            acknowledged,
         })
     }
+}
+
+fn directed_delivery_settled(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
+    use crate::provider::submission::SubmissionState;
+    Ok(services
+        .submissions
+        .latest_input_record(services.observer.session_id(), id)?
+        .is_some_and(|record| match record.delivery {
+            SubmissionState::Accepted { .. } | SubmissionState::Discarded => true,
+            SubmissionState::Cancelled => !record.returns_to_queue(),
+            SubmissionState::Prepared | SubmissionState::Sending { .. } => false,
+        }))
+}
+
+/// Select a committed reply under its original operation identity.
+pub(super) fn pending_reply(
+    services: &OwnerServices,
+    active: Option<&crate::provider::InvocationScope>,
+    in_flight: impl Fn(&str) -> bool,
+) -> anyhow::Result<Option<InputMessage>> {
+    use crate::provider::submission::SubmissionState;
+    let outbox = services.questions.outbox_for_delivery(active.is_some())?;
+    if outbox.is_empty() {
+        return Ok(None);
+    }
+    let task = services.tasks.current()?;
+    for message in outbox {
+        if in_flight(&message.id)
+            || message.task_id.as_deref().is_some_and(|task_id| {
+                task.as_ref()
+                    .is_none_or(|current| current.id.as_str() != task_id)
+            })
+        {
+            continue;
+        }
+        let receipt = services
+            .submissions
+            .latest_input_record(services.observer.session_id(), &message.id)?;
+        if receipt.is_some_and(|record| match record.delivery {
+            SubmissionState::Sending { .. }
+            | SubmissionState::Accepted { .. }
+            | SubmissionState::Discarded => true,
+            SubmissionState::Cancelled => match record.steering_target() {
+                Some((scope, _)) => Some(scope) == active,
+                None => !record.returns_to_queue(),
+            },
+            SubmissionState::Prepared => false,
+        }) {
+            continue;
+        }
+        return Ok(Some(InputMessage::queued(crate::input::InputDraft {
+            id: message.id,
+            text: message.text,
+            purpose: InputPurpose::Question {
+                content_revision: Some(message.reply.revision),
+                question_id: message.question_id,
+                task_id: message.task_id,
+                message_kind: message.kind,
+                reply: message.reply,
+                additional_replies: message.additional_replies,
+            },
+            attachments: Vec::new(),
+            config: None,
+            intent: InputIntent::Auto,
+        })));
+    }
+    Ok(None)
+}
+
+/// Recheck ownership at dispatch, including replies retained across an exchange interrupt.
+pub(super) fn delivery_is_current(
+    services: &OwnerServices,
+    message: &InputMessage,
+    direct: bool,
+) -> anyhow::Result<bool> {
+    if direct && matches!(message.purpose, InputPurpose::Question { .. }) {
+        return Ok(services
+            .questions
+            .outbox()?
+            .iter()
+            .any(|reply| reply.id == message.id));
+    }
+    if direct
+        && matches!(message.purpose, InputPurpose::Clarification { .. })
+        && !services
+            .questions
+            .clarification_outbox()?
+            .iter()
+            .any(|entry| entry.id == message.id)
+    {
+        return Ok(false);
+    }
+    if direct
+        && matches!(
+            message.purpose,
+            InputPurpose::ExplicitQuestionContinuation { .. }
+        )
+        && !services
+            .questions
+            .explicit_continuation()?
+            .is_some_and(|input| input.id.as_str() == message.id)
+    {
+        return Ok(false);
+    }
+    Ok(crate::input::input_purpose_is_current(
+        &services.tasks,
+        &services.questions,
+        &message.purpose,
+        &services.root,
+        services.observer.session_id(),
+    )?)
+}
+
+/// A plan or exchange clarification uses its existing discussion model and exact target.
+pub(super) fn pending_clarification(
+    services: &OwnerServices,
+) -> anyhow::Result<Option<InputMessage>> {
+    for message in services.questions.clarification_outbox()? {
+        if directed_delivery_ready(services, &message.id)?
+            && delivery_is_current(services, &message, false)?
+        {
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
+}
+
+/// Build the reserved question continuation only while its original source still owns it.
+pub(super) fn pending_explicit_continuation(
+    services: &OwnerServices,
+) -> anyhow::Result<Option<InputMessage>> {
+    let Some(input) = services.questions.explicit_continuation()? else {
+        return Ok(None);
+    };
+    if !services
+        .questions
+        .workflow_continuation_is_current(&input.exchange)?
+        || !directed_delivery_ready(services, input.id.as_str())?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        InputMessage::queued(crate::input::InputDraft {
+            id: input.id.as_str().into(),
+            text: input.instruction.label(),
+            purpose: InputPurpose::ExplicitQuestionContinuation {
+                exchange: input.exchange,
+            },
+            attachments: Vec::new(),
+            config: None,
+            intent: InputIntent::Auto,
+        })
+        .with_turn(input.instruction),
+    ))
+}
+
+fn directed_delivery_ready(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
+    use crate::provider::submission::SubmissionState;
+    Ok(services
+        .submissions
+        .latest_input_record(services.observer.session_id(), id)?
+        .is_none_or(|record| {
+            matches!(record.delivery, SubmissionState::Prepared)
+                || record.delivery == SubmissionState::Cancelled && record.returns_to_queue()
+        }))
+}
+
+/// Select the next one-off chat continuation after its replies have reached the delivery path.
+pub(super) fn pending_continuation(
+    services: &OwnerServices,
+    input: &crate::input::InputSnapshot,
+) -> anyhow::Result<Option<InputMessage>> {
+    if services.tasks.current()?.is_some()
+        || super::input_readiness::questions_block_task_work(input, &services.questions)?
+    {
+        return Ok(None);
+    }
+    if let Some(explicit) = pending_explicit_continuation(services)? {
+        return Ok(Some(explicit));
+    }
+    let Some(exchange) = services
+        .questions
+        .ready_chat_continuations()?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let original = crate::storage::HistoryReader::current(&services.root)
+        .map_err(QuestionInputError::SourceState)?
+        .load_exchange(&exchange)
+        .map_err(QuestionInputError::SourceState)?
+        .ok_or(QuestionInputError::SourceMissing)?;
+    let turn = forge_provider_api::forge::TurnInput::new(
+        forge_provider_api::forge::TurnKind::QuestionsResolved {
+            original: crate::provider::parse_user_input(&original.prompt),
+        },
+    );
+    Ok(Some(
+        InputMessage::queued(crate::input::InputDraft {
+            id: format!("question-continuation:{exchange}"),
+            text: turn.label(),
+            purpose: InputPurpose::QuestionContinuation {
+                exchange_id: exchange,
+            },
+            attachments: Vec::new(),
+            config: None,
+            intent: InputIntent::Queue,
+        })
+        .with_turn(turn),
+    ))
 }
 
 /// Redraw the presented unfinished exchange with the question store's current rows.
@@ -220,7 +392,9 @@ impl QuestionInputs {
 /// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
 pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Result<()> {
     let exchange_id = {
-        let presentation = services.presentation.lock()
+        let presentation = services
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
         let Some(presented) = presentation.unfinished_exchange() else {
             return Ok(());
@@ -232,7 +406,8 @@ pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Resul
         .presentation
         .lock()
         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-    let Some(presented) = presentation.unfinished_exchange()
+    let Some(presented) = presentation
+        .unfinished_exchange()
         .filter(|exchange| exchange.id == exchange_id)
     else {
         return Ok(());
@@ -259,20 +434,10 @@ pub(crate) enum QuestionInputError {
     QuestionState(#[source] anyhow::Error),
     #[error("question input journal is unavailable")]
     InputState(#[source] anyhow::Error),
-    #[error("question input admission receipt is unavailable")]
-    ReceiptUnavailable(#[from] crate::input::InputJournalUnavailable),
-    #[error("question input admission receipt is missing after commit")]
-    ReceiptMissing,
     #[error("question continuation source is unavailable")]
     SourceState(#[source] anyhow::Error),
     #[error("question continuation lost its original request")]
     SourceMissing,
-    #[error("question input was rejected: {0}")]
-    Rejected(InputRejection),
-    #[error("legacy question input admission was rejected")]
-    LegacyRejected,
-    #[error("question input admission identity refers to different content")]
-    IdentityConflict,
     #[error("question notification could not be encoded")]
     Codec(#[from] serde_json::Error),
     #[error("question notification could not be retained")]
@@ -291,159 +456,12 @@ impl QuestionInputError {
             Self::ObservationLost => "question_input_observation_lost",
             Self::QuestionState(_) => "question_state_unavailable",
             Self::InputState(_) => "question_input_state_unavailable",
-            Self::ReceiptUnavailable(_) | Self::ReceiptMissing => {
-                "question_input_receipt_unavailable"
-            }
             Self::SourceState(_) => "question_continuation_source_unavailable",
             Self::SourceMissing => "question_continuation_source_missing",
-            Self::Rejected(_) | Self::LegacyRejected => "question_input_rejected",
-            Self::IdentityConflict => "question_input_identity_conflict",
             Self::Codec(_) => "question_notification_encoding_failed",
             Self::Publication(_) => "question_notification_retention_failed",
         }
     }
-}
-
-/// Reuse the original admission receipt before capturing current input-control authority on recovery.
-fn admit(
-    services: &OwnerServices,
-    operation_id: String,
-    message: InputMessage,
-) -> Result<InputUpdate, QuestionInputError> {
-    let update = match services.input.admission_receipt(&operation_id)? {
-        Some(update) => {
-            if update.error.is_none()
-                && !update
-                    .upsert
-                    .iter()
-                    .any(|saved| same_input(saved, &message))
-            {
-                return Err(QuestionInputError::IdentityConflict);
-            }
-            update
-        }
-        None => {
-            let snapshot = services
-                .input
-                .snapshot()
-                .map_err(QuestionInputError::InputState)?;
-            services
-                .input
-                .apply(InputOperation {
-                    id: operation_id.clone(),
-                    control_revision: snapshot.control_revision,
-                    after_control: snapshot.control_operation_id,
-                    action: InputAction::Submit {
-                        message: Box::new(message),
-                    },
-                })
-                .map_err(QuestionInputError::InputState)?;
-            services
-                .input
-                .admission_receipt(&operation_id)?
-                .ok_or(QuestionInputError::ReceiptMissing)?
-        }
-    };
-    match update.error_code {
-        Some(rejection) => Err(QuestionInputError::Rejected(rejection)),
-        None if update.error.is_some() => Err(QuestionInputError::LegacyRejected),
-        None => Ok(update),
-    }
-}
-
-/// Compare immutable question content, preserving typed answer and continuation identity on recovery.
-fn same_input(saved: &InputMessage, expected: &InputMessage) -> bool {
-    let purpose_matches = match (&saved.purpose, &expected.purpose) {
-        (
-            InputPurpose::Question {
-                content_revision: saved_revision,
-                question_id: saved_question,
-                task_id: saved_task,
-                message_kind: saved_kind,
-                reply: saved_reply,
-                additional_replies: saved_additional,
-            },
-            InputPurpose::Question {
-                content_revision,
-                question_id,
-                task_id,
-                message_kind,
-                reply,
-                additional_replies,
-            },
-        ) => {
-            saved_revision.is_none_or(|saved| Some(saved) == *content_revision)
-                && saved_question == question_id
-                && saved_task == task_id
-                && saved_kind == message_kind
-                && saved_reply == reply
-                && saved_additional == additional_replies
-        }
-        (
-            InputPurpose::QuestionContinuation {
-                exchange_id: saved_exchange,
-            },
-            InputPurpose::QuestionContinuation { exchange_id },
-        ) => saved_exchange == exchange_id,
-        (
-            InputPurpose::Clarification { .. }
-            | InputPurpose::User
-            | InputPurpose::CheckResult { .. }
-            | InputPurpose::WorkflowContinuation { .. }
-            | InputPurpose::TaskEntry { .. }
-            | InputPurpose::TaskContinuation { .. },
-            _,
-        ) => false,
-        (
-            InputPurpose::Question { .. },
-            InputPurpose::Clarification { .. }
-            | InputPurpose::User
-            | InputPurpose::CheckResult { .. }
-            | InputPurpose::QuestionContinuation { .. }
-            | InputPurpose::WorkflowContinuation { .. }
-            | InputPurpose::TaskEntry { .. }
-            | InputPurpose::TaskContinuation { .. },
-        ) => false,
-        (
-            InputPurpose::QuestionContinuation { .. },
-            InputPurpose::Clarification { .. }
-            | InputPurpose::User
-            | InputPurpose::CheckResult { .. }
-            | InputPurpose::WorkflowContinuation { .. }
-            | InputPurpose::Question { .. }
-            | InputPurpose::TaskEntry { .. }
-            | InputPurpose::TaskContinuation { .. },
-        ) => false,
-    };
-    purpose_matches
-        && saved.id == expected.id
-        && saved.text == expected.text
-        && saved.attachments == expected.attachments
-        && saved.config == expected.config
-        && saved.intent == expected.intent
-}
-
-/// Retain committed queue progress without waiting for a UI channel or native acceptance.
-fn publish_input(
-    services: &OwnerServices,
-    messages: Option<&MessageSender>,
-    message_id: &str,
-    update: InputUpdate,
-) -> Result<(), QuestionInputError> {
-    let payload = serde_json::to_value(update)?;
-    services.publications.publish_once(
-        super::publication::PublicationOrigin::QuestionInput(
-            super::command::InputId::new(message_id)
-                .map_err(|_| QuestionInputError::IdentityConflict)?,
-        ),
-        SessionEvent {
-            session_id: services.observer.session_id().into(),
-            event: "input_changed".into(),
-            payload,
-        },
-        messages,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

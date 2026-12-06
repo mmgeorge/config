@@ -2,13 +2,13 @@
 
 use super::*;
 use crate::exchange::command::{
-    CancelExchangeRequest, CancelledInputPolicy, Command, CommandFailure, CommandId,
-    CommandRequest, ExecuteCommandError, InputControl, InputId, StopForeground,
+    CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
+    CommandOutcome, CommandRequest, InputControl, InputId, StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.
 pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.turn.cancel"
+    matches!(request.method.as_str(), "session.turn.cancel" | "session.turn.interrupt")
         || request.method == "session.command.apply"
             && matches!(request.params["action"].as_str(), Some("cancel" | "stop"))
 }
@@ -24,6 +24,10 @@ pub(super) async fn apply(
         Some(value) => CommandId::new(value.as_str().context("operation_id must be a string")?)?,
         None => CommandId::new(uuid::Uuid::new_v4().to_string())?,
     };
+    if request.method == "session.turn.interrupt" {
+        return interrupt_for_steering(controller, request.id, id, messages).await;
+    }
+    ensure!(request.params.get("steering_input_ids").is_none(), "use session.turn.interrupt for steering");
     let input = match request.params.get("restore_prompt_if_no_output") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => CancelledInputPolicy::Retain,
         Some(Value::Bool(true)) => CancelledInputPolicy::RestoreIfUnconsumed,
@@ -34,20 +38,7 @@ pub(super) async fn apply(
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()).context("invalid foreground_id"))
         .transpose()?;
-    let steering = if let Some(inputs) = request.params.get("steering_input_ids") {
-        let inputs: Vec<InputId> = serde_json::from_value(inputs.clone())?;
-        ensure!(
-            !inputs.is_empty(),
-            "interrupt requires pending steering identities"
-        );
-        inputs
-    } else {
-        Vec::new()
-    };
-    let interrupt = !steering.is_empty();
-    let foreground = if interrupt {
-        StopForeground::Exact(exact.context("steering interrupt requires an exact foreground_id")?)
-    } else if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
+    let foreground = if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
         StopForeground::Checks {
             foreground: exact,
             run: run.to_owned(),
@@ -82,7 +73,7 @@ pub(super) async fn apply(
                 command: Command::CancelExchange(CancelExchangeRequest {
                     input,
                     foreground,
-                    steering,
+                    steering: Vec::new(),
                 }),
                 input_control: InputControl::default(),
             },
@@ -91,35 +82,115 @@ pub(super) async fn apply(
         .await;
     let response = match result {
         Ok(result) => {
+            if input == CancelledInputPolicy::RestoreIfUnconsumed {
+                controller.coordinator.submissions.wait_for_stop_drafts(result.id.as_str()).await;
+            }
             let input = controller.coordinator.submissions.snapshot()?;
-            Response::success(
-                request.id,
-                json!({
-                    "cancel_requested":true,
-                    "command_id":result.id.as_str(),"sequence":result.sequence,"revision":result.revision,
-                    "outcome":result.outcome,
-                    "input_control_revision":input.control_revision,
-                    "input_control_operation_id":input.control_operation_id,
-                    "input_suspended":input.suspended,
-                    // The reply carries the queue as the Stop committed it, so the editor shows
-                    // the stopped inputs' dispositions in the same step that ends the Stop. The
-                    // `input_changed` event travels on the publication stream, which can
-                    // deliver after this reply.
-                    "input":input,
-                }),
-            )?
-        }
-        Err(ExecuteCommandError::Failed(CommandFailure::PrerequisiteFailed)) if interrupt => {
-            Response::failure(
-                request.id,
-                "steering_interrupt_unavailable",
-                "Steering cannot interrupt the root turn while child agents are active.",
-            )
+            let restored_drafts = input.restored_stop_drafts(result.id.as_str()).collect::<Vec<_>>();
+            let mut payload = json!({
+                "cancel_requested":true,
+                "command_id":result.id.as_str(),"sequence":result.sequence,"revision":result.revision,
+                "outcome":result.outcome,
+                "input_control_revision":input.control_revision,
+                "input_control_operation_id":input.control_operation_id,
+                "input_suspended":input.suspended,
+                // Reconcile the current queue even when the input change arrives later.
+                "input":input,
+            });
+            if !restored_drafts.is_empty() {
+                payload["restored_drafts"] = json!(restored_drafts.iter().map(|draft| {
+                    json!({"text":draft.text, "attachments":draft.attachments})
+                }).collect::<Vec<_>>());
+                payload["restored_draft_ids"] = json!(restored_drafts.iter().map(|draft| {
+                    json!({"id":draft.id, "revision":draft.revision})
+                }).collect::<Vec<_>>());
+            }
+            Response::success(request.id, payload)?
         }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
     messages.send_control_response(response).await?;
     Ok(())
+}
+
+/// Interrupt the exact active root invocation when the host has pending user steering.
+async fn interrupt_for_steering(
+    controller: &SessionController,
+    request_id: u64,
+    id: CommandId,
+    messages: &MessageSender,
+) -> Result<()> {
+    let command = if let Some(previous) = controller.exchange_owner.retained_command(&id)? {
+        ensure!(matches!(&previous.request.command, Command::CancelExchange(cancel) if !cancel.steering.is_empty()),
+            "command identity was reused for a different intent");
+        Some(previous.request)
+    } else {
+        capture_steering_interrupt(controller)?.map(|cancel| CommandRequest {
+            id,
+            command: Command::CancelExchange(cancel),
+            input_control: InputControl::default(),
+        })
+    };
+    let response = if let Some(command) = command {
+        match controller.exchange_owner.execute_identified(command, messages.clone()).await {
+            Ok(result) => Response::success(request_id, json!({ "outcome": result.outcome }))?,
+            Err(error) => Response::failure(request_id, error.code(), error.to_string()),
+        }
+    } else {
+        Response::success(request_id, json!({
+            "outcome": CommandOutcome::Cancelled(CancellationOutcome::NoWork),
+        }))?
+    };
+    messages.send_control_response(response).await?;
+    Ok(())
+}
+
+/// Select admitted or queued user steers and steers awaiting an echo for the root foreground.
+pub(super) fn capture_steering_interrupt(controller: &SessionController) -> Result<Option<CancelExchangeRequest>> {
+    let foreground = controller.observer.activity.read()
+        .map_err(|_| anyhow::anyhow!("session activity lock poisoned"))?.foreground_id;
+    let target = controller.parent_input.capture().filter(crate::provider::SteeringTarget::is_open);
+    let (Some(foreground), Some(exchange_id)) = (foreground, target.as_ref().and_then(|target| target.exchange())) else {
+        return Ok(None);
+    };
+    let admitted = controller.exchange_owner.admitted_prompts()?;
+    let queue = controller.coordinator.submissions.snapshot()?;
+    if queue.suspended {
+        return Ok(None);
+    }
+    let mut steering = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let exchange = store.load_exchange(exchange_id.as_str())?;
+    if let Some(exchange) = &exchange {
+        for prompt in exchange.awaiting_inputs() {
+            if matches!(&prompt.intent, crate::exchange::InputIntent::User {
+                content: crate::input::UserInputContent::UserText { .. },
+            }) && seen.insert(prompt.id.clone()) {
+                steering.push(InputId::new(prompt.id.clone())?);
+            }
+        }
+    }
+    for message in queue.messages {
+        if message.is_pending_steering()
+            && seen.insert(message.id.clone()) {
+            steering.push(InputId::new(message.id)?);
+        }
+    }
+    for prompt in admitted {
+        if prompt.can_steer
+            && !exchange.as_ref().and_then(|exchange| exchange.input_node(&prompt.id))
+                .is_some_and(|input| input.consumption.is_consumed())
+            && seen.insert(prompt.id.clone())
+        {
+            steering.push(InputId::new(prompt.id)?);
+        }
+    }
+    Ok((!steering.is_empty()).then_some(CancelExchangeRequest {
+        input: CancelledInputPolicy::Retain,
+        foreground: StopForeground::Exact(foreground),
+        steering,
+    }))
 }
 
 #[cfg(test)]
@@ -148,9 +219,9 @@ mod tests {
         })
     }
 
-    /// Retract a prompt that a cancel overtook before any owner claimed it.
+    /// Return both drafts when Stop overtakes them before the owner claims either one.
     #[tokio::test]
-    async fn restoring_cancel_retracts_an_unclaimed_submission() -> Result<()> {
+    async fn restoring_cancel_drains_unclaimed_submissions() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let controller = controller(fixture.path()).await?;
         controller
@@ -180,19 +251,12 @@ mod tests {
             .execute_identified(request, messages)
             .await?;
         let snapshot = controller.coordinator.submissions.snapshot()?;
-        assert!(
-            snapshot
-                .messages
-                .iter()
-                .all(|message| message.id != "unclaimed"),
-            "the overtaken prompt stayed stranded in the suspended queue"
-        );
-        assert!(
-            snapshot
-                .messages
-                .iter()
-                .any(|message| message.id == "follow-up"),
-            "a deliberately queued follow-up must survive the cancel"
+        assert!(snapshot.messages.iter().all(|message| message.is_stop_return()));
+        assert_eq!(
+            snapshot.restored_stop_drafts("cancel-unclaimed")
+                .map(|message| (message.source_prompt(), message.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("unclaimed"), "Write a long story"), (Some("follow-up"), "Then summarize it")]
         );
         Ok(())
     }
@@ -261,6 +325,26 @@ mod tests {
                 .control_operation_id
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// An interrupt request needs no editor observations and leaves idle input alone.
+    #[tokio::test]
+    async fn steering_interrupt_rpc_without_work_leaves_input_unchanged() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let controller = controller(fixture.path()).await?;
+        let (messages, mut output) = forge_protocol::outbound::channel();
+        let request = Request {
+            id: 1,
+            method: "session.turn.interrupt".into(),
+            params: json!({}),
+        };
+        apply(&controller, &request, &messages).await?;
+        let frame = output.try_recv().context("interrupt RPC reply")?;
+        let response: Value = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(response["result"]["outcome"],
+            serde_json::to_value(CommandOutcome::Cancelled(CancellationOutcome::NoWork))?);
+        assert!(controller.coordinator.submissions.snapshot()?.control_operation_id.is_none());
         Ok(())
     }
 }

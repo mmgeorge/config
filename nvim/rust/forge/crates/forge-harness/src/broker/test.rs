@@ -2957,7 +2957,7 @@ fn failed_checklist_tool_mutations_preserve_the_live_exchange() -> Result<()> {
         let source_count = exchange.source_node_count();
         let question_anchors: Vec<_> = exchange.question_call_boundaries().collect();
         let visible_revision = broker.presentation.lock().unwrap().revision();
-        let error = broker.apply_exchange_content(runtime, exchange, native(event)).err()
+        let error = broker.apply_exchange_content(runtime, exchange, native(event), None).err()
             .context("checklist rejection did not reach the live reducer")?;
         assert!(format!("{error:#}").contains("tool checklist rejected"));
         assert_eq!(crate::codec::to_value(&*exchange)?, prior);
@@ -3006,7 +3006,7 @@ fn failed_checklist_tool_mutations_preserve_the_live_exchange() -> Result<()> {
         assert_rejected(&mut broker, &mut runtime, &mut exchange, event)?;
     }
     execute_owner_fixture_sql(&broker, "DROP TRIGGER reject_tool_checklist")?;
-    broker.apply_exchange_content(&mut runtime, &mut exchange, native(append(" committed")))?;
+    broker.apply_exchange_content(&mut runtime, &mut exchange, native(append(" committed")), None)?;
     let (_, tool, _) = exchange.tool_history_record(&call).context("retained attributed tool")?;
     assert_eq!(tool.output, "prefix λ committed");
     assert!(tool.checklist_item_id.is_some());
@@ -3595,7 +3595,7 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
                 "operation":"node", "document":document, "view":view, "sequence":sequence,
                 "node":node.id, "generation":node.generation, "action":"set_expansion",
                 "expanded":true, "rows":64, "width":width,
-            }))?, &Default::default())?;
+            }))?)?;
             snapshot = presentation.snapshot(&document)?;
         }
         assert!(snapshot.block.iter().any(|block| block.text.rows().any(|row| row.contains("START"))),
@@ -3663,7 +3663,7 @@ async fn background_tool_completes_on_settled_owner_without_touching_current_tur
             "operation":"node", "document":document, "view":"background-tool-history-view",
             "sequence":sequence, "node":tools.id, "generation":tools.generation,
             "action":"set_expansion", "expanded":false, "rows":64, "width":WidthProfile::default(),
-        }))?, &Default::default())?;
+        }))?)?;
         let collapsed = presentation.snapshot(&document)?;
         assert!(collapsed.block.iter().all(|block| {
             block.metadata.node.as_ref().is_none_or(|node| node.kind != NodeKind::Tool)
@@ -5385,7 +5385,7 @@ async fn reopened_file_change_diff(broker: &HarnessBroker) -> String {
             "operation": "node", "document": document, "view": view, "sequence": sequence,
             "node": node.id, "generation": node.generation,
             "action": "set_expansion", "expanded": true, "rows": 64, "width": width,
-        })).unwrap(), &Default::default()).unwrap();
+        })).unwrap()).unwrap();
         expanded_edits |= node.kind == NodeKind::Changes;
         snapshot = presentation.snapshot(&document).unwrap();
     }

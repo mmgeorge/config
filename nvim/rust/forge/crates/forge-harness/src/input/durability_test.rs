@@ -410,7 +410,7 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
 
     let id = crate::task::TaskInputId::fresh();
     let task = crate::task::Task::goal("Fixture task".into(), Default::default(), 1);
-    queue.reconcile_task_input(InputMessage::queued(InputDraft {
+    admit_legacy_task_input(&queue, InputDraft {
         id: id.as_str().into(),
         text: "Verify the plan".into(),
         purpose: InputPurpose::TaskContinuation {
@@ -425,7 +425,7 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
         attachments: Vec::new(),
         config: None,
         intent: InputIntent::Auto,
-    }))?;
+    })?;
     let questions = crate::question::QuestionController::open(root.path(), "session")?;
     let snapshot = queue.snapshot()?;
     let crate::exchange::PendingInput::Ready(selected) = crate::exchange::select_pending_input(
@@ -445,8 +445,19 @@ fn resumed_task_continuation_passes_a_parked_composer_input() -> Result<()> {
     );
     let snapshot = queue.snapshot()?;
     assert!(snapshot.suspended);
-    assert_eq!(snapshot.messages[0].id, "older-draft");
-    assert_eq!(snapshot.messages[0].delivery(), InputDelivery::Queued);
+    assert!(snapshot.messages.iter().any(|message| {
+        message.id == "older-draft" && message.delivery() == InputDelivery::Queued
+    }));
+    Ok(())
+}
+
+fn admit_legacy_task_input(queue: &SessionInputQueue, draft: InputDraft) -> Result<()> {
+    queue.apply(InputOperation {
+        id: format!("legacy-task:{}", draft.id),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit { message: Box::new(InputMessage::queued(draft)) },
+    })?;
     Ok(())
 }
 
@@ -463,7 +474,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     let id = crate::task::TaskInputId::fresh();
     let task = crate::task::Task::goal("Fixture task".into(), Default::default(), 1);
-    queue.reconcile_task_input(InputMessage::queued(InputDraft {
+    admit_legacy_task_input(&queue, InputDraft {
         id: id.as_str().into(),
         text: "Goal started".into(),
         purpose: InputPurpose::TaskEntry {
@@ -474,7 +485,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
         attachments: Vec::new(),
         config: None,
         intent: InputIntent::Auto,
-    }))?;
+    })?;
     let message = claim_queued(&queue, id.as_str())?;
     let mut request = fixture_request();
     request.input = crate::provider::ProviderInput::from_message(&message);

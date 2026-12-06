@@ -26,6 +26,24 @@ The client sends `protocol_version` during initialization, and the host requires
 
 `HarnessMethod` enumerates every accepted Harness wire name. The router decodes the method before resolving a session, so an unknown name fails without touching Harness state.
 
+Wire version 63 adds `session.turn.interrupt` and removes the `staging`
+operation from `session.document`. The editor submits each composer draft via
+`session.input.apply`. The receipt wakes document sync, which can read admitted
+commands and committed inputs while the exchange owner handles earlier work.
+`session.document` open and sync include `can_interrupt_steering: true` when
+the root turn has pending steers available to interrupt. Lua uses that field
+for the hint. The parameterless interrupt command checks the current turn and
+its pending steers again when it runs.
+
+The editor lets a pending paste finish before sending submit and Stop requests
+in keypress order. The host records both at the same session input boundary.
+Stop can interrupt a send as soon as it reaches that boundary, with the
+provider's acknowledgment still outstanding. The owner publishes stopped
+activity immediately. After collection and any early rewind,
+`session.turn.cancel` returns ordered `restored_drafts` and their matching
+`restored_draft_ids`, which let the editor remove the saved copies after
+it merges them into the composer.
+
 Wire version 62 adds `session.prompt.history.recall`. Indexed session snapshots
 advertise `prompt_recall: true`. Recall seeks one authored draft across all sessions
 and reads only its text and attachment metadata. The editor omits `before` to load
@@ -69,7 +87,13 @@ The transport consumes it without notifying document subscribers. Saturation may
 
 Wire version 52 adds steering input identities to status blocks and allows a Stop request to prioritize selected steering after its native interrupt.
 
-Wire version 51 adds the `input_received` event. Forge sends this receipt through reserved output capacity as soon as it stores a queued prompt or steer.
+Wire version 51 adds the `input_received` event. Forge sends this receipt
+through reserved output capacity after admitting the command to the owner queue.
+With indexed history, Rust first commits the original prompt, its attachment
+references, and its queue position in the prompt table. The live owner still
+applies the command in session order. A replacement owner recovers a draft
+that was still pending as paused queued input so a host exit cannot silently
+lose it or submit it again.
 
 Wire version 50 makes `session.preview` a runtime read with no session envelope.
 The host projects the named session's saved timeline on a read worker and returns its display lines.
@@ -117,6 +141,8 @@ Responses above 512 KiB use request-correlated `result.part` events and one `res
 ## Request tasks and shutdown
 
 Each connection admits at most 64 request tasks. Ordinary requests can occupy 63, leaving one slot for cancellation, restart, approval resolution, or shutdown, and saturation returns a correlated `busy` response. `RequestTaskStore` rejects duplicate IDs while their tasks run.
+
+The editor writes composer submissions and Stop in keypress order for each session. A Stop can pass unrelated requests in the editor's admission queue, while an earlier composer submission for the same session keeps its place. The host's per-session preparation order holds until each command enters durable intake, so receipt order agrees with the wire without serializing provider work behind an RPC response.
 
 `ConnectionHost` owns the handshake, input loop, output task, receive credit, and shutdown. During explicit shutdown, the host closes admission, joins pending requests and waits for feature shutdown before enqueuing the terminal response. Draining has a two-second deadline that cancels and reports unfinished request IDs. A 500 ms cancellation deadline follows it, then a 100 ms writer deadline releases stdio.
 

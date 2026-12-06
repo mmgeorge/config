@@ -13,6 +13,49 @@ enum ExchangeSettlementWrite<'a> {
 }
 
 impl SqliteStore {
+    /// Write the closing checkpoint and exchange through an existing task transaction.
+    pub(super) fn write_indexed_foreground_close(
+        connection: &Connection,
+        objects: &super::objects::ObjectStore,
+        exchange: &Exchange,
+        checkpoint: Option<&super::ForegroundCloseCheckpoint<'_>>,
+    ) -> Result<()> {
+        if let Some(closing) = checkpoint {
+            let edits = exchange.checkpoint_diff_text.as_deref()
+                .map(super::event_store::checkpoint::EditsSummary::from_patch);
+            super::event_store::checkpoint::capture_final(
+                connection, objects, exchange, closing.checkpoint,
+                closing.previous_before, closing.previous_after, edits,
+            )?;
+        }
+        Self::write_event_exchange_close(connection, exchange)
+    }
+
+    /// Write the legacy closing exchange and checkpoint through an existing task transaction.
+    pub(super) fn write_legacy_foreground_close(
+        connection: &Connection,
+        exchange: &Exchange,
+        checkpoint: Option<&super::ForegroundCloseCheckpoint<'_>>,
+    ) -> Result<()> {
+        if let Some(closing) = checkpoint {
+            ensure!(closing.checkpoint.session_id == exchange.session_id
+                && exchange.checkpoint_after.as_deref() == Some(closing.checkpoint.id.as_str()),
+                "final checkpoint does not own this terminal exchange");
+            if let Some(settlement) = &closing.settlement {
+                verify_native_predecessor(connection, exchange)?;
+                write_exchange_settlement(connection, exchange, settlement,
+                    ExchangeSettlementWrite::Checkpoint {
+                        previous_before: closing.previous_before, previous_after: closing.previous_after,
+                    })?;
+                settle_inputs(connection, exchange, settlement)?;
+                tool_output::settle_exchange_activity(connection, exchange, settlement)?;
+                return Self::write_owned_checkpoint(connection, closing.checkpoint);
+            }
+            Self::write_owned_checkpoint(connection, closing.checkpoint)?;
+        }
+        Self::write_exchange(connection, exchange)
+    }
+
     /// Capture the closing workspace boundary and commit the event-backed exchange together.
     pub(crate) fn save_event_final_checkpoint(
         &mut self,

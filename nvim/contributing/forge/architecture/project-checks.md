@@ -4,11 +4,18 @@
 
 A provider turn can end while its checks run. The exchange stays open until Forge collects all its check results, delivers them, and settles any follow-up turns they trigger. Replies produced while check results are outstanding are interim. The final response can appear once the last result reaches the provider.
 
+Between turns, Ctrl-S can start a native turn in the exchange that still owns the check results. The owner revalidates that exact exchange before dispatch. The new turn's confirmed start consumes the steer, and results still go to the exchange that requested them. Ctrl-Q waits for an exchange boundary.
+
 A prompt that would start a new exchange waits for the current exchange to close. This keeps its provider turns contiguous for `/undo`. If A starts a check and gives an interim reply, the check result and any follow-up turn still belong to A. Exchange B starts only after A closes, so rewinding to A's boundary preserves all of A. An explicit Stop can retire pending check delivery. Results collected afterward are retained as evidence on the stopped exchange.
+
+The owner also waits for this close before selecting the pending successor from
+task state. It can then start the ready task step ahead of queued follow-ups.
+The successor can use evidence from the final check results and the responses
+they triggered.
 
 ## Result delivery
 
-Tool-started checks report completion through a Rust-owned internal inbox. `CheckOwnerRuns` retains each admitted run's original invocation receipt; `CheckResults` groups successful results for the same exchange until every outstanding run has been collected, then admits one delivery containing those typed `check_result` elements. Collected failures bypass this wait. A failed command in an unfinished run is reported once with `complete="false"`; the final result follows after collection. The delivery carries command outcomes, captured source identities when available, diagnostic locations and severities, test counts, and a reference to complete logs. Evidence from one source snapshot does not validate later edits.
+Tool-started checks report completion through a Rust-owned internal inbox. The check owner retains each run's original invocation receipt. Collection makes a result eligible for delivery while other checks are still running. The inbox can group results that are already ready for the same exchange into one delivery. A failed command in an unfinished run is reported once with `complete="false"`, and the complete result follows after collection. The delivery carries command outcomes, captured source identities when available, diagnostic locations and severities, test counts, and a reference to complete logs. Evidence from one source snapshot does not validate later edits.
 
 On the indexed history backend, the supervisor commits the check row, admission event, invocation artifact, and tool receipt before starting the worker. The check belongs to the original exchange and blocks its settlement while the run is outstanding. An explicit Stop records retirement with the exchange close, so the supervisor can finish collecting and save the exact result after Stop. The terminal transaction commits the result and log references with the finished event. Reopening restores the check and its retained logs from that history. Tool retries read committed admission receipts from the same backend.
 
@@ -130,12 +137,17 @@ as passes.
 The supervisor freezes the working directory and selection under the requesting
 exchange and retains the process owner through cancellation and log collection.
 Each admitted run has its own cancellation handle and repository reservation.
-Verification runs share read access. Preparation requires exclusive write access.
+Verification runs share read access and can run concurrently without a
+per-session run limit. Preparation requires exclusive write access.
 The owner's FIFO holds a conflicting tool request until earlier tool workers are
 collected. A cancellation can pass a waiting request to stop an active run.
 Repository reservations still reject conflicts with other owners.
 The status row follows one visible run and switches to another when it finishes.
 Stopping the session interrupts all active runs before waiting for their results.
+The owner delivers each completed result to the exchange that requested it while
+other checks can keep running. If that exchange is between native turns, the
+result can start its next turn. The exchange stays open through the last result
+and the turns that handle it.
 Each step of `docs/checks.md` runs in the authored order, including repeated use
 of one definition. Tests described in prose do not schedule extra commands.
 

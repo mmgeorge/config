@@ -525,28 +525,33 @@ impl HarnessService {
                 .export_tool(&document, &directory, controller.trace.clone(), &session_id)?;
             return Ok(json!({"path":path}));
         }
-        if crate::storage::database::EVENT_HISTORY_ACTIVE
-            && let crate::buffer::session::PresentationRequest::Open { document, view, width } = &request
+        use crate::buffer::session::PresentationRequest;
+        let indexed = if crate::storage::database::EVENT_HISTORY_ACTIVE
+            && matches!(&request, PresentationRequest::Open { .. })
         {
-            let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-            let opened = controller.presentation.lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .open_with_history(&store, document.clone(), view.clone(), width.clone())?;
+            Some(crate::storage::HistoryReader::current(&controller.data_root)?)
+        } else {
+            None
+        };
+        let mut presentation = controller.presentation.lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        if matches!(&request, PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }) {
+            // Read under the document lock so overlapping syncs cannot apply an older queue.
+            let admitted = controller.exchange_owner.admitted_prompts()?;
+            let input = controller.coordinator.submissions.snapshot()?;
+            let route = controller.automatic_prompt_status_route()?;
+            let steering = controller.parent_input.capture()
+                .filter(crate::provider::SteeringTarget::is_open);
+            let exchange = steering.as_ref().and_then(|target| target.exchange()).cloned();
+            presentation.replace_pending_input(admitted, &input, route, exchange)?;
+        }
+        if let Some(store) = &indexed
+            && let PresentationRequest::Open { document, view, width } = request
+        {
+            let opened = presentation.open_with_history(store, document, view, width)?;
             return Ok(serde_json::to_value(opened)?);
         }
-        let questions = if matches!(
-            &request,
-            crate::buffer::session::PresentationRequest::Staging { .. }
-        ) {
-            controller.questions.snapshot()?
-        } else {
-            Default::default()
-        };
-        controller
-            .presentation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .dispatch(request, &questions)
+        presentation.dispatch(request)
     }
 
     /// Construct the owner without discovering repositories, opening stores, or launching providers.

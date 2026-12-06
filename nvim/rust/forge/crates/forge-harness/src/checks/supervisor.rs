@@ -2988,6 +2988,45 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Admit a verification run and let the caller deliver its completion without running a command.
+    pub(crate) fn hold_verification(runner: Arc<CheckSupervisor>) -> Result<impl FnOnce() -> Result<()>> {
+        let snapshot = ConfigSnapshot {
+            digest: "held-check".into(),
+            config: super::super::CheckConfig {
+                version: 1,
+                definitions: Vec::new(),
+            },
+            helper_digest: BTreeMap::new(),
+            explicit: None,
+        };
+        let run = runner.prepare_plan(snapshot, CheckAdmission {
+            owner: runner.session_owner(),
+            request: RunRequest::default(),
+            overrides: BTreeMap::new(),
+            task_overrides: Default::default(),
+            inventory: super::super::ChangeInventory::Untracked,
+            shell: crate::session::CheckShell::System,
+            trigger: "Held verification".into(),
+            task_id: None,
+            revision: 0,
+        })?;
+        let admitted = runner.admit(run, None, None, None)?;
+        Ok(move || {
+            let mut result = admitted.initial.as_ref().clone();
+            result.state = CheckState::Passed;
+            result.completed_at_ms = Some(now_ms());
+            persist_record(&runner.data_root, &runner.root.join(&result.id).join("record.json"), &result)?;
+            let update = runner.update(&Arc::new(result), None);
+            drop(admitted);
+            update
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
