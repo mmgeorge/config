@@ -45,9 +45,12 @@ async fn stop(registry: &SessionControllerRegistry, session_id: &str) -> Result<
     drop(reopen);
 
     // A timeout drops the waiter. The registry retains the same controller and its joins for a retry.
-    tokio::time::timeout(Duration::from_secs(60), collect(registry, &controller, session_id))
-        .await
-        .context("Harness session stop did not settle before its deadline")??;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        collect(registry, &controller, session_id),
+    )
+    .await
+    .context("Harness session stop did not settle before its deadline")??;
 
     controller.broker.lock().await.release_lease()?;
     controller.coordinator.execution.close();
@@ -64,10 +67,19 @@ async fn collect(
 ) -> Result<()> {
     controller.stop_inherited_model_resolution();
     controller.plan_review.close_all()?;
-    registry.review_standby.lock().await.close_session(session_id);
+    registry
+        .review_standby
+        .lock()
+        .await
+        .close_session(session_id);
     let fork = {
         let _tasks = registry.fork_task.lock().await;
-        registry.provider_fork_by_id.read().await.get(session_id).cloned()
+        registry
+            .provider_fork_by_id
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
     };
     if let Some(fork) = fork {
         fork.cancellation.cancel();

@@ -430,7 +430,12 @@ async fn verify_session_stop() -> Result<()> {
     assert!(response_for(&mut output, 3).await?["error"].is_null());
     let queued = queue.snapshot()?;
     assert!(!queued.suspended);
-    assert!(queued.messages.iter().any(|input| input.id == "queued-input"));
+    assert!(
+        queued
+            .messages
+            .iter()
+            .any(|input| input.id == "queued-input")
+    );
     drop(controller);
 
     // Confirm the stop settled execution and reject the late request before listing history.
@@ -455,7 +460,9 @@ async fn verify_session_stop() -> Result<()> {
         .expect_err("a late state read must not reopen the stopped session");
     dispatch(None, 6, "session.list", json!({"scope":"all"})).await?;
     let listed = response_for(&mut output, 6).await?;
-    let entries = listed["result"].as_array().context("session list missing")?;
+    let entries = listed["result"]
+        .as_array()
+        .context("session list missing")?;
     let entry = entries
         .iter()
         .find(|entry| entry["id"] == session)

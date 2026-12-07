@@ -61,7 +61,9 @@ pub(super) async fn resume_waiting(
     let child_id = child.observer.session_id();
     let mut tasks = registry.fork_task.lock().await;
     ensure!(
-        !child.input_stopping.load(std::sync::atomic::Ordering::Acquire),
+        !child
+            .input_stopping
+            .load(std::sync::atomic::Ordering::Acquire),
         "Harness session is closing"
     );
     if let Some(gate) = registry
@@ -311,8 +313,15 @@ mod tests {
             })
         };
         let state = wait_for_boundary(
-            "child", "source", "selected", commits, shutdown, &CancellationToken::new(), advance,
-        ).await?;
+            "child",
+            "source",
+            "selected",
+            commits,
+            shutdown,
+            &CancellationToken::new(),
+            advance,
+        )
+        .await?;
         assert!(matches!(state, ProviderForkState::Preparing { point, .. }
             if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
@@ -418,8 +427,15 @@ mod tests {
             })
         };
         let state = wait_for_boundary(
-            "child", "source", "selected", commits, shutdown, &CancellationToken::new(), advance,
-        ).await?;
+            "child",
+            "source",
+            "selected",
+            commits,
+            shutdown,
+            &CancellationToken::new(),
+            advance,
+        )
+        .await?;
         assert!(matches!(state, ProviderForkState::Preparing { .. }));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         Ok(())
