@@ -55,6 +55,21 @@ return {
   {
     "neovim/nvim-lspconfig",
     init = function()
+      local code_action_key = "<Leader>" .. require("keyboard_layout").key("a")
+      vim.api.nvim_create_autocmd("LspAttach", {
+        group = vim.api.nvim_create_augroup("UserLspCodeActions", { clear = true }),
+        callback = function(event)
+          local client = vim.lsp.get_client_by_id(event.data.client_id)
+          if client and client:supports_method("textDocument/codeAction", event.buf) then
+            vim.keymap.set({ "n", "x" }, code_action_key, vim.lsp.buf.code_action, {
+              buffer = event.buf,
+              silent = true,
+              desc = "Code actions",
+            })
+          end
+        end,
+      })
+
       -- Skip build artifacts and installed dependencies before LSP watchers inspect file events.
       local watchfiles = require("vim.lsp._watchfiles")
       local exclusions = watchfiles._poll_exclude_pattern
