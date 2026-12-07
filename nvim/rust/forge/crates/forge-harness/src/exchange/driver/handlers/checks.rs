@@ -329,13 +329,14 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverState {
             pending_check_tools,
+            check_runs,
             tool_check_sink,
             pending_automatic_checks,
             ..
         } = state;
         match wake {
             Some(crate::checks::owner::CheckOwnerEvent::StartTool(request)) => {
-                if pending_check_tools.len() < OWNER_QUEUE_CAPACITY {
+                if pending_check_tools.len() + check_runs.queued_count() < OWNER_QUEUE_CAPACITY {
                     let mut request = *request;
                     request.sink = Some(tool_check_sink.clone());
                     pending_check_tools.push_back(crate::checks::owner::PendingCheckTool::Run(

@@ -476,7 +476,7 @@ impl CheckToolScope {
                 let wait_ms = arguments["wait_ms"].as_u64().unwrap_or(0);
                 self.runner.status_summary(id, wait_ms).await?
             }
-            "check_list" => self.runner.running_summaries()?,
+            "check_list" => self.runner.active_summaries()?,
             "check_detail" => {
                 let request = super::DetailRequest::deserialize(arguments)?;
                 let run = self.runner.status(&request.run_id, 0, false).await?;

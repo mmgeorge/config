@@ -582,6 +582,14 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     }
 }
 impl CheckRun {
+    /// Get the recorded execution start, which can follow queue acceptance.
+    pub(crate) fn execution_started_at_ms(&self) -> i64 {
+        self.lifecycle
+            .iter()
+            .find(|event| matches!(event.kind, CheckEventKind::Started))
+            .map_or(self.started_at_ms, |event| event.created_at_ms)
+    }
+
     /// Visit the checkpoint records embedded in retained check evidence.
     pub(crate) fn visit_retained_checkpoints(
         &self,

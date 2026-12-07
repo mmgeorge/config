@@ -672,6 +672,7 @@ impl ExchangeDriver {
             || state.automatic_repair.is_some()
             || !state.pending_automatic_checks.is_empty()
             || !state.pending_check_tools.is_empty()
+            || state.check_runs.queued_count() > 0
             || !self.question_tools.is_empty()
             || !self.question_waits.is_idle()
             || self.pending_approval_timeout.is_some()
@@ -1042,13 +1043,11 @@ impl ExchangeDriver {
                 check.reject();
             }
             let mut failures = Vec::new();
-            if let Err(error) = state
-                .check_runs
-                .publish_queue(&state.pending_check_tools, &state.tool_check_sink)
-            {
+            if let Err(error) = state.check_runs.cancel_all() {
                 failures.push(error.to_string());
             }
-            if let Err(error) = state.check_runs.cancel_all() {
+            state.check_runs.advance_queue(false);
+            if let Err(error) = state.check_runs.publish_queue(&state.tool_check_sink) {
                 failures.push(error.to_string());
             }
             if let Some(checks) = state.automatic_checks.as_mut()

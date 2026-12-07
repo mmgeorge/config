@@ -136,14 +136,18 @@ as passes.
 
 The supervisor freezes the working directory and selection under the requesting
 exchange and retains the process owner through cancellation and log collection.
-Each admitted run has its own cancellation handle and repository reservation.
+The owner retains the run and its tool receipt before returning the queued ID.
+The cancellation handle covers both the queue wait and process execution. The
+worker acquires its repository reservation at launch.
 Verification runs share read access and can run concurrently without a
 per-session run limit. Preparation requires exclusive write access.
-The owner's FIFO holds a conflicting tool request until earlier tool workers are
-collected. A cancellation can pass a waiting request to stop an active run.
-Repository reservations still reject conflicts with other owners.
-The status row follows one visible run and switches to another when it finishes.
-Stopping the session interrupts all active runs before waiting for their results.
+The owner starts queued runs in order and waits for earlier tool workers to be
+collected when their reservations conflict. A queued run remains attached to its
+requesting exchange if the provider finishes the turn. A launch error settles
+the retained run with its error, and cancellation can settle a queued run before
+it acquires repository access. Status shows queued and running checks together.
+Stopping the session cancels queued and running checks. Reopening after host
+loss marks unfinished runs interrupted.
 The owner delivers each completed result to the exchange that requested it while
 other checks can keep running. If that exchange is between native turns, the
 result can start its next turn. The exchange stays open through the last result

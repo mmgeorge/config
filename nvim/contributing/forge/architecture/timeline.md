@@ -475,7 +475,10 @@ steering in the same conversation section.
 
 An exchange remains open while its checks run and their results reach the
 provider. A result received between turns starts a follow-up under that same
-exchange. An ordinary queued prompt waits for the check delivery and any
+exchange. A steer sent between those turns can also start a follow-up. The
+native start commits that steer as a consumed input in the original exchange,
+so the live timeline and reopened history each show it once. An ordinary
+queued prompt waits for the check delivery and any
 result-triggered turns to settle before opening its own exchange. A partial
 result leaves the complete delivery outstanding. An explicit Stop retires
 pending delivery and preserves the collected check evidence.

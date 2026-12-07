@@ -119,7 +119,7 @@ async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
     let (second, second_result) = runner.launch_owned(second_run, None, None)?;
     assert_ne!(first, second);
     assert_eq!(
-        runner.running_summaries()?["runs"]
+        runner.active_summaries()?["runs"]
             .as_array()
             .unwrap()
             .len(),

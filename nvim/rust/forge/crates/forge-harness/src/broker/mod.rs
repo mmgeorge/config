@@ -10408,10 +10408,17 @@ impl HarnessBroker {
                 if indexed && interaction.collection.is_some() {
                     interaction.cancellation_requested = start.previous_cancellation_requested;
                 }
-                match self
-                    .store
-                    .save_root_native_turn_start(interaction, start, receipt)
-                {
+                let saved = receipt
+                    .map(|id| self.submission_store.submission(id.as_str()))
+                    .transpose()
+                    .and_then(|submission| {
+                        self.store.save_root_native_turn_start(
+                            interaction,
+                            start,
+                            submission.as_deref(),
+                        )
+                    });
+                match saved {
                     Ok((true, confirmed)) => confirmed_resumed_steering = confirmed,
                     Ok((false, _)) if !indexed => self.store.save_exchange(interaction)?,
                     Ok((false, _)) => {

@@ -404,26 +404,7 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         ensure!(retained, "accepted input has no original durable owner");
-        let node = ExchangeNode::ExchangeInput {
-            prompt: prompt.clone(),
-        };
-        match edit {
-            AcceptedInputSourceEdit::Insert(gap) => {
-                insert_input_source(&transaction, exchange, &node, gap)?;
-            }
-            AcceptedInputSourceEdit::Replace {
-                anchor,
-                destination,
-            } => {
-                unlink_input_anchor(&transaction, exchange, scope, receipt, &anchor)?;
-                insert_input_source(
-                    &transaction,
-                    exchange,
-                    &node,
-                    destination.unwrap_or(anchor.adjacent),
-                )?;
-            }
-        }
+        retain_accepted_input(&transaction, exchange, scope, receipt, prompt, edit)?;
         release_accepted_input_wait(&transaction, exchange, now_ms)?;
         transaction.commit()?;
         Ok(())
@@ -675,6 +656,28 @@ fn remove_agent_wait(connection: &Connection, exchange: &Exchange) -> Result<usi
         "durable agent wait changed before input acceptance"
     );
     Ok(usize::try_from(remaining)?)
+}
+
+/// Apply a prepared input edit within its owning history transaction.
+pub(super) fn retain_accepted_input(
+    connection: &Connection,
+    exchange: &Exchange,
+    scope: &forge_provider_api::InvocationScope,
+    receipt: &forge_provider_api::SubmissionId,
+    prompt: &ExchangeInput,
+    edit: AcceptedInputSourceEdit<'_>,
+) -> Result<()> {
+    let node = ExchangeNode::ExchangeInput {
+        prompt: prompt.clone(),
+    };
+    let gap = match edit {
+        AcceptedInputSourceEdit::Insert(gap) => gap,
+        AcceptedInputSourceEdit::Replace { anchor, destination } => {
+            unlink_input_anchor(connection, exchange, scope, receipt, &anchor)?;
+            destination.unwrap_or(anchor.adjacent)
+        }
+    };
+    insert_input_source(connection, exchange, &node, gap)
 }
 
 fn insert_input_source(

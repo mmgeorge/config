@@ -140,7 +140,11 @@ impl CheckStateStore {
         let queued: Vec<_> = self
             .queued
             .iter()
-            .filter(|run| !self.records.contains_key(&run.run_id))
+            .filter(|run| {
+                self.records
+                    .get(&run.run_id)
+                    .is_none_or(|record| record.state == CheckState::Pending)
+            })
             .cloned()
             .collect();
         (!running.is_empty() || !queued.is_empty())
@@ -251,6 +255,7 @@ struct AdmittedCheckRun {
     _workspace: super::reservation::CheckReservation,
 }
 
+#[derive(Default)]
 pub(super) struct CheckCancellation {
     requested: Arc<AtomicBool>,
     changed: tokio::sync::Notify,
@@ -623,7 +628,7 @@ impl CheckSupervisor {
             tokio::pin!(waiting);
             waiting.as_mut().enable();
             let run = read()?;
-            if run.state != CheckState::Running || wait_ms == 0 {
+            if !matches!(run.state, CheckState::Pending | CheckState::Running) || wait_ms == 0 {
                 return Ok(run.as_ref().clone());
             }
             if tokio::time::timeout_at(deadline, waiting).await.is_err() || !wait_for_completion {
@@ -632,7 +637,7 @@ impl CheckSupervisor {
         }
     }
 
-    pub(crate) fn running_summaries(&self) -> Result<serde_json::Value> {
+    pub(crate) fn active_summaries(&self) -> Result<serde_json::Value> {
         let state = self
             .state
             .lock()
@@ -640,7 +645,7 @@ impl CheckSupervisor {
         let runs: Vec<_> = state
             .records
             .values()
-            .filter(|run| run.state == CheckState::Running)
+            .filter(|run| matches!(run.state, CheckState::Pending | CheckState::Running))
             .map(|run| super::response::summary(run))
             .collect();
         Ok(serde_json::json!({"runs":runs}))
@@ -661,7 +666,7 @@ impl CheckSupervisor {
                 let run = state.records.get(id).context("unknown check run")?;
                 (
                     super::response::summary(run),
-                    run.state == CheckState::Running,
+                    matches!(run.state, CheckState::Pending | CheckState::Running),
                 )
             };
             if !running || wait_ms == 0 {
@@ -735,7 +740,7 @@ impl CheckSupervisor {
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         let run = state.records.get(id).context("unknown check run")?;
-        if run.state != CheckState::Running {
+        if !matches!(run.state, CheckState::Pending | CheckState::Running) {
             return Ok(());
         }
         let active = state
@@ -1241,12 +1246,104 @@ impl CheckSupervisor {
         Ok(state.matching_evidence(&run.context.task_id, &check.context.definition_id, &run.id))
     }
 
-    fn admit(
+    /// Retain an accepted tool check before its workspace reservation can be acquired.
+    pub(super) fn queue_tool(&self, run: &PreparedCheckRun, receipt: &[u8]) -> Result<()> {
+        self.validate_owner(&run.owner)?;
+        let mut pending = run.clone().into_record();
+        pending.state = CheckState::Pending;
+        pending
+            .lifecycle
+            .retain(|event| !matches!(event.kind, CheckEventKind::Started));
+        let path = self.root.join(&run.id).join("record.json");
+        std::fs::create_dir_all(path.parent().context("check record has no directory")?)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        ensure!(!state.records.contains_key(&run.id), "duplicate check run");
+        if !persist_event_record(&self.data_root, &pending, Some(receipt))? {
+            write_record(&path, &pending)?;
+        }
+        state.record(Arc::new(pending));
+        state.active.insert(
+            run.id.clone(),
+            ActiveCheck {
+                cancellation: Arc::default(),
+                retired: false,
+            },
+        );
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    /// Get whether an owned queued run must settle without launching.
+    pub(super) fn queued_cancelled(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("check state lock poisoned")
+            .active
+            .get(id)
+            .is_none_or(|active| active.cancellation.requested.load(Ordering::Acquire))
+    }
+
+    /// Persist and publish a queued check's outcome when it cannot start.
+    pub(super) fn finish_queued(
         &self,
         run: PreparedCheckRun,
+        sink: Option<&SessionUpdateSink>,
+        error: Option<anyhow::Error>,
+    ) -> Result<()> {
+        let mut run = run.into_record();
+        run.state = if error.is_some() {
+            CheckState::ExecutionError
+        } else {
+            CheckState::Interrupted
+        };
+        let completed_at = now_ms();
+        run.completed_at_ms = Some(completed_at);
+        let (kind, message) = match error {
+            Some(error) => (
+                CheckEventKind::ExecutionError,
+                format!("Check could not start: {error:#}"),
+            ),
+            None => (
+                CheckEventKind::Interrupted,
+                "Checks cancelled while queued".into(),
+            ),
+        };
+        for command in &mut run.commands {
+            if command.state == CheckState::Pending {
+                command.state = run.state;
+                command.completed_at_ms = Some(completed_at);
+                command.error = Some(message.clone());
+            }
+        }
+        run.lifecycle
+            .retain(|event| !matches!(event.kind, CheckEventKind::Started));
+        run.record(kind, None, message);
+        let saved = persist_record(
+            &self.data_root,
+            &self.root.join(&run.id).join("record.json"),
+            &run,
+        );
+        if let Err(error) = &saved {
+            run.state = CheckState::ExecutionError;
+            run.record(
+                CheckEventKind::ExecutionError,
+                None,
+                format!("Check history could not be saved: {error:#}"),
+            );
+        }
+        self.update(&Arc::new(run), sink)?;
+        saved
+    }
+
+    fn admit(
+        &self,
+        mut run: PreparedCheckRun,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
-        tool_receipt: Option<&[u8]>,
     ) -> Result<AdmittedCheckRun> {
         self.validate_owner(&run.owner)?;
         let deadline = match deadline {
@@ -1294,8 +1391,12 @@ impl CheckSupervisor {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        let queued = state
+            .records
+            .get(&run.id)
+            .is_some_and(|run| run.state == CheckState::Pending);
         ensure!(
-            !state.active.contains_key(&run.id),
+            !state.active.contains_key(&run.id) || queued,
             "check run is already active: {}",
             run.id
         );
@@ -1303,12 +1404,25 @@ impl CheckSupervisor {
             !state.task.contains_key(&run.id),
             "previous check run is still saving"
         );
-        let cancelled = Arc::new(CheckCancellation {
-            requested: Arc::new(AtomicBool::new(false)),
-            changed: Default::default(),
-        });
+        let cancelled = if queued {
+            let active = state
+                .active
+                .get(&run.id)
+                .context("queued check lost ownership")?;
+            ensure!(!active.retired, "queued check was retired before launch");
+            if let Some(started) = run
+                .lifecycle
+                .iter_mut()
+                .find(|event| matches!(event.kind, CheckEventKind::Started))
+            {
+                started.created_at_ms = now_ms();
+            }
+            Arc::clone(&active.cancellation)
+        } else {
+            Arc::default()
+        };
         let initial = Arc::new(run.clone().into_record());
-        persist_event_record(&self.data_root, &initial, tool_receipt)?;
+        persist_event_record(&self.data_root, &initial, None)?;
         state.record(Arc::clone(&initial));
         state.active.insert(
             run.id.clone(),
@@ -2884,28 +2998,20 @@ impl CheckSupervisor {
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(run, sink, external_cancelled, None, None, None)
+        self.admit_and_launch(run, sink, external_cancelled, None, None)
     }
 
-    /// Launch an authenticated tool check with its immutable admission receipt.
+    /// Launch a queued tool check once its repository access is available.
     pub(super) fn launch_tool(
         self: &Arc<Self>,
         run: PreparedCheckRun,
         sink: Option<SessionUpdateSink>,
         external_cancelled: tokio::sync::watch::Receiver<bool>,
-        receipt: &[u8],
     ) -> Result<(
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(
-            run,
-            sink,
-            Some(external_cancelled),
-            None,
-            None,
-            Some(receipt),
-        )
+        self.admit_and_launch(run, sink, Some(external_cancelled), None, None)
     }
 
     async fn launch(
@@ -2920,7 +3026,7 @@ impl CheckSupervisor {
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
         let run = self.resolve(run).await?;
-        self.admit_and_launch(run, sink, external_cancelled, admission, deadline, None)
+        self.admit_and_launch(run, sink, external_cancelled, admission, deadline)
     }
 
     fn admit_and_launch(
@@ -2930,13 +3036,12 @@ impl CheckSupervisor {
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
-        tool_receipt: Option<&[u8]>,
     ) -> Result<(
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
         std::fs::create_dir_all(self.root.join(&run.id))?;
-        let admitted = self.admit(run, admission, deadline, tool_receipt)?;
+        let admitted = self.admit(run, admission, deadline)?;
         let id = admitted.run.id.clone();
         if let Err(error) = self.update(&admitted.initial, sink.as_ref()) {
             self.state
@@ -3110,7 +3215,7 @@ pub(crate) mod test_support {
                 revision: 0,
             },
         )?;
-        let admitted = runner.admit(run, None, None, None)?;
+        let admitted = runner.admit(run, None, None)?;
         Ok(move || {
             let mut result = admitted.initial.as_ref().clone();
             result.state = CheckState::Passed;

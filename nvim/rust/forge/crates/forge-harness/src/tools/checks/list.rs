@@ -8,9 +8,9 @@ pub(super) const NAME: &str = "check_list";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Find currently running check jobs in this session. Call with no arguments. Get runs containing \
+        description: "Find queued and running check jobs in this session. Call with no arguments. Get runs containing \
                 the same compact summaries as check_status, including each run_id and latest nonempty output \
-                line. An empty runs array means no jobs are running, not that checks passed. Omits completed \
+                line. An empty runs array means the session has no queued or running checks. Omits completed \
                 history and saved definitions, and never starts or waits for work. Use check_status with a \
                 returned run_id to wait, check_cancel to stop it, or check_definition_list to discover saved \
                 checks.",

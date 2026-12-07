@@ -9,7 +9,7 @@ pub(super) const NAME: &str = "check_cancel";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Stop an active check run identified by check_run or check_list. Supply run_id, for example \
+        description: "Cancel a queued or running check identified by check_run or check_list. Supply run_id, for example \
                 {run_id:\"run-123\"}. Get cancellation_requested:true, which acknowledges the request rather than \
                 completed process cleanup. Preserves recorded output and does not disable the check definition. \
                 Use check_status to wait for the terminal state and check_detail afterward for logs. Unknown or \

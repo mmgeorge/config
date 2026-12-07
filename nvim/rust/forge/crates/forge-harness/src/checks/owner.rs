@@ -132,7 +132,7 @@ impl CheckOwnerSender {
         (Self { sender }, receiver)
     }
 
-    /// Await run admission only; execution and collection remain with the owner after this returns.
+    /// Await the owner's acceptance into the queue, then return the retained run ID.
     #[expect(
         clippy::too_many_arguments,
         reason = "The owner message keeps invocation authority and prepared work explicit."
@@ -266,9 +266,19 @@ enum CheckToolReceiptState {
 pub(crate) struct CheckOwnerRuns {
     published_queue: Vec<String>,
     runner: Arc<CheckSupervisor>,
+    queued: VecDeque<QueuedToolCheck>,
     scopes: HashMap<String, (InvocationScope, CheckPurpose)>,
     admitted: HashMap<(InvocationScope, ToolCallId), (Vec<u8>, String)>,
     workers: tokio::task::JoinSet<CheckOwnerCompletion>,
+}
+
+struct QueuedToolCheck {
+    scope: InvocationScope,
+    purpose: CheckPurpose,
+    run: PreparedCheckRun,
+    sink: Option<SessionUpdateSink>,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    launch_hold: crate::agent::AgentLaunchHold,
 }
 
 /// Report actual process collection with its original invocation identity.
@@ -532,28 +542,19 @@ impl CheckOwnerRuns {
 
     /// Require observed worker collection before publishing terminal run evidence.
     pub(crate) fn is_collected(&self, run_id: &str) -> bool {
-        !self.scopes.contains_key(run_id)
+        !self.scopes.contains_key(run_id) && !self.queued.iter().any(|check| check.run.id == run_id)
     }
 
-    /// Keep starts in arrival order. Only cancellation may pass a start waiting for a writer.
-    pub(crate) fn next_tool(
-        &self,
-        pending: &mut VecDeque<PendingCheckTool>,
-        admission_open: bool,
-    ) -> Option<PendingCheckTool> {
-        if admission_open
-            && let Some(PendingCheckTool::Run(request)) = pending.front()
-            && self.scopes.values().any(|(_, purpose)| {
-                *purpose == CheckPurpose::Prepare
-                    || request.request.purpose == CheckPurpose::Prepare
-            })
-        {
-            let index = pending
-                .iter()
-                .position(|request| matches!(request, PendingCheckTool::Cancel { .. }))?;
-            return pending.remove(index);
-        }
-        pending.pop_front()
+    /// Count accepted checks still waiting for execution.
+    pub(crate) fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn can_start(&self, purpose: CheckPurpose) -> bool {
+        !self
+            .scopes
+            .values()
+            .any(|(_, active)| *active == CheckPurpose::Prepare || purpose == CheckPurpose::Prepare)
     }
 
     /// Create process ownership for one session's check supervisor.
@@ -561,6 +562,7 @@ impl CheckOwnerRuns {
         Self {
             published_queue: Vec::new(),
             runner,
+            queued: VecDeque::new(),
             scopes: HashMap::new(),
             admitted: HashMap::new(),
             workers: tokio::task::JoinSet::new(),
@@ -568,15 +570,8 @@ impl CheckOwnerRuns {
     }
 
     /// Publish only changes to the owner's waiting check selections.
-    pub(crate) fn publish_queue(
-        &mut self,
-        pending: &VecDeque<PendingCheckTool>,
-        sink: &SessionUpdateSink,
-    ) -> anyhow::Result<()> {
-        let queued = pending.iter().filter_map(|request| match request {
-            PendingCheckTool::Run(request) if !*request.cancelled.borrow() => Some(&request.run),
-            _ => None,
-        });
+    pub(crate) fn publish_queue(&mut self, sink: &SessionUpdateSink) -> anyhow::Result<()> {
+        let queued = self.queued.iter().map(|check| &check.run);
         if queued.clone().map(|run| &run.id).eq(&self.published_queue) {
             return Ok(());
         }
@@ -588,8 +583,8 @@ impl CheckOwnerRuns {
         Ok(())
     }
 
-    /// Launch only after the owner has authenticated scope and revalidated its current resource gate.
-    pub(crate) fn start(&mut self, request: PendingCheckTool) -> Result<(), CheckOwnerFailure> {
+    /// Accept authenticated work before waiting for workspace access.
+    pub(crate) fn accept(&mut self, request: PendingCheckTool) -> Result<(), CheckOwnerFailure> {
         match request {
             PendingCheckTool::Cancel { run_id, reply, .. } => {
                 let _ = reply.send(
@@ -599,12 +594,12 @@ impl CheckOwnerRuns {
                 );
                 Ok(())
             }
-            PendingCheckTool::Run(request) => self.run_start(*request),
+            PendingCheckTool::Run(request) => self.accept_run(*request),
         }
     }
 
-    /// Launch an authenticated run and retain replay evidence until its scope retires.
-    fn run_start(&mut self, request: ToolCheckRequest) -> Result<(), CheckOwnerFailure> {
+    /// Retain an authenticated run and its replay evidence before acknowledging its ID.
+    fn accept_run(&mut self, request: ToolCheckRequest) -> Result<(), CheckOwnerFailure> {
         let ToolCheckRequest {
             scope,
             authority,
@@ -681,15 +676,13 @@ impl CheckOwnerRuns {
         receipt.state = CheckToolReceiptState::Admitted;
         let encoded = crate::codec::to_vec(&receipt)
             .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
-        let (run_id, receiver) = match self.runner.launch_tool(run, sink, cancelled, &encoded) {
-            Ok(owned) => owned,
-            Err(error) => {
-                receipt.state = CheckToolReceiptState::Rejected;
-                write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
-                let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
-                return Ok(());
-            }
-        };
+        if let Err(error) = self.runner.queue_tool(&run, &encoded) {
+            receipt.state = CheckToolReceiptState::Rejected;
+            write_receipt(&receipt_path, &receipt).map_err(CheckOwnerFailure::Worker)?;
+            let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
+            return Ok(());
+        }
+        let run_id = run.id.clone();
         let receipt_commit = if indexed.is_some() {
             if let Err(error) = write_receipt(&receipt_path, &receipt) {
                 tracing::warn!(target: "forge::checks", run_id = %run_id, error = %format!("{error:#}"),
@@ -699,34 +692,83 @@ impl CheckOwnerRuns {
         } else {
             write_receipt(&receipt_path, &receipt)
         };
-        if receipt_commit.is_ok() {
-            self.runner.retain_result_source(&receipt);
+        if let Err(error) = receipt_commit {
+            let message = format!("could not retain queued check receipt: {error:#}");
+            let settled = self.runner.finish_queued(run, sink.as_ref(), Some(error));
+            let _ = reply.send(Err(CheckOwnerFailure::Worker(anyhow::anyhow!(message))));
+            return settled.map_err(CheckOwnerFailure::Worker);
         }
+        self.runner.retain_result_source(&receipt);
         self.admitted.insert(key, (fingerprint, run_id.clone()));
-        self.scopes.insert(run_id.clone(), (scope.clone(), purpose));
-        let owned_id = run_id.clone();
-        self.workers.spawn(async move {
-            let outcome = receiver
-                .await
-                .map_err(|_| CheckOwnerFailure::Unavailable)
-                .and_then(|result| {
-                    result
-                        .map(|_| ())
-                        .map_err(|error| CheckOwnerFailure::Worker(anyhow::anyhow!(error)))
-                });
-            drop(launch_hold);
-            CheckOwnerCompletion {
-                scope,
-                run_id: owned_id,
-                outcome,
-            }
+        self.queued.push_back(QueuedToolCheck {
+            scope,
+            purpose,
+            run,
+            sink,
+            cancelled,
+            launch_hold,
         });
-        let _ = reply.send(
-            receipt_commit
-                .map(|()| run_id)
-                .map_err(CheckOwnerFailure::Worker),
-        );
+        let _ = reply.send(Ok(run_id));
         Ok(())
+    }
+
+    /// Collect cancelled requests and start the ready prefix in queue order.
+    pub(crate) fn advance_queue(&mut self, open: bool) {
+        let mut index = 0;
+        while index < self.queued.len() {
+            let check = &self.queued[index];
+            let cancelled =
+                *check.cancelled.borrow() || self.runner.queued_cancelled(&check.run.id);
+            if !cancelled && !(open && index == 0 && self.can_start(check.purpose)) {
+                index += 1;
+                continue;
+            }
+            let QueuedToolCheck {
+                scope,
+                purpose,
+                run,
+                sink,
+                cancelled: invocation_cancelled,
+                launch_hold,
+            } = self
+                .queued
+                .remove(index)
+                .expect("selected queued check exists");
+            let run_id = run.id.clone();
+            let started = if cancelled {
+                Err(None)
+            } else {
+                self.runner
+                    .launch_tool(run.clone(), sink.clone(), invocation_cancelled)
+                    .map(|(_, receiver)| receiver)
+                    .map_err(Some)
+            };
+            let completion = started.map_err(|error| {
+                self.runner
+                    .finish_queued(run, sink.as_ref(), error)
+                    .map_err(CheckOwnerFailure::Worker)
+            });
+            self.scopes.insert(run_id.clone(), (scope.clone(), purpose));
+            self.workers.spawn(async move {
+                let outcome = match completion {
+                    Ok(receiver) => receiver
+                        .await
+                        .map_err(|_| CheckOwnerFailure::Unavailable)
+                        .and_then(|result| {
+                            result
+                                .map(|_| ())
+                                .map_err(|error| CheckOwnerFailure::Worker(anyhow::anyhow!(error)))
+                        }),
+                    Err(settled) => settled,
+                };
+                drop(launch_hold);
+                CheckOwnerCompletion {
+                    scope,
+                    run_id,
+                    outcome,
+                }
+            });
+        }
     }
 
     /// Resolve a receipt path from authenticated scope and tool identity, never caller-selected paths.
@@ -747,7 +789,11 @@ impl CheckOwnerRuns {
     /// Interrupt every retained run and preserve all collection futures.
     pub(crate) fn cancel_all(&self) -> Result<(), CheckOwnerFailure> {
         let mut failures = Vec::new();
-        for run_id in self.scopes.keys() {
+        for run_id in self
+            .scopes
+            .keys()
+            .chain(self.queued.iter().map(|check| &check.run.id))
+        {
             if let Err(error) = self.runner.cancel_for_collection(run_id) {
                 failures.push(format!("{run_id}: {error:#}"));
             }
@@ -767,7 +813,9 @@ impl CheckOwnerRuns {
         &mut self,
         scope: &InvocationScope,
     ) -> Result<(), CheckOwnerFailure> {
-        if self.scopes.values().any(|(active, _)| active == scope) {
+        if self.scopes.values().any(|(active, _)| active == scope)
+            || self.queued.iter().any(|check| &check.scope == scope)
+        {
             return Err(CheckOwnerFailure::Unavailable);
         }
         self.admitted.retain(|(owner, _), _| owner != scope);
@@ -965,9 +1013,9 @@ mod tests {
         Ok(())
     }
 
-    /// A later reader cannot pass a waiting fix, but a cancel can release the earlier reader.
-    #[test]
-    fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
+    /// A waiting fix has an immediately usable ID and prevents a later reader from passing it.
+    #[tokio::test]
+    async fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
         let broker =
@@ -976,7 +1024,10 @@ mod tests {
                 "provider":{"kind":"mock","command":[]}
             }))?)?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
-        let scope = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
+        let scope = InvocationScope::new(
+            crate::provider::ThreadOwner::root(&owner.runner.session_id),
+            "exchange",
+        );
         let command = |purpose, id| -> anyhow::Result<_> {
             let request = RunRequest::Selected(super::super::SelectedChecks {
                 purpose,
@@ -990,51 +1041,67 @@ mod tests {
                 Default::default(),
                 "FIFO test".into(),
             )?;
-            Ok(PendingCheckTool::Run(Box::new(ToolCheckRequest {
-                scope: scope.clone(),
-                authority: None,
-                call_id: ToolCallId::new(id)?,
-                request,
-                run,
-                sink: None,
-                cancelled: tokio::sync::watch::channel(false).1,
-                launch_hold: broker.agent_coordinator().hold_launches()?,
-                reply: oneshot::channel().0,
-            })))
+            let (reply, response) = oneshot::channel();
+            Ok((
+                PendingCheckTool::Run(Box::new(ToolCheckRequest {
+                    scope: scope.clone(),
+                    authority: None,
+                    call_id: ToolCallId::new(id)?,
+                    request,
+                    run,
+                    sink: None,
+                    cancelled: tokio::sync::watch::channel(false).1,
+                    launch_hold: broker.agent_coordinator().hold_launches()?,
+                    reply,
+                })),
+                response,
+            ))
         };
-        let mut queue = VecDeque::from([
-            command(CheckPurpose::Verify, "first")?,
-            command(CheckPurpose::Prepare, "fix")?,
-            command(CheckPurpose::Verify, "last")?,
-        ]);
         owner
             .scopes
             .insert("active".into(), (scope.clone(), CheckPurpose::Verify));
-        assert!(
-            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "first")
+        let (fix, mut fix_reply) = command(CheckPurpose::Prepare, "fix")?;
+        let (verify, mut verify_reply) = command(CheckPurpose::Verify, "last")?;
+        owner.accept(fix)?;
+        owner.accept(verify)?;
+        let fix = fix_reply.try_recv()??;
+        let verify = verify_reply.try_recv()??;
+        owner.advance_queue(true);
+        assert_eq!(owner.queued_count(), 2);
+        assert_eq!(
+            owner.runner.status(&fix, 0, false).await?.state,
+            super::super::CheckState::Pending
         );
-        assert!(owner.next_tool(&mut queue, true).is_none());
-        queue.push_back(PendingCheckTool::Cancel {
-            scope: scope.clone(),
-            run_id: "active".into(),
-            reply: oneshot::channel().0,
-        });
-        assert!(matches!(
-            owner.next_tool(&mut queue, true),
-            Some(PendingCheckTool::Cancel { .. })
-        ));
-        owner.scopes.clear();
-        assert!(
-            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "fix")
+        assert_eq!(
+            owner.runner.status(&verify, 0, false).await?.state,
+            super::super::CheckState::Pending
         );
-        owner
-            .scopes
-            .insert("fix".into(), (scope, CheckPurpose::Prepare));
-        assert!(owner.next_tool(&mut queue, true).is_none());
-        owner.scopes.clear();
+        let (duplicate, mut duplicate_reply) = command(CheckPurpose::Prepare, "fix")?;
+        owner.accept(duplicate)?;
+        assert_eq!(duplicate_reply.try_recv()??, fix);
+        assert_eq!(owner.queued_count(), 2);
+
+        owner.runner.cancel(&fix)?;
+        owner.advance_queue(false);
+        let completion = owner
+            .next()
+            .await
+            .context("queued cancellation must settle")??;
+        completion
+            .outcome
+            .as_ref()
+            .expect("queue cancellation should succeed");
+        owner.settle(&completion);
+        assert_eq!(completion.run_id, fix);
+        let record = owner.runner.status(&fix, 0, false).await?;
+        assert_eq!(record.state, super::super::CheckState::Interrupted);
         assert!(
-            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "last")
+            record
+                .commands
+                .iter()
+                .all(|command| command.started_at_ms.is_none())
         );
+        assert_eq!(owner.queued_count(), 1);
         Ok(())
     }
 

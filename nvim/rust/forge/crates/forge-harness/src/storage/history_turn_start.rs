@@ -3,6 +3,8 @@ use forge_provider_api::SubmissionId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::exchange::{Exchange, ExchangeNode, ExchangeState, NativeTurnStart, PreparedInput};
+use crate::provider::session_execution::AcceptedInputDelivery;
+use crate::provider::submission::{Submission, SubmissionState};
 use crate::provider::{ScopeOwner, TurnAddress};
 use crate::turn::TurnState;
 
@@ -25,7 +27,7 @@ impl SqliteStore {
         exchange: &Exchange,
         start: &NativeTurnStart,
     ) -> Result<bool> {
-        self.commit_native_turn_start(exchange, start, false, None)
+        self.commit_native_turn_start(exchange, start, false, None, None)
             .map(|(saved, ..)| saved)
     }
 
@@ -34,10 +36,53 @@ impl SqliteStore {
         &mut self,
         exchange: &mut Exchange,
         start: &NativeTurnStart,
-        receipt: Option<&SubmissionId>,
+        submission: Option<&Submission>,
     ) -> Result<(bool, bool)> {
-        let (saved, confirmed, dispatched) =
-            self.commit_native_turn_start(exchange, start, true, receipt)?;
+        let receipt = submission.map(Submission::receipt_id);
+        let legacy_dispatch = if !self.uses_event_history()
+            && let Some(submission) = submission
+        {
+            let record = submission.record()?;
+            if record.steering_target()
+                == Some((&start.address.scope, AcceptedInputDelivery::TurnPrompt))
+                && record.is_user_input()
+                && let Some(id) = record.input_message_id
+            {
+                ensure!(
+                    matches!(
+                        record.delivery,
+                        SubmissionState::Sending { .. } | SubmissionState::Accepted { .. }
+                    ),
+                    "resumed steer has no dispatched submission"
+                );
+                Some(exchange.prepare_recovered_dispatch(
+                    &start.address.scope,
+                    id,
+                    submission.receipt_id().clone(),
+                    record.request.input.text(),
+                    start.observation.started_at_ms,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (saved, confirmed, dispatched) = self.commit_native_turn_start(
+            exchange,
+            start,
+            true,
+            receipt,
+            legacy_dispatch.as_ref(),
+        )?;
+        if let Some(dispatch) = legacy_dispatch {
+            ensure!(saved, "resumed steer lost its durable turn predecessor");
+            exchange.apply_prepared_input(dispatch);
+            submission
+                .expect("a resumed steer has its submission")
+                .mark_input_presented();
+            return Ok((true, true));
+        }
         if !saved
             && !self.uses_event_history()
             && let Some(receipt) = receipt
@@ -64,6 +109,7 @@ impl SqliteStore {
         start: &NativeTurnStart,
         confirm_steering: bool,
         receipt: Option<&SubmissionId>,
+        legacy_dispatch: Option<&PreparedInput>,
     ) -> Result<(bool, Option<SubmissionId>, Option<PreparedInput>)> {
         let indexed = self.uses_event_history();
         let collecting = indexed && exchange.collection.is_some();
@@ -249,6 +295,18 @@ impl SqliteStore {
         } else {
             None
         };
+        if let Some((receipt, dispatch)) = receipt.zip(legacy_dispatch)
+            && let Some(edit) = exchange.accepted_input_source_edit(dispatch)
+        {
+            history_input::retain_accepted_input(
+                &transaction,
+                exchange,
+                &start.address.scope,
+                receipt,
+                dispatch.prompt(exchange),
+                edit,
+            )?;
+        }
         transaction.commit()?;
         Ok((true, confirmed, None))
     }

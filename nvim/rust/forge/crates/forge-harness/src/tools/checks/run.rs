@@ -14,7 +14,7 @@ pub(super) fn definition() -> ControlToolDefinition {
                 Use select:{type:\"case\",ids:[...]} for one or more exact IDs when advertised. For example, \
                 {check:\"rust-format\",operation:\"check\",select:{type:\"file\",path:\"src/lib.rs\"}}. \
                 Paths are repository-relative. Forge rejects unsupported scopes without widening. \
-                Returns run_id immediately. Harness delivers check_result after collection.",
+                Returns run_id after queue acceptance. Harness delivers check_result after collection.",
         input_schema: serde_json::to_value(schemars::schema_for!(
             crate::checks::explicit::Invocation
         ))

@@ -28,6 +28,7 @@ impl CheckActivity {
         if run.state != CheckState::Running {
             return None;
         }
+        let execution_started_at = run.execution_started_at_ms();
         // The run is one execution interval from its start: discovery, scans, and the gaps
         // between commands are check work, so the timer never restarts when a command starts.
         // An interrupted command suspends the run at its last recorded boundary.
@@ -41,13 +42,13 @@ impl CheckActivity {
                 .iter()
                 .filter_map(|command| command.completed_at_ms.or(command.started_at_ms))
                 .max()
-                .unwrap_or(run.started_at_ms);
+                .unwrap_or(execution_started_at);
             (
-                suspended_at_ms.saturating_sub(run.started_at_ms).max(0) as u64,
+                suspended_at_ms.saturating_sub(execution_started_at).max(0) as u64,
                 None,
             )
         } else {
-            (0, Some(run.started_at_ms))
+            (0, Some(execution_started_at))
         };
         let (completed_count, total_count, command_list) =
             command_activity(&run.commands, Option::as_ref);

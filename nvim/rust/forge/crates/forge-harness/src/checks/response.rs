@@ -190,13 +190,20 @@ pub(super) fn summary(run: &CheckRun) -> Value {
                 .map(|event| event.text.as_str())
         })
         .map(str::to_owned);
+    let elapsed_ms = if run.state == CheckState::Pending {
+        0
+    } else {
+        run.completed_at_ms
+            .unwrap_or_else(super::supervisor::now_ms)
+            .saturating_sub(run.execution_started_at_ms())
+            .max(0)
+    };
     json!({
         "run_id":run.id,
         "state":run.state,
         "completed":definition.values().filter(|complete| **complete).count(),
         "total":definition.len(),
-        "elapsed_ms":run.completed_at_ms.unwrap_or_else(super::supervisor::now_ms)
-            .saturating_sub(run.started_at_ms).max(0),
+        "elapsed_ms":elapsed_ms,
         "exit_code":if selected.len() == 1 { selected[0].exit_code } else { None },
         "latest_output":latest_output,
         "progress":selected.iter().find(|command| command.state == CheckState::Running).or_else(|| (selected.len() == 1).then(|| &selected[0])).and_then(|command| command.adapter_progress.as_ref()),

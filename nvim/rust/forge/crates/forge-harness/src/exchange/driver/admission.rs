@@ -354,7 +354,8 @@ impl ExchangeDriver {
             tasks_running: !state.tasks.is_idle(),
             automatic_repair_active: state.automatic_repair.is_some(),
             automatic_publication_active: state.automatic_publication.is_some(),
-            check_tools_queued: !state.pending_check_tools.is_empty(),
+            check_tools_queued: !state.pending_check_tools.is_empty()
+                || state.check_runs.queued_count() > 0,
             shutdown_complete: state
                 .shutdown
                 .as_ref()

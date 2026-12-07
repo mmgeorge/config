@@ -329,7 +329,6 @@ impl ExchangeDriver {
         let DriverState {
             foreground,
             command_messages,
-            deferred_publications,
             check_runs,
             check_scope,
             pending_check_tools,
@@ -337,8 +336,7 @@ impl ExchangeDriver {
             ..
         } = state;
         // Revalidate tool candidates after this update's command has closed any collection gate.
-        if let Some(request) = check_runs.next_tool(pending_check_tools, admission.open_check_tools)
-        {
+        if let Some(request) = pending_check_tools.pop_front() {
             if !admission.open_check_tools {
                 request.reject(crate::checks::owner::CheckOwnerFailure::Unavailable);
             } else {
@@ -385,7 +383,7 @@ impl ExchangeDriver {
                                 {
                                     let _ = check_runs.retire_scope(&prior);
                                 }
-                                if let Err(error) = check_runs.start(request) {
+                                if let Err(error) = check_runs.accept(request) {
                                     trace.record(session_id, "exchange.check.admission_failed", serde_json::json!({"reason":error.to_string(),"update_step":step}));
                                 }
                             } else {
@@ -403,7 +401,15 @@ impl ExchangeDriver {
                 }
             }
         }
-        if let Err(error) = check_runs.publish_queue(pending_check_tools, tool_check_sink) {
+        if closed && let Err(error) = check_runs.cancel_all() {
+            trace.record(
+                session_id,
+                "exchange.check.shutdown_cancel_failed",
+                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+            );
+        }
+        check_runs.advance_queue(admission.open_check_tools);
+        if let Err(error) = check_runs.publish_queue(tool_check_sink) {
             trace.record(
                 session_id,
                 "exchange.check.queue_publication_failed",

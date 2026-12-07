@@ -1725,6 +1725,7 @@ T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
     steps[#steps + 1] = { kind = "tool_call", name = "check_run",
       arguments = { check = selected[1], operation = selected[2], select = { type = "all" } } }
   end
+  steps[#steps + 1] = { kind = "message", content = "commentary", text = "The formatter is queued." }
   request("session.provider.mock_response", { operation = "script", script = { steps = steps, terminal = "completed" } })
   request("session.prompt.submit", { text = "Start the checks and then queue the fix." })
   local function status_rows()
@@ -1742,6 +1743,15 @@ T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
       return status_rows() .. "\n" .. vim.inspect(request("session.check.list", {}).history)
         .. "\n" .. buffer.text(state.transcript_buf)
     end })
+  wait_until(function()
+    return buffer.text(state.transcript_buf):find("The formatter is queued.", 1, true)
+  end, "check_run kept the model waiting for the formatter to start", { errors = diagnostics })
+  local queued_run
+  for _, run in ipairs(request("session.check.list", {}).history) do
+    if run.state == "pending" then queued_run = run end
+  end
+  eq(type(queued_run and queued_run.id), "string")
+  eq(request("session.check.status", { run_id = queued_run.id }).state, "pending")
 end
 
 -- requires-forge-host

@@ -2983,6 +2983,32 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
             }),
         "Ctrl-S stayed queued while its exchange waited for the check"
     );
+    // The provider barrier can arrive before the owner applies its start.
+    let live = loop {
+        let broker = controller.broker.lock().await;
+        if history
+            .load_exchange(&original.id)?
+            .is_some_and(|exchange| exchange.turn.len() == 2)
+        {
+            break presentation
+                .lock()
+                .expect("transcript lock")
+                .snapshot(&document)?;
+        }
+        drop(broker);
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(
+        live.block
+            .iter()
+            .filter(|block| block
+                .text
+                .rows()
+                .any(|row| row.contains("Review the output when it arrives")))
+            .count(),
+        1,
+        "the resumed steer should appear once while its turn is running"
+    );
     fixture
         .control(MockResponseCommand::Release {
             id: steering.as_str().to_owned(),
@@ -3061,6 +3087,11 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     assert_eq!(checked.id, original.id);
     assert_eq!(checked.state(), ExchangeState::Complete);
     assert_eq!(checked.turn.len(), 3);
+    assert_eq!(
+        checked.input_node("steer").map(|input| input.text.as_str()),
+        Some("Review the output when it arrives"),
+        "reopened history should retain the resumed steer"
+    );
     let (_, answer) = checked.response().context("missing final reply")?;
     assert_eq!(answer.text(), final_reply);
     assert_eq!(next.prompt, "Start the next exchange");
