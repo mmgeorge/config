@@ -1373,8 +1373,14 @@ T["accepted_plan_completes_in_implement"] = function()
     complete(),
   }, terminal = "completed" } })
   request("session.plan.accept", {
-    plan_id = plan.id, digest = plan.review_digest, approval_mode = "allow", plan_compact = false,
+    plan_id = plan.id, digest = plan.review_digest, plan_compact = false,
   })
+  local picker = require("forge.views.picker")
+  wait_until(function() return picker.is_open("plan_question") end,
+    "plan acceptance did not ask for a tool approval mode", { errors = fixture.errors })
+  local approval_picker = picker._state_for_test()
+  keymap.invoke("<CR>", { buffer = approval_picker.buf })
+  MiniTest.expect.equality(picker.is_open("plan_question"), false)
   request("session.provider.mock_response", { operation = "wait", id = "repair-implement" })
   wait_until(function()
     local task = state.session.active_task

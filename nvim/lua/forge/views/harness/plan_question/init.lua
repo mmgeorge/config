@@ -25,6 +25,15 @@ local function continue_if_ready(submission, host)
   end
 end
 
+local function request_continuation(submission, host)
+  -- A silent close skips the picker's on_close callback.
+  picker.close(false, "user")
+  if host.closed then host.closed() end
+  submission.continue_requested = true
+  if submission.replica.pending() == 0 then continue_if_ready(submission, host)
+  elseif host.pending then host.pending() end
+end
+
 local function project_answer(elicitation, intent)
   elicitation.answer = vim.tbl_filter(function(answer) return answer.question_id ~= intent.question_id end, elicitation.answer or {})
   elicitation.answer[#elicitation.answer + 1] = { question_id = intent.question_id, response = vim.deepcopy(intent.response), source = "user" }
@@ -119,8 +128,14 @@ end
 local function build_spec(elicitation, host)
   local submission = assert(active_submission, "question picker has no submission owner")
   local question = model.current_question(elicitation)
-  local pages = question and question_page_list(elicitation, host) or { review_page(elicitation) }
-  local initial_page = question and math.min((elicitation.current_index or 0) + 1, #pages) or 1
+  local show_questions = question or host.continue_on_last_answer
+  local pages = show_questions and question_page_list(elicitation, host) or { review_page(elicitation) }
+  local initial_page = show_questions and math.min((elicitation.current_index or 0) + 1, #pages) or 1
+  if host.continue_on_last_answer then
+    for index, page in ipairs(pages) do
+      if submission.failed[submission.by_question[page.id]] then initial_page = index break end
+    end
+  end
   if host.clarification_draft then
     for index, page in ipairs(pages) do
       if page.id == host.clarification_draft.question_id then initial_page = index break end
@@ -147,13 +162,7 @@ local function build_spec(elicitation, host)
             picker.update(build_spec(active_elicitation, host))
             return false
           end
-          -- The silent close skips `on_close`, so the host hears the close here; otherwise it
-          -- would keep treating the question picker as open while the answers settle.
-          picker.close(false, "user")
-          if host.closed then host.closed() end
-          submission.continue_requested = true
-          if submission.replica.pending() == 0 then continue_if_ready(submission, host)
-          elseif host.pending then host.pending() end
+          request_continuation(submission, host)
         else
           active_elicitation.current_index = 0
           picker.update(build_spec(active_elicitation, host))
@@ -184,7 +193,11 @@ local function build_spec(elicitation, host)
       submission.by_question[question_id] = identity
       submission.replica.begin(identity, intent)
       active_elicitation = submission.replica.view()
-      picker.update(build_spec(active_elicitation, host))
+      if host.continue_on_last_answer and not model.current_question(active_elicitation) and not next(submission.failed) then
+        request_continuation(submission, host)
+      else
+        picker.update(build_spec(active_elicitation, host))
+      end
       local completed = false
       host.answer(intent, function(next_elicitation, failure)
         if active_submission ~= submission or completed then return end
@@ -198,7 +211,9 @@ local function build_spec(elicitation, host)
           if submission.continue_requested then
             submission.continue_requested = false
             active_elicitation.current_index = 0
-            picker.open(build_spec(active_elicitation, host))
+            if not host.continue_on_last_answer or not picker.is_open() then
+              picker.open(build_spec(active_elicitation, host))
+            end
           elseif picker.is_open("plan_question") then
             picker.update(build_spec(active_elicitation, host))
           end

@@ -38,6 +38,30 @@ T["submit_reports_the_close"] = function()
   eq(continued, 1)
 end
 
+T["last_acceptance_answer_continues_once_after_a_successful_save"] = function()
+  local plan_question = require("forge.views.harness.plan_question")
+  local picker = require("forge.views.picker")
+  local answered
+  local closed, pending, continued = 0, 0, 0
+  plan_question.open(elicitation(false), host({
+    continue_on_last_answer = true,
+    answer = function(_, callback) answered = callback end,
+    closed = function() closed = closed + 1 end,
+    pending = function() pending = pending + 1 end,
+    continue = function() continued = continued + 1 end,
+  }))
+  local choice = { page = { id = "scope" }, option = { value = "Small", entry_kind = "choice" } }
+  picker._state_for_test().spec.on_confirm(choice)
+  eq({ picker.is_open(), closed, pending, continued }, { false, 1, 1, 0 })
+  answered(nil, "Save failed")
+  local question = picker._state_for_test().spec.page_list[1]
+  eq({ question.id, question.content_list[1].text, continued }, { "scope", "Answer not saved: Save failed", 0 })
+  picker._state_for_test().spec.on_confirm(choice)
+  answered(elicitation(true))
+  answered(elicitation(true))
+  eq({ picker.is_open(), closed, pending, continued }, { false, 2, 2, 1 })
+end
+
 T["late_answer_leaves_other_pickers"] = function()
   local plan_question = require("forge.views.harness.plan_question")
   local picker = require("forge.views.picker")

@@ -3367,7 +3367,7 @@ T["child_view_winbar_names_the_child_provider_and_model"] = function()
   assert(not header:find("Haiku 5.5", 1, true), header)
 end
 
-T["closing_a_question_review_page_leaves_the_question_reopenable"] = function()
+T["closing_a_plan_acceptance_question_leaves_it_reopenable"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local picker = require("forge.views.picker")
@@ -3393,15 +3393,6 @@ T["closing_a_question_review_page_leaves_the_question_reopenable"] = function()
   vim.api.nvim_set_current_win(state.composer_win)
   controller.present_plan_question(true)
   assert(picker.is_open("plan_question"), "the question did not open")
-  local picker_buf = picker._state_for_test().buf
-  keymap.invoke("<Down>", { buffer = picker_buf })
-  keymap.invoke("<CR>", { buffer = picker_buf })
-  local answer = requests[#requests]
-  eq(answer.spec.method, "session.question.answer")
-  answer.callback({ active_elicitation = pending({ { question_id = question.id, source = "user",
-    response = { kind = "selected", option = "allow" } } }) })
-  assert(vim.iter(picker._state_for_test().spec.page_list):any(function(page) return page.id == "review" end),
-    "answering the only question did not show the review page")
   eq(keymap.find("<C-c>", { buffer = picker._state_for_test().buf }), nil)
   keymap.invoke("<Esc>", { buffer = picker._state_for_test().buf })
   assert(not picker.is_open(), "Esc left the question popup open")
@@ -3412,8 +3403,17 @@ T["closing_a_question_review_page_leaves_the_question_reopenable"] = function()
   vim.api.nvim_set_current_win(state.composer_win)
   controller.reopen_question()
   assert(picker.is_open("plan_question"), "oe did not reopen the pending question")
+  local picker_buf = picker._state_for_test().buf
+  keymap.invoke("<Down>", { buffer = picker_buf })
+  keymap.invoke("<CR>", { buffer = picker_buf })
+  local answer = requests[#requests]
+  eq(answer.spec.method, "session.question.answer")
+  eq(answer.spec.params.response, { kind = "selected", option = "allow" })
+  eq(picker.is_open(), false)
+  answer.callback({ active_elicitation = pending({ { question_id = question.id, source = "user",
+    response = { kind = "selected", option = "allow" } } }) })
+  eq(requests[#requests].spec.method, "session.question.continue")
   notices:assert_none()
-  picker.close(true, "user")
   state.active_elicitation = nil
   eq(controller.holds_question(state), false)
 end

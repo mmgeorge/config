@@ -1334,6 +1334,7 @@ function M.present_plan_question(force)
   local elicitation = state.active_elicitation and state.active_elicitation.elicitation
   if state.question_clarification or (activity.busy(state) and not force) or state.plan_question_open or not elicitation then return end
   local owner = state.active_elicitation.owner
+  local accepting_plan = owner == "plan_review" or owner == "plan_acceptance"
   local owner_id = state.active_elicitation.exchange_id or state.active_elicitation.plan_id
   local session_id = state.session.id
   local question_target = { owner = owner, id = owner_id, set_id = elicitation.question_set.id, revision = elicitation.revision }
@@ -1356,6 +1357,10 @@ function M.present_plan_question(force)
     params.target = question_target
     client.request({ session_id = session_id, method = method, params = params }, function(result, request_error, detail)
       if request_error then
+        if accepting_plan and state.execution_notice == "Submitting answers" then
+          state.execution_notice = nil
+          M.render()
+        end
         notifications.error(request_error, "Harness question")
         callback(nil, request_error, detail)
         return
@@ -1365,7 +1370,8 @@ function M.present_plan_question(force)
       question_presentation.receive(state, remaining, false)
       -- The reply that settles the last review question reports an acceptance the paused task
       -- only recorded; the review's decision reply stayed silent while these questions waited.
-      if not remaining and (owner == "plan_review" or owner == "plan_acceptance") then
+      if not remaining and accepting_plan then
+        if state.execution_notice == "Submitting answers" then state.execution_notice = nil end
         task_control.report_recorded_acceptance(state, nil)
       end
       callback(remaining and remaining.elicitation)
@@ -1379,6 +1385,7 @@ function M.present_plan_question(force)
     window_list = host.window_list,
     control_win = host.control_win,
     allow_ask = true,
+    continue_on_last_answer = accepting_plan,
     clarification_draft = draft,
     answer = function(params, callback) settle_question("session.question.answer", params, callback) end,
     skip = function(params, callback) settle_question("session.question.skip", params, callback) end,

@@ -1624,6 +1624,8 @@ Automatic plan acceptance belongs to the active task and is controlled only by
 `/plan accept on/off`; it has no global configuration setting.
 New sessions start in Ask. Plan → Execute retains the current session and its
 tool-approval mode unless plan acceptance explicitly selects a different mode.
+When plan acceptance asks for a tool-approval mode, press Enter on the mode to
+continue as soon as Forge saves the choice.
 Questions have no timeout. By default, the agent receives question IDs immediately
 and can keep working while you answer. For an important decision that blocks
 progress, the agent can request `wait: true`; the question appears as **Required**
