@@ -235,7 +235,7 @@ and new line numbers and `+`/`-` markers as context. Selecting text in a
 question or answer adds that text to the context without inserting a quote.
 File links in Ask answers and the Harness timeline show their labels, not their
 destinations. Press `.` on a label to open its file and line in the current tab.
-Press `,` to jump back to the label. Web links still open in the browser.
+Press `,` to return to the label with the same scroll position. Web links open in the browser.
 If the session is busy, the question queues for its own turn. While it runs,
 Status and Plan Review Ask cards show the model, active working time, successful
 tool calls out of total calls, and the latest visible thought in italics.

@@ -58,8 +58,11 @@ T["markdown_source_link_jumps_in_place_and_returns_to_the_label"] = function()
   local tab, window = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win()
   vim.bo[origin].bufhidden = "hide"
   vim.api.nvim_set_current_buf(origin)
-  vim.api.nvim_buf_set_lines(origin, 0, -1, false, { "go to label" })
-  vim.api.nvim_win_set_cursor(window, { 1, 6 })
+  vim.api.nvim_buf_set_lines(origin, 0, -1, false, vim.tbl_map(function(row)
+    return "go to label " .. row
+  end, vim.fn.range(1, 100)))
+  vim.fn.winrestview({ lnum = 50, col = 6, topline = 45 })
+  local origin_view = vim.fn.winsaveview()
   MiniTest.finally(function() vim.wo[window].winfixbuf = false end)
   vim.wo[window].winfixbuf = true
   require("forge.views.harness.source_actions").open_link(root, "source%20file.rs#L2-L3")
@@ -69,7 +72,8 @@ T["markdown_source_link_jumps_in_place_and_returns_to_the_label"] = function()
   eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
   vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
   eq(vim.api.nvim_get_current_buf(), origin)
-  eq(vim.api.nvim_win_get_cursor(0), { 1, 6 })
+  eq(vim.api.nvim_win_get_cursor(0), { 50, 6 })
+  eq(vim.fn.winsaveview().topline, origin_view.topline)
   eq(vim.wo[window].winfixbuf, true)
 end
 

@@ -71,6 +71,7 @@ function M.open_link(workspace, destination, column)
   end
   local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   local pinned = vim.wo[window].winfixbuf
+  local origin_view = vim.fn.winsaveview()
   vim.cmd("normal! m'")
   vim.wo[window].winfixbuf = false
   local opened, failure = pcall(vim.api.nvim_cmd, {
@@ -81,11 +82,12 @@ function M.open_link(workspace, destination, column)
     notifications.error(failure, "Forge link")
     return
   end
-  if pinned and vim.api.nvim_win_get_buf(window) ~= origin then
+  if vim.api.nvim_win_get_buf(window) ~= origin then
     vim.api.nvim_create_autocmd("BufEnter", { buffer = origin, callback = function()
       if not vim.api.nvim_win_is_valid(window) then return true end
       if vim.api.nvim_get_current_win() == window then
-        vim.wo[window].winfixbuf = true
+        vim.wo[window].winfixbuf = pinned
+        vim.fn.winrestview(origin_view)
         return true
       end
     end })

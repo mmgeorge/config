@@ -574,6 +574,9 @@ The editor resolves relative source links against the session workspace and
 normalizes a slash-prefixed drive path on Windows. It reads line anchors from
 `#L` suffixes and recognizes `:line` on an absolute destination when the full
 name is unavailable and the path before the suffix is readable.
+Before editing the linked file, the link handler saves the origin window's view.
+When that window returns to the origin buffer, the handler restores the view
+alongside Neovim's jump-list navigation.
 Link targets include the destination in their identity, so a refresh does not
 block activation of the same link or redirect it to a replacement destination.
 The Markdown renderer also reads a
