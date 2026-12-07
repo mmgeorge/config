@@ -407,6 +407,9 @@ pub struct AgentTask {
     /// Path of the parent that assigned the task.
     pub from: String,
     pub text: String,
+    /// Instructions prepared by Forge for this built-in assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_prompt: Option<String>,
     /// Messages the parent sent before the task started, in arrival order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<AgentMessage>,
@@ -735,6 +738,11 @@ impl TurnInput {
         let mut parts = Vec::new();
         if let Some(text) = instructions::for_kind(&self.kind) {
             parts.push(text);
+        }
+        if let TurnKind::AgentTask { task } = self.kind.as_ref()
+            && let Some(prompt) = &task.builtin_prompt
+        {
+            parts.push(prompt.clone());
         }
         if self.pending_review.is_some() {
             parts.push(instructions::PENDING_REVIEW.into());

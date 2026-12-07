@@ -1613,6 +1613,7 @@ mod tests {
             operation: AgentOperation::Spawn(spawn.clone()),
         };
         let selection = AgentSelection {
+            builtin: None,
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),
@@ -1693,6 +1694,7 @@ mod tests {
             operation: AgentOperation::Spawn(spawn.clone()),
         };
         let selection = AgentSelection {
+            builtin: None,
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),

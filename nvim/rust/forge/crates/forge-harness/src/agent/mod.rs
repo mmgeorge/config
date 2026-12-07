@@ -1,4 +1,5 @@
 mod activity;
+mod builtin;
 mod capability;
 mod coordinator;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod tool_scope;
 
 pub(crate) use activity::status as tool_activity_status;
 pub(crate) use activity::{AgentActivity, AgentToolReference};
+pub(crate) use builtin::{AgentContext, BuiltinAgentId, BuiltinAssignment};
 pub(crate) use coordinator::AgentLaunchHold;
 pub use coordinator::AgentTarget;
 pub use coordinator::{

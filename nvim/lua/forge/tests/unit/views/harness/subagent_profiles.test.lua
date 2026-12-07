@@ -1,12 +1,13 @@
 local MiniTest = require("mini.test")
-local mock_client = require("forge.tests.support.mock_client")
-local session = require("forge.session")
+local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local eq = MiniTest.expect.equality
-local T = MiniTest.new_set()
+local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["shows scoped Markdown sources and toggles through settings"] = function()
+  local mock_client = require("forge.tests.support.mock_client")
+  local session = require("forge.session")
   local picker = require("forge.views.picker")
-  MiniTest.finally(function() picker.close() end)
+  MiniTest.finally(function() pcall(picker.close) end)
   local source = {
     id = "source-id", name = "explore", scope = "user",
     path = "/fixture/explore.md", enabled = true, provider = "copilot",
@@ -38,14 +39,12 @@ T["shows scoped Markdown sources and toggles through settings"] = function()
 end
 
 T["tabs between highlighted fields and applies the focused option"] = function()
+  local mock_client = require("forge.tests.support.mock_client")
+  local session = require("forge.session")
   local picker = require("forge.views.picker")
   local temp = require("forge.tests.support.temp")
   local keymap = require("forge.tests.support.keymap")
-  local original_tab = vim.api.nvim_get_current_tabpage()
-  MiniTest.finally(function()
-    picker.close()
-    if vim.api.nvim_get_current_tabpage() ~= original_tab then vim.cmd("tabclose") end
-  end)
+  MiniTest.finally(function() pcall(picker.close) end)
   local contents = { "---", "name: example", "---", "Prompt." }
   local path = temp.file("example-agent.md", contents)
   local source = {
@@ -89,7 +88,8 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   local state = session.new_harness_state()
   state.session = { id = "agent-model-fixture", provider = "copilot" }
   require("forge.views.harness.subagent_profiles").open(state, { window_list = { window }, control_win = window })
-  local footer = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  local picker_win = assert(picker._state_for_test()).win
+  local footer = vim.api.nvim_win_get_config(picker_win).footer[1][1]
   eq(footer:find("? help  . open file", 1, true) ~= nil, true)
   local row = spec().page_list[1].option_list[1]
   eq(row.section, "Workspace")
@@ -138,6 +138,64 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   keymap.invoke(".")
   eq(vim.api.nvim_buf_get_name(0), vim.fn.fnamemodify(path, ":p"))
   eq(vim.bo.buftype, "")
+end
+
+T["selects a named built-in profile and skips its Markdown action"] = function()
+  local mock_client = require("forge.tests.support.mock_client")
+  local session = require("forge.session")
+  local picker = require("forge.views.picker")
+  local profiles = require("forge.views.harness.subagent_profiles")
+  local temp = require("forge.tests.support.temp")
+  local keymap = require("forge.tests.support.keymap")
+  MiniTest.finally(function() pcall(picker.close) end)
+
+  local path = temp.file("example-agent.md", { "---", "name: example", "---", "Prompt." })
+  local builtin = {
+    id = "builtin:plan-implementor", name = "plan-implementor", scope = "builtin",
+    enabled = true, provider = "inherit", provider_choices = { "inherit", "codex" },
+  }
+  local snapshot = { sources = {
+    builtin,
+    { id = "source-id", name = "example", scope = "workspace", path = path,
+      enabled = true, provider = "inherit", provider_choices = { "inherit", "codex" } },
+  } }
+  local requests = mock_client.respond({
+    ["agent.profile.get"] = snapshot,
+    ["agent.profile.save"] = function(request, callback)
+      builtin.enabled = request.params.enabled
+      callback(snapshot)
+    end,
+  })
+  local window = vim.api.nvim_get_current_win()
+  local original_tab = vim.api.nvim_get_current_tabpage()
+  local host = { window_list = { window }, control_win = window }
+  local state = session.new_harness_state()
+  state.session = { id = "agent-picker", provider = "copilot" }
+
+  profiles.open(state, host)
+  profiles.open(state, host, "plan-implementor")
+  local page = assert(picker._state_for_test()).spec.page_list[1]
+  local row = page.option_list[page.selected_index]
+  eq(page.selected_index, 2)
+  eq(row.id, builtin.id)
+  eq(row.section, "Built-in")
+  eq(row.value.path, nil)
+  eq(assert(picker.capture_state()).selected_option_id_by_page["subagent-profiles"], builtin.id)
+
+  keymap.invoke(".")
+  eq(vim.api.nvim_get_current_tabpage(), original_tab)
+  eq(picker.is_open("subagent-profiles"), true)
+  for _, action in ipairs(assert(picker._state_for_test()).spec.action_list) do
+    if action.id == "toggle-agent" then action.callback({ option = row }) end
+  end
+  eq(requests[3].spec.method, "agent.profile.save")
+  eq(requests[3].spec.params, { id = builtin.id, enabled = false })
+  page = assert(picker._state_for_test()).spec.page_list[1]
+  eq(page.option_list[page.selected_index].label, "○ plan-implementor")
+
+  profiles.open(state, host, "example")
+  eq(picker.is_open("subagent-profiles"), false)
+  eq(vim.api.nvim_buf_get_name(0), vim.fn.fnamemodify(path, ":p"))
 end
 
 return T

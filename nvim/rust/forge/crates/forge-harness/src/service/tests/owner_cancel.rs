@@ -1502,7 +1502,6 @@ impl MockOwnerFixture {
             TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
             TestPromptTerminal,
         };
-        super::bootstrap::install_worker_profile(self.root.path())?;
         // Retain an exclusive repository operation while the parent parks for its child.
         self.reservation = Some(crate::repository_access::RepositoryReservation::acquire(
             &self.controller.data_root,

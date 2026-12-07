@@ -251,7 +251,7 @@ pub(in crate::broker) fn planning_question_broker(
     crate::checks::configure_fixture(repository);
     let definitions = repository.join(".rulesync/subagents");
     std::fs::create_dir_all(&definitions).unwrap();
-    for (name, access) in [("worker", "write"), ("code-explorer", "read")] {
+    for (name, access) in [("write-required", "write"), ("code-explorer", "read")] {
         std::fs::write(
             definitions.join(format!("{name}.md")),
             format!("---\nname: {name}\nforge:\n  write_access: {access}\n---\nComplete the fixture task.\n"),
@@ -372,6 +372,7 @@ pub(super) fn admit_child_fixture(
         operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
     };
     let selection = crate::agent::AgentSelection {
+        builtin: None,
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
@@ -489,6 +490,7 @@ impl HarnessBroker {
             .store
             .acquire_session_lease(agent_id, &self.client_id)?;
         let mut input = forge_provider_api::forge::AgentTask {
+            builtin_prompt: None,
             task_id: task.id.clone(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
             text: task.message.clone(),

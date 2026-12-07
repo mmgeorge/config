@@ -383,6 +383,7 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
         &broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
         &admitted_request_fixture(&broker, retained.clone())?,
         forge_provider_api::forge::AgentTask {
+            builtin_prompt: None,
             task_id: "follow-up".into(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
             text: "Follow-up".into(),
@@ -439,6 +440,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Admission".into(), 100);
     let selection = crate::agent::AgentSelection {
+        builtin: None,
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
@@ -1264,6 +1266,7 @@ pub(super) fn admit_model_task(
             &request,
             spawn,
             crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+                builtin: None,
                 forked: false,
                 profile: "worker".into(),
                 instructions: String::new(),
@@ -2391,6 +2394,7 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
             &root,
             &admitted_request_fixture(&broker, agent)?,
             forge_provider_api::forge::AgentTask {
+                builtin_prompt: None,
                 task_id: "dispatch".into(),
                 from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
                 text: "Inspect".into(),
@@ -2448,6 +2452,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
         &request,
         &spawn,
         crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+            builtin: None,
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),
@@ -2667,6 +2672,13 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
         (
             WriteScope::Workspace,
             "worker",
+            None,
+            Some(WriteScope::Workspace),
+        ),
+        (WriteScope::Off, "worker", None, Some(WriteScope::Off)),
+        (
+            WriteScope::Workspace,
+            "worker",
             Some("read"),
             Some(WriteScope::Off),
         ),
@@ -2684,7 +2696,7 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
         ),
         (WriteScope::Workspace, "code-explorer", Some("write"), None),
         (WriteScope::Off, "worker", Some("write"), None),
-        (WriteScope::Off, "worker", None, None),
+        (WriteScope::Off, "write-required", None, None),
         (
             WriteScope::Off,
             "worker",
@@ -2703,7 +2715,11 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
             .resolve(&root, provider.clone(), &spawn)
             .await;
         match expected {
-            Some(expected) => assert_eq!(selection?.access.write_access, expected),
+            Some(expected) => {
+                let selection = selection?;
+                assert_eq!(selection.profile, profile);
+                assert_eq!(selection.access.write_access, expected);
+            }
             None => assert!(selection.is_err(), "{profile} gained write authority"),
         }
     }
@@ -3661,6 +3677,7 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         .write_access = crate::session::WriteScope::Off;
 
     let child_task = |id: &str| forge_provider_api::forge::AgentTask {
+        builtin_prompt: None,
         task_id: id.into(),
         from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
         text: "inspect".into(),

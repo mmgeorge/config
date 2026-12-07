@@ -342,9 +342,16 @@ impl HarnessBroker {
             ForegroundSignal::AgentInterrupted(operation) => {
                 self.apply_foreground_agent_interrupt(transaction, operation)
             }
-            ForegroundSignal::AgentSpawnPrepared { request, prepared } => {
-                self.apply_foreground_agent_preparation(transaction, request, *prepared)
-            }
+            ForegroundSignal::AgentSpawnPrepared {
+                request,
+                prepared,
+                builtin_assignment,
+            } => self.apply_foreground_agent_preparation(
+                transaction,
+                request,
+                *prepared,
+                builtin_assignment,
+            ),
             ForegroundSignal::AgentMessageSteered {
                 request,
                 registry,

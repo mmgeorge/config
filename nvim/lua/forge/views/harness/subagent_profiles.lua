@@ -8,16 +8,21 @@ local notifications = require("forge.infra.notifications")
 ---@class ForgeAgentSource
 ---@field id string
 ---@field name string
----@field path string
----@field scope "user"|"workspace"
+---@field path? string
+---@field scope "builtin"|"user"|"workspace"
 ---@field enabled boolean
 ---@field provider string
 ---@field provider_choices string[]
 ---@field model_override? {model: string, effort?: string, context_window?: string, service_tier?: string}
 
 local owner = "subagent-profiles"
+local sections = {
+  { scope = "user", label = "User" },
+  { scope = "workspace", label = "Workspace" },
+  { scope = "builtin", label = "Built-in" },
+}
 
---- Open the settings picker for Rulesync subagent definitions.
+--- Open subagent settings, or open a named Markdown definition when one exists.
 ---@param state ForgeHarnessPresentationState
 ---@param host table
 ---@param selected_name? string
@@ -104,6 +109,7 @@ function Profiles.open(state, host, selected_name)
 
   ---@param source ForgeAgentSource
   local function open_source(source)
+    if type(source.path) ~= "string" then return end
     picker.close(false)
     local opened, failure = pcall(vim.api.nvim_cmd, { cmd = "tabedit", args = { source.path } }, {})
     if not opened then notifications.error(failure, "Subagents") end
@@ -144,11 +150,11 @@ function Profiles.open(state, host, selected_name)
     })
   end
 
-  show = function()
+  show = function(reset_selection)
     local options, selected_index = {}, 1
-    for _, section in ipairs({ "User", "Workspace" }) do
+    for _, section in ipairs(sections) do
       for _, source in ipairs(sources) do
-        if (source.scope == "user") == (section == "User") then
+        if source.scope == section.scope then
           local selected = selected_id == source.id or (not selected_id and #options == 0)
           if selected then selected_index = #options + 1 end
           local label = (source.enabled and "● " or "○ ") .. source.name
@@ -170,7 +176,7 @@ function Profiles.open(state, host, selected_name)
             column_segments = { [column] = { { value, "ForgePickerSelected" } } }
           end
           options[#options + 1] = {
-            id = source.id, section = section, label = label, value = source,
+            id = source.id, section = section.label, label = label, value = source,
             columns = { label, provider, model }, column_segments = column_segments,
           }
         end
@@ -182,7 +188,7 @@ function Profiles.open(state, host, selected_name)
         id = owner, title = "Subagents", subtitle = source_error,
         column_headers = { "Agent", "Provider", "Model" }, option_list = options,
         highlight_selected_text = false,
-        selected_index = selected_index, empty_text = "No Rulesync subagent definitions found.",
+        selected_index = selected_index, empty_text = "No subagent definitions found.",
       } },
       on_change = function(context)
         local id = context.option and context.option.id
@@ -225,7 +231,7 @@ function Profiles.open(state, host, selected_name)
           end },
       },
     }
-    if picker.is_open(owner) then picker.update(spec) else picker.open(spec) end
+    if not reset_selection and picker.is_open(owner) then picker.update(spec) else picker.open(spec) end
   end
 
   client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(result, failure)
@@ -235,12 +241,18 @@ function Profiles.open(state, host, selected_name)
     if selected_name then
       for index = #sources, 1, -1 do
         local source = sources[index]
-        if source.name == selected_name then open_source(source) return end
+        if source.name == selected_name then
+          if type(source.path) == "string" then open_source(source) return end
+          selected_id = source.id
+          break
+        end
       end
-      notifications.error("Unknown subagent: " .. selected_name, "Subagents")
-      return
+      if not selected_id then
+        notifications.error("Unknown subagent: " .. selected_name, "Subagents")
+        return
+      end
     end
-    show()
+    show(selected_id ~= nil)
   end)
 end
 

@@ -1599,7 +1599,7 @@ pub struct SpawnAgentRequest {
 }
 ```
 
-`SpawnAccess` accepts `read` and `write`. The model's `agent_spawn` tool accepts `fork: true`. The editor's session command creates fresh child work.
+Supply `profile` by name to select a built-in such as `worker`. `SpawnAccess` accepts `read` and `write`. The model's `agent_spawn` tool accepts `fork: true`. The editor's session command creates fresh child work.
 
 ## Agent
 

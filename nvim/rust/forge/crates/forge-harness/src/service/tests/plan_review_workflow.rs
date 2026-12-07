@@ -2337,6 +2337,10 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
 impl ReviewFixture {
     /// Read the typed input of every turn the session submitted, in submission order.
     fn submitted_turns(&self) -> Result<Vec<Value>> {
+        self.submitted_turns_for(&self.session_id)
+    }
+
+    fn submitted_turns_for(&self, session_id: &str) -> Result<Vec<Value>> {
         let journal = rusqlite::Connection::open_with_flags(
             crate::storage::state::directory(&self.controller.data_root)
                 .join("provider-submissions.sqlite3"),
@@ -2347,11 +2351,112 @@ impl ReviewFixture {
              WHERE json_extract(payload,'$.request.harness_session_id')=?1 ORDER BY rowid",
         )?;
         let turns = statement
-            .query_map([&self.session_id], |row| row.get::<_, String>(0))?
+            .query_map([session_id], |row| row.get::<_, String>(0))?
             .map(|turn| Ok(serde_json::from_str(&turn?)?))
             .collect::<Result<Vec<Value>>>()?;
         Ok(turns)
     }
+}
+
+/// Admit the built-in only within Implement, and prepare every follow-up from its parent task.
+#[tokio::test]
+async fn plan_implementor_delegates_from_the_accepted_execution() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{TestPromptScript, TestPromptStep, TestPromptTerminal};
+
+    let fixture = ReviewFixture::open(true).await?;
+    fixture.controller.agent_coordinator.set_enabled(true);
+    fixture.controller.attach_agents(&fixture.sink).await?;
+    fixture
+        .dispatch(
+            2,
+            "session.agent.start",
+            json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."}),
+        )
+        .await?;
+    let response = fixture.response(2).await?;
+    assert!(response.get("error").is_some(), "{response}");
+    assert!(
+        fixture
+            .store()?
+            .list_agent_task(&fixture.session_id)?
+            .is_empty()
+    );
+    let plan = fixture.plan_in_review().await?;
+    fixture.controller.provider_handle().mock_response_control()
+        .context("mock controls missing")?
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![
+                        TestPromptStep::ToolCall {
+                            name: "agent_spawn".into(),
+                            arguments: json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."}),
+                        },
+                        TestPromptStep::ToolCall {
+                            name: "agent_followup".into(),
+                            arguments: json!({"target":"/root/plan-implementor-1","message":"Identify the planned test."}),
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    fixture.accept_implementation(20).await?;
+    fixture
+        .settled_while_running("built-in assignments", |fixture| {
+            let store = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
+            let assignments = store.list_agent_task(&fixture.session_id)?;
+            Ok(assignments.len() == 2
+                && assignments
+                    .iter()
+                    .all(|assignment| assignment.completed_at_ms.is_some()))
+        })
+        .await?;
+
+    let store = fixture.store()?;
+    let assignments = store.list_agent_task(&fixture.session_id)?;
+    assert!(
+        assignments
+            .iter()
+            .all(|assignment| assignment.state == crate::exchange::ExchangeState::Complete),
+        "{assignments:?}"
+    );
+    assert_eq!(assignments[0].agent_id, assignments[1].agent_id);
+    let agent = store
+        .list_agent_run(&fixture.session_id)?
+        .into_iter()
+        .find(|agent| agent.id == assignments[0].agent_id)
+        .context("missing built-in child")?;
+    assert_eq!(
+        agent.selection.context("missing profile")?.builtin,
+        Some(crate::agent::BuiltinAgentId::PlanImplementor)
+    );
+    let owner = if store.uses_event_history() {
+        &agent.id
+    } else {
+        &fixture.session_id
+    };
+    let turns = fixture.submitted_turns_for(owner)?;
+    let child_prompts = turns
+        .iter()
+        .filter_map(|turn| turn["kind"]["task"]["builtin_prompt"].as_str())
+        .collect::<Vec<_>>();
+    let files =
+        crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?;
+    let snapshot = files.submitted_document_path(&fixture.session_id, &plan.id, 1);
+    assert_eq!(child_prompts.len(), 2);
+    for prompt in child_prompts {
+        assert!(
+            prompt.contains(&format!("Submitted plan snapshot: {}", snapshot.display())),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Accepted revision: 1"), "{prompt}");
+    }
+    fixture.finish().await
 }
 
 /// Return a conformance finding to the implementation turn, then commit the repaired plan once.

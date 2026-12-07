@@ -148,6 +148,16 @@ pub struct Implementation {
     snapshot: TaskSnapshot,
 }
 
+impl Implementation {
+    /// Get the accepted execution record held by this workflow.
+    pub(crate) fn execution_record(&self) -> &crate::plan::PlanExecutionRecord {
+        let WorkflowSnapshot::Implement { execution } = &self.snapshot.workflow else {
+            unreachable!("Implement state always owns an execution snapshot");
+        };
+        &execution.record
+    }
+}
+
 /// Retain one objective throughout continuation and recovery.
 #[derive(Clone, Debug)]
 pub struct GoalWork {

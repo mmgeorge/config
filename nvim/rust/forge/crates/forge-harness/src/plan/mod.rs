@@ -2020,16 +2020,25 @@ impl PlanFileStore {
         plan_id: &str,
         revision: u32,
     ) -> Result<PlanDocument> {
-        let path = self
-            .plan_dir(session_id, plan_id)
-            .join("revisions")
-            .join(format!("submitted-{revision:04}.json"));
+        let path = self.submitted_document_path(session_id, plan_id, revision);
         let content = fs::read_to_string(&path)
             .with_context(|| format!("read submitted plan document {}", path.display()))?;
         let document: PlanDocument = codec::from_str(&content)
             .with_context(|| format!("decode submitted plan document {}", path.display()))?;
         document.validate()?;
         Ok(document)
+    }
+
+    /// Get the path to one immutable submitted plan revision.
+    pub(crate) fn submitted_document_path(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        revision: u32,
+    ) -> PathBuf {
+        self.plan_dir(session_id, plan_id)
+            .join("revisions")
+            .join(format!("submitted-{revision:04}.json"))
     }
 
     /// Delete one physical plan artifact after its control state retracts.

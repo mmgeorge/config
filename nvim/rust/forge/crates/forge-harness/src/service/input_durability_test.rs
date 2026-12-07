@@ -2397,7 +2397,6 @@ impl DelegatingSession {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        super::tests::bootstrap::install_worker_profile(root.path())?;
         let controller =
             SessionController::new(HarnessBroker::initialize(serde_json::from_value(json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
@@ -3517,6 +3516,7 @@ async fn prompt_while_the_parent_waits_for_children_reaches_the_parent() -> Resu
         },
         &spawn,
         crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+            builtin: None,
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),

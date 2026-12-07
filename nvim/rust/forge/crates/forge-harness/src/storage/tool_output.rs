@@ -1909,6 +1909,7 @@ mod tests {
             .context("managed fixture parent")?;
         let mut agent = Agent::pending(&root.id, "worker", "Produce output", 1);
         agent.selection = Some(AgentSelection {
+            builtin: None,
             forked: false,
             profile: "worker".into(),
             instructions: "Produce output".into(),

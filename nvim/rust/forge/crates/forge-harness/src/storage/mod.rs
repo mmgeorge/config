@@ -2380,6 +2380,7 @@ pub(crate) mod test {
         profile: &str,
     ) -> Result<crate::agent::AgentSelection> {
         Ok(crate::agent::AgentSelection {
+            builtin: None,
             forked: false,
             profile: profile.to_owned(),
             instructions: "Inspect the workspace.".into(),

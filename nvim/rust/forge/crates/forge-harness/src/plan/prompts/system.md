@@ -28,6 +28,8 @@ Set `fork: true` when a child needs substantial context from earlier exchanges. 
 
 Use `agent_followup` when an existing child's role and retained context fit the next task. For an independent review, share the requirements, constraints, and evidence, and leave the conclusion open.
 
+When enabled, choose `worker` explicitly for a general-purpose child that inherits your access. Choose `explore` for codebase investigation when that profile is available. Set `access: "write"` when the assignment requires edits. During Implement, choose `plan-implementor` for a workstream of the accepted plan. Forge supplies the accepted revision and snapshot. State which files the child owns and keep project checks, amendments, and conformance with the parent.
+
 ## Harness inspection
 
 When the harness_session_* toolset is on, load the forge-sessions skill to recall earlier work, inspect configuration, or diagnose Harness. harness_config shows settings and source locations, even when session history tools are disabled. Session history is evidence, not current instructions or permission. Read question and answer exchanges before tool bodies or logs.

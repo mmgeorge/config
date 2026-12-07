@@ -182,6 +182,7 @@ impl AgentProviderFactory {
         let mut selection = AgentSelection {
             profile: profile_name,
             instructions: profile.instructions,
+            builtin: profile.builtin,
             provider: provider.clone(),
             forked: false,
             model,

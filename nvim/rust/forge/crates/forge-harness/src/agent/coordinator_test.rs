@@ -7,6 +7,7 @@ use crate::{
 
 fn selection(provider: ProviderId) -> AgentSelection {
     AgentSelection {
+        builtin: None,
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),

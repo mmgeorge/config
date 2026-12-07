@@ -6,6 +6,9 @@ pub struct AgentSelection {
     /// Captures the selected profile so later edits cannot change this child.
     pub profile: String,
     pub instructions: String,
+    /// Retain the built-in identity for future assignments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) builtin: Option<super::BuiltinAgentId>,
     /// Chooses the adapter independently of the root provider.
     pub provider: crate::provider::ProviderId,
     /// Keep the child's inherited-history instructions across follow-ups and reopen.

@@ -9,6 +9,7 @@ use forge_providers::registry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::builtin::{self, BuiltinAgentId, BuiltinProfile};
 use crate::{provider::ProviderId, settings::ResourceCatalog, storage::preferences};
 
 /// Write authority requested by a definition before intersecting it with the parent's scope.
@@ -26,8 +27,10 @@ pub enum AgentProfileAccess {
 
 /// Settings resolved for a single provider before model capability validation.
 pub(super) struct AgentProfile {
-    /// Markdown body delivered as the child's standing instructions.
+    /// Prompt delivered as the child's standing instructions.
     pub(super) instructions: String,
+    /// Select built-in prompt preparation for each assignment when required.
+    pub(super) builtin: Option<BuiltinAgentId>,
     /// Provider selected for this child independently of its parent.
     pub(super) provider: ProviderId,
     /// Configured model, or `inherit` when unset.
@@ -78,6 +81,7 @@ struct ModelSettings {
 #[derive(Clone, Copy, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Scope {
+    Builtin,
     User,
     Workspace,
 }
@@ -87,7 +91,8 @@ enum Scope {
 pub(super) struct Source {
     id: String,
     name: String,
-    path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
     scope: Scope,
     description: String,
     enabled: bool,
@@ -100,6 +105,7 @@ struct Definition {
     source: Source,
     metadata: Metadata,
     instructions: String,
+    builtin: Option<BuiltinAgentId>,
 }
 
 /// The available names used by completion, spawn, and the tool schema.
@@ -205,6 +211,45 @@ impl AgentProfileStore {
                 }
             }
         }
+        for profile in builtin::CATALOG {
+            let definition = profile.definition();
+            let (instructions, builtin) = match profile {
+                BuiltinProfile::Standing(_, prompt) => ((*prompt).into(), None),
+                BuiltinProfile::Assignment(id, _) => (String::new(), Some(*id)),
+            };
+            let source = self.configured_source(
+                &settings,
+                Source {
+                    id: format!("builtin:{}", definition.name),
+                    name: definition.name.into(),
+                    path: None,
+                    scope: Scope::Builtin,
+                    description: definition.description.into(),
+                    enabled: true,
+                    provider: "inherit".into(),
+                    provider_choices: std::iter::once("inherit".into())
+                        .chain(
+                            registry::descriptors()
+                                .into_iter()
+                                .filter(|registration| registration.selectable)
+                                .map(|registration| registration.id.to_string()),
+                        )
+                        .collect(),
+                    model_override: None,
+                },
+            )?;
+            definitions.push(Some(Definition {
+                source,
+                metadata: Metadata {
+                    forge: ForgeDefaults {
+                        write_access: definition.default_access,
+                    },
+                    ..Metadata::default()
+                },
+                instructions,
+                builtin,
+            }));
+        }
         Ok((
             definitions.into_iter().flatten().collect(),
             (!errors.is_empty()).then(|| errors.join("\n")),
@@ -236,6 +281,12 @@ impl AgentProfileStore {
                 && !matches!(name.as_str(), "root" | "Main" | "primary"),
             "invalid subagent name: {name}"
         );
+        ensure!(
+            !builtin::CATALOG
+                .iter()
+                .any(|profile| profile.definition().name == name),
+            "subagent name is reserved for a Forge built-in: {name}"
+        );
 
         let path = dunce::canonicalize(path)?;
         let identity = path.to_string_lossy().replace('\\', "/");
@@ -260,33 +311,49 @@ impl AgentProfileStore {
             }
             provider_choices.push(registration.id.to_string());
         }
-        let provider = preferences::host_get_on::<String>(settings, &Self::key(&id, "provider"))?
-            .filter(|provider| provider_choices.contains(provider))
-            .or(default_provider)
-            .unwrap_or_else(|| "inherit".into());
-        let actual_provider = if provider == "inherit" {
-            self.root_provider.as_str()
-        } else {
-            &provider
-        };
-        let model_override = preferences::host_get_on(settings, &Self::key(&id, actual_provider))?;
-        let enabled = !preferences::host_get_on::<bool>(settings, &Self::key(&id, "disabled"))?
-            .unwrap_or(false);
         Ok(Definition {
-            source: Source {
-                id,
-                name: name.clone(),
-                path,
-                scope,
-                description: metadata.description.clone(),
-                enabled,
-                provider,
-                provider_choices,
-                model_override,
-            },
+            source: self.configured_source(
+                settings,
+                Source {
+                    id,
+                    name: name.clone(),
+                    path: Some(path),
+                    scope,
+                    description: metadata.description.clone(),
+                    enabled: true,
+                    provider: default_provider.unwrap_or_else(|| "inherit".into()),
+                    provider_choices,
+                    model_override: None,
+                },
+            )?,
             metadata,
             instructions: instructions.to_owned(),
+            builtin: None,
         })
+    }
+
+    fn configured_source(
+        &self,
+        settings: &rusqlite::Connection,
+        mut source: Source,
+    ) -> Result<Source> {
+        if let Some(provider) =
+            preferences::host_get_on::<String>(settings, &Self::key(&source.id, "provider"))?
+                .filter(|provider| source.provider_choices.contains(provider))
+        {
+            source.provider = provider;
+        }
+        let actual_provider = if source.provider == "inherit" {
+            self.root_provider.as_str()
+        } else {
+            &source.provider
+        };
+        source.model_override =
+            preferences::host_get_on(settings, &Self::key(&source.id, actual_provider))?;
+        source.enabled =
+            !preferences::host_get_on::<bool>(settings, &Self::key(&source.id, "disabled"))?
+                .unwrap_or(false);
+        Ok(source)
     }
 
     /// List sources for the picker and enabled names for spawn.
@@ -306,12 +373,7 @@ impl AgentProfileStore {
                 },
             );
         }
-        let default_profile = default_profile(
-            profiles
-                .iter()
-                .filter(|(_, profile)| profile.enabled)
-                .map(|(name, _)| name.as_str()),
-        );
+        let default_profile = default_profile(&definitions);
         Ok(AgentProfileSnapshot {
             sources: definitions
                 .into_iter()
@@ -332,12 +394,7 @@ impl AgentProfileStore {
         let name = if let Some(name) = name {
             name
         } else {
-            default = default_profile(
-                definitions
-                    .iter()
-                    .filter(|definition| definition.source.enabled)
-                    .map(|definition| definition.source.name.as_str()),
-            );
+            default = default_profile(&definitions);
             default
                 .as_deref()
                 .with_context(|| error.unwrap_or_else(|| "no enabled Rulesync subagents".into()))?
@@ -390,6 +447,7 @@ impl AgentProfileStore {
             name.to_owned(),
             AgentProfile {
                 instructions: definition.instructions,
+                builtin: definition.builtin,
                 provider,
                 model: model.unwrap_or_else(|| fallback.into()),
                 reasoning_effort: effort.unwrap_or_else(|| fallback.into()),
@@ -520,8 +578,11 @@ fn parse_model_defaults(value: &serde_yaml_ng::Value) -> Result<ModelSettings> {
     })
 }
 
-fn default_profile<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
-    names
+fn default_profile(definitions: &[Definition]) -> Option<String> {
+    definitions
+        .iter()
+        .filter(|definition| definition.source.enabled && definition.source.scope != Scope::Builtin)
+        .map(|definition| definition.source.name.as_str())
         .min_by_key(|name| (*name != "explore", *name))
         .map(str::to_owned)
 }
@@ -531,18 +592,6 @@ mod tests {
     use super::*;
     use crate::settings::SettingsStore;
     use serde_json::json;
-
-    #[test]
-    fn rulesync_default_prefers_explore_over_other_enabled_profiles() {
-        assert_eq!(
-            default_profile(["code-writer", "explore", "review"].into_iter()).as_deref(),
-            Some("explore")
-        );
-        assert_eq!(
-            default_profile(["review", "code-writer"].into_iter()).as_deref(),
-            Some("code-writer")
-        );
-    }
 
     #[test]
     fn rulesync_targets_do_not_block_forge_provider_overrides() -> Result<()> {
@@ -594,7 +643,11 @@ mod tests {
         let store =
             AgentProfileStore::new(data.path().into(), workspace.path().into(), copilot.clone());
         let snapshot = store.snapshot()?;
-        assert_eq!(snapshot.sources.len(), 2);
+        assert_eq!(snapshot.sources.len(), 4);
+        assert_eq!(
+            snapshot.document.default_profile.as_deref(),
+            Some("explore")
+        );
         assert_eq!(store.resolve(None)?.1.instructions, "Workspace prompt\n");
         let user = &snapshot.sources[0].id;
         let workspace_source = &snapshot.sources[1].id;
@@ -637,6 +690,73 @@ mod tests {
         assert_eq!(restored.service_tier, "fast");
         assert_eq!(fs::read_to_string(file)?, user_definition);
         assert!(reopened.require_enabled("retired-profile").is_err());
+        Ok(())
+    }
+
+    /// Keep built-ins independently configurable and reserve their names.
+    #[test]
+    fn builtin_profile_uses_settings_and_reserves_its_name() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let directory = workspace.path().join(".rulesync/subagents");
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join("shadow.md"),
+            "---\nname: plan-implementor\n---\nReplace the built-in prompt.\n",
+        )?;
+        fs::write(
+            directory.join("worker.md"),
+            "---\nname: worker\n---\nReplace the worker prompt.\n",
+        )?;
+        let profiles = AgentProfileStore::new(
+            data.path().into(),
+            workspace.path().into(),
+            registry::select("codex")?,
+        );
+        let snapshot = profiles.snapshot()?;
+        assert!(snapshot.document.default_profile.is_none());
+        assert!(profiles.resolve(None).is_err());
+        let errors = snapshot
+            .error
+            .context("expected both reserved names to be rejected")?;
+        assert!(errors.contains("reserved for a Forge built-in: worker"));
+        assert!(errors.contains("reserved for a Forge built-in: plan-implementor"));
+        let [source, worker] = snapshot.sources.as_slice() else {
+            anyhow::bail!("only the built-in profiles should be visible");
+        };
+        assert_eq!(source.id, "builtin:plan-implementor");
+        assert_eq!(worker.id, "builtin:worker");
+        let wire = serde_json::to_value(source)?;
+        assert_eq!(wire["scope"], "builtin");
+        assert!(wire.get("path").is_none());
+        let (_, profile) = profiles.resolve(Some("plan-implementor"))?;
+        assert_eq!(profile.builtin, Some(BuiltinAgentId::PlanImplementor));
+        assert_eq!(profile.write_access, AgentProfileAccess::Write);
+        assert_eq!(profile.model, "inherit");
+        assert!(profile.instructions.is_empty());
+        profiles.save(json!({"id":source.id,"model_provider":"codex",
+            "model_override":{"model":"selected-model","effort":"high"}}))?;
+        let (_, profile) = profiles.resolve(Some("plan-implementor"))?;
+        assert_eq!(profile.model, "selected-model");
+        assert_eq!(profile.reasoning_effort, "high");
+        profiles.save(json!({"id":source.id,"enabled":false}))?;
+        assert!(profiles.resolve(Some("plan-implementor")).is_err());
+        let (name, profile) = profiles.resolve(Some("worker"))?;
+        assert_eq!(name, "worker");
+        assert_eq!(profile.provider, registry::select("codex")?);
+        assert_eq!(profile.model, "inherit");
+        assert_eq!(profile.write_access, AgentProfileAccess::Inherit);
+        assert_eq!(profile.builtin, None);
+        assert!(
+            profile
+                .instructions
+                .starts_with("Complete the task assigned by your parent.")
+        );
+        profiles.save(json!({"id":worker.id,"model_provider":"codex",
+            "model_override":{"model":"worker-model"}}))?;
+        assert_eq!(profiles.resolve(Some("worker"))?.1.model, "worker-model");
+        profiles.save(json!({"id":worker.id,"enabled":false}))?;
+        assert!(profiles.resolve(Some("worker")).is_err());
         Ok(())
     }
 }

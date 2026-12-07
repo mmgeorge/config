@@ -877,6 +877,7 @@ pub(crate) enum ForegroundSignal {
     AgentSpawnPrepared {
         request: OwnedAgentRequest,
         prepared: Box<Result<crate::agent::PreparedAgentSpawn>>,
+        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
     },
     AgentMessageSteered {
         request: OwnedAgentRequest,
@@ -1260,6 +1261,7 @@ pub(crate) enum ForegroundJob {
         root_provider: crate::provider::ProviderId,
         provider: Arc<Provider>,
         fork_point: Option<crate::agent::AgentForkPoint>,
+        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
         request: OwnedAgentRequest,
     },
     AgentMessageSteer {
@@ -1735,6 +1737,7 @@ impl ForegroundJob {
                 root_provider,
                 provider,
                 fork_point,
+                builtin_assignment,
                 request,
             } => {
                 let crate::agent::AgentOperation::Spawn(spawn) = &request.request.operation else {
@@ -1746,6 +1749,7 @@ impl ForegroundJob {
                 Ok(ForegroundSignal::AgentSpawnPrepared {
                     request,
                     prepared: Box::new(prepared),
+                    builtin_assignment,
                 })
             }
             Self::AgentMessageSteer {
@@ -4195,6 +4199,24 @@ impl HarnessBroker {
         }
     }
 
+    /// Prepare one built-in prompt from the broker's current task authority.
+    fn prepare_builtin_assignment(
+        &self,
+        id: Option<crate::agent::BuiltinAgentId>,
+    ) -> Result<Option<crate::agent::BuiltinAssignment>> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let task = self.task_controller.current()?;
+        let context = crate::agent::AgentContext {
+            workspace: Path::new(&self.session.workspace),
+            parent_task: task.as_ref().map(crate::task::Task::lifecycle),
+            plan_files: &self.plan_file,
+            read_access: self.session.access.read_access,
+        };
+        crate::agent::BuiltinAssignment::prepare(id, &context, task.as_ref()).map(Some)
+    }
+
     fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
         Ok(self.capture_execution()?.map(|capture| capture.record))
     }
@@ -4568,6 +4590,19 @@ impl HarnessBroker {
             AgentOperation::Spawn(spawn) => ChildWork::Spawn(spawn),
             AgentOperation::Followup { target, message } => ChildWork::Followup { target, message },
         };
+        let builtin = match &work {
+            ChildWork::Spawn(spawn) => spawn
+                .profile
+                .as_deref()
+                .and_then(crate::agent::BuiltinAgentId::from_name),
+            ChildWork::Followup { target, .. } => self
+                .agent_coordinator
+                .resolve(target)?
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.builtin),
+        };
+        let builtin_assignment = self.prepare_builtin_assignment(builtin)?;
         let mut detached_parent;
         let (admitted_parent, owns_admission) = if let Some(parent) = parent {
             (parent, false)
@@ -4646,7 +4681,8 @@ impl HarnessBroker {
                         self.trace_child_lifecycle_failure("child_admission", error);
                     })?
             }
-        };
+        }
+        .with_builtin_assignment(builtin_assignment);
         let indexed_manual = owns_admission && self.store.uses_event_history();
         let admit = if indexed_manual {
             SqliteStore::admit_manual_agent_task
@@ -5025,10 +5061,28 @@ impl HarnessBroker {
             (|| -> Result<_> {
                 // Messages the parent queued before this task started travel with it, each as its
                 // own `<agent_message type="message">` after the task.
+                let builtin_prompt = self
+                    .agent_coordinator
+                    .take_builtin_assignment(&admission.task.id)?
+                    .map(|assignment| -> Result<String> {
+                        assignment.validate(self.task_controller.current()?.as_ref())?;
+                        Ok(assignment.into_prompt())
+                    })
+                    .transpose()?;
+                anyhow::ensure!(
+                    builtin_prompt.is_some()
+                        == admission
+                            .agent
+                            .selection
+                            .as_ref()
+                            .is_some_and(|selection| selection.builtin.is_some()),
+                    "built-in child prompt does not match its admitted profile"
+                );
                 let mut task = forge_provider_api::forge::AgentTask {
                     task_id: admission.task.id.clone(),
                     from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
                     text: admission.task.message.clone(),
+                    builtin_prompt,
                     messages: Vec::new(),
                 };
                 let mut inbox_attachments = Vec::new();
@@ -8562,6 +8616,18 @@ impl HarnessBroker {
                     let _ = owned.response.send(Err(error));
                     return Ok(ForegroundAction::Wait);
                 }
+                let builtin_assignment = match self.prepare_builtin_assignment(
+                    spawn
+                        .profile
+                        .as_deref()
+                        .and_then(crate::agent::BuiltinAgentId::from_name),
+                ) {
+                    Ok(assignment) => assignment,
+                    Err(error) => {
+                        let _ = owned.response.send(Err(error));
+                        return Ok(ForegroundAction::Wait);
+                    }
+                };
                 let mut root = match self.provider_request(
                     ProviderInput::from_user_text(String::new()),
                     PromptMode::Chat,
@@ -8602,11 +8668,12 @@ impl HarnessBroker {
                     root_provider,
                     provider: Arc::clone(&self.provider),
                     fork_point,
+                    builtin_assignment,
                     request: owned,
                 }))
             }
             AgentOperation::Followup { .. } => {
-                self.commit_foreground_agent_admission(transaction, owned, None)
+                self.commit_foreground_agent_admission(transaction, owned, None, None)
             }
             AgentOperation::Message { target, message } => {
                 if message.trim().is_empty() {
@@ -8845,13 +8912,30 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         mut owned: OwnedAgentRequest,
         prepared: Option<crate::agent::PreparedAgentSpawn>,
+        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
     ) -> Result<ForegroundAction> {
         use crate::agent::AgentOperation;
         let authority = owned
             .authority
             .as_ref()
             .and_then(|authority| authority.task.clone());
+        let builtin_assignment = (|| {
+            if let AgentOperation::Followup { target, .. } = &owned.request.operation {
+                let agent = self.agent_coordinator.resolve(target)?;
+                return self.prepare_builtin_assignment(
+                    agent
+                        .selection
+                        .as_ref()
+                        .and_then(|selection| selection.builtin),
+                );
+            }
+            if let Some(assignment) = &builtin_assignment {
+                assignment.validate(self.task_controller.current()?.as_ref())?;
+            }
+            Ok(builtin_assignment)
+        })();
         let admit = || {
+            let builtin_assignment = builtin_assignment?;
             self.validate_foreground_agent_identity(transaction, &owned)?;
             let parent = &mut transaction.state.interaction;
             let admission = match &owned.request.operation {
@@ -8886,7 +8970,8 @@ impl HarnessBroker {
                         })?
                 }
                 _ => anyhow::bail!("child admission has another operation"),
-            };
+            }
+            .with_builtin_assignment(builtin_assignment);
             let (work, newly_admitted) = match self.commit_agent_reservation(
                 parent,
                 admission,
@@ -8995,12 +9080,16 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         owned: OwnedAgentRequest,
         prepared: Result<crate::agent::PreparedAgentSpawn>,
+        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
     ) -> Result<ForegroundAction> {
         transaction.agent_command_active = false;
         match prepared {
-            Ok(prepared) => {
-                self.commit_foreground_agent_admission(transaction, owned, Some(prepared))
-            }
+            Ok(prepared) => self.commit_foreground_agent_admission(
+                transaction,
+                owned,
+                Some(prepared),
+                builtin_assignment,
+            ),
             Err(error) => {
                 let _ = owned.response.send(Err(error));
                 Ok(ForegroundAction::Wait)

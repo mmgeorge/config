@@ -491,6 +491,7 @@ impl ReservedAgentWork {
 pub struct AgentAdmission {
     owner: Arc<Mutex<AgentStateStore>>,
     work: Arc<ReservedAgentWork>,
+    builtin_assignment: Option<super::BuiltinAssignment>,
 }
 
 pub enum AgentCommit {
@@ -512,7 +513,16 @@ impl std::ops::Deref for AgentAdmission {
 }
 
 impl AgentAdmission {
-    pub fn commit(self) -> Result<AgentCommit> {
+    /// Bind the host-prepared prompt to this reservation until it commits.
+    pub(crate) fn with_builtin_assignment(
+        mut self,
+        assignment: Option<super::BuiltinAssignment>,
+    ) -> Self {
+        self.builtin_assignment = assignment;
+        self
+    }
+
+    pub fn commit(mut self) -> Result<AgentCommit> {
         let mut state = self
             .owner
             .lock()
@@ -579,6 +589,11 @@ impl AgentAdmission {
         state
             .agent_by_id
             .insert(admission.agent.id.clone(), admission.agent.clone());
+        if let Some(assignment) = self.builtin_assignment.take() {
+            state
+                .builtin_assignment_by_task
+                .insert(admission.task.id.clone(), assignment);
+        }
         state.retain_task(admission.task.clone());
         let mut work = admission.committed();
         work.launch = launch;
@@ -635,6 +650,7 @@ struct AgentStateStore {
     foreground_claim_count: usize,
     agent_by_id: HashMap<String, Agent>,
     task_by_id: HashMap<String, Arc<AgentTask>>,
+    builtin_assignment_by_task: HashMap<String, super::BuiltinAssignment>,
     latest_task_by_agent: HashMap<String, String>,
     admission_by_operation: HashMap<String, Arc<ReservedAgentWork>>,
     execution_by_agent: HashMap<String, ChildExecution>,
@@ -650,6 +666,9 @@ impl AgentStateStore {
     }
 
     fn retain_task(&mut self, task: AgentTask) {
+        if task.completed_at_ms.is_some() {
+            self.builtin_assignment_by_task.remove(&task.id);
+        }
         if self
             .latest_task(&task.agent_id)
             .is_none_or(|latest| latest.ordinal < task.ordinal)
@@ -1086,6 +1105,7 @@ impl AgentCoordinator {
             return Ok(AgentAdmission {
                 owner: self.state.clone(),
                 work: existing.clone(),
+                builtin_assignment: None,
             });
         }
         ensure!(
@@ -1161,6 +1181,7 @@ impl AgentCoordinator {
         Ok(AgentAdmission {
             owner: self.state.clone(),
             work: admission,
+            builtin_assignment: None,
         })
     }
 
@@ -1197,6 +1218,7 @@ impl AgentCoordinator {
             return Ok(AgentAdmission {
                 owner: self.state.clone(),
                 work: existing.clone(),
+                builtin_assignment: None,
             });
         }
         // Only an explicit user grant clears a stopped task; queued work behind the gate could
@@ -1291,7 +1313,21 @@ impl AgentCoordinator {
         Ok(AgentAdmission {
             owner: self.state.clone(),
             work: admission,
+            builtin_assignment: None,
         })
+    }
+
+    /// Transfer the committed prompt to the one runtime launching this task.
+    pub(crate) fn take_builtin_assignment(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<super::BuiltinAssignment>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("agent state poisoned"))?
+            .builtin_assignment_by_task
+            .remove(task_id))
     }
 
     pub fn cancellation(&self, agent_id: &str, task_id: &str) -> Result<watch::Receiver<bool>> {
