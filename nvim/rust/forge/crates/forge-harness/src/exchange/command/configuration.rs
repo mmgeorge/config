@@ -301,8 +301,12 @@ pub(crate) enum InvocationDisposition {
 }
 
 impl InvocationDisposition {
-    pub(crate) const COMMITTED: Self = Self::Committed { resume_failed: false };
-    pub(crate) const RESUME_FAILED: Self = Self::Committed { resume_failed: true };
+    pub(crate) const COMMITTED: Self = Self::Committed {
+        resume_failed: false,
+    };
+    pub(crate) const RESUME_FAILED: Self = Self::Committed {
+        resume_failed: true,
+    };
 }
 
 /// Describe a rejected configuration without exposing adapter errors or native diagnostics.

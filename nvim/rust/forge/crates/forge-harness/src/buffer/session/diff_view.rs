@@ -35,7 +35,10 @@ pub(super) struct TimelineDiffStore {
 }
 
 enum CapturedDiff {
-    Patch { text: Arc<String>, checkpoint: Option<SavedCheckpoint> },
+    Patch {
+        text: Arc<String>,
+        checkpoint: Option<SavedCheckpoint>,
+    },
     Indexed(crate::storage::IndexedCheckpointDiff),
     ProviderChanges(crate::storage::IndexedFileChanges),
     PlanPatch(crate::storage::IndexedPlanPatch),
@@ -80,12 +83,24 @@ impl Default for TimelineDiffStore {
 impl CapturedDiff {
     fn matches(&self, action: &TranscriptAction) -> bool {
         match (self, action) {
-            (Self::Patch { text, checkpoint }, TranscriptAction::Diff { text: current, checkpoint: saved, .. }) => {
-                text.as_ref() == current && checkpoint == saved
+            (
+                Self::Patch { text, checkpoint },
+                TranscriptAction::Diff {
+                    text: current,
+                    checkpoint: saved,
+                    ..
+                },
+            ) => text.as_ref() == current && checkpoint == saved,
+            (Self::Indexed(source), TranscriptAction::CheckpointDiff { source: current }) => {
+                source == current
             }
-            (Self::Indexed(source), TranscriptAction::CheckpointDiff { source: current }) => source == current,
-            (Self::ProviderChanges(source), TranscriptAction::ProviderChanges { source: current }) => source == current,
-            (Self::PlanPatch(source), TranscriptAction::IndexedPlanPatch { source: current }) => source == current,
+            (
+                Self::ProviderChanges(source),
+                TranscriptAction::ProviderChanges { source: current },
+            ) => source == current,
+            (Self::PlanPatch(source), TranscriptAction::IndexedPlanPatch { source: current }) => {
+                source == current
+            }
             _ => false,
         }
     }
@@ -99,7 +114,9 @@ impl CapturedDiff {
                 checkpoint: checkpoint.clone(),
             }),
             TranscriptAction::CheckpointDiff { source } => Some(Self::Indexed(source.clone())),
-            TranscriptAction::ProviderChanges { source } => Some(Self::ProviderChanges(source.clone())),
+            TranscriptAction::ProviderChanges { source } => {
+                Some(Self::ProviderChanges(source.clone()))
+            }
             TranscriptAction::IndexedPlanPatch { source } => Some(Self::PlanPatch(source.clone())),
             _ => None,
         }
@@ -112,9 +129,15 @@ impl CapturedDiff {
                 checkpoint: checkpoint.clone(),
                 syntax: false,
             },
-            Self::Indexed(source) => TranscriptAction::CheckpointDiff { source: source.clone() },
-            Self::ProviderChanges(source) => TranscriptAction::ProviderChanges { source: source.clone() },
-            Self::PlanPatch(source) => TranscriptAction::IndexedPlanPatch { source: source.clone() },
+            Self::Indexed(source) => TranscriptAction::CheckpointDiff {
+                source: source.clone(),
+            },
+            Self::ProviderChanges(source) => TranscriptAction::ProviderChanges {
+                source: source.clone(),
+            },
+            Self::PlanPatch(source) => TranscriptAction::IndexedPlanPatch {
+                source: source.clone(),
+            },
         }
     }
 }
@@ -213,11 +236,16 @@ pub(crate) async fn update(
                 request.width.validate()?;
                 if request.node == root.0
                     && matches!(request.action, NodeAction::SetExpansion { expanded: false })
-                    && open.sections.entry_owner(&root.0)
-                        .is_some_and(|owner| open.history.as_ref().is_some_and(|history| history.entries.contains(owner)))
+                    && open.sections.entry_owner(&root.0).is_some_and(|owner| {
+                        open.history
+                            .as_ref()
+                            .is_some_and(|history| history.entries.contains(owner))
+                    })
                 {
                     release_indexed_root(open, request, &root)?;
-                    return Ok(Some(serde_json::json!({"diff_view":open.diff.view.committed()})));
+                    return Ok(Some(
+                        serde_json::json!({"diff_view":open.diff.view.committed()}),
+                    ));
                 }
                 (
                     request.document.clone(),
@@ -336,7 +364,16 @@ pub(crate) async fn update(
             let mut prepared = Vec::new();
             for work in source {
                 prepared.push(
-                    prepare_diff(work, &transition, options, &data_root, &diff, &syntax, &repositories.reads).await?,
+                    prepare_diff(
+                        work,
+                        &transition,
+                        options,
+                        &data_root,
+                        &diff,
+                        &syntax,
+                        &repositories.reads,
+                    )
+                    .await?,
                 );
             }
             let mut presentation = presentation
@@ -536,21 +573,51 @@ async fn prepare_diff(
                     let checkpoint = checkpoint.clone();
                     let data_root = data_root.to_owned();
                     worker(diff.analysis_pool(), text.len(), move || {
-                        let saved = crate::buffer::saved_diff::capture(&data_root, checkpoint.as_ref(), text);
+                        let saved = crate::buffer::saved_diff::capture(
+                            &data_root,
+                            checkpoint.as_ref(),
+                            text,
+                        );
                         prepare_model(saved)
-                    }).await?
+                    })
+                    .await?
                 }
                 CapturedDiff::Indexed(checkpoint) => {
-                    let saved = crate::buffer::saved_diff::capture_indexed(data_root, checkpoint.clone(), reads, diff).await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || prepare_model(saved)).await?
+                    let saved = crate::buffer::saved_diff::capture_indexed(
+                        data_root,
+                        checkpoint.clone(),
+                        reads,
+                        diff,
+                    )
+                    .await?;
+                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                        prepare_model(saved)
+                    })
+                    .await?
                 }
                 CapturedDiff::ProviderChanges(source) => {
-                    let saved = crate::buffer::saved_diff::capture_reported(data_root, source.clone(), reads).await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || prepare_model(saved)).await?
+                    let saved = crate::buffer::saved_diff::capture_reported(
+                        data_root,
+                        source.clone(),
+                        reads,
+                    )
+                    .await?;
+                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                        prepare_model(saved)
+                    })
+                    .await?
                 }
                 CapturedDiff::PlanPatch(source) => {
-                    let saved = crate::buffer::saved_diff::capture_plan_patch(data_root, source.clone(), reads).await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || prepare_model(saved)).await?
+                    let saved = crate::buffer::saved_diff::capture_plan_patch(
+                        data_root,
+                        source.clone(),
+                        reads,
+                    )
+                    .await?;
+                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                        prepare_model(saved)
+                    })
+                    .await?
                 }
             }
         }
@@ -676,8 +743,13 @@ fn node_root(open: &OpenPresentation, node: &str) -> Option<TargetId> {
 }
 
 fn is_diff(action: &TranscriptAction) -> bool {
-    matches!(action, TranscriptAction::Diff { .. } | TranscriptAction::CheckpointDiff { .. }
-        | TranscriptAction::ProviderChanges { .. } | TranscriptAction::IndexedPlanPatch { .. })
+    matches!(
+        action,
+        TranscriptAction::Diff { .. }
+            | TranscriptAction::CheckpointDiff { .. }
+            | TranscriptAction::ProviderChanges { .. }
+            | TranscriptAction::IndexedPlanPatch { .. }
+    )
 }
 
 fn release_indexed_root(
@@ -691,18 +763,26 @@ fn release_indexed_root(
     );
     if open.diff.root.contains_key(root) {
         let heading = BlockId(root.0.clone());
-        let previous = open.transcript.document.block(&heading)
+        let previous = open
+            .transcript
+            .document
+            .block(&heading)
             .context("indexed diff heading is missing")?;
-        let fold = previous.metadata.fold.iter().find(|fold| fold.id.0 == root.0)
+        let fold = previous
+            .metadata
+            .fold
+            .iter()
+            .find(|fold| fold.id.0 == root.0)
             .context("indexed diff heading has no fold")?;
         let changes = open.transcript.replace_diff_subtrees(vec![
             super::super::document::DiffSubtreeEdit {
                 block: nest_branch(root, Vec::new(), diff_indent(previous))?,
                 heading,
                 previous_end: fold.end.block.clone(),
-            }
+            },
         ])?;
-        open.sections.replace_diff_branches(&mut open.transcript, changes)?;
+        open.sections
+            .replace_diff_branches(&mut open.transcript, changes)?;
         open.diff.root.remove(root);
     }
     open.sections.set(

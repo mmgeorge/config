@@ -257,7 +257,6 @@ impl CodexNormalization {
         pointer_string(params, &["/item/id"]).ok_or_else(protocol_error)
     }
 
-
     /// Require a live callback to name the exact admitted invocation.
     pub(super) fn validate_callback(
         &self,
@@ -443,7 +442,12 @@ impl CodexNormalization {
         let params = message.get("params").unwrap_or(&Value::Null);
         if pointer_string(
             params,
-            &["/threadId", "/thread_id", "/turn/threadId", "/turn/thread_id"],
+            &[
+                "/threadId",
+                "/thread_id",
+                "/turn/threadId",
+                "/turn/thread_id",
+            ],
         )
         .is_some_and(|thread| !self.threads.contains_key(&thread))
         {
@@ -1109,11 +1113,14 @@ impl CodexNormalization {
                 .items
                 .get_mut(&(address.turn_id.clone(), native, ItemPart::Tool))
                 .ok_or_else(protocol_error)?;
-            if item.completion_synthesized() && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
+            if item.completion_synthesized()
+                && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
             {
                 return Ok(events);
             }
-            if !matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command)) || item.completed.is_some() {
+            if !matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
+                || item.completed.is_some()
+            {
                 return Err(protocol_error().into());
             }
             if let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
@@ -1224,7 +1231,9 @@ impl CodexNormalization {
                 workspace,
                 item.descriptor.as_ref(),
             );
-            let effective = descriptor.as_ref().or(item.descriptor.as_ref())
+            let effective = descriptor
+                .as_ref()
+                .or(item.descriptor.as_ref())
                 .expect("an admitted tool has a descriptor");
             let outcome = match snapshot.status {
                 Some(ToolStatus::Succeeded) => Some(ToolOutcome::Succeeded),
@@ -1233,24 +1242,29 @@ impl CodexNormalization {
                 Some(ToolStatus::Failed) => Some(ToolOutcome::Failed {
                     diagnostic: ToolDiagnostic {
                         kind: ProviderFailureKind::Unknown,
-                        message: SanitizedMessage::new("Provider tool failed").expect("static text"),
+                        message: SanitizedMessage::new("Provider tool failed")
+                            .expect("static text"),
                     },
                 }),
                 Some(ToolStatus::Denied) => Some(declined_outcome),
                 Some(ToolStatus::Running) | None => None,
             };
-            let completion = outcome.map(|outcome| {
-                let signature = serde_json::to_string(&(
-                    &outcome,
-                    effective,
-                    &snapshot.output,
-                    &snapshot.change,
-                ))?;
-                Ok::<_, serde_json::Error>((outcome, signature))
-            }).transpose()?;
+            let completion = outcome
+                .map(|outcome| {
+                    let signature = serde_json::to_string(&(
+                        &outcome,
+                        effective,
+                        &snapshot.output,
+                        &snapshot.change,
+                    ))?;
+                    Ok::<_, serde_json::Error>((outcome, signature))
+                })
+                .transpose()?;
             if let Some(previous) = &item.completed {
                 if method == "item/completed"
-                    && completion.as_ref().is_some_and(|(_, signature)| signature == previous)
+                    && completion
+                        .as_ref()
+                        .is_some_and(|(_, signature)| signature == previous)
                 {
                     return Ok(events);
                 }
@@ -1308,9 +1322,7 @@ impl CodexNormalization {
                     &address,
                     &item.id,
                     ItemEvent::Tool {
-                        event: forge_provider_api::tool::ToolItemEvent::Changes(
-                            snapshot.change,
-                        ),
+                        event: forge_provider_api::tool::ToolItemEvent::Changes(snapshot.change),
                     },
                 ));
             }
@@ -1351,7 +1363,9 @@ impl CodexNormalization {
         }
         let incoming = match &start {
             ItemStart::UserMessage(_) => NativeItemKind::UserMessage,
-            ItemStart::AgentMessage(message) => NativeItemKind::AgentMessage(message.classification),
+            ItemStart::AgentMessage(message) => {
+                NativeItemKind::AgentMessage(message.classification)
+            }
             ItemStart::Reasoning(_) => NativeItemKind::Reasoning,
             ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_) => {
                 unreachable!("message observation requires a message start")
@@ -1379,16 +1393,17 @@ impl CodexNormalization {
                 let same_kind = matches!(
                     (item.kind, incoming),
                     (NativeItemKind::UserMessage, NativeItemKind::UserMessage)
-                        | (NativeItemKind::AgentMessage(_), NativeItemKind::AgentMessage(_))
+                        | (
+                            NativeItemKind::AgentMessage(_),
+                            NativeItemKind::AgentMessage(_)
+                        )
                         | (NativeItemKind::Reasoning, NativeItemKind::Reasoning)
                 );
                 if !same_kind {
                     return Err(protocol_error().into());
                 }
-                if let (
-                    NativeItemKind::AgentMessage(old),
-                    NativeItemKind::AgentMessage(incoming),
-                ) = (&mut item.kind, incoming)
+                if let (NativeItemKind::AgentMessage(old), NativeItemKind::AgentMessage(incoming)) =
+                    (&mut item.kind, incoming)
                     && incoming != MessageClassification::Unclassified
                     && incoming != *old
                 {
@@ -1578,10 +1593,14 @@ fn finish_tool(
     };
     item.completed = Some(String::new());
     let completion = match item.kind {
-        NativeItemKind::Tool(NativeToolKind::Command) => ItemCompletion::CommandExecution(completion),
+        NativeItemKind::Tool(NativeToolKind::Command) => {
+            ItemCompletion::CommandExecution(completion)
+        }
         NativeItemKind::Tool(NativeToolKind::FileChange) => ItemCompletion::FileChange(completion),
         NativeItemKind::Tool(NativeToolKind::ToolCall) => ItemCompletion::ToolCall(completion),
-        NativeItemKind::UserMessage | NativeItemKind::AgentMessage(_) | NativeItemKind::Reasoning => {
+        NativeItemKind::UserMessage
+        | NativeItemKind::AgentMessage(_)
+        | NativeItemKind::Reasoning => {
             unreachable!("tool completion only applies to tool items")
         }
     };
@@ -1649,20 +1668,20 @@ mod tests {
         };
 
         let started = normalization.activities(&notification("item/started", None, None), "")?;
-        let [AdapterActivity::Item {
-            item_id,
-            event: ItemEvent::Started(ItemStart::AgentMessage(start)),
-            ..
-        }] = started.as_slice()
+        let [
+            AdapterActivity::Item {
+                item_id,
+                event: ItemEvent::Started(ItemStart::AgentMessage(start)),
+                ..
+            },
+        ] = started.as_slice()
         else {
             panic!("first observation admits one message: {started:?}");
         };
         assert_eq!(start.classification, MessageClassification::Unclassified);
 
-        let refined = normalization.activities(
-            &notification("item/started", Some("commentary"), None),
-            "",
-        )?;
+        let refined = normalization
+            .activities(&notification("item/started", Some("commentary"), None), "")?;
         assert!(matches!(refined.as_slice(), [AdapterActivity::Item {
             item_id: refined_id,
             event: ItemEvent::Message {
@@ -1681,9 +1700,18 @@ mod tests {
             ..
         }] if completed_id == item_id && message.text.as_str() == "authoritative"));
         assert!(normalization.activities(&completion, "")?.is_empty());
-        assert!(normalization
-            .activities(&notification("item/completed", Some("final_answer"), Some("authoritative")), "")
-            .is_err());
+        assert!(
+            normalization
+                .activities(
+                    &notification(
+                        "item/completed",
+                        Some("final_answer"),
+                        Some("authoritative")
+                    ),
+                    ""
+                )
+                .is_err()
+        );
         assert!(normalization.activities(&completion, "")?.is_empty());
         Ok(())
     }
@@ -1701,14 +1729,21 @@ mod tests {
                     "status":"inProgress"}}}),
             "",
         )?;
-        let [AdapterActivity::Item {
-            item_id: original,
-            event: ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
-            ..
-        }, AdapterActivity::Item {
-            event: ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
-            ..
-        }] = start.as_slice() else {
+        let [
+            AdapterActivity::Item {
+                item_id: original,
+                event: ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
+                ..
+            },
+            AdapterActivity::Item {
+                event:
+                    ItemEvent::Tool {
+                        event: ToolItemEvent::ExecutionStarted,
+                    },
+                ..
+            },
+        ] = start.as_slice()
+        else {
             panic!("expected command start and execution timing, got {start:?}");
         };
 
@@ -1717,17 +1752,21 @@ mod tests {
                 "threadId":"native","turnId":"turn","itemId":"shell","delta":"old"}}),
             "",
         )?;
-        assert!(matches!(delta.as_slice(), [AdapterActivity::Item {
+        assert!(
+            matches!(delta.as_slice(), [AdapterActivity::Item {
             item_id,
             event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(text)) },
             ..
-        }] if item_id == original && text == "old"), "{delta:?}");
+        }] if item_id == original && text == "old"),
+            "{delta:?}"
+        );
 
         let terminal = json!({"method":"item/completed","params":{"threadId":"native",
             "turnId":"turn","item":{"type":"commandExecution","id":"shell","status":"completed",
                 "aggregatedOutput":""}}});
         let completed = normalization.activities(&terminal, "")?;
-        assert!(matches!(completed.as_slice(), [
+        assert!(
+            matches!(completed.as_slice(), [
             AdapterActivity::Item {
                 item_id: replacement,
                 event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace(text)) },
@@ -1740,7 +1779,9 @@ mod tests {
             },
         ] if replacement == original && item_id == original && text.is_empty()
             && completion.descriptor.as_ref() == Some(descriptor)
-            && completion.output.as_deref() == Some("")), "{completed:?}");
+            && completion.output.as_deref() == Some("")),
+            "{completed:?}"
+        );
         assert!(normalization.activities(&terminal, "")?.is_empty());
         Ok(())
     }

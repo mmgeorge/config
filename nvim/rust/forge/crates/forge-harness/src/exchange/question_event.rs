@@ -24,7 +24,11 @@ impl QuestionToolCall {
         call_id: forge_provider_api::control::ToolCallId,
         item_id: Option<forge_provider_api::ItemId>,
     ) -> Self {
-        Self { scope, call_id, item_id }
+        Self {
+            scope,
+            call_id,
+            item_id,
+        }
     }
     /// Get the invocation whose current admission gate must authorize new effects.
     pub(crate) fn scope(&self) -> &crate::provider::InvocationScope {

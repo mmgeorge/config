@@ -395,7 +395,8 @@ impl HarnessBroker {
                         if !self.replace_active_elicitation(question.clone(), &mut events)? {
                             interaction.set_awaiting_input(true);
                             interaction.set_elicitation(Some(PlanElicitation::new(question)));
-                            self.store.save_interaction_question(interaction, self.clock.now_ms())?;
+                            self.store
+                                .save_interaction_question(interaction, self.clock.now_ms())?;
                             events.push(self.event("question", json!({"owner":"interaction","plan_id":self.current_plan_id()?,
                                 "exchange_id":interaction.id,"elicitation":interaction.elicitation()}))?);
                         }
@@ -410,7 +411,11 @@ impl HarnessBroker {
                     }
                 }
                 guard.commit_output(HostEffectOutput {
-                    nodes: interaction.node_list.range(node_start..interaction.node_list.len()).cloned().collect(),
+                    nodes: interaction
+                        .node_list
+                        .range(node_start..interaction.node_list.len())
+                        .cloned()
+                        .collect(),
                     events: events.clone(),
                     elicitation: interaction.elicitation().cloned(),
                     awaiting_input: interaction.awaiting_input(),
@@ -444,21 +449,32 @@ impl HarnessBroker {
     }
 
     /// Get the current exchange that still owns an undelivered check result.
-    pub(crate) fn exchange_waiting_for_check_results(&self) -> Result<Option<crate::provider::ExchangeId>> {
+    pub(crate) fn exchange_waiting_for_check_results(
+        &self,
+    ) -> Result<Option<crate::provider::ExchangeId>> {
         if !self.store.uses_event_history() {
-            let Some(exchange) = self.store.exchange_in_state(&self.session.id, ExchangeState::Running)? else {
+            let Some(exchange) = self
+                .store
+                .exchange_in_state(&self.session.id, ExchangeState::Running)?
+            else {
                 return Ok(None);
             };
-            return Ok((!self.check_runner.pending_exchange_checks(&self.store, &exchange)?.is_empty())
-                .then(|| exchange.id.into()));
+            return Ok((!self
+                .check_runner
+                .pending_exchange_checks(&self.store, &exchange)?
+                .is_empty())
+            .then(|| exchange.id.into()));
         }
         let current = self.store.current_exchange_state(&self.session.id)?;
         let Some(exchange) = &current.latest else {
             return Ok(None);
         };
         Ok((exchange.state == ExchangeState::Running
-            && !self.store.pending_event_check_results(&self.session.id, &exchange.id)?.is_empty())
-            .then(|| crate::provider::ExchangeId::from(exchange.id.as_str())))
+            && !self
+                .store
+                .pending_event_check_results(&self.session.id, &exchange.id)?
+                .is_empty())
+        .then(|| crate::provider::ExchangeId::from(exchange.id.as_str())))
     }
 
     /// Apply interaction admission and retain all presentation for ordered delivery.
@@ -492,22 +508,28 @@ impl HarnessBroker {
             previous.repair_checks(now_ms)?;
             self.store.save_exchange(&previous)?;
         }
-        let opening = user_opening.as_ref().or_else(|| admission.map(|value| &value.opening));
+        let opening = user_opening
+            .as_ref()
+            .or_else(|| admission.map(|value| &value.opening));
         let session_title = match opening {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
         // A saved legacy exchange can already be closed with check results still outstanding.
-        let waiting = if !self.store.uses_event_history() && selected.is_none()
+        let waiting = if !self.store.uses_event_history()
+            && selected.is_none()
             && matches!(self.input_purpose, crate::input::InputPurpose::User)
             && let Some(crate::exchange::ExchangeOpening::User { content }) = opening
-            && matches!(admission, Some(ExchangeAdmission {
-                automatic_owner: None,
-                plan_event_id: None,
-                agent_run_id: None,
-                check_owner: None,
-                ..
-            }))
+            && matches!(
+                admission,
+                Some(ExchangeAdmission {
+                    automatic_owner: None,
+                    plan_event_id: None,
+                    agent_run_id: None,
+                    check_owner: None,
+                    ..
+                })
+            )
             && let Some(mut previous) = self.store.latest_exchange(&self.session.id)?
             && previous.state() == ExchangeState::Complete
             && previous.disposition() == crate::exchange::HistoryDisposition::Current
@@ -536,15 +558,27 @@ impl HarnessBroker {
         };
         let continuing = !new_interaction && !joined;
         let continuing_completed = decision.is_some() && interaction.is_finished();
-        let delivers_check = matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::CheckResult { .. });
+        let delivers_check = matches!(
+            input.turn().kind(),
+            forge_provider_api::forge::TurnKind::CheckResult { .. }
+        );
         let question_discussion = self.store.uses_event_history()
             && selected.is_some()
-            && matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::PendingQuestions {
-                scope: forge_provider_api::forge::PendingScope::Conversation, ..
-            })
-            && interaction.elicitation().is_some_and(|question| question.clarification_active);
-        let selected_user_resume = selected.is_some() && !delivers_check && !question_discussion
-            && submission_record.is_user_input() && input_message_id.is_some();
+            && matches!(
+                input.turn().kind(),
+                forge_provider_api::forge::TurnKind::PendingQuestions {
+                    scope: forge_provider_api::forge::PendingScope::Conversation,
+                    ..
+                }
+            )
+            && interaction
+                .elicitation()
+                .is_some_and(|question| question.clarification_active);
+        let selected_user_resume = selected.is_some()
+            && !delivers_check
+            && !question_discussion
+            && submission_record.is_user_input()
+            && input_message_id.is_some();
         let selected_check_resume = if self.store.uses_event_history() {
             selected_user_resume || delivers_check
         } else {
@@ -572,8 +606,11 @@ impl HarnessBroker {
                 || (matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                     && interaction.is_parked()));
         let resume = (continuing
-            && (mode == PromptMode::Chat || selected_workflow_resume || selected_check_resume
-                || question_discussion || decision.is_some())
+            && (mode == PromptMode::Chat
+                || selected_workflow_resume
+                || selected_check_resume
+                || question_discussion
+                || decision.is_some())
             && !automatic_repair
             && admission.is_none_or(|admission| {
                 admission.plan_event_id.is_none()
@@ -589,7 +626,10 @@ impl HarnessBroker {
         });
         use crate::storage::TerminalExchangeDecision;
         if let Some(decision) = &decision {
-            anyhow::ensure!(resume.is_some(), "the decision did not select a retained exchange");
+            anyhow::ensure!(
+                resume.is_some(),
+                "the decision did not select a retained exchange"
+            );
             match decision {
                 TerminalExchangeDecision::RequiredAnswer(question) => {
                     interaction.continue_required_question(question, now_ms)?;
@@ -655,9 +695,17 @@ impl HarnessBroker {
         interaction.resume(self.clock.now_ms())?;
         if let Some(decision) = decision {
             let previous = resume.as_ref().context("missing decision predecessor")?;
-            self.store.save_terminal_exchange_resume(&interaction, previous, decision, &submission_record)?;
-        } else if let Some(previous) = &resume && question_discussion {
-            self.store.save_question_discussion_resume(&interaction, previous)?;
+            self.store.save_terminal_exchange_resume(
+                &interaction,
+                previous,
+                decision,
+                &submission_record,
+            )?;
+        } else if let Some(previous) = &resume
+            && question_discussion
+        {
+            self.store
+                .save_question_discussion_resume(&interaction, previous)?;
         } else if let Some(previous) = &resume
             && (interaction.elicitation().is_none() || selected_check_resume)
         {
@@ -665,7 +713,8 @@ impl HarnessBroker {
         } else if let Some(decision) = admission.and_then(|value| value.plan_event_id.as_deref()) {
             self.store.save_revision_exchange(&interaction, decision)?;
         } else if new_interaction && self.store.uses_event_history() {
-            self.store.save_event_exchange_opening_with_receipt(&interaction, submission)?;
+            self.store
+                .save_event_exchange_opening_with_receipt(&interaction, submission)?;
         } else {
             self.store.save_exchange(&interaction)?;
         }
@@ -680,16 +729,22 @@ impl HarnessBroker {
             && mode == PromptMode::Chat
             && selected.is_none()
             && matches!(self.input_purpose, crate::input::InputPurpose::User)
-            && matches!(interaction.opening, crate::exchange::ExchangeOpening::User {
-                content: crate::input::UserInputContent::UserText { .. }
-            })
-            && matches!(admission, Some(ExchangeAdmission {
-                check_owner: None,
-                automatic_owner: None,
-                plan_event_id: None,
-                agent_run_id: None,
-                ..
-            }));
+            && matches!(
+                interaction.opening,
+                crate::exchange::ExchangeOpening::User {
+                    content: crate::input::UserInputContent::UserText { .. }
+                }
+            )
+            && matches!(
+                admission,
+                Some(ExchangeAdmission {
+                    check_owner: None,
+                    automatic_owner: None,
+                    plan_event_id: None,
+                    agent_run_id: None,
+                    ..
+                })
+            );
         let retained = if ordinary_root {
             self.prepare_root_opening(&interaction)?
         } else if let Some(previous) = resume {
@@ -736,7 +791,9 @@ impl HarnessBroker {
 
     /// Give the live timeline its own addressed record of a committed fresh opening.
     fn prepare_root_opening(&self, source: &Exchange) -> Result<Option<TimelinePatch>> {
-        let mut exchange = self.store.load_exchange_metadata(&source.id)?
+        let mut exchange = self
+            .store
+            .load_exchange_metadata(&source.id)?
             .context("committed root opening is missing")?;
         exchange.output_store = Some(self.data_root.clone());
         let status = self.live_interaction_status(Some(source))?;
@@ -810,7 +867,8 @@ impl HarnessBroker {
                 if let Some(guard) = &mut guard {
                     guard.begin_mutation();
                 }
-                self.store.save_addressed_host_file_change(staged, edit, retain_completion)
+                self.store
+                    .save_addressed_host_file_change(staged, edit, retain_completion)
             })?;
         } else {
             if let Some(guard) = &mut guard {
@@ -912,7 +970,8 @@ impl HarnessBroker {
         } else {
             for change in &output.host_file_changes {
                 interaction.commit_host_file_change(change, |staged, edit| {
-                    self.store.save_addressed_host_file_change(staged, edit, true)
+                    self.store
+                        .save_addressed_host_file_change(staged, edit, true)
                 })?;
                 change.recorded()?;
             }
@@ -960,8 +1019,13 @@ impl HarnessBroker {
 mod receipt_tests {
     use super::*;
 
-    async fn started_receipt_exchange(broker: &mut HarnessBroker, text: &str) -> Result<(Exchange, crate::provider::TurnAddress)> {
-        let (mut exchange, _, _) = broker.test_stage_interaction_for_turn(text, true, 100).await?;
+    async fn started_receipt_exchange(
+        broker: &mut HarnessBroker,
+        text: &str,
+    ) -> Result<(Exchange, crate::provider::TurnAddress)> {
+        let (mut exchange, _, _) = broker
+            .test_stage_interaction_for_turn(text, true, 100)
+            .await?;
         let scope = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root(&broker.session.id),
             exchange.id.clone(),
@@ -970,13 +1034,17 @@ mod receipt_tests {
         let event = crate::provider::ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
-            event: crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(100)),
+            event: crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(
+                100,
+            )),
         };
         if broker.store.uses_event_history() {
             broker.store.save_event_exchange_opening(&exchange)?;
             crate::storage::test::seed_event_turn_request(&broker.store, &scope, 100)?;
-            let start = exchange.observe_provider_evidence(&scope.into(), &event, 100, Vec::new())?
-                .turn_start.context("fixture turn did not start")?;
+            let start = exchange
+                .observe_provider_evidence(&scope.into(), &event, 100, Vec::new())?
+                .turn_start
+                .context("fixture turn did not start")?;
             assert!(broker.store.save_native_turn_start(&exchange, &start)?);
         } else {
             exchange.observe_provider_event(&scope.into(), &event, 100)?;
@@ -992,7 +1060,8 @@ mod receipt_tests {
         let data = tempfile::tempdir()?;
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        let (mut exchange, address) = started_receipt_exchange(&mut broker, "Record committed rename").await?;
+        let (mut exchange, address) =
+            started_receipt_exchange(&mut broker, "Record committed rename").await?;
         let original_prompt = exchange.prompt.as_ptr();
         let indexed = broker.store.uses_event_history();
         if indexed {
@@ -1000,10 +1069,16 @@ mod receipt_tests {
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
                 },
-                150, None, Vec::new(), Vec::new(),
-                Some(forge_provider_api::CheckpointId::new("committed-checkpoint")?),
+                150,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(forge_provider_api::CheckpointId::new(
+                    "committed-checkpoint",
+                )?),
             )?;
-            let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+            let completed =
+                crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
             let observation = crate::provider::test_support::native_event(
                 address.scope.clone(),
                 crate::provider::ProviderEvent::Turn {
@@ -1012,10 +1087,16 @@ mod receipt_tests {
                     event: crate::provider::TurnEvent::Completed(completed),
                 },
             );
-            assert!(matches!(broker.commit_terminal_evidence(&mut exchange, &observation)?,
-                Some(super::super::AddressedTerminal::Committed(_))));
+            assert!(matches!(
+                broker.commit_terminal_evidence(&mut exchange, &observation)?,
+                Some(super::super::AddressedTerminal::Committed(_))
+            ));
         }
-        let retained_clock = broker.store.load_exchange(&exchange.id)?.context("fixture exchange disappeared")?.clock;
+        let retained_clock = broker
+            .store
+            .load_exchange(&exchange.id)?
+            .context("fixture exchange disappeared")?
+            .clock;
         let change = crate::tools::lsp::HostFileChange {
             reservation: Some(crate::checks::MutationReservation::acquire(
                 &(workspace.path()).join("harness-state"),
@@ -1078,10 +1159,23 @@ mod receipt_tests {
         broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
         assert_eq!(exchange.host_file_changes, vec![change.clone()]);
         assert_eq!(exchange.prompt.as_ptr(), original_prompt);
-        let retained = broker.store.load_exchange(&exchange.id)?.context("recorded exchange disappeared")?;
+        let retained = broker
+            .store
+            .load_exchange(&exchange.id)?
+            .context("recorded exchange disappeared")?;
         assert_eq!(retained.host_file_changes, vec![change]);
-        assert_eq!(retained.clock, if indexed { retained_clock } else { exchange.clock });
-        assert_eq!(retained.provider_checkpoint_id.as_deref(), Some("committed-checkpoint"));
+        assert_eq!(
+            retained.clock,
+            if indexed {
+                retained_clock
+            } else {
+                exchange.clock
+            }
+        );
+        assert_eq!(
+            retained.provider_checkpoint_id.as_deref(),
+            Some("committed-checkpoint")
+        );
         let _verification = crate::checks::CheckReservation::acquire(
             &(workspace.path()).join("harness-state"),
             workspace.path(),
@@ -1097,7 +1191,8 @@ mod receipt_tests {
         let data = tempfile::tempdir()?;
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        let (mut exchange, _) = started_receipt_exchange(&mut broker, "Retain native history").await?;
+        let (mut exchange, _) =
+            started_receipt_exchange(&mut broker, "Retain native history").await?;
         assert!(
             broker.session.provider_session_id.is_none(),
             "turn routing created durable native history"

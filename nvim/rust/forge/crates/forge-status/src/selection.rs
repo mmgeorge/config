@@ -287,5 +287,6 @@ pub(crate) fn observed(file: &FileTarget) -> ObservedPath {
         worktree: file.stamp.clone(),
         origin: file.origin_stamp.clone(),
         analysis: Default::default(),
+        worktree_count: None,
     }
 }

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{
     checkpoint::EditsSummary,
-    exchange::{ExchangeOwner, host_effect::{self, DisplayFacts}},
+    exchange::{
+        ExchangeOwner,
+        host_effect::{self, DisplayFacts},
+    },
     transcript::SourcePosition,
 };
 use crate::{buffer::projection::ProjectedEntry, storage::IndexedFileChanges};
@@ -30,7 +33,8 @@ impl SettledHostChange {
         split: bool,
     ) -> Result<Vec<Self>> {
         let mut changes = Vec::new();
-        for (event_id, display, native_opening) in host_effect::display(connection, owner, cutoff)? {
+        for (event_id, display, native_opening) in host_effect::display(connection, owner, cutoff)?
+        {
             if matches!(display.summary, EditsSummary::Compared { files: 0, .. }) {
                 continue;
             }
@@ -46,7 +50,11 @@ impl SettledHostChange {
                     continue;
                 }
             }
-            changes.push(Self { event_id, exchange_id: owner.exchange_id.to_owned(), display });
+            changes.push(Self {
+                event_id,
+                exchange_id: owner.exchange_id.to_owned(),
+                display,
+            });
         }
         Ok(changes)
     }
@@ -78,7 +86,10 @@ mod tests {
         buffer::projection::TranscriptAction,
         exchange::{ExchangeOutcome, ProviderDiffBuilder},
         session::SessionStore,
-        storage::{SqliteStore, test::{running_exchange, seed_event_turn_request, session}},
+        storage::{
+            SqliteStore,
+            test::{running_exchange, seed_event_turn_request, session},
+        },
         tools::lsp::HostFileChange,
     };
 
@@ -103,11 +114,14 @@ mod tests {
                 move_path: None,
                 kind: ProviderChangeKind::Update,
                 diff: "@@ -1 +1 @@\n-unique-old-patch\n+unique-new-patch\n".into(),
-            }].into(),
+            }]
+            .into(),
         };
-        assert!(exchange.commit_host_file_change(&callback, |current, edit| {
-            store.save_addressed_host_file_change(current, edit, false)
-        })?);
+        assert!(
+            exchange.commit_host_file_change(&callback, |current, edit| {
+                store.save_addressed_host_file_change(current, edit, false)
+            })?
+        );
         exchange.cancellation_requested = true;
         exchange.finish(ExchangeOutcome::Cancelled, 20)?;
         store.save_event_stopped_exchange(&exchange)?;
@@ -115,16 +129,29 @@ mod tests {
         let root = directory.path();
         let reopened = SqliteStore::open_event_history(root)?;
         let width = WidthProfile::default();
-        let summary = reopened.indexed_transcript_summary("session", &exchange.id, &width)?
+        let summary = reopened
+            .indexed_transcript_summary("session", &exchange.id, &width)?
             .context("settled exchange lost its summary")?;
         let heading_id = callback.heading_id()?;
-        let heading = summary.entry.block.iter().find(|block| block.id.0 == heading_id)
+        let heading = summary
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == heading_id)
             .context("settled exchange lost the live callback heading")?;
-        assert!(heading.text.row(0).is_some_and(|row| row.contains("Host file changes 1 file +1 -1")));
-        let Some(TranscriptAction::ProviderChanges { source }) = summary.action.get(&TargetId(heading_id)) else {
+        assert!(
+            heading
+                .text
+                .row(0)
+                .is_some_and(|row| row.contains("Host file changes 1 file +1 -1"))
+        );
+        let Some(TranscriptAction::ProviderChanges { source }) =
+            summary.action.get(&TargetId(heading_id))
+        else {
             anyhow::bail!("settled host changes lost their exact patch address");
         };
-        let expected = ProviderDiffBuilder::build_changes(&callback.changes).context("fixture has no patch")?;
+        let expected = ProviderDiffBuilder::build_changes(&callback.changes)
+            .context("fixture has no patch")?;
         assert_eq!(source.load(root)?, expected);
         let json: String = reopened.connection().query_row(
             "SELECT summary FROM exchange_summary WHERE exchange_id = ?1",

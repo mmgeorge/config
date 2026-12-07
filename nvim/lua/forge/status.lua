@@ -1479,6 +1479,7 @@ function M.open(options)
         is_alive = function() return state.active and host_current(state) end,
         refresh_status = function() M.refresh(state) end,
         context_info = function() return state.context and state.context.info end,
+        status_files = function() return state.replica.inventory.file end,
         submit_commit = function(message)
           request(state, { operation = "commit", document = document, message = message }, function(result, failure)
             if not result or failure then notice(failure or "Missing commit receipt") return end

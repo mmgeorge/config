@@ -796,6 +796,148 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
 }
 
 #[tokio::test]
+async fn collapsed_stage_move_keeps_requested_counts() {
+    use crate::protocol::CountTarget;
+
+    let exact = StatusStatistics::Exact {
+        added: 1,
+        deleted: 1,
+    };
+    for whole_section in [false, true] {
+        let (directory, service, _, _) = fixture().await;
+        let id = DocumentId("stage-counts".into());
+        let snapshot = service
+            .open(id.clone(), directory.path().to_owned())
+            .await
+            .unwrap();
+        let unstaged = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
+        let counts = service
+            .line_counts(
+                &id,
+                vec![CountTarget {
+                    id: unstaged.id,
+                    generation: unstaged.generation,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts[0].stats, exact);
+        assert_eq!(
+            service.snapshot(&id).await.unwrap().revision,
+            snapshot.revision
+        );
+        let location = if whole_section {
+            StatusLocation::Section {
+                section: StatusSection::Unstaged,
+            }
+        } else {
+            StatusLocation::File { id: unstaged.id }
+        };
+        let crate::service::StatusAction::Accepted(accepted, ticket) = service
+            .act(captured(&snapshot, location, 1, "stage"), None)
+            .await
+            .unwrap()
+        else {
+            panic!("missing stage prediction");
+        };
+        let outcome = ticket.finish().await.unwrap();
+        assert!(outcome.settlement_diagnostic.is_none());
+        let predicted = accepted
+            .update
+            .delta
+            .file
+            .iter()
+            .find(|file| file.path == "sample.txt" && file.section == StatusSection::Staged)
+            .map_or(StatusStatistics::Unknown, |file| file.stats);
+        assert_eq!(predicted, exact);
+        let settled = service.snapshot(&id).await.unwrap();
+        assert_eq!(
+            file(&settled, "sample.txt", Some(StatusSection::Staged)).stats,
+            exact
+        );
+        service.refresh(&id).await.unwrap();
+        let refreshed = service.snapshot(&id).await.unwrap();
+        assert_eq!(
+            file(&refreshed, "sample.txt", Some(StatusSection::Staged)).stats,
+            exact
+        );
+    }
+}
+
+#[tokio::test]
+async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
+    use crate::protocol::CountTarget;
+    use forge_git::{RepositoryPath, writer::GitWriteAction};
+
+    let (directory, service, _, writer) = fixture().await;
+    let root = directory.path();
+    let id = DocumentId("changed-stage-counts".into());
+    let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    let unstaged = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
+    let counts = service
+        .line_counts(
+            &id,
+            vec![CountTarget {
+                id: unstaged.id,
+                generation: unstaged.generation,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts[0].stats,
+        StatusStatistics::Exact {
+            added: 1,
+            deleted: 1
+        }
+    );
+
+    let repository = service.store.open(root.to_owned()).await.unwrap().unwrap();
+    let blocker = writer
+        .reserve(
+            repository,
+            GitWriteAction::Stage {
+                path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
+            },
+        )
+        .unwrap();
+    let ticket = service
+        .input(input(&snapshot, "sample.txt", 1, "stage"))
+        .await
+        .unwrap();
+    let predicted = service.snapshot(&id).await.unwrap();
+    assert_eq!(
+        file(&predicted, "sample.txt", Some(StatusSection::Staged)).stats,
+        counts[0].stats
+    );
+    std::fs::write(root.join("sample.txt"), "new\nsecond line\n").unwrap();
+    drop(blocker);
+    let outcome = ticket.finish().await.unwrap();
+    assert!(outcome.settlement_diagnostic.is_none());
+
+    let settled = service.snapshot(&id).await.unwrap();
+    let staged = file(&settled, "sample.txt", Some(StatusSection::Staged));
+    assert_eq!(staged.stats, StatusStatistics::Unknown);
+    let counts = service
+        .line_counts(
+            &id,
+            vec![CountTarget {
+                id: staged.id,
+                generation: staged.generation,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts[0].stats,
+        StatusStatistics::Exact {
+            added: 2,
+            deleted: 1
+        }
+    );
+}
+
+#[tokio::test]
 async fn changed_file_refresh_retires_old_body_before_reloading() {
     let (directory, service, _, _) = fixture().await;
     let snapshot = service

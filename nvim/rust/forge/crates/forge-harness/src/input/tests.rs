@@ -5,7 +5,9 @@ use super::*;
 fn explicit_question_continuation_keeps_its_stored_purpose_tag() -> Result<()> {
     let exchange = crate::storage::test::running_exchange("question-exchange");
     let purpose = InputPurpose::ExplicitQuestionContinuation {
-        exchange: crate::exchange::command::ExchangeContinuationSelection::capture(&exchange, None)?,
+        exchange: crate::exchange::command::ExchangeContinuationSelection::capture(
+            &exchange, None,
+        )?,
     };
     let stored = serde_json::to_value(purpose)?;
     assert_eq!(stored["kind"], "workflow_continuation");
@@ -203,7 +205,10 @@ fn local_input_completion_cannot_remove_an_edited_or_reserved_revision() -> Resu
 fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Result<()> {
     let input = SessionInputQueue::default();
     input.apply(submit("message"))?;
-    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap().message;
+    let claimed = input
+        .claim("message", 1, InputRoute::Turn)?
+        .unwrap()
+        .message;
     assert!(
         input
             .claim("message", claimed.revision, InputRoute::Turn)?
@@ -273,7 +278,10 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
 fn retry_of_a_failed_message_resumes_a_paused_queue() -> Result<()> {
     let input = SessionInputQueue::default();
     input.apply(submit("message"))?;
-    let claimed = input.claim("message", 1, InputRoute::Turn)?.unwrap().message;
+    let claimed = input
+        .claim("message", 1, InputRoute::Turn)?
+        .unwrap()
+        .message;
     let failed = input.delivery(
         "message",
         Some(InputDelivery::Failed),
@@ -383,18 +391,28 @@ fn input_publication_uses_deltas_unless_order_requires_a_snapshot() -> Result<()
     let first = input.apply(automatic("first"))?;
     assert!(first.prepend && first.snapshot.is_none());
     let second = input.apply(automatic("second"))?;
-    let ordered = second.snapshot.context("middle insertion needs full order")?;
+    let ordered = second
+        .snapshot
+        .context("middle insertion needs full order")?;
     assert_eq!(
-        ordered.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+        ordered
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
         ["first", "second", "follow-up"],
     );
-    let claim = input.claim("first", 1, InputRoute::Turn)?.context("claim first")?;
+    let claim = input
+        .claim("first", 1, InputRoute::Turn)?
+        .context("claim first")?;
     let update = claim.update.context("publish the user claim")?;
     assert!(update.snapshot.is_none());
     assert_eq!(update.revision, second.revision + 1);
     assert_eq!(update.upsert[0].revision, claim.message.revision);
     assert_eq!(update.upsert[0].delivery(), InputDelivery::Delivering);
-    let stored = input.admission_receipt("submit-second")?.context("second admission")?;
+    let stored = input
+        .admission_receipt("submit-second")?
+        .context("second admission")?;
     assert!(stored.snapshot.is_none());
     Ok(())
 }

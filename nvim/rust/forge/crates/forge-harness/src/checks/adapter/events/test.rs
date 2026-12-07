@@ -706,18 +706,28 @@ mod tests {
         );
         let running = Arc::clone(&progress.borrow_and_update());
         assert_eq!(
-            running.running.iter().map(TestItemId::as_str).collect::<Vec<_>>(),
+            running
+                .running
+                .iter()
+                .map(TestItemId::as_str)
+                .collect::<Vec<_>>(),
             ["a", "z"],
         );
-        sink.accept_line(r#"{"event":"output","id":"a","text":""}"#).unwrap();
-        assert!(progress.has_changed().unwrap(), "output renews the watchdog");
+        sink.accept_line(r#"{"event":"output","id":"a","text":""}"#)
+            .unwrap();
+        assert!(
+            progress.has_changed().unwrap(),
+            "output renews the watchdog"
+        );
         assert!(Arc::ptr_eq(&running, &progress.borrow_and_update()));
 
-        sink.accept_line(r#"{"event":"finished","id":"b","status":"failed"}"#).unwrap();
+        sink.accept_line(r#"{"event":"finished","id":"b","status":"failed"}"#)
+            .unwrap();
         let finished = sink.progress();
         assert_eq!((finished.finished, finished.failed), (1, 1));
         assert!(Arc::ptr_eq(&finished.running, &running.running));
-        sink.accept_line(r#"{"event":"finished","id":"z","status":"skipped"}"#).unwrap();
+        sink.accept_line(r#"{"event":"finished","id":"z","status":"skipped"}"#)
+            .unwrap();
         let finished = sink.progress();
         assert_eq!((finished.finished, finished.failed), (2, 1));
         assert_eq!(finished.running[0].as_str(), "a");

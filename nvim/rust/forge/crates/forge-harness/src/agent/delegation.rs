@@ -13,7 +13,11 @@ pub struct Delegation {
 }
 
 impl Delegation {
-    pub(crate) fn reference_id(parent_exchange_id: &str, agent_id: &str, operation_id: &str) -> String {
+    pub(crate) fn reference_id(
+        parent_exchange_id: &str,
+        agent_id: &str,
+        operation_id: &str,
+    ) -> String {
         format!("{parent_exchange_id}:agent:{agent_id}:{operation_id}")
     }
 }

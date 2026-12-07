@@ -337,7 +337,10 @@ pub(super) fn hydrate_headers(connection: &Connection, exchange: &mut Value) -> 
 }
 
 /// Restore only the turn identities and states needed for accounting validation.
-pub(super) fn hydrate_accounting_turns(connection: &Connection, exchange: &mut Value) -> Result<()> {
+pub(super) fn hydrate_accounting_turns(
+    connection: &Connection,
+    exchange: &mut Value,
+) -> Result<()> {
     hydrate_turn_records(connection, exchange, false)
 }
 
@@ -349,9 +352,7 @@ fn hydrate_turn_records(connection: &Connection, exchange: &mut Value, full: boo
         .remove("turn_format")
         .context("normalized exchange has no turn format")?;
     ensure!(format == 1, "incompatible durable turn history format");
-    let exchange_id = object["id"]
-        .as_str()
-        .context("exchange has no identity")?;
+    let exchange_id = object["id"].as_str().context("exchange has no identity")?;
     let session_id = object["session_id"]
         .as_str()
         .context("exchange has no session identity")?;
@@ -386,9 +387,13 @@ fn hydrate_turn_records(connection: &Connection, exchange: &mut Value, full: boo
             .get::<_, Option<String>>(2)?
             .context("stored turn address has no header payload")?;
         let mut header: Value = super::decode(&payload)?;
-        ensure!(header["id"] == turn_id, "stored turn header identity disagrees with its owner");
-        let address: crate::provider::TurnAddress = serde_json::from_value(header["provider"].clone())
-            .context("stored turn header has no provider address")?;
+        ensure!(
+            header["id"] == turn_id,
+            "stored turn header identity disagrees with its owner"
+        );
+        let address: crate::provider::TurnAddress =
+            serde_json::from_value(header["provider"].clone())
+                .context("stored turn header has no provider address")?;
         let state: crate::turn::TurnState = serde_json::from_value(header["state"].clone())
             .context("stored turn header has no state")?;
         ensure!(
@@ -847,7 +852,12 @@ impl SqliteStore {
             WriteScope::Session(exchange.session_id.clone()),
             move |transaction| {
                 if event_history {
-                    super::event_store::commit_message_append(transaction, &session_id, occurred_at_ms, &append)
+                    super::event_store::commit_message_append(
+                        transaction,
+                        &session_id,
+                        occurred_at_ms,
+                        &append,
+                    )
                 } else {
                     append_message(transaction, &exchange_id, &append)
                 }

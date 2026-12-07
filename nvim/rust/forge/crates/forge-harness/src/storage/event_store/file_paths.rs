@@ -7,8 +7,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::exchange::ExchangeOwner;
 
 /// Share path identities with the Agents summary without reading the patch stream.
-pub(super) fn record(connection: &Connection, source_id: i64, changes: &ProviderChangeSet) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "file paths require the source write transaction");
+pub(super) fn record(
+    connection: &Connection,
+    source_id: i64,
+    changes: &ProviderChangeSet,
+) -> Result<()> {
+    ensure!(
+        !connection.is_autocommit(),
+        "file paths require the source write transaction"
+    );
     let owner: Option<(String, String, String, i64)> = connection.query_row(
         "SELECT source.session_id, source.exchange_id, source.turn_id, source.occurred_at_ms
          FROM session_event AS source
@@ -27,7 +34,11 @@ pub(super) fn record(connection: &Connection, source_id: i64, changes: &Provider
     let Some((session_id, exchange_id, turn_id, occurred_at_ms)) = owner else {
         return Ok(());
     };
-    let paths: BTreeSet<_> = changes.files().iter().flat_map(crate::exchange::change_paths).collect();
+    let paths: BTreeSet<_> = changes
+        .files()
+        .iter()
+        .flat_map(crate::exchange::change_paths)
+        .collect();
     connection.execute(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, ?4, 'file_change_paths', ?5, ?6)",
@@ -37,7 +48,11 @@ pub(super) fn record(connection: &Connection, source_id: i64, changes: &Provider
 }
 
 /// Count distinct workspace paths from the child's original committed effects through the cutoff.
-pub(super) fn count(connection: &Connection, owner: ExchangeOwner<'_>, cutoff: i64) -> Result<Option<usize>> {
+pub(super) fn count(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    cutoff: i64,
+) -> Result<Option<usize>> {
     let mut statement = connection.prepare_cached(
         "WITH native AS (
              SELECT (
@@ -77,7 +92,11 @@ pub(super) fn count(connection: &Connection, owner: ExchangeOwner<'_>, cutoff: i
             return Ok(None);
         };
         let changed: Vec<String> = serde_json::from_str(&details)?;
-        paths.extend(changed.into_iter().filter(|path| !crate::plan::is_authoring_path(path)));
+        paths.extend(
+            changed
+                .into_iter()
+                .filter(|path| !crate::plan::is_authoring_path(path)),
+        );
     }
     Ok(Some(paths.len()))
 }

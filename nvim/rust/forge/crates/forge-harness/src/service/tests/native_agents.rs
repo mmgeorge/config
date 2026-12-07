@@ -76,7 +76,10 @@ async fn native_subagent_does_not_admit_a_child_or_fail_the_root_turn() -> Resul
         let rows = if store.uses_event_history() {
             let page = store
                 .indexed_transcript_page(
-                    &session_id, None, 8, &forge_buffer::width::WidthProfile::default(),
+                    &session_id,
+                    None,
+                    8,
+                    &forge_buffer::width::WidthProfile::default(),
                 )?
                 .context("the delegating exchange has no indexed page")?;
             page.entries

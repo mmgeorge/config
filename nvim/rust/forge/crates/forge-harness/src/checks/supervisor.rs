@@ -1,5 +1,5 @@
-use super::explicit::ScopeBinding;
 use super::evidence::{CheckEvidence, CheckInputs};
+use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
 use super::publication::{CheckNotification, CheckPublication};
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
@@ -140,7 +140,8 @@ impl CheckStateStore {
             {
                 return;
             }
-            let order: CheckHistoryOrder = (previous.started_at_ms, Arc::from(previous.id.as_str()));
+            let order: CheckHistoryOrder =
+                (previous.started_at_ms, Arc::from(previous.id.as_str()));
             if let Some(history) = self.evidence.get_mut(Self::task_id(&previous)) {
                 for definition in Self::definitions(&previous) {
                     if let Some(definition) = definition {
@@ -156,11 +157,18 @@ impl CheckStateStore {
         if run.commands.is_empty() {
             return;
         }
-        let history = self.evidence.entry(Self::task_id(&run).clone()).or_default();
+        let history = self
+            .evidence
+            .entry(Self::task_id(&run).clone())
+            .or_default();
         let order: CheckHistoryOrder = (run.started_at_ms, Arc::from(run.id.as_str()));
         for definition in Self::definitions(&run) {
             if let Some(definition) = definition {
-                history.definitions.entry(definition.to_owned()).or_default().insert(order.clone());
+                history
+                    .definitions
+                    .entry(definition.to_owned())
+                    .or_default()
+                    .insert(order.clone());
             } else {
                 history.legacy.insert(order.clone());
             }
@@ -176,7 +184,13 @@ impl CheckStateStore {
         let Some(history) = self.evidence.get(task_id) else {
             return Vec::new();
         };
-        let mut named = history.definitions.get(definition_id).into_iter().flatten().rev().peekable();
+        let mut named = history
+            .definitions
+            .get(definition_id)
+            .into_iter()
+            .flatten()
+            .rev()
+            .peekable();
         let mut legacy = history.legacy.iter().rev().peekable();
         // Keep legacy commands without a definition eligible for their existing evidence checks.
         std::iter::from_fn(|| match (named.peek(), legacy.peek()) {
@@ -194,12 +208,18 @@ impl CheckStateStore {
     }
 
     fn task_id(run: &CheckRun) -> &Option<String> {
-        run.context.as_ref().map(|context| &context.task_id).unwrap_or(&None)
+        run.context
+            .as_ref()
+            .map(|context| &context.task_id)
+            .unwrap_or(&None)
     }
 
     fn definitions(run: &CheckRun) -> impl Iterator<Item = Option<&str>> {
         run.commands.iter().map(|command| {
-            command.context.as_ref().map(|context| context.definition_id.as_str())
+            command
+                .context
+                .as_ref()
+                .map(|context| context.definition_id.as_str())
         })
     }
 }
@@ -481,7 +501,11 @@ impl CheckSupervisor {
         let Some(mut runs) = store.event_check_history(session_id)? else {
             return Self::saved_history(root);
         };
-        runs.extend(Self::saved_history(root)?.into_iter().filter(|run| run.owner.exchange_id().is_none()));
+        runs.extend(
+            Self::saved_history(root)?
+                .into_iter()
+                .filter(|run| run.owner.exchange_id().is_none()),
+        );
         runs.sort_by_key(|run| run.started_at_ms);
         Ok(runs)
     }
@@ -512,7 +536,9 @@ impl CheckSupervisor {
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         Ok(state.records.values().any(|run| {
             digest.is_none_or(|digest| {
-                run.context.as_ref().is_some_and(|context| context.snapshot.digest == digest)
+                run.context
+                    .as_ref()
+                    .is_some_and(|context| context.snapshot.digest == digest)
             }) && run.lifecycle.iter().any(|event| {
                 matches!(event.kind, CheckEventKind::ConfigurationSaved)
                     && event.created_at_ms >= after_ms
@@ -538,7 +564,11 @@ impl CheckSupervisor {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
-        let mut history: Vec<_> = state.records.values().map(|run| run.as_ref().clone()).collect();
+        let mut history: Vec<_> = state
+            .records
+            .values()
+            .map(|run| run.as_ref().clone())
+            .collect();
         history.sort_by_key(|run| run.started_at_ms);
         let revision = self
             .presentation
@@ -1164,9 +1194,10 @@ impl CheckSupervisor {
         for previous in history {
             for command in previous.commands.iter().rev() {
                 if !matches!(command.state, CheckState::Passed | CheckState::Failed)
-                    || command.context.as_ref().is_some_and(|context| {
-                        context.definition_id != check.context.definition_id
-                    })
+                    || command
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.definition_id != check.context.definition_id)
                 {
                     continue;
                 }
@@ -1236,7 +1267,8 @@ impl CheckSupervisor {
             super::discovery::DiscoveryInputs::for_run(self, &run)?;
         } else if run.context.snapshot.explicit.is_some() {
             ensure!(
-                ConfigSnapshot::load_effective(&self.workspace, &self.data_root)? == run.context.snapshot,
+                ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?
+                    == run.context.snapshot,
                 "check configuration changed before admission"
             );
         }
@@ -1291,14 +1323,17 @@ impl CheckSupervisor {
         let signature = CheckInputs::admitted(run, check)?.signature()?;
         for previous in history {
             for command in &previous.commands {
-                if command.context.as_ref().is_some_and(|context| {
-                    context.definition_id != check.context.definition_id
-                }) {
+                if command
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.definition_id != check.context.definition_id)
+                {
                     continue;
                 }
-                let same_selection = command.context.as_ref().is_some_and(|context| {
-                    context.selection == check.context.selection
-                });
+                let same_selection = command
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.selection == check.context.selection);
                 if previous.state != CheckState::Interrupted
                     && previous
                         .context
@@ -1361,13 +1396,14 @@ impl CheckSupervisor {
         } = admitted;
         let path = self.root.join(&run.id).join("record.json");
         let root = self.data_root.clone();
-        let publication = CheckPublication::with_writer(path.clone(), initial, move |run, barrier| {
-            if barrier || run.completed_at_ms.is_some() {
-                persist_record(&root, &path, run)
-            } else {
-                write_record(&path, run)
-            }
-        });
+        let publication =
+            CheckPublication::with_writer(path.clone(), initial, move |run, barrier| {
+                if barrier || run.completed_at_ms.is_some() {
+                    persist_record(&root, &path, run)
+                } else {
+                    write_record(&path, run)
+                }
+            });
         let process_owner = _workspace.process_owner();
         use futures_util::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.run_inner(
@@ -1630,11 +1666,8 @@ impl CheckSupervisor {
             // cancellation suppression and evidence reuse for unchanged inputs.
             if run.context.automatic
                 && run.planned_tests.is_none()
-                && let Some(previous) = self.cancelled_attempt(
-                    run,
-                    &run.commands[index],
-                    before.as_ref(),
-                )?
+                && let Some(previous) =
+                    self.cancelled_attempt(run, &run.commands[index], before.as_ref())?
             {
                 run.commands[index].state = CheckState::Stopped;
                 run.cancelled_run_id = Some(previous.clone());
@@ -1651,11 +1684,8 @@ impl CheckSupervisor {
             if run.context.automatic
                 && run.planned_tests.is_none()
                 && let Some(checkpoint) = before.as_ref()
-                && let Some((run_id, previous)) = self.evidence(
-                    run,
-                    &run.commands[index],
-                    checkpoint,
-                )?
+                && let Some((run_id, previous)) =
+                    self.evidence(run, &run.commands[index], checkpoint)?
             {
                 let command = &mut run.commands[index];
                 command.state = previous.state;
@@ -1692,7 +1722,10 @@ impl CheckSupervisor {
                     before: Box::new(before.clone().context("preparation snapshot missing")?),
                 });
                 run.commands[index].context = context.clone();
-                if let Err(error) = publication.persist(Arc::new(run.clone().into_record())).await {
+                if let Err(error) = publication
+                    .persist(Arc::new(run.clone().into_record()))
+                    .await
+                {
                     run.commands[index].state = CheckState::ExecutionError;
                     run.commands[index].error = Some(format!(
                         "preparation did not start because its source snapshot could not be saved: {error:#}"
@@ -1767,7 +1800,9 @@ impl CheckSupervisor {
                 None
             };
             if preparing {
-                publication.persist(Arc::new(run.clone().into_record())).await?;
+                publication
+                    .persist(Arc::new(run.clone().into_record()))
+                    .await?;
             }
             if let Err(error) = execution_result
                 && error.is::<CommandTimeout>()
@@ -1805,7 +1840,9 @@ impl CheckSupervisor {
                         &after,
                     )?);
                     if !preparing {
-                        publication.persist(Arc::new(run.clone().into_record())).await?;
+                        publication
+                            .persist(Arc::new(run.clone().into_record()))
+                            .await?;
                         if let Some(deadline) = deadline {
                             deadline.check()?;
                         }
@@ -2174,12 +2211,12 @@ impl CheckSupervisor {
             None => Box::new(BuiltinAdapter(
                 definition,
                 match definition.builtin().context("missing builtin adapter")? {
-                    Builtin::RustNextest => BuiltinRunner::Nextest(RustNextestAdapter::new(
-                        RustNextestOptions {
+                    Builtin::RustNextest => {
+                        BuiltinRunner::Nextest(RustNextestAdapter::new(RustNextestOptions {
                             locked: true,
                             ..RustNextestOptions::default()
-                        },
-                    )?),
+                        })?)
+                    }
                     Builtin::Vitest => BuiltinRunner::Vitest(VitestAdapter),
                 },
             )),
@@ -2729,8 +2766,8 @@ impl CheckSupervisor {
         let store = (run.state != CheckState::Running
             && run.owner.exchange_id().is_some()
             && crate::storage::state::database(&self.data_root).exists())
-            .then(|| crate::storage::HistoryReader::current(&self.data_root))
-            .transpose()?;
+        .then(|| crate::storage::HistoryReader::current(&self.data_root))
+        .transpose()?;
         let mut presentation = self
             .presentation
             .lock()
@@ -2814,7 +2851,14 @@ impl CheckSupervisor {
         String,
         tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
     )> {
-        self.admit_and_launch(run, sink, Some(external_cancelled), None, None, Some(receipt))
+        self.admit_and_launch(
+            run,
+            sink,
+            Some(external_cancelled),
+            None,
+            None,
+            Some(receipt),
+        )
     }
 
     async fn launch(
@@ -2954,7 +2998,8 @@ fn record_test_progress(
     progress: Arc<super::adapter::events::TestProgress>,
 ) -> bool {
     use super::adapter::AdapterProgress;
-    if matches!(retained, Some(AdapterProgress::Tests(previous)) if Arc::ptr_eq(previous, &progress)) {
+    if matches!(retained, Some(AdapterProgress::Tests(previous)) if Arc::ptr_eq(previous, &progress))
+    {
         return false;
     }
     *retained = Some(AdapterProgress::Tests(progress));
@@ -2992,7 +3037,9 @@ pub(crate) mod test_support {
     use super::*;
 
     /// Admit a verification run and let the caller deliver its completion without running a command.
-    pub(crate) fn hold_verification(runner: Arc<CheckSupervisor>) -> Result<impl FnOnce() -> Result<()>> {
+    pub(crate) fn hold_verification(
+        runner: Arc<CheckSupervisor>,
+    ) -> Result<impl FnOnce() -> Result<()>> {
         let snapshot = ConfigSnapshot {
             digest: "held-check".into(),
             config: super::super::CheckConfig {
@@ -3002,23 +3049,30 @@ pub(crate) mod test_support {
             helper_digest: BTreeMap::new(),
             explicit: None,
         };
-        let run = runner.prepare_plan(snapshot, CheckAdmission {
-            owner: runner.session_owner(),
-            request: RunRequest::default(),
-            overrides: BTreeMap::new(),
-            task_overrides: Default::default(),
-            inventory: super::super::ChangeInventory::Untracked,
-            shell: crate::session::CheckShell::System,
-            trigger: "Held verification".into(),
-            task_id: None,
-            revision: 0,
-        })?;
+        let run = runner.prepare_plan(
+            snapshot,
+            CheckAdmission {
+                owner: runner.session_owner(),
+                request: RunRequest::default(),
+                overrides: BTreeMap::new(),
+                task_overrides: Default::default(),
+                inventory: super::super::ChangeInventory::Untracked,
+                shell: crate::session::CheckShell::System,
+                trigger: "Held verification".into(),
+                task_id: None,
+                revision: 0,
+            },
+        )?;
         let admitted = runner.admit(run, None, None, None)?;
         Ok(move || {
             let mut result = admitted.initial.as_ref().clone();
             result.state = CheckState::Passed;
             result.completed_at_ms = Some(now_ms());
-            persist_record(&runner.data_root, &runner.root.join(&result.id).join("record.json"), &result)?;
+            persist_record(
+                &runner.data_root,
+                &runner.root.join(&result.id).join("record.json"),
+                &result,
+            )?;
             let update = runner.update(&Arc::new(result), None);
             drop(admitted);
             update
@@ -3032,42 +3086,45 @@ mod tests {
 
     #[test]
     fn evidence_history_keeps_task_and_definition_order_across_record_replacement() -> Result<()> {
-        let make_run = |id: &str, task: &str, definition: Option<&str>, started_at_ms: i64| -> Result<_> {
-            let context = definition.map(|definition_id| serde_json::json!({
-                "purpose":"verify", "definition_id":definition_id, "name":definition_id,
-                "area":"test", "reason":"selected", "matched_files":[], "category":"test",
-                "directory":".", "selection":{"kind":"all"}, "depends_on":[]
-            }));
-            let mut run: CheckRun = serde_json::from_value(serde_json::json!({
-                "id":id, "owner":{"kind":"session","session_id":"session"}, "revision":0,
-                "shell":"system", "workspace":".", "environment_digest":"test",
-                "started_at_ms":started_at_ms, "state":"passed",
-                "progress":crate::plan::execution::SemanticProgress::default(),
-                "workspace_digest":{}, "commands":[{
-                    "id":"command", "command":"unused", "context":context, "state":"passed",
-                    "stdout":"stdout", "stderr":"stderr", "output":"output",
-                    "output_bytes":0, "preview":""
-                }]
-            }))?;
-            run.context = Some(CheckRunContext {
-                automatic: true,
-                trigger: "test".into(),
-                task_id: Some(task.into()),
-                snapshot: ConfigSnapshot {
-                    digest: "test".into(),
-                    config: super::super::CheckConfig {
-                        version: 1,
-                        definitions: Vec::new(),
+        let make_run =
+            |id: &str, task: &str, definition: Option<&str>, started_at_ms: i64| -> Result<_> {
+                let context = definition.map(|definition_id| {
+                    serde_json::json!({
+                        "purpose":"verify", "definition_id":definition_id, "name":definition_id,
+                        "area":"test", "reason":"selected", "matched_files":[], "category":"test",
+                        "directory":".", "selection":{"kind":"all"}, "depends_on":[]
+                    })
+                });
+                let mut run: CheckRun = serde_json::from_value(serde_json::json!({
+                    "id":id, "owner":{"kind":"session","session_id":"session"}, "revision":0,
+                    "shell":"system", "workspace":".", "environment_digest":"test",
+                    "started_at_ms":started_at_ms, "state":"passed",
+                    "progress":crate::plan::execution::SemanticProgress::default(),
+                    "workspace_digest":{}, "commands":[{
+                        "id":"command", "command":"unused", "context":context, "state":"passed",
+                        "stdout":"stdout", "stderr":"stderr", "output":"output",
+                        "output_bytes":0, "preview":""
+                    }]
+                }))?;
+                run.context = Some(CheckRunContext {
+                    automatic: true,
+                    trigger: "test".into(),
+                    task_id: Some(task.into()),
+                    snapshot: ConfigSnapshot {
+                        digest: "test".into(),
+                        config: super::super::CheckConfig {
+                            version: 1,
+                            definitions: Vec::new(),
+                        },
+                        helper_digest: BTreeMap::new(),
+                        explicit: None,
                     },
-                    helper_digest: BTreeMap::new(),
-                    explicit: None,
-                },
-                overrides: BTreeMap::new(),
-                task_overrides: Default::default(),
-                changed_files: Vec::new(),
-            });
-            Ok(Arc::new(run))
-        };
+                    overrides: BTreeMap::new(),
+                    task_overrides: Default::default(),
+                    changed_files: Vec::new(),
+                });
+                Ok(Arc::new(run))
+            };
 
         let mut state = CheckStateStore::default();
         state.record(make_run("second", "task", Some("check"), 2)?);
@@ -3076,15 +3133,21 @@ mod tests {
         state.record(make_run("unrelated", "other", Some("check"), 3)?);
         let current_task = Some("task".into());
         assert_eq!(
-            state.matching_evidence(&current_task, "check", "current")
-                .iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            state
+                .matching_evidence(&current_task, "check", "current")
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
             ["second", "first", "legacy"],
         );
 
         state.record(make_run("second", "task", Some("other"), 4)?);
         assert_eq!(
-            state.matching_evidence(&current_task, "check", "first")
-                .iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            state
+                .matching_evidence(&current_task, "check", "first")
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
             ["legacy"],
         );
         Ok(())

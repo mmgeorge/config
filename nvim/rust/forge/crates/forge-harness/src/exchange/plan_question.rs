@@ -21,16 +21,23 @@ pub(super) fn commit(
                     .map_err(QuestionEventError::PlanAnswer)
             })?;
     if services.publications.uses_live_queue() {
-        let payload = result.notification_payload().map_err(|error| QuestionEventError::State(error.into()))?;
-        services.publications.publish_once(
-            super::publication::PublicationOrigin::PlanQuestionAnswer(request.operation_id().to_owned()),
-            forge_protocol::message::SessionEvent {
-                session_id: permit.session().to_owned(),
-                event: "question_updated".into(),
-                payload,
-            },
-            None,
-        ).map_err(|error| QuestionEventError::State(error.into()))?;
+        let payload = result
+            .notification_payload()
+            .map_err(|error| QuestionEventError::State(error.into()))?;
+        services
+            .publications
+            .publish_once(
+                super::publication::PublicationOrigin::PlanQuestionAnswer(
+                    request.operation_id().to_owned(),
+                ),
+                forge_protocol::message::SessionEvent {
+                    session_id: permit.session().to_owned(),
+                    event: "question_updated".into(),
+                    payload,
+                },
+                None,
+            )
+            .map_err(|error| QuestionEventError::State(error.into()))?;
     } else {
         services.publications.notify_ready();
     }

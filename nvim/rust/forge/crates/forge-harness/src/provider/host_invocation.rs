@@ -74,9 +74,7 @@ struct HostCall {
 impl HostCall {
     /// Bind a replay to the same transport, tool name, and arguments.
     fn matches(&self, call: &ToolCall, transport: HostCallTransport) -> bool {
-        self.transport == transport
-            && self.name == call.name
-            && self.arguments == call.arguments
+        self.transport == transport && self.name == call.name && self.arguments == call.arguments
     }
 }
 
@@ -628,11 +626,9 @@ impl ProviderTools for HostInvocation {
         crate::tools::unavailable_tool_reason(name)
     }
 
-
     async fn call(&self, scope: &InvocationScope, call: ToolCall) -> Result<String, ProviderError> {
         self.call_reply(scope, call).await.map(|reply| reply.text)
     }
-
 
     /// Execute one call and report whether Harness refused it, with the refusal's reason.
     async fn call_reply(

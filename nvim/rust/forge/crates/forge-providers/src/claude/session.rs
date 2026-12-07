@@ -1804,7 +1804,13 @@ impl ClaudeSessionState {
         };
         let _callback = self.callback_work.read().await;
         let item_id = match tool_use_id.as_deref() {
-            Some(id) => self.decoder.lock().await.tools.get(id).map(|tool| tool.item_id.clone()),
+            Some(id) => self
+                .decoder
+                .lock()
+                .await
+                .tools
+                .get(id)
+                .map(|tool| tool.item_id.clone()),
             None => None,
         };
         let id = control::ToolCallId::new(

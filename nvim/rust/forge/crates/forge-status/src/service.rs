@@ -404,6 +404,7 @@ impl StatusService {
                 worktree: WorktreeStamp::Unobserved,
                 origin: None,
                 analysis: Default::default(),
+                worktree_count: None,
             });
         }
         drop(document);
@@ -416,14 +417,14 @@ impl StatusService {
             }
             result => result?,
         };
-        let document = owner.lock().await;
+        let mut document = owner.lock().await;
         document._admission.check()?;
         if repository.generation() != read.generation {
             return Ok(Vec::new());
         }
         let mut result = Vec::new();
         for (target, observed) in targets.into_iter().zip(read.value) {
-            let Some(file) = document.file.get(&file_target(target.id)) else {
+            let Some(file) = document.file.get_mut(&file_target(target.id)) else {
                 continue;
             };
             if file.generation != target.generation || file.projected.is_some() {
@@ -432,6 +433,7 @@ impl StatusService {
             let stats = if file.section == StatusSection::Staged {
                 observed.change.staged_stats
             } else if observed.worktree == file.stamp {
+                file.worktree_count = observed.worktree_count;
                 observed.change.unstaged_stats
             } else {
                 LineStats::Unknown
@@ -1244,6 +1246,7 @@ impl StatusService {
                 change: file.record.clone(),
                 worktree: file.stamp.clone(),
                 origin: file.origin_stamp.clone(),
+                worktree_count: None,
             });
             if selected.whole && !captured.contains_key(&id) {
                 let mut path = vec![file.record.path.clone()];

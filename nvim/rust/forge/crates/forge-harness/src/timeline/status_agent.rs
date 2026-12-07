@@ -68,12 +68,23 @@ impl StatusAgent {
     }
 
     pub(super) fn refresh_tools(&mut self, exchange: &Exchange) -> bool {
-        let before = (self.tool_timing, self.tool_completed, self.tool_denied, self.tool_total);
+        let before = (
+            self.tool_timing,
+            self.tool_completed,
+            self.tool_denied,
+            self.tool_total,
+        );
         self.tool_timing = exchange.metrics.tool_timing();
         self.tool_completed = exchange.tool_counter.completed;
         self.tool_denied = exchange.tool_counter.denied;
         self.tool_total = exchange.tool_counter.total;
-        before != (self.tool_timing, self.tool_completed, self.tool_denied, self.tool_total)
+        before
+            != (
+                self.tool_timing,
+                self.tool_completed,
+                self.tool_denied,
+                self.tool_total,
+            )
     }
 }
 

@@ -634,7 +634,10 @@ impl HarnessBroker {
             self.clock.now_ms(),
             |exchange, previous_clock, previous_questions, previous_blockers| {
                 self.store.save_question_waits(
-                    exchange, previous_clock, previous_questions, previous_blockers,
+                    exchange,
+                    previous_clock,
+                    previous_questions,
+                    previous_blockers,
                 )
             },
         )?;
@@ -741,18 +744,31 @@ impl HarnessBroker {
         dispatch: &mut TurnTransaction,
         drafts: &crate::input::StopDraftCollection,
         interrupted: bool,
-    ) -> Result<(Vec<SessionEvent>, Option<super::foreground_undo::StoppedOpeningRewind>)> {
+    ) -> Result<(
+        Vec<SessionEvent>,
+        Option<super::foreground_undo::StoppedOpeningRewind>,
+    )> {
         let (TurnTransaction::Running { transaction, .. }
-            | TurnTransaction::Finalizing { transaction, .. }) = dispatch else {
+        | TurnTransaction::Finalizing { transaction, .. }) = dispatch
+        else {
             return Ok((Vec::new(), None));
         };
         let mut echoed = Vec::new();
         let mut events = Vec::new();
         let mut late_output = false;
-        let mut prose = transaction.state.interaction.turn.iter()
+        let mut prose = transaction
+            .state
+            .interaction
+            .turn
+            .iter()
             .filter(|turn| turn.provider().scope == transaction.state.scope)
             .flat_map(|turn| turn.messages())
-            .filter(|message| matches!(message.kind(), crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown))
+            .filter(|message| {
+                matches!(
+                    message.kind(),
+                    crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown
+                )
+            })
             .map(|message| message.id().to_owned())
             .collect::<std::collections::HashSet<_>>();
         loop {
@@ -761,11 +777,14 @@ impl HarnessBroker {
                 break;
             }
             for observation in transaction.pending_session_observations.drain(..) {
-                if let OwnerObservation::Event(native @ HarnessEvent::Native { scope, event, .. }) = &observation
+                if let OwnerObservation::Event(native @ HarnessEvent::Native { scope, event, .. }) =
+                    &observation
                     && scope.invocation() == Some(&transaction.state.scope)
                     && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
                 {
-                    use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, MessageItemEvent};
+                    use forge_provider_api::{
+                        ItemCompletion, ItemEvent, ItemStart, MessageItemEvent,
+                    };
                     match event {
                         ItemEvent::Started(ItemStart::UserMessage(message)) => {
                             if let Some(receipt) = &message.submission_id
@@ -778,7 +797,9 @@ impl HarnessBroker {
                             prose.insert(item_id.as_str().to_owned());
                             late_output |= !message.text.is_empty();
                         }
-                        ItemEvent::Message { event: MessageItemEvent::Delta(text) } => {
+                        ItemEvent::Message {
+                            event: MessageItemEvent::Delta(text),
+                        } => {
                             late_output |= prose.contains(item_id.as_str()) && !text.is_empty();
                         }
                         ItemEvent::Completed(ItemCompletion::AgentMessage(message)) => {
@@ -790,7 +811,10 @@ impl HarnessBroker {
                 events.extend(self.observe_session_event(observation)?);
             }
         }
-        let Some(mut exchange) = self.store.load_exchange(transaction.state.scope.exchange_id.as_str())? else {
+        let Some(mut exchange) = self
+            .store
+            .load_exchange(transaction.state.scope.exchange_id.as_str())?
+        else {
             return Ok((events, None));
         };
         let mut confirmed = false;
@@ -798,13 +822,19 @@ impl HarnessBroker {
         for (receipt, address) in &echoed {
             if !exchange.input_nodes().any(|input| {
                 input.submission_id.as_ref() == Some(receipt) && !input.consumption.is_consumed()
-            })
-            {
+            }) {
                 continue;
             }
-            let record = self.submission_store.submission(receipt.as_str())?.record()?;
+            let record = self
+                .submission_store
+                .submission(receipt.as_str())?
+                .record()?;
             if !record.is_user_input()
-                || record.steering_target() != Some((&address.scope, crate::provider::session_execution::AcceptedInputDelivery::Steering))
+                || record.steering_target()
+                    != Some((
+                        &address.scope,
+                        crate::provider::session_execution::AcceptedInputDelivery::Steering,
+                    ))
             {
                 continue;
             }
@@ -813,9 +843,15 @@ impl HarnessBroker {
             };
             if exchange.confirm_stopped_steering(id, receipt) {
                 if self.store.uses_event_history() {
-                    let prompt = exchange.input_node(id).context("confirmed steer is missing")?;
+                    let prompt = exchange
+                        .input_node(id)
+                        .context("confirmed steer is missing")?;
                     self.store.save_indexed_input_acceptance(
-                        &exchange, &address.scope, receipt, prompt, self.clock.now_ms(),
+                        &exchange,
+                        &address.scope,
+                        receipt,
+                        prompt,
+                        self.clock.now_ms(),
                     )?;
                 }
                 confirmed = true;
@@ -823,28 +859,54 @@ impl HarnessBroker {
         }
         // A replacement may own steers that had never reached the previous invocation.
         // Its opening input is the authority for their order, even without original receipts.
-        let carried = transaction.request.input.turn().restarted_steering_ids()
+        let carried = transaction
+            .request
+            .input
+            .turn()
+            .restarted_steering_ids()
             .collect::<std::collections::HashSet<_>>();
-        let mut unread = transaction.request.input.turn().restarted_steering_ids()
-            .filter(|id| exchange.input_node(id).is_some_and(|input| !input.consumption.is_consumed()))
+        let mut unread = transaction
+            .request
+            .input
+            .turn()
+            .restarted_steering_ids()
+            .filter(|id| {
+                exchange
+                    .input_node(id)
+                    .is_some_and(|input| !input.consumption.is_consumed())
+            })
             .collect::<Vec<_>>();
-        unread.extend(exchange.input_nodes().filter(|input| {
-            !input.consumption.is_consumed()
-                && matches!(&input.intent, crate::exchange::InputIntent::User {
-                    content: crate::input::UserInputContent::UserText { .. },
+        unread.extend(
+            exchange
+                .input_nodes()
+                .filter(|input| {
+                    !input.consumption.is_consumed()
+                        && matches!(
+                            &input.intent,
+                            crate::exchange::InputIntent::User {
+                                content: crate::input::UserInputContent::UserText { .. },
+                            }
+                        )
+                        && input.submission_id.is_some()
+                        && !carried.contains(input.id.as_str())
                 })
-                && input.submission_id.is_some()
-                && !carried.contains(input.id.as_str())
-        }).map(|input| input.id.as_str()));
+                .map(|input| input.id.as_str()),
+        );
         for steer in drafts.steers() {
-            let consumed = exchange.input_node(&steer.id).is_some_and(|input| input.consumption.is_consumed());
-            let echoed = echoed.iter().any(|(receipt, _)| steer.submission_id() == Some(receipt.as_str()));
+            let consumed = exchange
+                .input_node(&steer.id)
+                .is_some_and(|input| input.consumption.is_consumed());
+            let echoed = echoed
+                .iter()
+                .any(|(receipt, _)| steer.submission_id() == Some(receipt.as_str()));
             if !consumed && !echoed && !unread.contains(&steer.id.as_str()) {
                 unread.push(steer.id.as_str());
             }
         }
         if let Some(update) = self.observer.input.return_stopped_steers(
-            drafts.operation(), &unread, drafts.steers(),
+            drafts.operation(),
+            &unread,
+            drafts.steers(),
         )? {
             events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         }
@@ -852,7 +914,8 @@ impl HarnessBroker {
             self.store.save_exchange(&exchange)?;
         }
         let rewind = if interrupted && !late_output {
-            match self.prepare_stopped_opening_rewind(&exchange, &transaction.state.scope, &unread) {
+            match self.prepare_stopped_opening_rewind(&exchange, &transaction.state.scope, &unread)
+            {
                 Ok(rewind) => rewind,
                 Err(error) => {
                     tracing::debug!(%error, "early Stop could not prepare a conversation rewind");

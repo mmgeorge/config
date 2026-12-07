@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::exchange::{ArtifactChange, PlanSubmissionNodes};
 use crate::plan::{
-    PlanDocument, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanFileStore, PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState,
-    execution::PlanExecutionLifecycleRecord,
-    review_source::PlanReviewSource,
+    PlanDocument, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanFileStore,
+    PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState,
+    execution::PlanExecutionLifecycleRecord, review_source::PlanReviewSource,
 };
 use crate::storage::{PlanAmendmentHistory, PlanSubmissionHistory};
 
@@ -188,7 +188,11 @@ pub(super) fn write(
     Ok(())
 }
 
-fn append_lifecycle(connection: &Connection, row: &PlanRow, event: &PlanLifecycleRecord) -> Result<()> {
+fn append_lifecycle(
+    connection: &Connection,
+    row: &PlanRow,
+    event: &PlanLifecycleRecord,
+) -> Result<()> {
     append_lifecycle_with_source(connection, row, event, None)
 }
 
@@ -214,8 +218,10 @@ fn append_lifecycle_with_source(
     let (turn_id, stream_id) = source.unzip();
     if let Some((previous, previous_turn, previous_stream)) = previous {
         ensure!(
-            previous == details && (source.is_none()
-                || (previous_turn.as_deref() == turn_id && previous_stream.as_deref() == stream_id)),
+            previous == details
+                && (source.is_none()
+                    || (previous_turn.as_deref() == turn_id
+                        && previous_stream.as_deref() == stream_id)),
             "plan lifecycle event disagrees with its committed identity"
         );
         return Ok(());
@@ -238,11 +244,16 @@ fn append_submission(
 ) -> Result<()> {
     let event = submission.lifecycle;
     ensure!(
-        matches!(event.kind, PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated)
-            && row.submitted_revision == Some(event.model_revision),
+        matches!(
+            event.kind,
+            PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated
+        ) && row.submitted_revision == Some(event.model_revision),
         "plan submission history does not describe the committed revision"
     );
-    let anchor = event.anchor.as_ref().context("plan submission has no exchange anchor")?;
+    let anchor = event
+        .anchor
+        .as_ref()
+        .context("plan submission has no exchange anchor")?;
     let owner = super::turn::TurnOwner {
         session_id: &row.session_id,
         exchange_id: &anchor.exchange_id,
@@ -250,7 +261,12 @@ fn append_submission(
     };
     let stream_id = format!("plan-submission:{}", event.id);
     append_plan_source(connection, owner, &stream_id, submission.nodes)?;
-    append_lifecycle_with_source(connection, row, event, Some((submission.turn_id, &stream_id)))
+    append_lifecycle_with_source(
+        connection,
+        row,
+        event,
+        Some((submission.turn_id, &stream_id)),
+    )
 }
 
 fn append_amendment(
@@ -260,19 +276,29 @@ fn append_amendment(
     amendment: &PlanAmendmentHistory<'_>,
 ) -> Result<()> {
     use rusqlite::OptionalExtension;
-    ensure!(row.session_id == execution.session_id && execution.id == amendment.execution_id,
-        "plan amendment has a different execution owner");
+    ensure!(
+        row.session_id == execution.session_id && execution.id == amendment.execution_id,
+        "plan amendment has a different execution owner"
+    );
     let PlanExecutionLifecycleEvent::Review { revision, .. } = &amendment.lifecycle.event else {
         anyhow::bail!("plan amendment has no review event");
     };
     ensure!(
         row.submitted_revision == Some(*revision)
             && amendment.artifact.revision_request
-            && amendment.artifact.declaration.as_ref().is_some_and(|declaration|
-                declaration.plan_id == row.id && declaration.revision == *revision),
+            && amendment
+                .artifact
+                .declaration
+                .as_ref()
+                .is_some_and(|declaration| declaration.plan_id == row.id
+                    && declaration.revision == *revision),
         "plan amendment history does not describe the committed revision"
     );
-    let anchor = amendment.lifecycle.anchor.as_ref().context("plan amendment has no exchange anchor")?;
+    let anchor = amendment
+        .lifecycle
+        .anchor
+        .as_ref()
+        .context("plan amendment has no exchange anchor")?;
     let owner = super::turn::TurnOwner {
         session_id: &row.session_id,
         exchange_id: &anchor.exchange_id,
@@ -284,16 +310,20 @@ fn append_amendment(
         execution_id: execution.id.clone(),
         lifecycle: amendment.lifecycle.clone(),
     })?;
-    let previous: Option<(String, String)> = connection.query_row(
-        "SELECT turn_id, details FROM session_event
+    let previous: Option<(String, String)> = connection
+        .query_row(
+            "SELECT turn_id, details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND item_id = ?3
            AND kind = 'plan_amendment_submitted' AND stream_id = ?4",
-        params![row.session_id, anchor.exchange_id, row.id, stream_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+            params![row.session_id, anchor.exchange_id, row.id, stream_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     if let Some((turn, previous)) = previous {
-        ensure!(turn == amendment.turn_id && previous == details,
-            "plan amendment disagrees with its committed identity");
+        ensure!(
+            turn == amendment.turn_id && previous == details,
+            "plan amendment disagrees with its committed identity"
+        );
         return Ok(());
     }
     connection.execute(
@@ -311,23 +341,35 @@ fn append_plan_source(
     stream_id: &str,
     content: &impl Serialize,
 ) -> Result<()> {
-    ensure!(owner.native_started_at(connection)?.is_some(), "plan submission has no started turn");
+    ensure!(
+        owner.native_started_at(connection)?.is_some(),
+        "plan submission has no started turn"
+    );
     let source = serde_json::to_string(content)?;
     super::content::append(connection, stream_id, 0, &source)?;
     Ok(())
 }
 
 /// Load the exact source nodes linked to a visible submitted Plan lifecycle.
-pub(super) fn read_submission_nodes(connection: &Connection, stream_id: &str) -> Result<PlanSubmissionNodes> {
+pub(super) fn read_submission_nodes(
+    connection: &Connection,
+    stream_id: &str,
+) -> Result<PlanSubmissionNodes> {
     read_plan_source(connection, stream_id)
 }
 
 /// Load the artifact linked to the visible implementation review.
-pub(super) fn read_amendment_artifact(connection: &Connection, stream_id: &str) -> Result<ArtifactChange> {
+pub(super) fn read_amendment_artifact(
+    connection: &Connection,
+    stream_id: &str,
+) -> Result<ArtifactChange> {
     read_plan_source(connection, stream_id)
 }
 
-fn read_plan_source<T: serde::de::DeserializeOwned>(connection: &Connection, stream_id: &str) -> Result<T> {
+fn read_plan_source<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    stream_id: &str,
+) -> Result<T> {
     let body = super::content::read_bytes(connection, stream_id, 0, usize::MAX)?;
     Ok(serde_json::from_slice(&body.content)?)
 }

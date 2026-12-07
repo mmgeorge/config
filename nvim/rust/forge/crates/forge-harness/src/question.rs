@@ -392,7 +392,9 @@ impl QuestionController {
     /// Get committed replies that have not yet been acknowledged by the provider.
     pub(crate) fn outbox(&self) -> Result<Vec<QuestionOutbox>> {
         let connection = self.writer.connection()?;
-        Ok(journal::continuation_state(&connection, &self.session_id)?.1.outbox)
+        Ok(journal::continuation_state(&connection, &self.session_id)?
+            .1
+            .outbox)
     }
 
     /// Read the durable result of a clarification submitted through targeted input intake.
@@ -401,9 +403,11 @@ impl QuestionController {
         let Some(receipt) = journal::operation(&connection, &self.session_id, id)? else {
             return Ok(false);
         };
-        Ok(serde_json::from_str::<TargetedClarification>(&receipt.request).is_ok()
-            || serde_json::from_str::<QuestionCommand>(&receipt.request)
-                .is_ok_and(|command| matches!(command.action, QuestionAction::Clarify { .. })))
+        Ok(
+            serde_json::from_str::<TargetedClarification>(&receipt.request).is_ok()
+                || serde_json::from_str::<QuestionCommand>(&receipt.request)
+                    .is_ok_and(|command| matches!(command.action, QuestionAction::Clarify { .. })),
+        )
     }
 
     /// Commit a plan or exchange clarification and its retry receipt in the question ledger.
@@ -412,22 +416,36 @@ impl QuestionController {
         operation_id: &str,
         message: &crate::input::InputMessage,
     ) -> Result<()> {
-        let request = serde_json::to_string(&TargetedClarification { message: message.clone() })?;
+        let request = serde_json::to_string(&TargetedClarification {
+            message: message.clone(),
+        })?;
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)? {
-            ensure!(receipt.request == request, "clarification operation was reused with different input");
+            ensure!(
+                receipt.request == request,
+                "clarification operation was reused with different input"
+            );
             return Ok(());
         }
         let mut state = journal::load_state(&transaction, &self.session_id)?;
         ensure!(
-            !state.clarification_outbox.iter().any(|entry| entry.id == message.id),
+            !state
+                .clarification_outbox
+                .iter()
+                .any(|entry| entry.id == message.id),
             "clarification input identity is already in use",
         );
         state.clarification_outbox.push(message.clone());
         let revision = advance_revision(&mut state)?;
         journal::save(&transaction, &self.session_id, &state)?;
-        journal::record_operation(&transaction, &self.session_id, operation_id, &request, revision)?;
+        journal::record_operation(
+            &transaction,
+            &self.session_id,
+            operation_id,
+            &request,
+            revision,
+        )?;
         transaction.commit()?;
         self.changed.send_replace(revision);
         Ok(())
@@ -435,12 +453,16 @@ impl QuestionController {
 
     pub(crate) fn clarification_outbox(&self) -> Result<Vec<crate::input::InputMessage>> {
         let connection = self.writer.connection()?;
-        Ok(journal::continuation_state(&connection, &self.session_id)?.1.clarification_outbox)
+        Ok(journal::continuation_state(&connection, &self.session_id)?
+            .1
+            .clarification_outbox)
     }
 
     pub(crate) fn retire_targeted_clarification(&self, id: &str) -> Result<()> {
         self.update(|state| {
-            state.clarification_outbox.retain(|message| message.id != id);
+            state
+                .clarification_outbox
+                .retain(|message| message.id != id);
             Ok(())
         })
     }
@@ -456,10 +478,12 @@ impl QuestionController {
             return Ok(state.outbox);
         }
         let snapshot = journal::snapshot(&connection, &self.session_id)?;
-        state.outbox.retain(|message| !snapshot.questions.iter().any(|question| {
-            question.id == message.question_id
-                && state.cancelled_exchanges.contains(&question.exchange_id)
-        }));
+        state.outbox.retain(|message| {
+            !snapshot.questions.iter().any(|question| {
+                question.id == message.question_id
+                    && state.cancelled_exchanges.contains(&question.exchange_id)
+            })
+        });
         Ok(state.outbox)
     }
 
@@ -513,13 +537,19 @@ impl QuestionController {
 
     pub(crate) fn explicit_continuation(&self) -> Result<Option<QuestionContinuationInput>> {
         let connection = self.writer.connection()?;
-        Ok(journal::continuation_state(&connection, &self.session_id)?.1.explicit_continuation)
+        Ok(journal::continuation_state(&connection, &self.session_id)?
+            .1
+            .explicit_continuation)
     }
 
     /// Retire only the exact question continuation that settled or lost its authority.
     pub(crate) fn retire_explicit_continuation(&self, id: &str) -> Result<()> {
         self.update(|state| {
-            if state.explicit_continuation.as_ref().is_some_and(|input| input.id.as_str() == id) {
+            if state
+                .explicit_continuation
+                .as_ref()
+                .is_some_and(|input| input.id.as_str() == id)
+            {
                 state.explicit_continuation = None;
             }
             Ok(())
@@ -585,7 +615,11 @@ impl QuestionController {
     ) -> Result<bool> {
         let connection = self.writer.connection()?;
         if crate::storage::event_questions::enabled(&connection)? {
-            return crate::storage::event_questions::continuation_current(&connection, &self.session_id, selection);
+            return crate::storage::event_questions::continuation_current(
+                &connection,
+                &self.session_id,
+                selection,
+            );
         }
         let latest: Option<String> = connection.query_row("SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1", params![self.session_id,crate::session::HarnessSession::primary_agent_id(&self.session_id)], |row| row.get(0)).optional()?;
         if latest.as_deref() != Some(selection.id().as_str()) {
@@ -663,7 +697,9 @@ impl QuestionController {
                 }
             }
             if !preserve_replies {
-                state.outbox.retain(|message| !retired.contains(message.question_id.as_str()));
+                state
+                    .outbox
+                    .retain(|message| !retired.contains(message.question_id.as_str()));
             }
             Ok(unanswered)
         })
@@ -703,7 +739,8 @@ impl QuestionController {
             .writer
             .connection()
             .map_err(QuestionCreationReplayError::State)?;
-        let transaction = connection.unchecked_transaction()
+        let transaction = connection
+            .unchecked_transaction()
             .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
         let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)
             .map_err(QuestionCreationReplayError::State)?
@@ -730,7 +767,8 @@ impl QuestionController {
             .writer
             .connection()
             .map_err(QuestionCreationReplayError::State)?;
-        let transaction = connection.unchecked_transaction()
+        let transaction = connection
+            .unchecked_transaction()
             .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
         let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)
             .map_err(QuestionCreationReplayError::State)?
@@ -743,8 +781,12 @@ impl QuestionController {
             return Err(QuestionCreationReplayError::IdentityConflict);
         }
         let ids = journal::created_questions(
-            &transaction, &self.session_id, exchange_id, receipt.revision,
-        ).map_err(QuestionCreationReplayError::State)?;
+            &transaction,
+            &self.session_id,
+            exchange_id,
+            receipt.revision,
+        )
+        .map_err(QuestionCreationReplayError::State)?;
         if !creation_matches(&ids, operation_id, drafts.len()) {
             return Err(QuestionCreationReplayError::Incomplete);
         }
@@ -781,8 +823,8 @@ impl QuestionController {
             .writer
             .connection()
             .map_err(|_| QuestionWaitError::StateUnavailable)?;
-        let state = journal::load_state(&connection, &self.session_id)
-            .map_err(QuestionWaitError::State)?;
+        let state =
+            journal::load_state(&connection, &self.session_id).map_err(QuestionWaitError::State)?;
         let key = wait_result_key(ids)?;
         if let Some(result) = state.wait_results.get(&key) {
             return Ok(Some(result.clone()));
@@ -844,9 +886,11 @@ impl QuestionController {
             } else {
                 "SELECT json_extract(payload,'$.session.active_task.id'), json_extract(payload,'$.session.active_task.revision') FROM session_record WHERE id=?1 AND json_type(payload,'$.session.active_task')='object'"
             };
-            let current: Option<(String, String)> = transaction.query_row(
-                query,
-                [&self.session_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+            let current: Option<(String, String)> = transaction
+                .query_row(query, [&self.session_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
             ensure!(
                 current
                     .as_ref()
@@ -861,9 +905,15 @@ impl QuestionController {
             "question execution was cancelled"
         );
         if let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)? {
-            ensure!(receipt.request == request, "question operation identity was reused");
+            ensure!(
+                receipt.request == request,
+                "question operation identity was reused"
+            );
             let ids = journal::created_questions(
-                &transaction, &self.session_id, exchange_id, receipt.revision,
+                &transaction,
+                &self.session_id,
+                exchange_id,
+                receipt.revision,
             )?;
             ensure!(
                 creation_matches(&ids, operation_id, drafts.len()),
@@ -886,7 +936,9 @@ impl QuestionController {
                     .or_insert(ChatContinuation::Waiting);
             }
             ids.push(id.clone());
-            state.changed_questions.insert(state.snapshot.questions.len());
+            state
+                .changed_questions
+                .insert(state.snapshot.questions.len());
             state.snapshot.questions.push(QuestionRecord {
                 id,
                 exchange_id: exchange_id.into(),
@@ -902,7 +954,13 @@ impl QuestionController {
         }
         let revision = advance_revision(&mut state)?;
         journal::save(&transaction, &self.session_id, &state)?;
-        journal::record_operation(&transaction, &self.session_id, operation_id, &request, revision)?;
+        journal::record_operation(
+            &transaction,
+            &self.session_id,
+            operation_id,
+            &request,
+            revision,
+        )?;
         transaction.commit()?;
         self.changed.send_replace(revision);
         Ok(ids)
@@ -1142,8 +1200,14 @@ impl QuestionController {
                     kind: message.kind,
                     text: message.text.clone(),
                     reply: saved_reply(
-                        &transaction, &self.session_id, &state, &question.id, &message.id, message.kind,
-                    ).map_err(QuestionWaitError::State)?,
+                        &transaction,
+                        &self.session_id,
+                        &state,
+                        &question.id,
+                        &message.id,
+                        message.kind,
+                    )
+                    .map_err(QuestionWaitError::State)?,
                     additional_replies: Vec::new(),
                 });
             }
@@ -1254,7 +1318,13 @@ impl QuestionController {
         // Commit the changed rows and delivery intent before publishing their exact revision.
         let revision = advance_revision(&mut state)?;
         journal::save(&transaction, &self.session_id, &state)?;
-        journal::record_operation(&transaction, &self.session_id, &operation_id, &encoded, revision)?;
+        journal::record_operation(
+            &transaction,
+            &self.session_id,
+            &operation_id,
+            &encoded,
+            revision,
+        )?;
         transaction.commit()?;
         self.changed.send_replace(revision);
         Ok(state.snapshot)
@@ -1360,7 +1430,10 @@ impl QuestionController {
                     .push(std::mem::replace(&mut question.content, next));
                 state.outbox.retain(|message| {
                     message.reply.question_id != question.id.as_str()
-                        && message.additional_replies.iter().all(|reply| reply.question_id != question.id.as_str())
+                        && message
+                            .additional_replies
+                            .iter()
+                            .all(|reply| reply.question_id != question.id.as_str())
                 });
             }
             QuestionAction::Withdraw { reason } => {
@@ -1482,9 +1555,7 @@ fn validate_question(question: &QuestionRecord) -> Result<()> {
     let mut options = BTreeSet::new();
     for option in &question.content.options {
         ensure!(
-            !option.id.is_empty()
-                && !option.label.trim().is_empty()
-                && options.insert(&option.id),
+            !option.id.is_empty() && !option.label.trim().is_empty() && options.insert(&option.id),
             "invalid persisted question choice"
         );
     }
@@ -1529,7 +1600,10 @@ fn creation_request(
 fn creation_matches(ids: &[QuestionId], operation_id: &str, expected_count: usize) -> bool {
     let digest = crate::plan::digest(operation_id.as_bytes());
     ids.len() == expected_count
-        && ids.iter().enumerate().all(|(index, id)| id.0 == format!("{digest}:{index}"))
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(index, id)| id.0 == format!("{digest}:{index}"))
 }
 
 /// Reconstruct one admitted reply without interpreting its old provider-rendered text.
@@ -1958,10 +2032,9 @@ fn task_attribution_is_current(
     } else {
         "SELECT json_extract(payload,'$.session.active_task.id') FROM session_record WHERE id=?1"
     };
-    let current: Option<Option<String>> = connection.query_row(
-        sql,
-        [session], |row| row.get(0),
-    ).optional()?;
+    let current: Option<Option<String>> = connection
+        .query_row(sql, [session], |row| row.get(0))
+        .optional()?;
     Ok(current.flatten().as_deref() == Some(task))
 }
 
@@ -2036,7 +2109,10 @@ pub(crate) fn retire_task(
 
 /// Retire question gates and queued replies in the event transaction replacing their task.
 pub(crate) fn retire_event_task(
-    connection: &Connection, session_id: &str, task_id: &str, now_ms: i64,
+    connection: &Connection,
+    session_id: &str,
+    task_id: &str,
+    now_ms: i64,
 ) -> Result<()> {
     let mut state = journal::load_state(connection, session_id)?;
     if retire_owned_questions(&mut state, task_id) {
@@ -2056,7 +2132,9 @@ fn retire_owned_questions(state: &mut QuestionState, task_id: &str) -> bool {
         }
     }
     let deliveries = state.outbox.len();
-    state.outbox.retain(|message| message.task_id.as_deref() != Some(task_id));
+    state
+        .outbox
+        .retain(|message| message.task_id.as_deref() != Some(task_id));
     !state.changed_questions.is_empty() || state.outbox.len() != deliveries
 }
 
@@ -2182,7 +2260,9 @@ impl QuestionRows {
             return Ok(None);
         }
         ensure!(
-            questions.iter().all(|question| question.exchange_id == exchange.id),
+            questions
+                .iter()
+                .all(|question| question.exchange_id == exchange.id),
             "question projection received records for a different exchange"
         );
         Self::prepare(exchange, questions, &exchange.question_replies().collect()).map(Some)
@@ -2233,27 +2313,29 @@ impl QuestionRows {
         let (previous_count, same_position) = {
             let previous = exchange.projected_question_positions();
             let previous_count = previous.len();
-            let same_position = previous_count == row_count
-                && previous
-                    .zip(
-                        self.by_boundary
-                            .iter()
-                            .flat_map(|(boundary, rows)| rows.iter().map(move |row| (*boundary, row))),
-                    )
-                    .all(|(position, (boundary, row))| {
-                        exchange.source_boundary(position) == boundary
-                            && exchange.node_list[position].id() == row.id()
-                    });
+            let same_position =
+                previous_count == row_count
+                    && previous
+                        .zip(self.by_boundary.iter().flat_map(|(boundary, rows)| {
+                            rows.iter().map(move |row| (*boundary, row))
+                        }))
+                        .all(|(position, (boundary, row))| {
+                            exchange.source_boundary(position) == boundary
+                                && exchange.node_list[position].id() == row.id()
+                        });
             (previous_count, same_position)
         };
         if same_position {
             let mut changed = false;
-            exchange.update_projected_questions(self.by_boundary.into_values().flatten(), |previous, row| {
-                if !same_question_row(previous, &row) {
-                    *previous = row;
-                    changed = true;
-                }
-            });
+            exchange.update_projected_questions(
+                self.by_boundary.into_values().flatten(),
+                |previous, row| {
+                    if !same_question_row(previous, &row) {
+                        *previous = row;
+                        changed = true;
+                    }
+                },
+            );
             return changed;
         }
 
@@ -2658,11 +2740,17 @@ mod tests {
             QuestionOrigin::Chat,
             vec![draft(QuestionRequirement::Optional)],
         )?;
-        controller.apply(command(&ids[0], "correct-first", QuestionAction::Correct {
-            text: "Different answer".into(),
-        }))?;
+        controller.apply(command(
+            &ids[0],
+            "correct-first",
+            QuestionAction::Correct {
+                text: "Different answer".into(),
+            },
+        ))?;
         let reopened = QuestionController::open(root.path(), "session")?;
-        let replayed = reopened.replay_batch(&batch)?.context("durable batch receipt")?;
+        let replayed = reopened
+            .replay_batch(&batch)?
+            .context("durable batch receipt")?;
         assert_eq!(
             serde_json::to_value(replayed)?,
             serde_json::to_value(&committed)?,
@@ -2680,12 +2768,19 @@ mod tests {
         let root = question_fixture(&["unrelated", "live"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         controller.ask(
-            "first", "unrelated", QuestionOrigin::Chat,
+            "first",
+            "unrelated",
+            QuestionOrigin::Chat,
             vec![draft(QuestionRequirement::Optional)],
         )?;
         let targeted = controller.ask(
-            "second", "live", QuestionOrigin::Chat,
-            vec![draft(QuestionRequirement::Optional), draft(QuestionRequirement::Required)],
+            "second",
+            "live",
+            QuestionOrigin::Chat,
+            vec![
+                draft(QuestionRequirement::Optional),
+                draft(QuestionRequirement::Required),
+            ],
         )?;
         let connection = crate::storage::test::raw_connection(root.path())?;
         let corrupt_other_exchange = if crate::storage::event_questions::enabled(&connection)? {
@@ -2771,10 +2866,18 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;"
         };
         connection.execute_batch(refuse_receipt)?;
-        let answer = command(&ids[0], "failed-receipt", QuestionAction::Answer {
-            answer: QuestionAnswer::Other { text: "First".into() },
-        });
-        let failure = controller.apply(answer.clone()).expect_err("receipt write must fail");
+        let answer = command(
+            &ids[0],
+            "failed-receipt",
+            QuestionAction::Answer {
+                answer: QuestionAnswer::Other {
+                    text: "First".into(),
+                },
+            },
+        );
+        let failure = controller
+            .apply(answer.clone())
+            .expect_err("receipt write must fail");
         assert!(format!("{failure:#}").contains("test receipt write failed"));
         assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
         assert!(controller.outbox()?.is_empty());

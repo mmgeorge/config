@@ -10,8 +10,8 @@ use super::{
     turn::{InterruptionCause, TurnOwner},
 };
 
-pub(in crate::storage) mod runtime;
 pub(super) mod changes;
+pub(in crate::storage) mod runtime;
 pub(super) mod timeout;
 
 /// Describe a tool at its fixed introduction in the exchange history.
@@ -29,9 +29,15 @@ pub(super) struct ToolOpening {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum ToolActivity {
     /// Execution has been observed under the active exchange clock.
-    Foreground { started_active_ms: u64, observed_duration_ms: Option<u64> },
+    Foreground {
+        started_active_ms: u64,
+        observed_duration_ms: Option<u64>,
+    },
     /// Execution may continue while its exchange is closed.
-    Background { started_active_ms: Option<u64>, observed_duration_ms: Option<u64> },
+    Background {
+        started_active_ms: Option<u64>,
+        observed_duration_ms: Option<u64>,
+    },
 }
 
 /// Preserve the operation result and the last measured execution time.
@@ -137,17 +143,33 @@ impl ToolOwner<'_> {
 
     /// Read the latest committed execution timing without inspecting output chunks.
     pub(super) fn observed_duration(self, connection: &Connection) -> Result<Option<u64>> {
-        let activity: Option<String> = connection.query_row(
-            "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+        let activity: Option<String> = connection
+            .query_row(
+                "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
                  AND turn_id = ?3 AND item_id = ?4 AND kind = 'tool_state_changed'
              ORDER BY event_id DESC LIMIT 1",
-            params![self.turn.session_id, self.turn.exchange_id, self.turn.turn_id, self.item_id],
-            |row| row.get(0),
-        ).optional()?;
-        let activity = activity.as_deref().map(serde_json::from_str::<ToolActivity>).transpose()?;
+                params![
+                    self.turn.session_id,
+                    self.turn.exchange_id,
+                    self.turn.turn_id,
+                    self.item_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let activity = activity
+            .as_deref()
+            .map(serde_json::from_str::<ToolActivity>)
+            .transpose()?;
         Ok(activity.and_then(|activity| match activity {
-            ToolActivity::Foreground { observed_duration_ms, .. }
-            | ToolActivity::Background { observed_duration_ms, .. } => observed_duration_ms,
+            ToolActivity::Foreground {
+                observed_duration_ms,
+                ..
+            }
+            | ToolActivity::Background {
+                observed_duration_ms,
+                ..
+            } => observed_duration_ms,
         }))
     }
 

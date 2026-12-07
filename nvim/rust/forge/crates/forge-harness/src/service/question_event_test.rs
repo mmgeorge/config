@@ -71,7 +71,9 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
 fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<()> {
     let mut store = SqliteStore::open(&controller.data_root)?;
     if store.uses_event_history() {
-        let mut exchange = store.load_exchange(exchange_id)?.context("missing question fixture exchange")?;
+        let mut exchange = store
+            .load_exchange(exchange_id)?
+            .context("missing question fixture exchange")?;
         let now = crate::provider::retry::now_ms();
         let outcome = crate::exchange::ExchangeOutcome::Interrupted;
         exchange.begin_finalization(outcome, now)?;
@@ -88,7 +90,9 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
     let ids = controller.questions.ask(
-        "automatic-continuation", &exchange_id, crate::question::QuestionOrigin::Chat,
+        "automatic-continuation",
+        &exchange_id,
+        crate::question::QuestionOrigin::Chat,
         vec![crate::question::QuestionDraft {
             header: "Scope".into(),
             question: "What should change?".into(),
@@ -96,39 +100,69 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             options: Vec::new(),
         }],
     )?;
-    controller.questions.apply(crate::question::QuestionCommand {
-        operation_id: "automatic-answer".into(),
-        question_id: ids[0].clone(),
-        revision: 1,
-        action: crate::question::QuestionAction::Answer {
-            answer: crate::question::QuestionAnswer::Other { text: "Inspect the existing behavior".into() },
-        },
-    })?;
+    controller
+        .questions
+        .apply(crate::question::QuestionCommand {
+            operation_id: "automatic-answer".into(),
+            question_id: ids[0].clone(),
+            revision: 1,
+            action: crate::question::QuestionAction::Answer {
+                answer: crate::question::QuestionAnswer::Other {
+                    text: "Inspect the existing behavior".into(),
+                },
+            },
+        })?;
     controller.questions.admitted("automatic-answer")?;
     let mut store = SqliteStore::open(&controller.data_root)?;
     if store.uses_event_history() {
         settle_fixture(&controller, &exchange_id)?;
     } else {
-        let mut exchange = store.load_exchange(&exchange_id)?.context("missing source exchange")?;
+        let mut exchange = store
+            .load_exchange(&exchange_id)?
+            .context("missing source exchange")?;
         exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, 2)?;
         store.save_exchange(&exchange)?;
     }
     drop(store);
-    let script = controller.provider_handle().mock_response_control().context("missing mock controls")?;
-    let held = script.dispatch(session, MockResponseCommand::Hold { mode: None, any_session: false }).await?;
-    let id = held["id"].as_str().context("missing continuation hold")?.to_owned();
+    let script = controller
+        .provider_handle()
+        .mock_response_control()
+        .context("missing mock controls")?;
+    let held = script
+        .dispatch(
+            session,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let id = held["id"]
+        .as_str()
+        .context("missing continuation hold")?
+        .to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
     });
     controller.attach_input(&sink).await?;
-    script.dispatch(session, MockResponseCommand::Wait { id: id.clone() }).await?;
-    let admitted = controller.coordinator.submissions.owns(&format!("question-continuation:{exchange_id}"))?;
-    script.dispatch(session, MockResponseCommand::Release { id }).await?;
+    script
+        .dispatch(session, MockResponseCommand::Wait { id: id.clone() })
+        .await?;
+    let admitted = controller
+        .coordinator
+        .submissions
+        .owns(&format!("question-continuation:{exchange_id}"))?;
+    script
+        .dispatch(session, MockResponseCommand::Release { id })
+        .await?;
     controller.finish_exchange_owner().await?;
     reader.abort();
-    assert!(!admitted, "question continuation entered the shared input queue");
+    assert!(
+        !admitted,
+        "question continuation entered the shared input queue"
+    );
     Ok(())
 }
 
@@ -143,13 +177,19 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
     let session = controller.observer.session_id();
     let mut store = SqliteStore::open(&controller.data_root)?;
     save_question_set(&mut store, &exchange_id, true)?;
-    store.answer_question_command(session, &json!({
-        "operation_id":"answer-explicit-continue",
-        "target":{"owner":"interaction","id":exchange_id,"set_id":"continue-set","revision":1},
-        "question_id":"question","response":{"kind":"selected","option":"First"}
-    }))?;
-    let source = store.load_exchange(&exchange_id)?.context("missing answered source")?;
-    let questions = PlanQuestionSetSelection::capture(source.elicitation().context("missing answered set")?)?;
+    store.answer_question_command(
+        session,
+        &json!({
+            "operation_id":"answer-explicit-continue",
+            "target":{"owner":"interaction","id":exchange_id,"set_id":"continue-set","revision":1},
+            "question_id":"question","response":{"kind":"selected","option":"First"}
+        }),
+    )?;
+    let source = store
+        .load_exchange(&exchange_id)?
+        .context("missing answered source")?;
+    let questions =
+        PlanQuestionSetSelection::capture(source.elicitation().context("missing answered set")?)?;
     let exchange = ExchangeContinuationSelection::capture(&source, None)?;
     drop(store);
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -161,7 +201,8 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
         id: CommandId::new("explicit-question-continue")?,
         command: Command::ContinueWorkflow(WorkflowContinuationRequest {
             target: WorkflowContinuationTarget::Questions(QuestionContinuationSelection {
-                questions, workflow: QuestionWorkflow::Exchange(exchange),
+                questions,
+                workflow: QuestionWorkflow::Exchange(exchange),
             }),
             message: None,
         }),
@@ -169,7 +210,10 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
     };
     let outcome = controller.execute_command(operation, &sink).await?;
     let CommandOutcome::Task(TaskCommandOutcome::Continued { input, .. }) = outcome.outcome else {
-        anyhow::bail!("question continuation did not start a provider turn: {:?}", outcome.outcome);
+        anyhow::bail!(
+            "question continuation did not start a provider turn: {:?}",
+            outcome.outcome
+        );
     };
     assert!(!controller.coordinator.submissions.owns(input.as_str())?);
     controller.finish_exchange_owner().await?;
@@ -181,7 +225,11 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
 async fn targeted_clarification_starts_discussion_without_entering_the_user_queue() -> Result<()> {
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
-    save_question_set(&mut SqliteStore::open(&controller.data_root)?, &exchange_id, false)?;
+    save_question_set(
+        &mut SqliteStore::open(&controller.data_root)?,
+        &exchange_id,
+        false,
+    )?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let (rejected, mut rejection) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn(async move {
@@ -195,21 +243,34 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
     });
     controller.attach_input(&sink).await?;
     let control = controller.coordinator.submissions.snapshot()?;
-    controller.input_request(
-        Request { id: 1, method: "session.input.apply".into(), params: json!({
-            "id":"clarify-operation","control_revision":control.control_revision,
-            "target":{"owner":"interaction","id":exchange_id,"set_id":"continue-set",
-                "revision":1,"question_id":"question"},
-            "action":{"kind":"submit","message":{"id":"clarify-input","intent":"auto",
-                "text":"Why is the first choice recommended?"}}
-        }) },
-        crate::protocol::RuntimeMethod::SessionInputApply,
-        &sink,
-    ).await?;
-    assert!(controller.questions.has_clarification_operation("clarify-operation")?);
+    controller
+        .input_request(
+            Request {
+                id: 1,
+                method: "session.input.apply".into(),
+                params: json!({
+                    "id":"clarify-operation","control_revision":control.control_revision,
+                    "target":{"owner":"interaction","id":exchange_id,"set_id":"continue-set",
+                        "revision":1,"question_id":"question"},
+                    "action":{"kind":"submit","message":{"id":"clarify-input","intent":"auto",
+                        "text":"Why is the first choice recommended?"}}
+                }),
+            },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &sink,
+        )
+        .await?;
+    assert!(
+        controller
+            .questions
+            .has_clarification_operation("clarify-operation")?
+    );
     use crate::provider::submission::SubmissionState;
     loop {
-        if let Some(record) = controller.submission_store.latest_input_record(session, "clarify-input")? {
+        if let Some(record) = controller
+            .submission_store
+            .latest_input_record(session, "clarify-input")?
+        {
             match record.delivery {
                 SubmissionState::Accepted { .. } => break,
                 SubmissionState::Cancelled | SubmissionState::Discarded => {
@@ -230,13 +291,17 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
 }
 
 fn save_question_set(store: &mut SqliteStore, exchange_id: &str, settled: bool) -> Result<()> {
-    let mut source = store.load_exchange(exchange_id)?.context("missing question source")?;
+    let mut source = store
+        .load_exchange(exchange_id)?
+        .context("missing question source")?;
     source.set_awaiting_input(true);
-    source.set_elicitation(Some(crate::plan::PlanElicitation::new(serde_json::from_value(json!({
-        "id":"continue-set","questions":[{"id":"question","header":"Choice","question":"Which?",
-            "options":[{"label":"First","description":"First choice","recommended":true}],
-            "allow_freeform":true}]
-    }))?)));
+    source.set_elicitation(Some(crate::plan::PlanElicitation::new(
+        serde_json::from_value(json!({
+            "id":"continue-set","questions":[{"id":"question","header":"Choice","question":"Which?",
+                "options":[{"label":"First","description":"First choice","recommended":true}],
+                "allow_freeform":true}]
+        }))?,
+    )));
     store.save_interaction_question(&source, 2)?;
     if settled {
         source.finish(crate::exchange::ExchangeOutcome::Complete, 3)?;
@@ -326,24 +391,29 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
             .revision,
         2
     );
-    tokio::time::timeout(bound, controller
-        .exchange_owner
-        .question_events()
-        .change(crate::exchange::QuestionChange::user(
-            crate::question::QuestionCommand {
-                operation_id: "fast-answer".into(),
-                question_id: question.id,
-                revision: 2,
-                action: crate::question::QuestionAction::Answer {
-                    answer: crate::question::QuestionAnswer::Other {
-                        text: "Workspace".into(),
+    tokio::time::timeout(
+        bound,
+        controller
+            .exchange_owner
+            .question_events()
+            .change(crate::exchange::QuestionChange::user(
+                crate::question::QuestionCommand {
+                    operation_id: "fast-answer".into(),
+                    question_id: question.id,
+                    revision: 2,
+                    action: crate::question::QuestionAction::Answer {
+                        answer: crate::question::QuestionAnswer::Other {
+                            text: "Workspace".into(),
+                        },
                     },
                 },
-            },
-        )?)
-        ).await.context("the question owner did not acknowledge the answer")??;
+            )?),
+    )
+    .await
+    .context("the question owner did not acknowledge the answer")??;
     let outcome = tokio::time::timeout(bound, waiting.as_mut())
-        .await.context("the waiting tool did not receive the committed answer")??;
+        .await
+        .context("the waiting tool did not receive the committed answer")??;
     let answer: Value = serde_json::from_str(&outcome.result?.message)?;
     assert_eq!(
         answer["answers"][0]["resolution"]["answer"]["text"],
@@ -361,6 +431,7 @@ async fn waiting_question_owner_publishes_before_barrier_and_allows_revision_and
     drop(broker);
     settle_fixture(&controller, &exchange)?;
     tokio::time::timeout(bound, controller.finish_exchange_owner())
-        .await.context("the question owner did not finish shutdown")??;
+        .await
+        .context("the question owner did not finish shutdown")??;
     Ok(())
 }

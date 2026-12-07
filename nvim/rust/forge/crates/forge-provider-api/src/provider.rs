@@ -4,10 +4,7 @@ use async_trait::async_trait;
 
 use crate::{
     capability::{ProviderFeature, UnsupportedCapability},
-    catalog::{
-        InstructionSource, McpDefinition, McpQuery, QueryContext,
-        SkillDefinition,
-    },
+    catalog::{InstructionSource, McpDefinition, McpQuery, QueryContext, SkillDefinition},
     terminal::{TerminalId, TerminalInventory},
     *,
 };

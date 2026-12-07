@@ -748,8 +748,11 @@ impl Run {
                             _ => None,
                         })
                         .collect(),
-                    unconfirmed_steers: exchange.input_nodes()
-                        .filter(|prompt| prompt.consumption == crate::exchange::InputConsumption::Unconfirmed)
+                    unconfirmed_steers: exchange
+                        .input_nodes()
+                        .filter(|prompt| {
+                            prompt.consumption == crate::exchange::InputConsumption::Unconfirmed
+                        })
                         .map(|prompt| prompt.text.clone())
                         .collect(),
                     has_output: exchange

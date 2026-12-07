@@ -306,7 +306,9 @@ impl<'de> Deserialize<'de> for StreamEvent {
                     index,
                     delta: match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => StreamDelta::Text(text(&mut delta, "text")),
-                        Some("thinking_delta") => StreamDelta::Thinking(text(&mut delta, "thinking")),
+                        Some("thinking_delta") => {
+                            StreamDelta::Thinking(text(&mut delta, "thinking"))
+                        }
                         _ => StreamDelta::Other,
                     },
                 }

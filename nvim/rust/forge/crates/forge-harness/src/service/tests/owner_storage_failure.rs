@@ -33,11 +33,7 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
         .error()
         .expect("initialization must reject incomplete schema");
     assert_eq!(error.code, "initialize_failed");
-    assert!(
-        error.message.contains(missing),
-        "{}",
-        error.message
-    );
+    assert!(error.message.contains(missing), "{}", error.message);
     drop(store);
     Ok(())
 }
@@ -249,7 +245,8 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     ));
     let history = HistoryWriter::for_root(&controller.data_root)?;
     let journal = crate::exchange::journal::CommandJournal::open(
-        &controller.data_root, controller.observer.session_id(),
+        &controller.data_root,
+        controller.observer.session_id(),
     )?;
     if EVENT_HISTORY_ACTIVE {
         history.connection()?.execute_batch(
@@ -280,7 +277,9 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
             .wait_committed(&ticket)
             .expect_err("indexed write should fail");
         assert!(
-            error.to_string().contains("permanent fixture history failure"),
+            error
+                .to_string()
+                .contains("permanent fixture history failure"),
             "{error:#}"
         );
     } else {

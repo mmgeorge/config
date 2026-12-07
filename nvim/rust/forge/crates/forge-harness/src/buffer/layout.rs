@@ -259,11 +259,14 @@ pub(super) fn materialize(block: &mut BufferBlock) -> Result<()> {
 
 pub(super) fn nest_retained(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
     for block in blocks.iter_mut().filter(|block| block.text.row_count() > 0) {
-        let layout = block.metadata.layout.get_or_insert(forge_buffer::block::ContentLayout {
-            indent: 2,
-            marker: None,
-            source_indent: 0,
-        });
+        let layout = block
+            .metadata
+            .layout
+            .get_or_insert(forge_buffer::block::ContentLayout {
+                indent: 2,
+                marker: None,
+                source_indent: 0,
+            });
         layout.indent += indent;
         if block.metadata.markdown {
             layout.source_indent += indent;

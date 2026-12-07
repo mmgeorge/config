@@ -512,7 +512,10 @@ async fn generate(
                 request.validator.as_ref(),
             ),
         )
-        .instrument(tracing::info_span!("isolated.generation.claim", request_id = input.request_id));
+        .instrument(tracing::info_span!(
+            "isolated.generation.claim",
+            request_id = input.request_id
+        ));
         let result = if let Some(cancelled) = input.cancellation {
             tokio::pin!(work);
             tokio::select! {

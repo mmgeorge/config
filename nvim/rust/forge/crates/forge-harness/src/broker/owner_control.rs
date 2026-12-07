@@ -255,8 +255,10 @@ impl HarnessBroker {
         let events = self.drain_session_events()?;
         let current = self.owner_current_exchange()?;
         let parked_for_check_results = match &current {
-            Some(exchange) if exchange.is_parked() => !self.check_runner
-                .pending_exchange_checks(&self.store, exchange)?.is_empty(),
+            Some(exchange) if exchange.is_parked() => !self
+                .check_runner
+                .pending_exchange_checks(&self.store, exchange)?
+                .is_empty(),
             _ => false,
         };
         Ok(ExchangeControlView {
@@ -430,27 +432,36 @@ impl HarnessBroker {
     ) -> Result<Vec<SessionEvent>> {
         let mut events = self.drain_session_events()?;
         let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
-        let projected = self.presentation.lock()
+        let projected = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .commit_parked_steering(scope, status_thoughts, |exchange| {
                 if !self.store.parked_steering_predecessor_matches(exchange)? {
                     return Ok(None);
                 }
                 let status = self.live_interaction_status(Some(exchange))?;
-                let update = queue.transfer_restart_steering(operation.as_str(), exchange, inputs)?;
+                let update =
+                    queue.transfer_restart_steering(operation.as_str(), exchange, inputs)?;
                 Ok(Some((update, status)))
             })?;
         let (update, patch) = match projected {
             Some(committed) => committed,
             None => {
-                let mut exchange = self.store.load_exchange(scope.exchange_id.as_str())?
+                let mut exchange = self
+                    .store
+                    .load_exchange(scope.exchange_id.as_str())?
                     .context("missing interrupted exchange")?;
                 anyhow::ensure!(
                     exchange.is_parked()
-                        && exchange.turn.last().is_some_and(|turn| &turn.provider().scope == scope),
+                        && exchange
+                            .turn
+                            .last()
+                            .is_some_and(|turn| &turn.provider().scope == scope),
                     "interrupted invocation no longer owns continuation"
                 );
-                let update = queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
+                let update =
+                    queue.transfer_restart_steering(operation.as_str(), &mut exchange, inputs)?;
                 let patch = self.present_owned_interaction(exchange)?;
                 (update, patch)
             }
@@ -567,7 +578,8 @@ impl HarnessBroker {
                 runtime.exchange.cancellation_requested = true;
                 let now_ms = self.clock.now_ms();
                 runtime.exchange.pause(now_ms);
-                self.store.save_paused_exchange_clock(&runtime.exchange, now_ms)?;
+                self.store
+                    .save_paused_exchange_clock(&runtime.exchange, now_ms)?;
             }
         } else if let Some(mut exchange) = self.store.load_exchange(&task)?
             && !exchange.is_finished()
@@ -718,11 +730,17 @@ impl HarnessBroker {
         mut exchange: Exchange,
         collection: Option<crate::exchange::ExchangeCollection>,
     ) -> Result<crate::timeline::stream::TimelinePatch> {
-        self.store.save_exchange_collection(&exchange, collection, self.clock.now_ms())?;
+        self.store
+            .save_exchange_collection(&exchange, collection, self.clock.now_ms())?;
         exchange.collection = collection;
         let status = self.live_interaction_status(Some(&exchange))?;
-        let status_thoughts = self.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed);
-        let patch = self.presentation.lock()
+        let status_thoughts = self
+            .observer
+            .status_thoughts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .pause_exchange_clock(&exchange, exchange.clock, &status, status_thoughts)?;
         match patch {
@@ -855,11 +873,14 @@ impl HarnessBroker {
     }
 
     /// Capture the unfinished exchange before collecting work for a task mutation.
-    pub(crate) fn owner_task_outcome_notice(&self) -> Result<Option<crate::timeline::TimelineOwner>> {
+    pub(crate) fn owner_task_outcome_notice(
+        &self,
+    ) -> Result<Option<crate::timeline::TimelineOwner>> {
         if !self.store.uses_event_history() {
             return Ok(None);
         }
-        Ok(self.owner_current_exchange()?
+        Ok(self
+            .owner_current_exchange()?
             .as_ref()
             .map(crate::timeline::TimelineOwner::exchange))
     }

@@ -1,7 +1,7 @@
 use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
+use crate::storage::SqliteStore;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
-use crate::storage::SqliteStore;
 
 /// Persist active input separately from immutable idempotency receipts.
 pub(super) struct InputJournal {
@@ -81,9 +81,14 @@ impl InputJournal {
                     "steering receipt belongs to another invocation",
                 );
                 let input = crate::exchange::command::InputId::new(&message.id)?;
-                let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 SqliteStore::restore_event_prompt_acceptance(
-                    &transaction, &self.root, scope, &record, &input,
+                    &transaction,
+                    &self.root,
+                    scope,
+                    &record,
+                    &input,
                     crate::broker::Clock::now_ms(&crate::broker::SystemClock),
                 )?;
                 return Ok(transaction.commit()?);
@@ -129,25 +134,49 @@ impl InputJournal {
                 &self.root,
                 std::sync::Arc::new(crate::trace::TraceStore::open(&self.root)?),
             )?;
-            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Keep a random owner-specific starting point within the exact integer range of the editor.
             let bytes = uuid::Uuid::new_v4();
             let owner_revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
             let checks = self.channel == super::InputChannel::CheckResults;
             let mut snapshot = if checks {
-                InputSnapshot { revision: owner_revision, control_revision: owner_revision, ..Default::default() }
+                InputSnapshot {
+                    revision: owner_revision,
+                    control_revision: owner_revision,
+                    ..Default::default()
+                }
             } else {
                 SqliteStore::load_event_prompt_queue(
-                    &transaction, &self.root, &self.session_id, owner_revision, &submissions,
+                    &transaction,
+                    &self.root,
+                    &self.session_id,
+                    owner_revision,
+                    &submissions,
                 )?
             };
-            snapshot.messages.extend(SqliteStore::restore_event_generated_queue(
-                &transaction, &self.session_id, checks, owner_revision, &submissions,
-            )?);
-            let admissions = SqliteStore::event_generated_admissions(&transaction, &self.session_id, checks)?;
+            snapshot
+                .messages
+                .extend(SqliteStore::restore_event_generated_queue(
+                    &transaction,
+                    &self.session_id,
+                    checks,
+                    owner_revision,
+                    &submissions,
+                )?);
+            let admissions =
+                SqliteStore::event_generated_admissions(&transaction, &self.session_id, checks)?;
             transaction.commit()?;
-            let submitted = snapshot.messages.iter().map(|message| message.id.clone()).collect();
-            let mut state = InputState { snapshot, submitted, ..InputState::default() };
+            let submitted = snapshot
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect();
+            let mut state = InputState {
+                snapshot,
+                submitted,
+                ..InputState::default()
+            };
             for (id, mut message) in admissions {
                 state.submitted.insert(message.id.clone());
                 message.revision = owner_revision;
@@ -164,9 +193,13 @@ impl InputJournal {
                     id: id.clone(),
                     control_revision: owner_revision,
                     after_control: None,
-                    action: super::InputAction::Submit { message: Box::new(message) },
+                    action: super::InputAction::Submit {
+                        message: Box::new(message),
+                    },
                 };
-                state.operation.insert(id, (serde_json::to_string(&operation)?, update));
+                state
+                    .operation
+                    .insert(id, (serde_json::to_string(&operation)?, update));
             }
             return Ok((state, false));
         }
@@ -279,24 +312,30 @@ impl InputJournal {
             self.session_id == exchange.session_id && exchange.is_parked(),
             "steering transfer requires this session's parked exchange"
         );
-        self.writer.exclusive(|store| {
-            store.transfer_exchange_inputs(exchange, transfer)
-        })?
+        self.writer
+            .exclusive(|store| store.transfer_exchange_inputs(exchange, transfer))?
     }
 
     pub(super) fn load_transferred_steer(&self, id: &str) -> Result<super::InputMessage> {
         let connection = self.writer.connection()?;
         if SqliteStore::uses_event_prompts(&connection)? {
-            return SqliteStore::load_event_steer_draft(&connection, &self.root, &self.session_id, id);
+            return SqliteStore::load_event_steer_draft(
+                &connection,
+                &self.root,
+                &self.session_id,
+                id,
+            );
         }
-        let payload: String = connection.query_row(
-            "SELECT revised.value FROM input_operation AS operation,
+        let payload: String = connection
+            .query_row(
+                "SELECT revised.value FROM input_operation AS operation,
                  json_each(operation.payload, '$.upsert') AS revised
              WHERE operation.session_id=?1 AND json_extract(revised.value, '$.id')=?2
              ORDER BY operation.rowid DESC LIMIT 1",
-            params![self.session_id, id],
-            |row| row.get(0),
-        ).context("replacement steer has no retained delivery draft")?;
+                params![self.session_id, id],
+                |row| row.get(0),
+            )
+            .context("replacement steer has no retained delivery draft")?;
         Ok(serde_json::from_str(&payload)?)
     }
 
@@ -309,10 +348,14 @@ impl InputJournal {
             "SELECT rowid FROM input_submitted WHERE session_id=?1 AND id=?2"
         };
         let mut statement = connection.prepare_cached(query)?;
-        ids.iter().map(|id| {
-            Ok(statement.query_row(params![self.session_id, id], |row| row.get(0))
-                .optional()?.unwrap_or(i64::MAX))
-        }).collect()
+        ids.iter()
+            .map(|id| {
+                Ok(statement
+                    .query_row(params![self.session_id, id], |row| row.get(0))
+                    .optional()?
+                    .unwrap_or(i64::MAX))
+            })
+            .collect()
     }
 
     /// Resolve retained attachments using the same store as the queue.
@@ -346,10 +389,16 @@ impl InputJournal {
                 if matches!(message.purpose, super::InputPurpose::User) =>
             {
                 let pending = crate::exchange::journal::prompt_intake_is_pending(
-                    &self.root, &self.session_id, operation_id, &message.id,
+                    &self.root,
+                    &self.session_id,
+                    operation_id,
+                    &message.id,
                 )?;
                 let saved = SqliteStore::event_prompt_is_replay(
-                    &transaction, &self.root, &self.session_id, message,
+                    &transaction,
+                    &self.root,
+                    &self.session_id,
+                    message,
                 )?;
                 saved && !pending
             }
@@ -403,7 +452,9 @@ impl InputJournal {
             let checks = self.channel == super::InputChannel::CheckResults;
             if !checks {
                 let edited_ids = match &action {
-                    Some(super::InputAction::Commit { edits, .. }) => edits.iter().map(|edit| edit.id.as_str()).collect(),
+                    Some(super::InputAction::Commit { edits, .. }) => {
+                        edits.iter().map(|edit| edit.id.as_str()).collect()
+                    }
                     _ => Default::default(),
                 };
                 let authored = match &action {
@@ -413,7 +464,12 @@ impl InputJournal {
                     _ => None,
                 };
                 SqliteStore::save_event_prompt_queue(
-                    &transaction, &self.root, &self.session_id, snapshot, &edited_ids, authored,
+                    &transaction,
+                    &self.root,
+                    &self.session_id,
+                    snapshot,
+                    &edited_ids,
+                    authored,
                     removed,
                 )?;
             }
@@ -424,7 +480,13 @@ impl InputJournal {
                 _ => None,
             };
             SqliteStore::save_event_generated_queue(
-                &transaction, &self.root, &self.session_id, checks, &snapshot.messages, admission, removed,
+                &transaction,
+                &self.root,
+                &self.session_id,
+                checks,
+                &snapshot.messages,
+                admission,
+                removed,
             )?;
         } else {
             let snapshot = serde_json::to_string(snapshot)?;

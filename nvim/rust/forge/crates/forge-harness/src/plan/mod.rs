@@ -1540,7 +1540,8 @@ impl PlanFileStore {
             measure("broker.check_workspace", None, || {
                 design.check_workspace(&self.workspace)
             })?;
-            let configuration = crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
+            let configuration =
+                crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
                 "configured checks changed during planning submission; submit the current draft again"
@@ -1588,7 +1589,8 @@ impl PlanFileStore {
         }
         document.validate_for_submission()?;
         if let Some(design) = &mut document.design {
-            let configuration = crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
+            let configuration =
+                crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.authoring_fingerprint.is_none()
                     || design
@@ -2054,15 +2056,14 @@ impl PlanFileStore {
                 && component.next().is_none(),
             "invalid Harness session identifier"
         );
-        let directory = self.state_root
-            .join("plans")
-            .join(session_id);
+        let directory = self.state_root.join("plans").join(session_id);
         if directory.exists() {
             fs::remove_dir_all(&directory).with_context(|| {
                 format!("delete session plan directory {}", directory.display())
             })?;
         }
-        let directory = self.state_root
+        let directory = self
+            .state_root
             .join(authoring::AUTHORING_ROOT)
             .join(session_id);
         if directory.exists() {
@@ -2130,10 +2131,7 @@ impl PlanFileStore {
     }
 
     fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
-        self.state_root
-            .join("plans")
-            .join(session_id)
-            .join(plan_id)
+        self.state_root.join("plans").join(session_id).join(plan_id)
     }
 }
 

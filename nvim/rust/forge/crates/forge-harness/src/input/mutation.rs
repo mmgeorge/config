@@ -1,6 +1,9 @@
 use serde_json::Value;
 
-use super::{InputMessage, InputSnapshot, InputUpdate, message::{ContentUndo, DeliveryUndo}};
+use super::{
+    InputMessage, InputSnapshot, InputUpdate,
+    message::{ContentUndo, DeliveryUndo},
+};
 
 /// Stage addressed input changes under the queue lock until the journal commits.
 pub(super) struct QueueMutation<'queue> {
@@ -40,10 +43,13 @@ impl<'queue> QueueMutation<'queue> {
     }
 
     pub(super) fn removed_ids(&self) -> std::collections::HashSet<&str> {
-        self.undo.iter().filter_map(|edit| match edit {
-            Undo::Insert(_, message) | Undo::Replace(_, message) => Some(message.id.as_str()),
-            _ => None,
-        }).collect()
+        self.undo
+            .iter()
+            .filter_map(|edit| match edit {
+                Undo::Insert(_, message) | Undo::Replace(_, message) => Some(message.id.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn messages(&self) -> &[InputMessage] {
@@ -53,7 +59,8 @@ impl<'queue> QueueMutation<'queue> {
     /// Save the addressed delivery facts before changing them.
     pub(super) fn delivery_mut(&mut self, index: usize) -> &mut InputMessage {
         let message = &mut self.snapshot.messages[index];
-        self.undo.push(Undo::Delivery(index, Box::new(message.delivery_undo())));
+        self.undo
+            .push(Undo::Delivery(index, Box::new(message.delivery_undo())));
         message
     }
 
@@ -81,7 +88,10 @@ impl<'queue> QueueMutation<'queue> {
     }
 
     pub(super) fn remove(&mut self, index: usize) -> &InputMessage {
-        self.undo.push(Undo::Insert(index, Box::new(self.snapshot.messages.remove(index))));
+        self.undo.push(Undo::Insert(
+            index,
+            Box::new(self.snapshot.messages.remove(index)),
+        ));
         match self.undo.last().expect("staged removal") {
             Undo::Insert(_, message) => message,
             _ => unreachable!("staged removal"),
@@ -141,10 +151,16 @@ impl Drop for QueueMutation<'_> {
         for edit in self.undo.drain(..).rev() {
             match edit {
                 Undo::Replace(index, message) => self.snapshot.messages[index] = *message,
-                Undo::Delivery(index, prior) => self.snapshot.messages[index].restore_delivery(*prior),
-                Undo::Content(index, prior) => self.snapshot.messages[index].restore_content(*prior),
+                Undo::Delivery(index, prior) => {
+                    self.snapshot.messages[index].restore_delivery(*prior)
+                }
+                Undo::Content(index, prior) => {
+                    self.snapshot.messages[index].restore_content(*prior)
+                }
                 Undo::Insert(index, message) => self.snapshot.messages.insert(index, *message),
-                Undo::Remove(index) => { self.snapshot.messages.remove(index); }
+                Undo::Remove(index) => {
+                    self.snapshot.messages.remove(index);
+                }
                 Undo::Swap(first, second) => self.snapshot.messages.swap(first, second),
             }
         }

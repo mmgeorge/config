@@ -25,7 +25,9 @@ pub(super) fn pending(
         return Ok(None);
     }
     let (id, instruction, display, purpose) = if let Some(entry) = task
-        .entry.as_ref().filter(|entry| entry.delivery == TaskInputDelivery::Pending)
+        .entry
+        .as_ref()
+        .filter(|entry| entry.delivery == TaskInputDelivery::Pending)
     {
         (
             &entry.id,
@@ -40,20 +42,26 @@ pub(super) fn pending(
                 }),
             },
         )
-    } else if let Some((turn, continuation)) = task.turn.as_ref()
+    } else if let Some((turn, continuation)) = task
+        .turn
+        .as_ref()
         .and_then(|turn| turn.continuation.as_ref().map(|input| (turn, input)))
         .filter(|(_, input)| input.delivery == TaskInputDelivery::Pending)
     {
         let history = crate::storage::HistoryReader::current(&services.root)
             .map_err(InputOfferError::Queue)?;
-        if !history.continuation_source_complete(services.observer.session_id(), &turn.id)
+        if !history
+            .continuation_source_complete(services.observer.session_id(), &turn.id)
             .map_err(InputOfferError::Queue)?
         {
             return Ok(None);
         }
         (
             &continuation.id,
-            continuation.work.instruction().ok_or(InputOfferError::StateUnavailable)?,
+            continuation
+                .work
+                .instruction()
+                .ok_or(InputOfferError::StateUnavailable)?,
             continuation.display.as_deref(),
             InputPurpose::TaskContinuation {
                 revision: task.revision.clone(),
@@ -72,25 +80,42 @@ pub(super) fn pending(
     } else {
         InputIntent::Auto
     };
-    Ok(Some(InputMessage::queued(crate::input::InputDraft {
-        id: id.as_str().into(),
-        text: display.map(str::to_owned).unwrap_or_else(|| instruction.label()),
-        purpose,
-        attachments: Vec::new(),
-        config: None,
-        intent,
-    }).with_turn(instruction.clone())))
+    Ok(Some(
+        InputMessage::queued(crate::input::InputDraft {
+            id: id.as_str().into(),
+            text: display
+                .map(str::to_owned)
+                .unwrap_or_else(|| instruction.label()),
+            purpose,
+            attachments: Vec::new(),
+            config: None,
+            intent,
+        })
+        .with_turn(instruction.clone()),
+    ))
 }
 
 /// Retire preexisting task copies after receipt recovery. Pending work lives on the task.
-pub(super) fn retire_queue_copies(services: &OwnerServices) -> Result<Option<InputUpdate>, InputOfferError> {
+pub(super) fn retire_queue_copies(
+    services: &OwnerServices,
+) -> Result<Option<InputUpdate>, InputOfferError> {
     let input = services.input.snapshot().map_err(InputOfferError::Queue)?;
-    let copies = input.messages.iter().filter(|message| {
-        matches!(message.purpose, InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. })
-            && crate::input::task_input_retirable(message)
-    }).map(|message| (message.id.clone(), message.revision)).collect::<Vec<_>>();
+    let copies = input
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message.purpose,
+                InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
+            ) && crate::input::task_input_retirable(message)
+        })
+        .map(|message| (message.id.clone(), message.revision))
+        .collect::<Vec<_>>();
     if copies.is_empty() {
         return Ok(None);
     }
-    services.input.retire_internal_input(&copies).map_err(InputOfferError::Queue)
+    services
+        .input
+        .retire_internal_input(&copies)
+        .map_err(InputOfferError::Queue)
 }

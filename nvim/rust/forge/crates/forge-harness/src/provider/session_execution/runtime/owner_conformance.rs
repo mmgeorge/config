@@ -232,7 +232,8 @@ impl Fixture {
         child.selection = Some(AgentSelection {
             profile: child.definition.clone(),
             instructions: "Inspect the workspace".into(),
-            provider: forge_providers::registry::nonselectable_id().context("fixture provider is unavailable")?,
+            provider: forge_providers::registry::nonselectable_id()
+                .context("fixture provider is unavailable")?,
             model: request.model.clone(),
             reasoning_effort: request.effort.clone(),
             context_window: request.context_window.clone(),
@@ -241,7 +242,10 @@ impl Fixture {
             approval_mode: request.approval_mode,
         });
         let parent = Exchange::agent_admission(
-            ROOT_SESSION, history.next_exchange_ordinal(ROOT_SESSION)?, "Assign inspection".into(), 1,
+            ROOT_SESSION,
+            history.next_exchange_ordinal(ROOT_SESSION)?,
+            "Assign inspection".into(),
+            1,
         );
         let assignment = AgentTask {
             id: exchange.into(),
@@ -442,7 +446,10 @@ async fn foreground_backpressure_preserves_burst_cancel_and_successor_order() ->
             if let OwnerObservation::Event(HarnessEvent::Native {
                 event: boxed_native_event,
                 ..
-            }) = events.recv().await?.context("observation ended during burst")?
+            }) = events
+                .recv()
+                .await?
+                .context("observation ended during burst")?
                 && let NativeEvent::Item {
                     event:
                         forge_provider_api::message::ItemEvent::Message {
@@ -467,7 +474,8 @@ async fn foreground_backpressure_preserves_burst_cancel_and_successor_order() ->
         assert!(matches!(ready.outcome, Err(ProviderError::Interrupted)));
         ready.ticket.commit().await?;
         let (_, _, _, mut successor) = fixture.run(&owner, "after-burst").await?;
-        let mut next = native_request(&mut fixture.calls, &mut successor, "successor dispatch").await?;
+        let mut next =
+            native_request(&mut fixture.calls, &mut successor, "successor dispatch").await?;
         next.started().await?;
         next.finish(normal())?;
         let ready = successor.await??;
@@ -525,14 +533,16 @@ async fn completion_racing_steering_preserves_proven_rejection_and_delivery_unce
         let mut fixture = Fixture::new()?;
         for owner in owners() {
             let (engine, scope, mut events, mut result) = fixture.run(&owner, "racing").await?;
-            let mut call = native_request(&mut fixture.calls, &mut result, "racing dispatch").await?;
+            let mut call =
+                native_request(&mut fixture.calls, &mut result, "racing dispatch").await?;
             call.started().await?;
             let input = steering(&fixture, &owner)?;
             let receipt = input.submission().unwrap();
             let running = engine.clone();
             let selected = scope.clone();
             let mut steer = tokio::spawn(async move { running.steer(selected, input, None).await });
-            let pending = native_request(&mut fixture.steering, &mut steer, "steering dispatch").await?;
+            let pending =
+                native_request(&mut fixture.steering, &mut steer, "steering dispatch").await?;
             call.finish(normal())?;
             boundary(&mut events, true).await?;
             assert!(!result.is_finished());

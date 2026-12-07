@@ -19,10 +19,16 @@ pub enum Operation {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Selector {
     All,
-    File { path: String },
-    Package { package: String },
+    File {
+        path: String,
+    },
+    Package {
+        package: String,
+    },
     /// Runner-specific search. Consult the saved check's filter description before use.
-    Filter { filter: String },
+    Filter {
+        filter: String,
+    },
     Case(CaseAddress),
 }
 

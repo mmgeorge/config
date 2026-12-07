@@ -79,7 +79,10 @@ pub struct TurnStarted {
 impl TurnStarted {
     /// Record a positive start without a known native turn identity.
     pub fn new(started_at_ms: i64) -> Self {
-        Self { started_at_ms, native_turn_id: None }
+        Self {
+            started_at_ms,
+            native_turn_id: None,
+        }
     }
 }
 

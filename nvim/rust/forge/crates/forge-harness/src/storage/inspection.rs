@@ -1,5 +1,8 @@
 use super::decode_current_session;
-use crate::{exchange::{ConversationSection, Exchange}, session::HarnessSession};
+use crate::{
+    exchange::{ConversationSection, Exchange},
+    session::HarnessSession,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -14,7 +17,10 @@ impl SessionReader {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let connection = super::database::HistoryConnection::read_only(root)?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        Ok(Self { connection, root: root.to_path_buf() })
+        Ok(Self {
+            connection,
+            root: root.to_path_buf(),
+        })
     }
 
     pub(crate) fn sessions(
@@ -108,7 +114,10 @@ impl SessionReader {
     fn exchange_history(&self, session: &str, id: &str) -> Result<Option<Exchange>> {
         if self.connection.uses_event_history() {
             return super::event_store::inspection::exchange(
-                &self.connection, &self.root, session, id,
+                &self.connection,
+                &self.root,
+                session,
+                id,
             );
         }
         let payload: Option<String> = self
@@ -143,7 +152,12 @@ impl SessionReader {
     ) -> Result<()> {
         if self.connection.uses_event_history() {
             return super::event_store::inspection::output(
-                &self.connection, session, exchange, turn, tool, visit,
+                &self.connection,
+                session,
+                exchange,
+                turn,
+                tool,
+                visit,
             );
         }
         let mut statement = self.connection.prepare(

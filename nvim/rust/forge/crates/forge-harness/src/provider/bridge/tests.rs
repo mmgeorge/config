@@ -961,7 +961,17 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
         Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let owner = provider_request(root.path()).owner()?;
-    seed_turn_start_history(root.path(), &owner, &["first", "unchanged", "rejected", "retried", "after-compaction"])?;
+    seed_turn_start_history(
+        root.path(),
+        &owner,
+        &[
+            "first",
+            "unchanged",
+            "rejected",
+            "retried",
+            "after-compaction",
+        ],
+    )?;
     let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
         let mut request = provider_request(root.path());
         request.approval_mode = approval;

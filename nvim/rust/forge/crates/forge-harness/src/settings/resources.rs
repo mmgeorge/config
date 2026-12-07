@@ -239,8 +239,12 @@ mod test {
             approval_mode: ApprovalMode::Ask,
             provider_session_id: None,
         };
-        let resources =
-            SessionResources::load(root.path(), (&request).into(), "antigravity", "antigravity-cli")?;
+        let resources = SessionResources::load(
+            root.path(),
+            (&request).into(),
+            "antigravity",
+            "antigravity-cli",
+        )?;
         let legacy = resources
             .mcp
             .iter()
@@ -287,9 +291,13 @@ mod test {
             approval_mode: ApprovalMode::Ask,
             provider_session_id: None,
         };
-        let loaded =
-            SessionResources::load(root.path(), (&request).into(), "fixture-beta", "fixture-beta-target")
-                .unwrap();
+        let loaded = SessionResources::load(
+            root.path(),
+            (&request).into(),
+            "fixture-beta",
+            "fixture-beta-target",
+        )
+        .unwrap();
         assert_eq!(loaded.skill.len(), 1);
         assert_eq!(loaded.selected_skill[0].name, "shared-skill");
         assert_eq!(loaded.launch.len(), 1);
@@ -332,10 +340,15 @@ mod test {
             )
             .unwrap();
         assert!(
-            SessionResources::load(root.path(), (&request).into(), "fixture-beta", "fixture-beta-target")
-                .unwrap()
-                .selected_skill
-                .is_empty()
+            SessionResources::load(
+                root.path(),
+                (&request).into(),
+                "fixture-beta",
+                "fixture-beta-target"
+            )
+            .unwrap()
+            .selected_skill
+            .is_empty()
         );
         setting.mcp.insert(missing_id, true);
         store
@@ -353,7 +366,8 @@ mod test {
             ("fixture-gamma", "fixture-gamma-target"),
             ("fixture-delta", "fixture-delta-target"),
         ] {
-            let loaded = SessionResources::load(root.path(), (&request).into(), provider, target).unwrap();
+            let loaded =
+                SessionResources::load(root.path(), (&request).into(), provider, target).unwrap();
             let missing = loaded
                 .mcp
                 .iter()

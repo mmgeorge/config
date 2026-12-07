@@ -63,7 +63,8 @@ impl HarnessBroker {
                     },
                     now,
                 )?;
-                self.store.settle_interaction_question(&candidate, None, now)?;
+                self.store
+                    .settle_interaction_question(&candidate, None, now)?;
                 events.push(self.event(
                     "question_answered",
                     json!({"exchange_id":candidate.id,
@@ -355,7 +356,8 @@ impl HarnessBroker {
                     return self.settle_collected_cancellation(dispatch);
                 }
                 let paused = self.present_clock_stop(&mut transaction.state.interaction)?;
-                let paused = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
+                let paused =
+                    self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
                 transaction.observation_publication_in_flight = true;
                 if let Some(finalization) = transaction.finalization.as_mut() {
                     // A continuation turn reuses the envelope that already owns the submission.
@@ -430,7 +432,8 @@ impl HarnessBroker {
         transaction.attached_results.clear();
         // Native readiness follows the drained observations. Those reductions have already
         // persisted the exchange, and acknowledging child reports updates only their tasks.
-        self.store.verify_committed_exchange(&transaction.state.interaction)?;
+        self.store
+            .verify_committed_exchange(&transaction.state.interaction)?;
         let stopped_child = self.requires_explicit_continuation(&transaction.state.interaction)?;
         let user_decision = question_override.is_some()
             || output.plan_question.is_some()

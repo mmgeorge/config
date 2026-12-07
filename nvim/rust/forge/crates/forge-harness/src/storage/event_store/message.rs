@@ -407,12 +407,21 @@ impl MessageOwner<'_> {
         ).optional()?)
     }
 
-    pub(super) fn lifecycle(self, connection: &Connection, kind: &str) -> Result<Option<(i64, String)>> {
+    pub(super) fn lifecycle(
+        self,
+        connection: &Connection,
+        kind: &str,
+    ) -> Result<Option<(i64, String)>> {
         self.lifecycle_through(connection, kind, i64::MAX)
     }
 
     /// Get the latest classification or finish visible at the inclusive history boundary.
-    pub(super) fn lifecycle_through(self, connection: &Connection, kind: &str, cutoff: i64) -> Result<Option<(i64, String)>> {
+    pub(super) fn lifecycle_through(
+        self,
+        connection: &Connection,
+        kind: &str,
+        cutoff: i64,
+    ) -> Result<Option<(i64, String)>> {
         Ok(connection
             .query_row(
                 "SELECT event_id, details FROM session_event WHERE session_id = ?1 AND item_id = ?2

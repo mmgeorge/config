@@ -106,20 +106,14 @@ mod tests {
         )
         .unwrap());
         assert_eq!(progress.borrow().phase, Some(TestPhase::Build));
-        assert_eq!(
-            progress.borrow().message.as_deref(),
-            Some("forge-diff")
-        );
+        assert_eq!(progress.borrow().message.as_deref(), Some("forge-diff"));
         for line in [
             r#"{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0","target":{"name":"serde"},"fresh":true}"#,
             r#"{"reason":"build-script-executed","package_id":"dependency"}"#,
             r#"{"reason":"build-finished","success":true}"#,
         ] {
             assert!(consume(line, &workspace, Some(&mut events)).unwrap());
-            assert_eq!(
-                progress.borrow().message.as_deref(),
-                Some("forge-diff")
-            );
+            assert_eq!(progress.borrow().message.as_deref(), Some("forge-diff"));
         }
         assert!(consume(
             r#"{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#tree-sitter@0.27.0","target":{"name":"tree_sitter"},"fresh":false}"#,
@@ -127,10 +121,7 @@ mod tests {
             Some(&mut events),
         )
         .unwrap());
-        assert_eq!(
-            progress.borrow().message.as_deref(),
-            Some("tree-sitter")
-        );
+        assert_eq!(progress.borrow().message.as_deref(), Some("tree-sitter"));
         assert!(!consume(r#"{"rust-suites":{}}"#, &workspace, None).unwrap());
         assert!(!consume(r#"{"type":"suite","event":"started"}"#, &workspace, None).unwrap());
         assert!(

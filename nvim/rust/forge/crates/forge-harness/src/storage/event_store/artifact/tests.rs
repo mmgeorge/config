@@ -122,11 +122,20 @@ fn checkpoints_share_matching_snapshots_and_keep_the_first_manifest() -> Result<
          VALUES ('second-session', 'workspace', 'Second session', '{}', 'mock', '{}', 0, 21, 21)",
         [],
     )?;
-    let owner = ExchangeOwner { session_id: "second-session", exchange_id: "exchange" };
+    let owner = ExchangeOwner {
+        session_id: "second-session",
+        exchange_id: "exchange",
+    };
     owner.open(&transaction, 22, ExchangeState::Running)?;
     let capture = checkpoint::capture(&transaction, owner, checkpoint::Role::Initial, &first, 29)?;
-    let snapshot = checkpoint::load(&transaction, &objects, owner, checkpoint::Role::Initial, capture)?
-        .expect("the checkpoint should be visible");
+    let snapshot = checkpoint::load(
+        &transaction,
+        &objects,
+        owner,
+        checkpoint::Role::Initial,
+        capture,
+    )?
+    .expect("the checkpoint should be visible");
     assert_eq!(snapshot.session_id, "second-session");
     assert_eq!(snapshot.id, first);
 

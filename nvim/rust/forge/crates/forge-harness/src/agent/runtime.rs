@@ -129,9 +129,10 @@ impl AgentRuntime {
                 crate::provider::retry::RetryAdmission::new(self.cancellation.clone());
             // Run foreground work while consuming the owner's single ordered stream.
             loop {
-                request.access.write_access = self
-                    .permission
-                    .limit_write_scope(self.assignment_owner.session_id().as_str(), selected_write_scope);
+                request.access.write_access = self.permission.limit_write_scope(
+                    self.assignment_owner.session_id().as_str(),
+                    selected_write_scope,
+                );
                 self.request.access.write_access = request.access.write_access;
                 if request.submission.is_none() {
                     request.submission = Some(

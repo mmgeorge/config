@@ -9,9 +9,9 @@ use crate::provider::SessionId;
 
 use super::{artifact, content};
 
-pub(crate) mod queue;
-mod live;
 pub(super) mod generated;
+mod live;
+pub(crate) mod queue;
 pub(super) use live::adoption_attachments;
 
 /// Retain an attachment's composer placement independently of its detected media type.
@@ -184,7 +184,14 @@ impl PromptKey<'_> {
         // Compare the original request before applying any writes to an existing prompt.
         let fingerprint = admission
             .as_ref()
-            .map(|admission| admission_fingerprint(draft, &admission.intent, admission.submission, admission.delivery_attachments))
+            .map(|admission| {
+                admission_fingerprint(
+                    draft,
+                    &admission.intent,
+                    admission.submission,
+                    admission.delivery_attachments,
+                )
+            })
             .transpose()?;
         if let Some(existing) = by_id(transaction, self.id)? {
             ensure!(
@@ -203,7 +210,9 @@ impl PromptKey<'_> {
         }
 
         // Retain the authored draft and its initial delivery metadata in one transaction.
-        let delivery_attachments = admission.as_ref().and_then(|request| request.delivery_attachments);
+        let delivery_attachments = admission
+            .as_ref()
+            .and_then(|request| request.delivery_attachments);
         let stream_id = format!("prompt:{}", self.id.as_str());
         let (state, intent, ordinal, submission) = match (admission, fingerprint) {
             (Some(admission), Some(original_fingerprint)) => {
@@ -256,17 +265,26 @@ impl PromptKey<'_> {
     fn attribute_copy(&self, transaction: &Connection, source: CopySource) -> Result<()> {
         ensure!(source.id != *self.id, "prompt cannot be a copy of itself");
         ensure!(
-            by_id(transaction, &source.id)?.is_some_and(|prompt| prompt.session_id == *self.session_id),
+            by_id(transaction, &source.id)?
+                .is_some_and(|prompt| prompt.session_id == *self.session_id),
             "copy source belongs to another prompt session",
         );
         let prompt = self.required(transaction)?;
         let mut submission = prompt.submission.context("prompt copy has no submission")?;
         ensure!(
-            submission.source_prompt.as_ref().is_none_or(|prior| prior == &source),
+            submission
+                .source_prompt
+                .as_ref()
+                .is_none_or(|prior| prior == &source),
             "prompt copy attribution changed",
         );
         submission.source_prompt = Some(source);
-        self.save_phase(transaction, prompt.state, prompt.exchange_id.as_ref(), &submission)
+        self.save_phase(
+            transaction,
+            prompt.state,
+            prompt.exchange_id.as_ref(),
+            &submission,
+        )
     }
 
     /// Replace a waiting prompt's delivery content while preserving the original recall entry.
@@ -429,8 +447,9 @@ impl PromptKey<'_> {
                 submission.failure = Some(reason);
                 (State::Failed, prompt.exchange_id.as_ref())
             }
-            Transition::Fail(reason) if prompt.state == State::Failed
-                && submission.failure.as_deref() == Some(reason.as_str()) =>
+            Transition::Fail(reason)
+                if prompt.state == State::Failed
+                    && submission.failure.as_deref() == Some(reason.as_str()) =>
             {
                 return Ok(());
             }
@@ -439,7 +458,10 @@ impl PromptKey<'_> {
             }
             Transition::Discard(receipt)
                 if matches!(prompt.state, State::Sending | State::Removed)
-                    && submission.delivery.as_ref().and_then(|delivery| delivery.receipt.as_ref())
+                    && submission
+                        .delivery
+                        .as_ref()
+                        .and_then(|delivery| delivery.receipt.as_ref())
                         == Some(receipt) =>
             {
                 if prompt.state == State::Removed {
@@ -447,13 +469,16 @@ impl PromptKey<'_> {
                 }
                 (State::Removed, prompt.exchange_id.as_ref())
             }
-            Transition::Adopt { exchange_id, discarded }
-                if prompt.state == State::Queued && prompt.exchange_id.is_none()
-                    || prompt.state == State::Sending
-                        && prompt.exchange_id.as_ref() == Some(exchange_id)
-                        && submission.delivery.as_ref().is_some_and(|delivery| {
-                            delivery.route == InputRoute::Steering && delivery.receipt.as_ref() == discarded
-                        }) =>
+            Transition::Adopt {
+                exchange_id,
+                discarded,
+            } if prompt.state == State::Queued && prompt.exchange_id.is_none()
+                || prompt.state == State::Sending
+                    && prompt.exchange_id.as_ref() == Some(exchange_id)
+                    && submission.delivery.as_ref().is_some_and(|delivery| {
+                        delivery.route == InputRoute::Steering
+                            && delivery.receipt.as_ref() == discarded
+                    }) =>
             {
                 (State::Removed, Some(exchange_id))
             }
@@ -512,7 +537,8 @@ impl Prompt {
 
     /// Reuse the immutable composer stream when delivery has no text override.
     pub(super) fn authored_delivery_stream(&self) -> Option<&str> {
-        self.submission.as_ref()
+        self.submission
+            .as_ref()
             .filter(|submission| submission.input.text.is_none())
             .map(|_| self.body_stream_id.as_str())
     }
@@ -537,8 +563,15 @@ impl Prompt {
 
     /// Resolve retained attachment references independently of the delivery text.
     pub(super) fn delivery_attachments(&self, transaction: &Connection) -> Result<Vec<Attachment>> {
-        let submission = self.submission.as_ref().context("recall-only prompt has no delivery")?;
-        let role = if submission.edited_attachments { EDITED_ATTACHMENT } else { AUTHORED_ATTACHMENT };
+        let submission = self
+            .submission
+            .as_ref()
+            .context("recall-only prompt has no delivery")?;
+        let role = if submission.edited_attachments {
+            EDITED_ATTACHMENT
+        } else {
+            AUTHORED_ATTACHMENT
+        };
         read_attachments(transaction, &self.id, role)
     }
 

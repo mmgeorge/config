@@ -351,14 +351,15 @@ pub(super) fn read_immutable_file(
     object_id: &str,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let mut source = fs::File::open(path)
-        .with_context(|| format!("open Harness object {}", path.display()))?;
+    let mut source =
+        fs::File::open(path).with_context(|| format!("open Harness object {}", path.display()))?;
     let before = file_stamp(&source.metadata()?)?;
     let length = usize::try_from(before.length).context("object length exceeds address space")?;
     let mut content = Vec::new();
     content.try_reserve_exact(length)?;
     ensure!(
-        copy_checked(&mut source, &mut content, before.length, check)?.eq_ignore_ascii_case(object_id),
+        copy_checked(&mut source, &mut content, before.length, check)?
+            .eq_ignore_ascii_case(object_id),
         "Harness object digest mismatch: {object_id}"
     );
     ensure!(

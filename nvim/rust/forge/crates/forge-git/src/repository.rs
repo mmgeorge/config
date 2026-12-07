@@ -270,7 +270,9 @@ impl RepositoryState {
         store: &RepositoryStore,
         mut paths: Vec<crate::snapshot::ObservedPath>,
     ) -> Result<RepositoryRead<Vec<crate::snapshot::ObservedPath>>> {
-        use crate::snapshot::{ChangeKind, WorktreeStamp, collect_line_stats, read_worktree_stamp};
+        use crate::snapshot::{
+            ChangeKind, PathState, WorktreeStamp, collect_line_stats, read_worktree_stamp,
+        };
         ensure!(paths.len() <= 100, "line count page exceeds 100 files");
         let worker = Arc::clone(self);
         let generation = self.generation();
@@ -303,8 +305,9 @@ impl RepositoryState {
                         &mut check,
                     )?;
                     for path in &mut paths {
-                        if path.change.unstaged != ChangeKind::Unchanged
-                            && path.worktree == WorktreeStamp::Unobserved
+                        if path.worktree == WorktreeStamp::Unobserved
+                            && (path.change.unstaged != ChangeKind::Unchanged
+                                || matches!(path.change.state, PathState::Untracked))
                         {
                             path.worktree = read_worktree_stamp(root, &path.change.path)?;
                         }

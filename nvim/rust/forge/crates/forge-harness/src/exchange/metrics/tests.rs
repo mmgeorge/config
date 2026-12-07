@@ -24,9 +24,13 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         assert_matches_full_reduction(&metrics)?;
     }
     let mut projected: ExchangeMetrics = serde_json::from_value(serde_json::to_value(&metrics)?)?;
-    let (changes, mutation) = metrics.usage_report(&second, &cumulative_report("second", 20, 20)?)?;
+    let (changes, mutation) =
+        metrics.usage_report(&second, &cumulative_report("second", 20, 20)?)?;
     let (_, _, projected_changes) = projected.project_usage(mutation.unwrap()).unwrap();
-    assert_eq!(serde_json::to_value(&projected)?, serde_json::to_value(&metrics)?);
+    assert_eq!(
+        serde_json::to_value(&projected)?,
+        serde_json::to_value(&metrics)?
+    );
     assert_eq!(
         projected_changes.into_iter().collect::<HashMap<_, _>>(),
         changes.iter().cloned().collect::<HashMap<_, _>>()
@@ -118,7 +122,10 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     assert!(projected.project_usage_completion(&receipt).is_some());
     assert!(projected.project_usage_completion(&receipt).is_none());
     assert!(batch.project_usage_completion(&receipt).is_some());
-    assert_eq!(serde_json::to_value(&projected)?, serde_json::to_value(&batch)?);
+    assert_eq!(
+        serde_json::to_value(&projected)?,
+        serde_json::to_value(&batch)?
+    );
     assert_eq!(batch.turn_usage(&last).unwrap().cached_input, Some(1));
     let replay = batch.prepare_usage_completion(&middle, &result)?;
     assert!(batch.project_usage_completion(&replay).unwrap().is_empty());
@@ -133,7 +140,8 @@ fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()
     let exchange = running_exchange("accounting");
     let mut metrics = ExchangeMetrics::default();
     let timing_only = address(&exchange, "timing-only");
-    let receipt = metrics.prepare_usage_completion(&timing_only, &completion(Some(19), Vec::new())?)?;
+    let receipt =
+        metrics.prepare_usage_completion(&timing_only, &completion(Some(19), Vec::new())?)?;
     assert!(metrics.project_usage_completion(&receipt).is_some());
     for slot in 0_u32..31 {
         let number = (slot * 13) % 31;

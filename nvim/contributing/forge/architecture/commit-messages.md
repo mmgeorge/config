@@ -13,7 +13,10 @@ automatic generation while the merge is pending.
 
 Status `cc` opens an editor-local `gitcommit` draft without reserving the index.
 For a merge it reads the full worktree-local `MERGE_MSG` named by the Status
-context. Explicit regeneration remains available. Git runs `prepare-commit-msg`
+context. The draft appends a commented file summary from the Status snapshot
+at open. A buffer mark tracks the start of the footer so submission captures
+only the message above it. Regeneration replaces the message and preserves
+the summary. Git runs `prepare-commit-msg`
 and the other configured hooks only after submission, so a hook can change or
 reject the submitted text. Amend still uses Git's interactive editor bridge.
 

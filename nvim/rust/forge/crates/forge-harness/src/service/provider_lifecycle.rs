@@ -144,10 +144,8 @@ impl SessionController {
             // workspace discovery to correct inherited settings for a later attempt.
             if !matches!(
                 &result,
-                Err(
-                    ProviderLifecycleFailure::GenerationChanged
-                        | ProviderLifecycleFailure::ControllerClosed
-                )
+                Err(ProviderLifecycleFailure::GenerationChanged
+                    | ProviderLifecycleFailure::ControllerClosed)
             ) {
                 controller.resolve_inherited_model_settings(&sink, inherited_model_catalog);
             }

@@ -609,7 +609,10 @@ impl DiagnosticSink {
                 },
             );
         }
-        Ok(self.targets.get_mut(id).expect("validated diagnostic target"))
+        Ok(self
+            .targets
+            .get_mut(id)
+            .expect("validated diagnostic target"))
     }
 }
 

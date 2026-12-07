@@ -455,9 +455,9 @@ async fn prompt_streams_text_and_completes_with_a_response() {
         path: directory.path().join("image.png"),
         label: "image.png".into(),
         media_type: "image/png".into(),
-        contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
-            vec![1_u8, 2, 3],
-        )),
+        contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(vec![
+            1_u8, 2, 3,
+        ])),
         context: "image context".into(),
     }]);
     provider
@@ -3280,7 +3280,8 @@ impl ClaudeLauncher for RecoveryLauncher {
 
 /// Prove that the selected binding can copy an older entry on its persisted main branch.
 #[tokio::test]
-async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()> {
+async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()>
+{
     use forge_provider_api::session::SessionForkRequest;
     use forge_provider_api::{CheckpointId, ForkSource, ForkTarget, ProviderSessionId};
     let root = tempfile::tempdir()?;
@@ -3319,21 +3320,36 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
     );
     let mut request = session_request(root.path());
     let history: ProviderSessionId = native_session.to_string().try_into()?;
-    request.history = forge_provider_api::SessionHistory::Durable { resume: Some(history.clone()) };
-    let opened = provider.thread_open(operation_context(), request.clone()).await?;
+    request.history = forge_provider_api::SessionHistory::Durable {
+        resume: Some(history.clone()),
+    };
+    let opened = provider
+        .thread_open(operation_context(), request.clone())
+        .await?;
     let binding = &opened.binding.id;
     let checkpoint = CheckpointId::new(inherited.to_string())?;
     let discarded_checkpoint = CheckpointId::new(discarded.to_string())?;
     let foreign_history: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
-    assert!(!provider
-        .thread_contains_checkpoint(operation_context(), binding, &foreign_history, &checkpoint)
-        .await?);
-    assert!(!provider
-        .thread_contains_checkpoint(operation_context(), binding, &history, &discarded_checkpoint)
-        .await?);
-    assert!(provider
-        .thread_contains_checkpoint(operation_context(), binding, &history, &checkpoint)
-        .await?);
+    assert!(
+        !provider
+            .thread_contains_checkpoint(operation_context(), binding, &foreign_history, &checkpoint)
+            .await?
+    );
+    assert!(
+        !provider
+            .thread_contains_checkpoint(
+                operation_context(),
+                binding,
+                &history,
+                &discarded_checkpoint
+            )
+            .await?
+    );
+    assert!(
+        provider
+            .thread_contains_checkpoint(operation_context(), binding, &history, &checkpoint)
+            .await?
+    );
 
     let fork = SessionForkRequest {
         source: ForkSource::BindingCheckpoint {
@@ -3349,7 +3365,12 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
         },
     };
     publish_branch(initial)?;
-    assert!(provider.thread_fork(operation_context(), fork.clone()).await.is_err());
+    assert!(
+        provider
+            .thread_fork(operation_context(), fork.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(peer.record.lock().unwrap().launches.len(), 1);
 
     publish_branch(latest)?;
@@ -3359,7 +3380,11 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
         assert_eq!(record.launches.len(), 2);
         assert!(record.launches[1].contains(&format!("--resume={native_session}")));
         assert!(record.launches[1].contains(&format!("--resume-session-at={inherited}")));
-        assert!(record.launches[1].iter().any(|argument| argument == "--fork-session"));
+        assert!(
+            record.launches[1]
+                .iter()
+                .any(|argument| argument == "--fork-session")
+        );
     }
     provider.shutdown(operation_context()).await?;
     Ok(())

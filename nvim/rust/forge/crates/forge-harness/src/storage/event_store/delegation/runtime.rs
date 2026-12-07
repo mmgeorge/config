@@ -11,11 +11,14 @@ use crate::{
     tools::lsp::HostFileChange,
 };
 
-use super::{Admission, Assignment, Opening, content, session};
-use super::super::delivery::{managed::{self, AttachmentSettlement}, stopped_child};
+use super::super::delivery::{
+    managed::{self, AttachmentSettlement},
+    stopped_child,
+};
 use super::super::exchange::{self, ExchangeOwner};
 use super::super::recovery;
 use super::super::turn::InterruptionCause;
+use super::{Admission, Assignment, Opening, content, session};
 
 #[derive(Deserialize, Serialize)]
 struct ResultEvidence {
@@ -56,7 +59,9 @@ impl SqliteStore {
         change: &HostFileChange,
         occurred_at_ms: i64,
     ) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_host_file_change(&transaction, exchange, change, occurred_at_ms)?;
         transaction.commit()?;
         Ok(())
@@ -81,7 +86,10 @@ impl SqliteStore {
         parent: &Exchange,
         authorization: Option<&forge_provider_api::ExchangeId>,
     ) -> Result<()> {
-        ensure!(self.uses_event_history(), "manual admission requires indexed history");
+        ensure!(
+            self.uses_event_history(),
+            "manual admission requires indexed history"
+        );
         self.verify_agent_admission(agent, task, parent)?;
         self.admit_managed_assignment(
             agent,
@@ -115,7 +123,10 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(Admission::Replayed { child_exchange_id }) = assignment.replay(&transaction)? {
-            ensure!(child_exchange_id == task.id, "child retry changed its committed identity");
+            ensure!(
+                child_exchange_id == task.id,
+                "child retry changed its committed identity"
+            );
             return Ok(());
         }
         let root = session::get(&transaction, &agent.session_id)?
@@ -123,24 +134,37 @@ impl SqliteStore {
         let child = session::SessionRow::managed_child(&root, agent)?;
         match session::get(&transaction, &agent.id)? {
             Some(existing) => {
-                ensure!(matches!(
-                    existing.purpose,
-                    session::Purpose::ManagedChild { root_session_id, agent_path, profile }
-                        if root_session_id == root.id
-                            && agent_path == agent.task_path && profile == agent.definition
-                ), "managed child identity belongs to different work");
-                ensure!(existing.provider == child.provider, "managed child provider changed");
-                let last: Option<(String, String)> = transaction.query_row(
-                    "SELECT exchange_id, details FROM session_event
+                ensure!(
+                    matches!(
+                        existing.purpose,
+                        session::Purpose::ManagedChild { root_session_id, agent_path, profile }
+                            if root_session_id == root.id
+                                && agent_path == agent.task_path && profile == agent.definition
+                    ),
+                    "managed child identity belongs to different work"
+                );
+                ensure!(
+                    existing.provider == child.provider,
+                    "managed child provider changed"
+                );
+                let last: Option<(String, String)> = transaction
+                    .query_row(
+                        "SELECT exchange_id, details FROM session_event
                      WHERE session_id = ?1 AND kind = 'assignment_finished'
                      ORDER BY event_id DESC LIMIT 1",
-                    [&agent.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                ).optional()?;
-                let stopped = last.as_ref().map(|(_, details)| serde_json::from_str::<ResultEvidence>(details))
-                    .transpose()?.and_then(|result| match result.continuation {
+                        [&agent.id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let stopped = last
+                    .as_ref()
+                    .map(|(_, details)| serde_json::from_str::<ResultEvidence>(details))
+                    .transpose()?
+                    .and_then(|result| match result.continuation {
                         crate::agent::AgentContinuationPolicy::Ready => None,
-                        crate::agent::AgentContinuationPolicy::RequiresAuthorization { task_id } => Some(task_id),
+                        crate::agent::AgentContinuationPolicy::RequiresAuthorization {
+                            task_id,
+                        } => Some(task_id),
                     });
                 if let Some(stopped) = stopped {
                     let already_authorized: bool = transaction.query_row(
@@ -151,24 +175,42 @@ impl SqliteStore {
                     )?;
                     if !already_authorized {
                         ensure!(
-                            authorization == Some(&stopped) && matches!(task.source, crate::agent::AgentSource::User),
+                            authorization == Some(&stopped)
+                                && matches!(task.source, crate::agent::AgentSource::User),
                             "child continuation requires an explicit grant for the stopped assignment"
                         );
-                        authorize_assignment(&transaction, &agent.id, stopped.as_str(), task.created_at_ms)?;
+                        authorize_assignment(
+                            &transaction,
+                            &agent.id,
+                            stopped.as_str(),
+                            task.created_at_ms,
+                        )?;
                     } else {
-                        ensure!(authorization.is_none(), "child continuation grant was already used");
+                        ensure!(
+                            authorization.is_none(),
+                            "child continuation grant was already used"
+                        );
                     }
                 } else {
-                    ensure!(authorization.is_none(), "child continuation grant has no stopped assignment");
+                    ensure!(
+                        authorization.is_none(),
+                        "child continuation grant has no stopped assignment"
+                    );
                 }
             }
             None => {
-                ensure!(task.ordinal == 1 && authorization.is_none(), "follow-up has no admitted child");
+                ensure!(
+                    task.ordinal == 1 && authorization.is_none(),
+                    "follow-up has no admitted child"
+                );
                 session::create(&transaction, &child)?;
                 let details = serde_json::to_string(&ManagedProfile {
                     source: agent.source,
                     nickname: agent.nickname.clone(),
-                    selection: agent.selection.clone().context("managed selection is unavailable")?,
+                    selection: agent
+                        .selection
+                        .clone()
+                        .context("managed selection is unavailable")?,
                 })?;
                 transaction.execute(
                     "INSERT INTO session_event (session_id, kind, occurred_at_ms, details)
@@ -184,20 +226,30 @@ impl SqliteStore {
         )?;
         if matches!(parent_admission, ParentAdmission::CompleteManual) {
             ensure!(
-                !parent_exists && task.source == AgentSource::User
+                !parent_exists
+                    && task.source == AgentSource::User
                     && parent.state() == ExchangeState::Running
-                    && parent.turn.is_empty() && parent.input_message_id.is_none()
-                    && parent.checkpoint_before.is_none() && parent.checkpoint_after.is_none(),
+                    && parent.turn.is_empty()
+                    && parent.input_message_id.is_none()
+                    && parent.checkpoint_before.is_none()
+                    && parent.checkpoint_after.is_none(),
                 "manual child admission requires a fresh user-owned parent without provider work"
             );
         }
         if !parent_exists {
-            ensure!(matches!(task.source, crate::agent::AgentSource::User),
-                "model delegation has no admitted parent exchange");
+            ensure!(
+                matches!(task.source, crate::agent::AgentSource::User),
+                "model delegation has no admitted parent exchange"
+            );
             exchange::runtime::open(&transaction, parent)?;
         }
-        ensure!(matches!(assignment.admit(&transaction, task.created_at_ms)?, Admission::Inserted),
-            "child assignment changed during admission");
+        ensure!(
+            matches!(
+                assignment.admit(&transaction, task.created_at_ms)?,
+                Admission::Inserted
+            ),
+            "child assignment changed during admission"
+        );
         if matches!(parent_admission, ParentAdmission::CompleteManual) {
             let pending = recovery::outstanding(&transaction, &parent.session_id)?.pending_work();
             assignment.parent.close_manual_admission(
@@ -209,7 +261,9 @@ impl SqliteStore {
         }
         transaction.commit()?;
         match parent_admission {
-            ParentAdmission::Retain => self.publish_admission_exchange(&parent.session_id, &parent.id, None),
+            ParentAdmission::Retain => {
+                self.publish_admission_exchange(&parent.session_id, &parent.id, None)
+            }
             ParentAdmission::CompleteManual => self.publish_checkpoint_exchange(parent),
         }
     }
@@ -231,16 +285,20 @@ impl SqliteStore {
     /// Read assignments in parent admission order for coordinator restoration.
     pub(in crate::storage) fn event_list_agent_tasks(&self, root: &str) -> Result<Vec<AgentTask>> {
         self.read_snapshot(|| {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT json_extract(details, '$.operation_id') FROM session_event
+            let mut statement = self.connection.prepare_cached(
+                "SELECT json_extract(details, '$.operation_id') FROM session_event
              WHERE session_id = ?1 AND kind = 'delegation' ORDER BY event_id",
-        )?;
-        let operations = statement.query_map([root], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        operations.into_iter().map(|operation| {
-            self.event_find_agent_task_operation(root, &operation)?
-                .context("managed assignment disappeared while restoring the coordinator")
-        }).collect()
+            )?;
+            let operations = statement
+                .query_map([root], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            operations
+                .into_iter()
+                .map(|operation| {
+                    self.event_find_agent_task_operation(root, &operation)?
+                        .context("managed assignment disappeared while restoring the coordinator")
+                })
+                .collect()
         })
     }
 
@@ -253,9 +311,17 @@ impl SqliteStore {
             "UPDATE session SET provider_thread_id = COALESCE(?3, provider_thread_id),
                 updated_at_ms = MAX(updated_at_ms, ?4)
              WHERE id = ?1 AND deleted = 0 AND json_extract(purpose, '$.root_session_id') = ?2",
-            params![agent.id, agent.session_id, agent.provider_thread_id, agent.updated_at_ms],
+            params![
+                agent.id,
+                agent.session_id,
+                agent.provider_thread_id,
+                agent.updated_at_ms
+            ],
         )?;
-        ensure!(changed == 1, "managed native identity has no matching session owner");
+        ensure!(
+            changed == 1,
+            "managed native identity has no matching session owner"
+        );
         Ok(())
     }
 
@@ -336,27 +402,36 @@ impl SqliteStore {
             session_id: owner.session_id().as_str(),
             exchange_id: parent_scope.exchange_id.as_str(),
         };
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let requested: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3 AND kind = 'turn_requested')",
             params![parent.session_id, parent.exchange_id, parent_scope.turn_id.as_str()],
             |row| row.get(0),
         )?;
-        ensure!(requested, "child report receipt has no original parent invocation");
+        ensure!(
+            requested,
+            "child report receipt has no original parent invocation"
+        );
         let mut seen = std::collections::HashSet::new();
         let mut acknowledged = Vec::with_capacity(captured.len());
         let occurred_at_ms = SystemClock.now_ms();
         for expected in captured {
-            ensure!(seen.insert(&expected.id), "child report receipt repeats a task");
+            ensure!(
+                seen.insert(&expected.id),
+                "child report receipt repeats a task"
+            );
             ensure!(
                 expected.session_id == parent.session_id
                     && expected.parent_exchange_id == parent.exchange_id
                     && expected.source == AgentSource::Model,
                 "child report receipt crosses the original parent exchange"
             );
-            let (state, report, opening, completed_at) = transaction.query_row(
-                "SELECT child.state, edge.report_state, opened.details, finished.occurred_at_ms
+            let (state, report, opening, completed_at) = transaction
+                .query_row(
+                    "SELECT child.state, edge.report_state, opened.details, finished.occurred_at_ms
                  FROM delegation AS edge
                  JOIN exchange AS child ON child.id = edge.child_exchange_id
                  JOIN session_event AS opened ON opened.session_id = ?1
@@ -369,12 +444,23 @@ impl SqliteStore {
                      ORDER BY event_id DESC LIMIT 1
                  ) AND finished.session_id = child.session_id AND finished.kind = 'exchange_closed'
                  WHERE edge.parent_exchange_id = ?2 AND child.id = ?3 AND child.session_id = ?4",
-                params![parent.session_id, parent.exchange_id, expected.id, expected.agent_id, expected.operation_id],
-                |row| Ok((
-                    exchange::read_state(row, 0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
-                )),
-            ).context("child report receipt has no completed original assignment")?;
+                    params![
+                        parent.session_id,
+                        parent.exchange_id,
+                        expected.id,
+                        expected.agent_id,
+                        expected.operation_id
+                    ],
+                    |row| {
+                        Ok((
+                            exchange::read_state(row, 0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .context("child report receipt has no completed original assignment")?;
             let opening: Opening<'_> = serde_json::from_str(&opening)?;
             ensure!(
                 opening.source == AgentSource::Model
@@ -391,7 +477,8 @@ impl SqliteStore {
             let mut agent = read_managed_agent(
                 &transaction,
                 parent.session_id,
-                rows.next()?.context("report has no managed child in its original tree")?,
+                rows.next()?
+                    .context("report has no managed child in its original tree")?,
             )?;
             if report == "delivered" && agent.continuation == AgentContinuationPolicy::Ready {
                 continue;
@@ -401,7 +488,13 @@ impl SqliteStore {
                 agent.authorize_continuation(&task_id)?,
                 "child report receipt no longer matches the stopped assignment"
             );
-            super::settle_report(&transaction, parent, &expected.id, super::Settlement::Delivered, occurred_at_ms)?;
+            super::settle_report(
+                &transaction,
+                parent,
+                &expected.id,
+                super::Settlement::Delivered,
+                occurred_at_ms,
+            )?;
             authorize_assignment(&transaction, &agent.id, &expected.id, occurred_at_ms)?;
             let mut task = expected.clone();
             task.parent_reported = true;
@@ -412,13 +505,23 @@ impl SqliteStore {
     }
 
     /// Record a result as consumed by the original parent after its receipt succeeds.
-    pub(in crate::storage) fn event_acknowledge_agent_result(&mut self, task: &AgentTask) -> Result<()> {
+    pub(in crate::storage) fn event_acknowledge_agent_result(
+        &mut self,
+        task: &AgentTask,
+    ) -> Result<()> {
         if !task.parent_reported {
             return Ok(());
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let parent = ExchangeOwner { session_id: &task.session_id, exchange_id: &task.parent_exchange_id };
-        let completed_at = task.completed_at_ms.context("unfinished task cannot acknowledge a report")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent = ExchangeOwner {
+            session_id: &task.session_id,
+            exchange_id: &task.parent_exchange_id,
+        };
+        let completed_at = task
+            .completed_at_ms
+            .context("unfinished task cannot acknowledge a report")?;
         let (report_state, child_state, admitted): (String, ExchangeState, String) = transaction.query_row(
             "SELECT edge.report_state, child.state, admitted.details FROM delegation AS edge
              JOIN exchange AS child ON child.id = edge.child_exchange_id
@@ -432,17 +535,32 @@ impl SqliteStore {
         ).context("child report acknowledgement has no original assignment")?;
         let admitted: Opening<'_> = serde_json::from_str(&admitted)?;
         ensure!(
-            child_state == task.state && ExchangeOutcome::try_from(child_state).is_ok()
-                && admitted.source == task.source && admitted.operation_id == task.operation_id
-                && admitted.child_session_id == task.agent_id && admitted.child_exchange_id == task.id,
+            child_state == task.state
+                && ExchangeOutcome::try_from(child_state).is_ok()
+                && admitted.source == task.source
+                && admitted.operation_id == task.operation_id
+                && admitted.child_session_id == task.agent_id
+                && admitted.child_exchange_id == task.id,
             "child report acknowledgement differs from the original terminal assignment"
         );
         if report_state == "retired" && task.state == ExchangeState::Cancelled {
-            stopped_child::settle(&transaction, parent.session_id, &task.id, completed_at, super::Settlement::Delivered)?;
+            stopped_child::settle(
+                &transaction,
+                parent.session_id,
+                &task.id,
+                completed_at,
+                super::Settlement::Delivered,
+            )?;
         } else if task.source == AgentSource::Model
             || (task.source == AgentSource::User && report_state == "not_required")
         {
-            super::settle_report(&transaction, parent, &task.id, super::Settlement::Delivered, completed_at)?;
+            super::settle_report(
+                &transaction,
+                parent,
+                &task.id,
+                super::Settlement::Delivered,
+                completed_at,
+            )?;
         }
         Ok(transaction.commit()?)
     }
@@ -453,37 +571,55 @@ impl SqliteStore {
         agent: &Agent,
         outcomes: &[(&AgentTask, &Exchange)],
     ) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let child = session::get(&transaction, &agent.id)?.context("managed child is unavailable")?;
-        ensure!(matches!(
-            child.purpose, session::Purpose::ManagedChild { root_session_id, .. }
-                if root_session_id == agent.session_id
-        ), "child completion crosses agent tree ownership");
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let child =
+            session::get(&transaction, &agent.id)?.context("managed child is unavailable")?;
+        ensure!(
+            matches!(
+                child.purpose, session::Purpose::ManagedChild { root_session_id, .. }
+                    if root_session_id == agent.session_id
+            ),
+            "child completion crosses agent tree ownership"
+        );
         let mut outstanding = recovery::outstanding(&transaction, &agent.id)?;
         for (task, exchange) in outcomes {
-            let owner = ExchangeOwner { session_id: &agent.id, exchange_id: &task.id };
+            let owner = ExchangeOwner {
+                session_id: &agent.id,
+                exchange_id: &task.id,
+            };
             let completed_at_ms = task.completed_at_ms.context("child result is unsettled")?;
             for change in &exchange.host_file_changes {
                 write_host_file_change(&transaction, exchange, change, completed_at_ms)?;
             }
             let outcome = crate::exchange::ExchangeOutcome::try_from(task.state)?;
-            ensure!(outstanding.turns.iter().all(|turn| turn.owner().exchange_id != task.id),
-                "child result has an unsettled turn");
+            ensure!(
+                outstanding
+                    .turns
+                    .iter()
+                    .all(|turn| turn.owner().exchange_id != task.id),
+                "child result has an unsettled turn"
+            );
             let evidence = serde_json::to_string(&ResultEvidence {
                 final_response: task.final_response.clone(),
                 error: task.error.clone(),
                 cancelled_by: task.cancelled_by,
                 continuation: agent.continuation.clone(),
             })?;
-            let previous: Option<String> = transaction.query_row(
-                "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+            let previous: Option<String> = transaction
+                .query_row(
+                    "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
                     AND kind = 'assignment_finished' ORDER BY event_id DESC LIMIT 1",
-                params![agent.id, task.id],
-                |row| row.get(0),
-            ).optional()?;
+                    params![agent.id, task.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
             if let Some(previous) = previous {
-                ensure!(previous == evidence && owner.state(&transaction)? == task.state,
-                    "child retry differs from its committed result");
+                ensure!(
+                    previous == evidence && owner.state(&transaction)? == task.state,
+                    "child retry differs from its committed result"
+                );
                 continue;
             }
             let attachment = if exchange.turn.is_empty() {
@@ -498,7 +634,13 @@ impl SqliteStore {
                 &mut outstanding.deliveries,
                 attachment,
             )?;
-            owner.close(&transaction, completed_at_ms, outcome, None, outstanding.pending_work())?;
+            owner.close(
+                &transaction,
+                completed_at_ms,
+                outcome,
+                None,
+                outstanding.pending_work(),
+            )?;
             write_assignment_result(&transaction, owner, completed_at_ms, &evidence)?;
             let suppressed_followup = task.state == ExchangeState::Cancelled
                 && task.parent_reported
@@ -517,7 +659,13 @@ impl SqliteStore {
                 )?;
             }
             if task.state != ExchangeState::Cancelled || suppressed_followup {
-                stopped_child::settle(&transaction, &task.session_id, &task.id, completed_at_ms, super::Settlement::Retired)?;
+                stopped_child::settle(
+                    &transaction,
+                    &task.session_id,
+                    &task.id,
+                    completed_at_ms,
+                    super::Settlement::Retired,
+                )?;
             }
         }
         transaction.execute(
@@ -574,12 +722,18 @@ pub(in crate::storage::event_store) fn recover_assignments(
             .query_row(params![work.exchange_id, root_session_id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
-            .with_context(|| format!("read the parent of detached assignment {}", work.exchange_id))?;
+            .with_context(|| {
+                format!(
+                    "read the parent of detached assignment {}",
+                    work.exchange_id
+                )
+            })?;
         let owner = ExchangeOwner {
             session_id: child_session_id,
             exchange_id: &work.exchange_id,
         };
-        let stopped = stopped_child::cancellation_pending(connection, root_session_id, &work.exchange_id)?;
+        let stopped =
+            stopped_child::cancellation_pending(connection, root_session_id, &work.exchange_id)?;
         let (outcome, cause, evidence) = if stopped {
             (
                 ExchangeOutcome::Cancelled,
@@ -619,7 +773,12 @@ pub(in crate::storage::event_store) fn recover_assignments(
             cause,
             outstanding.pending_work(),
         )?;
-        write_assignment_result(connection, owner, now_ms, &serde_json::to_string(&evidence)?)?;
+        write_assignment_result(
+            connection,
+            owner,
+            now_ms,
+            &serde_json::to_string(&evidence)?,
+        )?;
         if pending_report {
             let parent = ExchangeOwner {
                 session_id: root_session_id,
@@ -658,14 +817,23 @@ pub(in crate::storage::event_store) fn read_display_agent(
          ORDER BY selected.event_id LIMIT 1",
     )?;
     let mut rows = statement.query(params![root, child, cutoff])?;
-    rows.next()?.map(|row| read_managed_agent_header(root, row)).transpose()
+    rows.next()?
+        .map(|row| read_managed_agent_header(root, row))
+        .transpose()
 }
 
-fn read_managed_agent(connection: &Connection, root: &str, row: &rusqlite::Row<'_>) -> Result<Agent> {
+fn read_managed_agent(
+    connection: &Connection,
+    root: &str,
+    row: &rusqlite::Row<'_>,
+) -> Result<Agent> {
     let mut agent = read_managed_agent_header(root, row)?;
     let last: Option<String> = row.get(7)?;
-    let mut continuation: AgentContinuationPolicy = last.as_deref()
-        .map(serde_json::from_str).transpose()?.unwrap_or_default();
+    let mut continuation: AgentContinuationPolicy = last
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
     if let AgentContinuationPolicy::RequiresAuthorization { task_id } = &continuation {
         let authorized: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1
@@ -684,7 +852,12 @@ fn read_managed_agent(connection: &Connection, root: &str, row: &rusqlite::Row<'
 
 fn read_managed_agent_header(root: &str, row: &rusqlite::Row<'_>) -> Result<Agent> {
     let purpose: session::Purpose = serde_json::from_str(&row.get::<_, String>(2)?)?;
-    let session::Purpose::ManagedChild { agent_path, profile, .. } = purpose else {
+    let session::Purpose::ManagedChild {
+        agent_path,
+        profile,
+        ..
+    } = purpose
+    else {
         anyhow::bail!("managed profile has a foreign session purpose");
     };
     let selected: ManagedProfile = serde_json::from_str(&row.get::<_, String>(6)?)?;
@@ -692,7 +865,11 @@ fn read_managed_agent_header(root: &str, row: &rusqlite::Row<'_>) -> Result<Agen
     Ok(Agent {
         id: row.get(0)?,
         session_id: root.to_owned(),
-        state: if provider_thread_id.is_some() { crate::agent::AgentState::Ready } else { crate::agent::AgentState::Starting },
+        state: if provider_thread_id.is_some() {
+            crate::agent::AgentState::Ready
+        } else {
+            crate::agent::AgentState::Starting
+        },
         provider_thread_id,
         definition: profile,
         nickname: selected.nickname,
@@ -748,13 +925,15 @@ fn write_host_file_change(
             && change.scope.exchange_id.as_str() == exchange.id,
         "managed file effect crosses invocation ownership"
     );
-    let previous: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+    let previous: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
          AND item_id = ?3 AND kind = 'managed_host_file_changed'
          ORDER BY event_id DESC LIMIT 1",
-        params![exchange.session_id, exchange.id, change.call_id.as_str()],
-        |row| row.get(0),
-    ).optional()?;
+            params![exchange.session_id, exchange.id, change.call_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
     if let Some(previous) = previous {
         let mut recorded: HostFileChange = serde_json::from_str(&previous)?;
         if recorded == *change {
@@ -765,7 +944,10 @@ fn write_host_file_change(
             "managed file effect changed after recording"
         );
         recorded.native_item_id = change.native_item_id.clone();
-        ensure!(recorded == *change, "managed file effect changed during native correlation");
+        ensure!(
+            recorded == *change,
+            "managed file effect changed during native correlation"
+        );
     }
     let source = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)

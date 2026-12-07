@@ -173,7 +173,11 @@ impl PlanRecord {
         unplaced: Vec<String>,
     ) {
         self.manual_changes.retain(|edit| {
-            match delivery.edits.iter().position(|candidate| candidate == edit) {
+            match delivery
+                .edits
+                .iter()
+                .position(|candidate| candidate == edit)
+            {
                 Some(index) => {
                     delivery.edits.remove(index);
                     false

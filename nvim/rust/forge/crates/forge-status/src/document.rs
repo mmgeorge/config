@@ -66,6 +66,8 @@ pub(crate) struct FileTarget {
     pub origin_stamp: Option<WorktreeStamp>,
     pub retained_bytes: usize,
     pub source_statistics: Option<forge_git::snapshot::LineStats>,
+    /// Retain a counted worktree source until a whole-file stage confirms its blob.
+    pub worktree_count: Option<forge_git::snapshot::WorktreeLineCount>,
     pub section: StatusSection,
     pub hunk: Arc<HashMap<RawHunkId, TargetId>>,
     /// Entries this file owns in the document's action target index.
@@ -636,6 +638,7 @@ pub(crate) fn inventory_for<'a>(
                     origin_stamp: observed.origin.clone(),
                     retained_bytes: 0,
                     source_statistics: None,
+                    worktree_count: observed.worktree_count,
                     published_targets: Vec::new(),
                     notice_delivered: false,
                     source_row: HashMap::new(),

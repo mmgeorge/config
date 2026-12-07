@@ -121,8 +121,13 @@ pub(crate) struct TurnWaitDetails {
 impl TurnTransaction {
     /// Observe acceptance of the exact input prepared for a replacement foreground.
     pub(crate) fn prepared_acceptance(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        let Self::Admitting(admission) = self else { return None };
-        admission.staged_interaction.as_ref().map(|staged| staged.submission.acceptance())
+        let Self::Admitting(admission) = self else {
+            return None;
+        };
+        admission
+            .staged_interaction
+            .as_ref()
+            .map(|staged| staged.submission.acceptance())
     }
 
     /// Capture the current wait using only state owned by the exchange driver.
@@ -336,8 +341,11 @@ impl TurnTransaction {
     }
 
     /// Identify an opening draft whose exact send still lacks a provider acknowledgment.
-    pub(crate) fn unconfirmed_opening_send(&self) -> Result<Option<forge_provider_api::SubmissionId>> {
-        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self else {
+    pub(crate) fn unconfirmed_opening_send(
+        &self,
+    ) -> Result<Option<forge_provider_api::SubmissionId>> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
             return Ok(None);
         };
         let Some(submission) = &transaction.request.submission else {
@@ -349,8 +357,11 @@ impl TurnTransaction {
         let record = submission.record()?;
         Ok((record.is_user_input()
             && record.input_message_id.as_ref() == Some(opening)
-            && !matches!(record.delivery, crate::provider::submission::SubmissionState::Accepted { .. }))
-            .then(|| submission.receipt_id().clone()))
+            && !matches!(
+                record.delivery,
+                crate::provider::submission::SubmissionState::Accepted { .. }
+            ))
+        .then(|| submission.receipt_id().clone()))
     }
 
     /// Name the opening user input whose acceptance a terminating Stop cannot rely on.
@@ -1046,7 +1057,14 @@ impl HarnessBroker {
         input: ProviderInput,
         decision: crate::storage::TerminalExchangeDecision<'_>,
     ) -> Result<StagedInteraction> {
-        self.stage_foreground_with_decision(text, mode, None, input, Some(exchange_id), Some(decision))
+        self.stage_foreground_with_decision(
+            text,
+            mode,
+            None,
+            input,
+            Some(exchange_id),
+            Some(decision),
+        )
     }
 
     fn stage_foreground_with_decision(
@@ -1082,7 +1100,14 @@ impl HarnessBroker {
             Some(_) | None => None,
         };
         let (exchange, new_runtime, events, effects) = self.stage_admit_interaction(
-            text, mode, admission, user_opening, selected, &input, &submission, decision,
+            text,
+            mode,
+            admission,
+            user_opening,
+            selected,
+            &input,
+            &submission,
+            decision,
         )?;
         Ok(StagedInteraction {
             exchange,
@@ -1786,7 +1811,11 @@ impl HarnessBroker {
                 admission.planning = self.planning_context(&task, mode)?;
             }
             let mut staged = self.stage_selected_foreground_interaction(
-                &text, mode, None, ProviderInput::from_user_text(text.clone()), Some(owner),
+                &text,
+                mode,
+                None,
+                ProviderInput::from_user_text(text.clone()),
+                Some(owner),
             )?;
             staged.resumed_user_steer = true;
             return Ok(staged);
@@ -1916,7 +1945,9 @@ impl HarnessBroker {
                 None
             };
             let review = task_entry.and_then(|entry| entry.review_exchange.as_ref());
-            if let Some(expected) = review && !self.store.uses_event_history() {
+            if let Some(expected) = review
+                && !self.store.uses_event_history()
+            {
                 let mut exchange = self
                     .store
                     .latest_exchange(&self.session.id)?
@@ -1948,7 +1979,8 @@ impl HarnessBroker {
             let mut exchange_admission = ExchangeAdmission::chat(text.clone());
             exchange_admission.opening = origin;
             if review.is_none()
-                && task_entry.is_some_and(|entry| PlanPrompt::is_revision_request(&entry.instruction))
+                && task_entry
+                    .is_some_and(|entry| PlanPrompt::is_revision_request(&entry.instruction))
             {
                 let plan_id = match &task.workflow {
                     crate::task::WorkflowSnapshot::Plan { plan } => &plan.artifact.id,
@@ -1959,8 +1991,9 @@ impl HarnessBroker {
                         anyhow::bail!("revision entry requires a plan")
                     }
                 };
-                exchange_admission.plan_event_id =
-                    self.store.unanchored_revision_request(&self.session.id, plan_id)?;
+                exchange_admission.plan_event_id = self
+                    .store
+                    .unanchored_revision_request(&self.session.id, plan_id)?;
             }
             let mode = match &task.workflow {
                 crate::task::WorkflowSnapshot::Plan { plan }
@@ -1995,9 +2028,14 @@ impl HarnessBroker {
                 || ProviderInput::from_user_text(text.clone()),
                 ProviderInput::new,
             );
-            if let Some(review) = review && self.store.uses_event_history() {
+            if let Some(review) = review
+                && self.store.uses_event_history()
+            {
                 return self.stage_terminal_foreground_interaction(
-                    &text, mode, &crate::provider::ExchangeId::from(review.as_str()), input,
+                    &text,
+                    mode,
+                    &crate::provider::ExchangeId::from(review.as_str()),
+                    input,
                     crate::storage::TerminalExchangeDecision::PlanReview { task: &task },
                 );
             }
@@ -2821,7 +2859,10 @@ mod tests {
     /// Recover an admitted opening when its owner exits before requesting the native turn.
     #[tokio::test]
     async fn indexed_opening_before_turn_request_settles_at_restore() -> Result<()> {
-        use crate::input::{InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose, InputRoute};
+        use crate::input::{
+            InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
+            InputRoute,
+        };
         use crate::provider::submission::{SubmissionOrigin, SubmissionState};
 
         if !crate::storage::database::EVENT_HISTORY_ACTIVE {
@@ -2857,21 +2898,38 @@ mod tests {
             },
         })?;
         let revision = admitted.upsert.first().context("admitted input")?.revision;
-        let message = queue.claim(input.as_str(), revision, InputRoute::Turn)?
-            .context("claimed input")?.message;
-        let request = broker.input_submission_request(ProviderInput::from_message(&message), PromptMode::Chat)?;
+        let message = queue
+            .claim(input.as_str(), revision, InputRoute::Turn)?
+            .context("claimed input")?
+            .message;
+        let request = broker
+            .input_submission_request(ProviderInput::from_message(&message), PromptMode::Chat)?;
         let submission = broker.submission_store.prepare_input_request(
             &request,
             broker.provider.descriptor().kind.clone(),
             SubmissionOrigin::QueuedInput(input.clone()),
         )?;
-        queue.delivery(input.as_str(), Some(crate::input::InputDelivery::Delivering), Some(submission.id().into()), None)?;
+        queue.delivery(
+            input.as_str(),
+            Some(crate::input::InputDelivery::Delivering),
+            Some(submission.id().into()),
+            None,
+        )?;
 
         let (sink, _stream) = publication::channel();
-        let mut dispatch = broker.begin_queued_input_dispatch(message, submission.clone(), Vec::new(), sink, None)?;
+        let mut dispatch = broker.begin_queued_input_dispatch(
+            message,
+            submission.clone(),
+            Vec::new(),
+            sink,
+            None,
+        )?;
         let requested = dispatch.next().await?;
         assert!(matches!(&requested, ForegroundSignal::AdmissionRequested));
-        assert!(matches!(broker.step_foreground(&mut dispatch, requested)?, ForegroundAction::Wait));
+        assert!(matches!(
+            broker.step_foreground(&mut dispatch, requested)?,
+            ForegroundAction::Wait
+        ));
         let prepared = dispatch.next().await?;
         assert!(matches!(&prepared, ForegroundSignal::AdmissionPrepared));
         assert!(matches!(
@@ -2881,7 +2939,13 @@ mod tests {
         let TurnTransaction::Admitting(admission) = &dispatch else {
             anyhow::bail!("opening must still own foreground admission");
         };
-        let exchange = admission.staged_interaction.as_ref().context("committed opening")?.exchange.id.clone();
+        let exchange = admission
+            .staged_interaction
+            .as_ref()
+            .context("committed opening")?
+            .exchange
+            .id
+            .clone();
         let connection = crate::storage::test::raw_connection(data.path())?;
         let count = |kind: &str| -> Result<i64> {
             Ok(connection.query_row(
@@ -2920,7 +2984,11 @@ mod tests {
         assert_eq!(outcome, "interrupted");
         assert_eq!(count("turn_requested")?, 0);
         let queue = recovered.observer().input.snapshot()?;
-        assert!(queue.messages.is_empty(), "the interrupted opening reentered the queue: {:?}", queue.messages);
+        assert!(
+            queue.messages.is_empty(),
+            "the interrupted opening reentered the queue: {:?}",
+            queue.messages
+        );
         assert_eq!(submission.record()?.delivery, SubmissionState::Cancelled);
         Ok(())
     }
@@ -2952,8 +3020,10 @@ mod tests {
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(20)),
             };
-            let start = original.observe_provider_evidence(&address.scope.clone().into(), &started, 20, Vec::new())?
-                .turn_start.context("check owner has no native start")?;
+            let start = original
+                .observe_provider_evidence(&address.scope.clone().into(), &started, 20, Vec::new())?
+                .turn_start
+                .context("check owner has no native start")?;
             assert!(broker.store.save_native_turn_start(&original, &start)?);
 
             // Closing waits for check execution to settle. Its result has yet to reach the model.
@@ -2970,10 +3040,16 @@ mod tests {
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
                 },
-                40, None, Vec::new(), Vec::new(), None,
+                40,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
             )?;
-            let completed = crate::provider::test_support::completed_turn(address.scope.clone(), terminal)?;
-            let terminal = original.prepare_terminal_turn(&address, &completed, 40)?
+            let completed =
+                crate::provider::test_support::completed_turn(address.scope.clone(), terminal)?;
+            let terminal = original
+                .prepare_terminal_turn(&address, &completed, 40)?
                 .context("check owner has no native completion")?;
             broker.store.save_terminal_turn(&original, &terminal)?;
             original.apply_terminal_turn(&terminal);
@@ -2985,11 +3061,26 @@ mod tests {
             std::fs::create_dir_all(&receipts)?;
             std::fs::write(receipts.join("run.json"), receipt)?;
         }
-        let retained = broker.store.load_exchange(&original.id)?.context("original exchange")?;
+        let retained = broker
+            .store
+            .load_exchange(&original.id)?
+            .context("original exchange")?;
         let indexed = broker.store.uses_event_history();
         assert_eq!(retained.is_parked(), indexed);
-        assert_eq!(retained.state(), if indexed { ExchangeState::Running } else { ExchangeState::Complete });
-        assert_eq!(broker.check_runner.pending_exchange_checks(&broker.store, &retained)?, ["run"]);
+        assert_eq!(
+            retained.state(),
+            if indexed {
+                ExchangeState::Running
+            } else {
+                ExchangeState::Complete
+            }
+        );
+        assert_eq!(
+            broker
+                .check_runner
+                .pending_exchange_checks(&broker.store, &retained)?,
+            ["run"]
+        );
 
         let (sink, _stream) = publication::channel();
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
@@ -3008,8 +3099,13 @@ mod tests {
             let Err(error) = staged else {
                 anyhow::bail!("a new exchange cannot bypass an undelivered check result");
             };
-            assert!(format!("{error:#}").contains("the current exchange is waiting for check results"));
-            let latest = broker.store.latest_exchange(&original.session_id)?.context("current exchange")?;
+            assert!(
+                format!("{error:#}").contains("the current exchange is waiting for check results")
+            );
+            let latest = broker
+                .store
+                .latest_exchange(&original.session_id)?
+                .context("current exchange")?;
             assert_eq!(latest.id, original.id);
             assert!(latest.is_parked());
             return Ok(());

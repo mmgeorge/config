@@ -45,7 +45,8 @@ impl DiscoveryInputs {
     /// Require a retained run to describe this configuration and task-preference namespace.
     pub(super) fn validate_context(&self, context: &super::model::CheckRunContext) -> Result<()> {
         ensure!(
-            self.snapshot.matches_preferences(&context.snapshot, &self.overrides)
+            self.snapshot
+                .matches_preferences(&context.snapshot, &self.overrides)
                 && self.overrides == context.task_overrides
                 && self.task_id == context.task_id,
             "check configuration, helpers, or task settings changed since preparation"
@@ -186,7 +187,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_configuration_applies_only_effective_preferences_without_reordering() -> Result<()> {
+    fn retained_configuration_applies_only_effective_preferences_without_reordering() -> Result<()>
+    {
         let snapshot = ConfigSnapshot {
             digest: "configuration".into(),
             config: serde_json::from_value(serde_json::json!({

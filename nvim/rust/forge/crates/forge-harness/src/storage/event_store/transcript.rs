@@ -24,13 +24,13 @@ const COMPACTION_PREDICATE: &str =
 const ROOT_PREDICATE: &str =
     "kind IN ('exchange_opened', 'compaction_started', 'compaction_finished', 'task_timeline')
      AND (kind = 'exchange_opened' OR exchange_id IS NULL)";
-const STANDALONE_NOTICE_PREDICATE: &str =
-    "(kind != 'task_timeline' OR (
+const STANDALONE_NOTICE_PREDICATE: &str = "(kind != 'task_timeline' OR (
         json_extract(details, '$.kind') = 'task_finished'
         AND json_extract(details, '$.outcome.state') = 'cancelled'
      ))";
 const EVENT_COLUMNS: &str = "event_id, kind, turn_id, item_id, occurred_at_ms, details, stream_id";
-pub(super) const DISPLAY_POSITION: &str = "coalesce(CASE WHEN kind IN ('steering_confirmed', 'question_positioned')
+pub(super) const DISPLAY_POSITION: &str =
+    "coalesce(CASE WHEN kind IN ('steering_confirmed', 'question_positioned')
     THEN CAST(json_extract(details, '$.source_event_id') AS INTEGER) END, event_id)";
 pub(super) const DISPLAY_RELATIVE_POSITION: &str = "CASE WHEN kind = 'steering_confirmed'
     AND json_extract(details, '$.before_source_event') = 1 THEN 0 ELSE 1 END";
@@ -94,7 +94,9 @@ pub(super) struct Page<Entry, Position = i64> {
 }
 
 /// Stable source order, separate from the introduction's visibility cutoff.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub(super) struct SourcePosition {
     pub(super) event_id: i64,
     pub(super) relative: i64,
@@ -103,11 +105,19 @@ pub(super) struct SourcePosition {
 
 impl SourcePosition {
     pub(super) fn at(event_id: i64) -> Self {
-        Self { event_id, relative: 1, introduction_id: event_id }
+        Self {
+            event_id,
+            relative: 1,
+            introduction_id: event_id,
+        }
     }
 
     fn through(event_id: i64) -> Self {
-        Self { event_id, relative: 2, introduction_id: event_id }
+        Self {
+            event_id,
+            relative: 2,
+            introduction_id: event_id,
+        }
     }
 }
 
@@ -275,15 +285,21 @@ fn read_session_page(
         next = Some(Cursor::BeforeRoot(root.event.event_id));
         if root.exchange_id.is_some() {
             let page = exchange_display(
-                connection, &root, None, position.and_then(|cursor| cursor.before),
-                remaining, IntroductionProjection::Complete, |_| Ok(true),
+                connection,
+                &root,
+                None,
+                position.and_then(|cursor| cursor.before),
+                remaining,
+                IntroductionProjection::Complete,
+                |_| Ok(true),
             )?;
             remaining -= page.display.entries.len();
             if let Some(before) = page.display.next_before_event_id {
                 next = Some(Cursor::WithinExchange {
                     opening_event_id: root.event.event_id,
                     position: ExchangeCursor {
-                        before: (before != SourcePosition::at(root.event.event_id)).then_some(before),
+                        before: (before != SourcePosition::at(root.event.event_id))
+                            .then_some(before),
                     },
                 });
                 entries.push(SessionEntry::Exchange {
@@ -338,7 +354,11 @@ fn newest_root(
     for range in ranges {
         let found = statement
             .query_row(
-                params![range.session_id, range.through_event_id.min(latest), range.through_event_id],
+                params![
+                    range.session_id,
+                    range.through_event_id.min(latest),
+                    range.through_event_id
+                ],
                 |row| {
                     Ok(Root {
                         owner: range.session_id.clone(),
@@ -418,7 +438,9 @@ fn local_conversation_lines(connection: &Connection, session_id: &str) -> Result
     for event in statement.query_map([session_id], read_event)? {
         let event = event?;
         let (role, text) = match event.kind {
-            EventKind::ExchangeOpened | EventKind::SteeringConfirmed | EventKind::SteeringUnconfirmed
+            EventKind::ExchangeOpened
+            | EventKind::SteeringConfirmed
+            | EventKind::SteeringUnconfirmed
             | EventKind::SteeringAdopted => (
                 "User",
                 match event.stream_id {
@@ -428,20 +450,32 @@ fn local_conversation_lines(connection: &Connection, session_id: &str) -> Result
             ),
             EventKind::MessageOpened | EventKind::CommentaryOpened => {
                 let opening: message::Opening = serde_json::from_str(
-                    event.details.as_deref().context("conversation message opening lacks its facts")?,
+                    event
+                        .details
+                        .as_deref()
+                        .context("conversation message opening lacks its facts")?,
                 )?;
                 if opening.kind != crate::turn::MessageKind::Assistant {
                     continue;
                 }
                 let entry = resolve_entry(connection, session_id, i64::MAX, event)?;
-                let body = entry.message_body.context("conversation message body is missing")?;
-                ("Assistant", conversation_text(connection, &body.stream_id, body.byte_end)?)
+                let body = entry
+                    .message_body
+                    .context("conversation message body is missing")?;
+                (
+                    "Assistant",
+                    conversation_text(connection, &body.stream_id, body.byte_end)?,
+                )
             }
             EventKind::TaskTimeline => {
                 let notice: crate::timeline::SessionEventRecord = serde_json::from_str(
-                    event.details.as_deref().context("conversation task notice lacks its facts")?,
+                    event
+                        .details
+                        .as_deref()
+                        .context("conversation task notice lacks its facts")?,
                 )?;
-                let crate::timeline::SessionEventKind::TaskStarted { prompt, .. } = notice.detail else {
+                let crate::timeline::SessionEventKind::TaskStarted { prompt, .. } = notice.detail
+                else {
                     continue;
                 };
                 ("User", prompt)
@@ -457,11 +491,16 @@ fn conversation_text(connection: &Connection, stream: &str, byte_end: usize) -> 
     if byte_end == 0 {
         return Ok(String::new());
     }
-    Ok(String::from_utf8(super::content::read_bytes(connection, stream, 0, byte_end)?.content)?)
+    Ok(String::from_utf8(
+        super::content::read_bytes(connection, stream, 0, byte_end)?.content,
+    )?)
 }
 
 /// Read the session's visible compaction and idle task rows in their original order.
-pub(super) fn local_notices(connection: &Connection, session_id: &str) -> Result<Vec<DisplayEntry>> {
+pub(super) fn local_notices(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Vec<DisplayEntry>> {
     let task_visibility = task_notice_visibility("9223372036854775807");
     let mut statement = connection.prepare_cached(&format!(
         "SELECT {EVENT_COLUMNS} FROM session_event AS visible
@@ -470,23 +509,38 @@ pub(super) fn local_notices(connection: &Connection, session_id: &str) -> Result
          ORDER BY event_id"
     ))?;
     let introductions = statement.query_map([session_id], read_event)?;
-    introductions.map(|event| resolve_entry(connection, session_id, i64::MAX, event?)).collect()
+    introductions
+        .map(|event| resolve_entry(connection, session_id, i64::MAX, event?))
+        .collect()
 }
 
 /// Resolve a standalone compaction at the position of its original introduction.
-pub(super) fn local_compaction(connection: &Connection, session_id: &str, item_id: &str) -> Result<Option<DisplayEntry>> {
-    let event = connection.prepare_cached(&format!(
-        "SELECT {EVENT_COLUMNS} FROM session_event
+pub(super) fn local_compaction(
+    connection: &Connection,
+    session_id: &str,
+    item_id: &str,
+) -> Result<Option<DisplayEntry>> {
+    let event = connection
+        .prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM session_event
          WHERE session_id = ?1 AND item_id = ?2 AND exchange_id IS NULL
            AND kind IN ('compaction_started', 'compaction_finished')
            AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
          ORDER BY event_id LIMIT 1"
-    ))?.query_row(params![session_id, item_id], read_event).optional()?;
-    event.map(|event| resolve_entry(connection, session_id, i64::MAX, event)).transpose()
+        ))?
+        .query_row(params![session_id, item_id], read_event)
+        .optional()?;
+    event
+        .map(|event| resolve_entry(connection, session_id, i64::MAX, event))
+        .transpose()
 }
 
 /// Check the local transcript order when an existing exchange is replaced on settlement.
-pub(super) fn has_preceding_root(connection: &Connection, session_id: &str, before: i64) -> Result<bool> {
+pub(super) fn has_preceding_root(
+    connection: &Connection,
+    session_id: &str,
+    before: i64,
+) -> Result<bool> {
     let task_visibility = task_notice_visibility("9223372036854775807");
     Ok(connection.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND parent_id IS NOT NULL)
@@ -501,7 +555,10 @@ pub(super) fn has_preceding_root(connection: &Connection, session_id: &str, befo
 }
 
 /// Find the newest unfinished exchange owned by this session for a detached or live preview.
-pub(super) fn local_unfinished_opening(connection: &Connection, session_id: &str) -> Result<Option<i64>> {
+pub(super) fn local_unfinished_opening(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<i64>> {
     Ok(connection.prepare_cached(
         "SELECT opening.event_id FROM exchange AS owner
          JOIN session_event AS opening ON opening.exchange_id = owner.id AND opening.kind = 'exchange_opened'
@@ -578,7 +635,15 @@ pub(super) fn exchange_page(
     let ranges = lineage::visible_ranges(connection, session_id)?;
     let root = exchange_root(connection, &ranges, opening_event_id)?
         .context("exchange opening has been retracted")?;
-    exchange_display(connection, &root, None, before, limit, IntroductionProjection::Complete, |_| Ok(true))
+    exchange_display(
+        connection,
+        &root,
+        None,
+        before,
+        limit,
+        IntroductionProjection::Complete,
+        |_| Ok(true),
+    )
 }
 
 /// Read the display positions and collapsed text evidence for one local summary.
@@ -590,11 +655,25 @@ pub(super) fn local_summary(
     let Some(root) = local_root(connection, session_id, opening_event_id)? else {
         return Ok(None);
     };
-    let page = exchange_display(connection, &root, None, None, usize::MAX, IntroductionProjection::Summary, |event| {
-        Ok(matches!(event.kind, EventKind::MessageOpened | EventKind::TaskTimeline
-            | EventKind::CompactionStarted | EventKind::CompactionFinished
-            | EventKind::SteeringUnconfirmed | EventKind::SteeringAdopted))
-    })?;
+    let page = exchange_display(
+        connection,
+        &root,
+        None,
+        None,
+        usize::MAX,
+        IntroductionProjection::Summary,
+        |event| {
+            Ok(matches!(
+                event.kind,
+                EventKind::MessageOpened
+                    | EventKind::TaskTimeline
+                    | EventKind::CompactionStarted
+                    | EventKind::CompactionFinished
+                    | EventKind::SteeringUnconfirmed
+                    | EventKind::SteeringAdopted
+            ))
+        },
+    )?;
     Ok(Some((root, page)))
 }
 
@@ -610,15 +689,31 @@ pub(super) fn local_activity(
     let Some(root) = local_root(connection, session_id, opening_event_id)? else {
         return Ok(None);
     };
-    let page = exchange_display(connection, &root, Some(after), before, usize::MAX, IntroductionProjection::Activity, resolve)?;
+    let page = exchange_display(
+        connection,
+        &root,
+        Some(after),
+        before,
+        usize::MAX,
+        IntroductionProjection::Activity,
+        resolve,
+    )?;
     Ok(Some((root, page)))
 }
 
-fn local_root(connection: &Connection, session_id: &str, opening_event_id: i64) -> Result<Option<Root>> {
-    exchange_root(connection, &[lineage::VisibleRange {
-        session_id: session_id.to_owned(),
-        through_event_id: i64::MAX,
-    }], opening_event_id)
+fn local_root(
+    connection: &Connection,
+    session_id: &str,
+    opening_event_id: i64,
+) -> Result<Option<Root>> {
+    exchange_root(
+        connection,
+        &[lineage::VisibleRange {
+            session_id: session_id.to_owned(),
+            through_event_id: i64::MAX,
+        }],
+        opening_event_id,
+    )
 }
 
 fn exchange_root(
@@ -721,17 +816,35 @@ fn exchange_display(
     ))?;
     let events = display
         .query_map(
-            params![exchange, owner, after.event_id, before.event_id, fetch, cutoff, before.relative, before.introduction_id,
-                after.relative, after.introduction_id],
-            |row| Ok((read_event(row)?, SourcePosition {
-                event_id: row.get(7)?, relative: row.get(8)?, introduction_id: row.get(0)?,
-            })),
+            params![
+                exchange,
+                owner,
+                after.event_id,
+                before.event_id,
+                fetch,
+                cutoff,
+                before.relative,
+                before.introduction_id,
+                after.relative,
+                after.introduction_id
+            ],
+            |row| {
+                Ok((
+                    read_event(row)?,
+                    SourcePosition {
+                        event_id: row.get(7)?,
+                        relative: row.get(8)?,
+                        introduction_id: row.get(0)?,
+                    },
+                ))
+            },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if limit == 0 {
         return Ok(ExchangePage {
             display: Page {
-                next_before_event_id: (!events.is_empty()).then_some(SourcePosition::at(opening_event_id)),
+                next_before_event_id: (!events.is_empty())
+                    .then_some(SourcePosition::at(opening_event_id)),
                 entries: Vec::new(),
             },
             preceding_boundary: None,
@@ -743,17 +856,21 @@ fn exchange_display(
     let introductions = page(events, limit, |(_, position)| *position);
     let (preceding_boundary, preceding_follow_up, following_follow_up_at_ms) =
         if !matches!(projection, IntroductionProjection::Summary)
-        && let Some((_, oldest)) = introductions.entries.last()
-    {
-        let newest = introductions.entries[0].1;
-        let preceding = grouping_boundary(connection, opening_event_id, *oldest, cutoff)?;
-        let start = follow_up_boundary(connection, root, *oldest, false)?;
-        let end = follow_up_boundary(connection, root, newest, true)?
-            .as_ref().map(Event::follow_up).transpose()?.flatten().map(|(_, at)| at);
-        (preceding, start, end)
-    } else {
-        (None, None, None)
-    };
+            && let Some((_, oldest)) = introductions.entries.last()
+        {
+            let newest = introductions.entries[0].1;
+            let preceding = grouping_boundary(connection, opening_event_id, *oldest, cutoff)?;
+            let start = follow_up_boundary(connection, root, *oldest, false)?;
+            let end = follow_up_boundary(connection, root, newest, true)?
+                .as_ref()
+                .map(Event::follow_up)
+                .transpose()?
+                .flatten()
+                .map(|(_, at)| at);
+            (preceding, start, end)
+        } else {
+            (None, None, None)
+        };
 
     // Resolve item state without moving the introduction or reading intervening appends.
     let entries = introductions
@@ -762,16 +879,25 @@ fn exchange_display(
         .map(|(mut event, _)| {
             if resolve(&event)? {
                 if matches!(projection, IntroductionProjection::Activity)
-                    && matches!(event.kind, EventKind::CommentaryOpened | EventKind::ToolOpened)
+                    && matches!(
+                        event.kind,
+                        EventKind::CommentaryOpened | EventKind::ToolOpened
+                    )
                 {
-                    (event.details, event.stream_id) = connection.prepare_cached(
-                        "SELECT details, stream_id FROM session_event WHERE event_id = ?1",
-                    )?.query_row([event.event_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    (event.details, event.stream_id) = connection
+                        .prepare_cached(
+                            "SELECT details, stream_id FROM session_event WHERE event_id = ?1",
+                        )?
+                        .query_row([event.event_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 }
                 return resolve_entry(connection, owner, cutoff, event);
             }
             Ok(DisplayEntry {
-                introduction: event, revision: None, tool_lifecycle: None, tool_output: None, message_body: None,
+                introduction: event,
+                revision: None,
+                tool_lifecycle: None,
+                tool_output: None,
+                message_body: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -788,11 +914,17 @@ fn exchange_display(
 }
 
 /// Locate the latest visible group boundary before an effective source position.
-pub(super) fn grouping_boundary(connection: &Connection, opening_event_id: i64, before: SourcePosition, cutoff: i64) -> Result<Option<Event>> {
+pub(super) fn grouping_boundary(
+    connection: &Connection,
+    opening_event_id: i64,
+    before: SourcePosition,
+    cutoff: i64,
+) -> Result<Option<Event>> {
     let report_visibility = implementation_report_visibility("?3");
     let question_visibility = question_position_visibility("?3");
-    Ok(connection.prepare_cached(&format!(
-        "SELECT {EVENT_COLUMNS} FROM session_event AS visible
+    Ok(connection
+        .prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM session_event AS visible
          WHERE exchange_id = (SELECT exchange_id FROM session_event WHERE event_id = ?1)
          AND {DISPLAY_POSITION} > ?1 AND {DISPLAY_POSITION} <= ?2
          AND ({DISPLAY_POSITION}, {DISPLAY_RELATIVE_POSITION}, event_id) < (?2, ?4, ?5)
@@ -800,30 +932,52 @@ pub(super) fn grouping_boundary(connection: &Connection, opening_event_id: i64, 
          AND {report_visibility}
          AND {question_visibility}
          ORDER BY {DISPLAY_POSITION} DESC, {DISPLAY_RELATIVE_POSITION} DESC, event_id DESC LIMIT 1"
-    ))?.query_row(
-        params![opening_event_id, before.event_id, cutoff, before.relative, before.introduction_id], read_event,
-    ).optional()?)
+        ))?
+        .query_row(
+            params![
+                opening_event_id,
+                before.event_id,
+                cutoff,
+                before.relative,
+                before.introduction_id
+            ],
+            read_event,
+        )
+        .optional()?)
 }
 
 fn question_position_visibility(cutoff: &str) -> String {
-    format!("(visible.kind != 'question_opened' OR NOT EXISTS (
+    format!(
+        "(visible.kind != 'question_opened' OR NOT EXISTS (
         SELECT 1 FROM session_event AS positioned WHERE positioned.kind = 'question_positioned'
           AND positioned.session_id = visible.session_id AND positioned.item_id = visible.item_id
           AND positioned.event_id <= {cutoff}
-    ))")
+    ))"
+    )
 }
 
 fn implementation_report_visibility(cutoff: &str) -> String {
-    format!("(visible.kind != 'implementation_report_recorded' OR NOT EXISTS (
+    format!(
+        "(visible.kind != 'implementation_report_recorded' OR NOT EXISTS (
         SELECT 1 FROM session_event AS newer
         WHERE newer.kind = 'implementation_report_recorded'
           AND newer.exchange_id = visible.exchange_id AND newer.session_id = visible.session_id
           AND newer.event_id > visible.event_id AND newer.event_id <= {cutoff}
-    ))")
+    ))"
+    )
 }
 
-fn follow_up_boundary(connection: &Connection, root: &Root, position: SourcePosition, after: bool) -> Result<Option<Event>> {
-    let (comparison, bound, order) = if after { (">", ">=", "ASC") } else { ("<", "<=", "DESC") };
+fn follow_up_boundary(
+    connection: &Connection,
+    root: &Root,
+    position: SourcePosition,
+    after: bool,
+) -> Result<Option<Event>> {
+    let (comparison, bound, order) = if after {
+        (">", ">=", "ASC")
+    } else {
+        ("<", "<=", "DESC")
+    };
     Ok(connection.prepare_cached(&format!(
         "SELECT {EVENT_COLUMNS} FROM session_event
          WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'steering_confirmed'
@@ -838,11 +992,23 @@ impl Event {
     pub(super) fn position(&self) -> Result<SourcePosition> {
         if self.kind == EventKind::QuestionPositioned {
             #[derive(serde::Deserialize)]
-            struct Placement { source_event_id: i64 }
-            let placement: Placement = serde_json::from_str(self.details.as_deref().context("positioned question has no source")?)?;
-            return Ok(SourcePosition { event_id: placement.source_event_id, relative: 1, introduction_id: self.event_id });
+            struct Placement {
+                source_event_id: i64,
+            }
+            let placement: Placement = serde_json::from_str(
+                self.details
+                    .as_deref()
+                    .context("positioned question has no source")?,
+            )?;
+            return Ok(SourcePosition {
+                event_id: placement.source_event_id,
+                relative: 1,
+                introduction_id: self.event_id,
+            });
         }
-        let Some(confirmation) = self.confirmation()? else { return Ok(SourcePosition::at(self.event_id)); };
+        let Some(confirmation) = self.confirmation()? else {
+            return Ok(SourcePosition::at(self.event_id));
+        };
         Ok(SourcePosition {
             event_id: confirmation.source_event_id.unwrap_or(self.event_id),
             relative: i64::from(!confirmation.before_source_event),
@@ -852,7 +1018,9 @@ impl Event {
 
     pub(super) fn follow_up(&self) -> Result<Option<(&str, i64)>> {
         Ok(self.confirmation()?.and_then(|confirmation| {
-            confirmation.follow_up_at_ms.map(|at| (confirmation.prompt_id, at))
+            confirmation
+                .follow_up_at_ms
+                .map(|at| (confirmation.prompt_id, at))
         }))
     }
 
@@ -860,7 +1028,11 @@ impl Event {
         if self.kind != EventKind::SteeringConfirmed {
             return Ok(None);
         }
-        self.details.as_deref().map(serde_json::from_str).transpose().map_err(Into::into)
+        self.details
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(Into::into)
     }
 }
 
@@ -882,7 +1054,11 @@ pub(super) fn entry(
              )"
         ))?
         .query_row([introduction_event_id], |row| {
-            Ok((read_event(row)?, row.get::<_, String>(7)?, row.get::<_, Option<String>>(8)?))
+            Ok((
+                read_event(row)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
         })
         .optional()?;
     let Some((event, owner, exchange)) = event else {
@@ -1023,7 +1199,12 @@ fn resolve_entry(
             }
         }
         EventKind::TaskTimeline => {
-            if let Some(id) = entry.introduction.item_id.as_deref().and_then(|item| task_terminal_id(owner, item)) {
+            if let Some(id) = entry
+                .introduction
+                .item_id
+                .as_deref()
+                .and_then(|item| task_terminal_id(owner, item))
+            {
                 entry.revision = connection.prepare_cached(
                     "SELECT event_id, kind, turn_id, item_id, occurred_at_ms, details, stream_id
                      FROM session_event WHERE session_id = ?1 AND item_id = ?2

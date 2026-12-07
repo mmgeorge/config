@@ -219,9 +219,10 @@ impl Arguments {
         let operation = json!(name.trim_start_matches("lsp_"));
         let fields = std::iter::once(("operation", &operation))
             .chain(object.iter().map(|(field, value)| (field.as_str(), value)));
-        let mut arguments = Self::deserialize(
-            serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields),
-        )?;
+        let mut arguments = Self::deserialize(serde::de::value::MapDeserializer::<
+            _,
+            serde_json::Error,
+        >::new(fields))?;
         arguments.validate()?;
         if arguments.path.is_none()
             && matches!(

@@ -39,18 +39,26 @@ pub(super) fn inherited_candidate(
     exchange_id: &str,
     configured_provider: &str,
 ) -> Result<Option<InheritedForkCandidate>> {
-    let Some(source) = session::get(connection, source_id)? else { return Ok(None) };
+    let Some(source) = session::get(connection, source_id)? else {
+        return Ok(None);
+    };
     if source.provider != configured_provider
         || source.fork.as_ref().is_none_or(|fork| fork.state.is_some())
     {
         return Ok(None);
     }
-    let Some(finish) = lineage::settled_turn_at(connection, source_id, exchange_id)? else { return Ok(None) };
+    let Some(finish) = lineage::settled_turn_at(connection, source_id, exchange_id)? else {
+        return Ok(None);
+    };
     if finish.session_id == source_id || is_inherited_head(connection, &source, &finish)? {
         return Ok(None);
     }
-    let Some(provider_session_id) = source.provider_thread_id else { return Ok(None) };
-    let Some(checkpoint) = finish.details.and_then(|details| details.checkpoint_id) else { return Ok(None) };
+    let Some(provider_session_id) = source.provider_thread_id else {
+        return Ok(None);
+    };
+    let Some(checkpoint) = finish.details.and_then(|details| details.checkpoint_id) else {
+        return Ok(None);
+    };
     Ok(Some(InheritedForkCandidate {
         finish_event_id: finish.event_id,
         provider_session_id: provider_session_id.try_into()?,
@@ -224,9 +232,15 @@ fn native_point(
     })
 }
 
-fn is_inherited_head(connection: &Connection, source: &SessionRow, finish: &TurnFinish) -> Result<bool> {
-    Ok(source.fork.as_ref().and_then(|fork| fork.event_id) == Some(finish.event_id)
-        && matches!(lineage::latest_fork_selection(connection, &source.id)?, ForkSelection::Settled(head) if head.event_id == finish.event_id))
+fn is_inherited_head(
+    connection: &Connection,
+    source: &SessionRow,
+    finish: &TurnFinish,
+) -> Result<bool> {
+    Ok(
+        source.fork.as_ref().and_then(|fork| fork.event_id) == Some(finish.event_id)
+            && matches!(lineage::latest_fork_selection(connection, &source.id)?, ForkSelection::Settled(head) if head.event_id == finish.event_id),
+    )
 }
 
 #[cfg(test)]

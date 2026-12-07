@@ -113,7 +113,8 @@ impl ActivityBeforeSettlement {
     }
 
     pub(super) fn has_tool(&self, turn: &str, item: &str) -> bool {
-        self.tool.contains(&ExchangeMetrics::tool_blocker_id(turn, item))
+        self.tool
+            .contains(&ExchangeMetrics::tool_blocker_id(turn, item))
     }
 }
 
@@ -172,12 +173,18 @@ impl UsageCompletion {
         &self,
     ) -> impl Iterator<Item = (usize, Option<&TurnUsageReport>, &TurnUsageReport)> {
         self.reports.iter().map(|(&position, sample)| {
-            (position, self.previous_reports.get(&position), &sample.report)
+            (
+                position,
+                self.previous_reports.get(&position),
+                &sample.report,
+            )
         })
     }
 
     pub(crate) fn duration(&self) -> Option<(usize, Option<u64>)> {
-        self.timing.as_ref().map(|(position, timing)| (*position, timing.reported_duration_ms))
+        self.timing
+            .as_ref()
+            .map(|(position, timing)| (*position, timing.reported_duration_ms))
     }
 
     /// Get the exact ledger identity before and after the terminal accounting edit.
@@ -218,10 +225,14 @@ impl AccountingFingerprint {
                 address: &'a TurnAddress,
                 report: &'a TurnUsageReport,
             }
-            self.toggle("report", position, &Report {
-                address: &sample.address,
-                report: previous,
-            });
+            self.toggle(
+                "report",
+                position,
+                &Report {
+                    address: &sample.address,
+                    report: previous,
+                },
+            );
         }
         self.toggle("report", position, sample);
     }
@@ -230,7 +241,10 @@ impl AccountingFingerprint {
 impl UsageMutation {
     /// Get the exact ledger identity before and after the report edit.
     pub(crate) fn fingerprints(&self) -> (AccountingFingerprint, AccountingFingerprint) {
-        let (&position, sample) = self.reports.first_key_value().expect("accepted usage report");
+        let (&position, sample) = self
+            .reports
+            .first_key_value()
+            .expect("accepted usage report");
         let mut next = self.base;
         next.replace_report(position, self.previous_report.as_ref(), sample);
         (self.base, next)
@@ -241,7 +255,10 @@ impl UsageMutation {
     }
 
     pub(crate) fn record(&self) -> (usize, Option<&TurnUsageReport>, &TurnUsageReport) {
-        let (&position, sample) = self.reports.first_key_value().expect("accepted usage report");
+        let (&position, sample) = self
+            .reports
+            .first_key_value()
+            .expect("accepted usage report");
         (position, self.previous_report.as_ref(), &sample.report)
     }
 
@@ -507,7 +524,10 @@ impl ExchangeMetrics {
             .awaited_questions()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        self.replace_question_waits(previous.iter().map(String::as_str), source.awaited_questions());
+        self.replace_question_waits(
+            previous.iter().map(String::as_str),
+            source.awaited_questions(),
+        );
         self.observed_elapsed_ms = source.observed_elapsed_ms;
         self.blocked_duration_ms = source.blocked_duration_ms;
         self.blocked_started_ms = source.blocked_started_ms;
@@ -523,7 +543,8 @@ impl ExchangeMetrics {
         for question in removed {
             self.blocker.remove(&UserWait::Answer.blocker(question));
         }
-        self.blocker.extend(inserted.map(|question| UserWait::Answer.blocker(question)));
+        self.blocker
+            .extend(inserted.map(|question| UserWait::Answer.blocker(question)));
     }
 
     fn waits_for(&self, wait: UserWait) -> impl Iterator<Item = &str> {
@@ -641,7 +662,8 @@ impl ExchangeMetrics {
     /// Identify active tool occupancy under the exchange's original local turn identity.
     pub(super) fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
         let prefix = format!("tool:{turn}:");
-        self.tool.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+        self.tool
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
             .map_while(move |id| id.strip_prefix(&prefix))
     }
 
@@ -748,11 +770,8 @@ impl ExchangeMetrics {
         let Some(mutation) = self.prepare_usage_report(address, report)? else {
             return Ok((Vec::new(), None));
         };
-        let changes = self.commit_accounting(
-            mutation.accounting.clone(),
-            mutation.reports.clone(),
-            None,
-        );
+        let changes =
+            self.commit_accounting(mutation.accounting.clone(), mutation.reports.clone(), None);
         Ok((changes, Some(mutation)))
     }
 
@@ -788,11 +807,7 @@ impl ExchangeMetrics {
             return None;
         }
         let sample = mutation.sample().clone();
-        let changes = self.commit_accounting(
-            mutation.accounting,
-            mutation.reports,
-            None,
-        );
+        let changes = self.commit_accounting(mutation.accounting, mutation.reports, None);
         Some((sample.address, sample.report, changes))
     }
 
@@ -822,9 +837,14 @@ impl ExchangeMetrics {
         )?;
         Ok(UsageCompletion {
             base: self.accounting_fingerprint,
-            previous_reports: updates.keys().filter_map(|&position| {
-                self.reports.get(position).map(|sample| (position, sample.report.clone()))
-            }).collect(),
+            previous_reports: updates
+                .keys()
+                .filter_map(|&position| {
+                    self.reports
+                        .get(position)
+                        .map(|sample| (position, sample.report.clone()))
+                })
+                .collect(),
             reports: updates,
             accounting,
             timing: timing.map(|duration| (self.completed_timing.len(), duration)),
@@ -836,7 +856,10 @@ impl ExchangeMetrics {
     }
 
     /// Apply terminal accounting only when its durable predecessor still matches.
-    pub(crate) fn project_usage_completion(&mut self, receipt: &UsageCompletion) -> Option<UsageChanges> {
+    pub(crate) fn project_usage_completion(
+        &mut self,
+        receipt: &UsageCompletion,
+    ) -> Option<UsageChanges> {
         if !self.can_apply_usage_completion(receipt) {
             return None;
         }
@@ -910,7 +933,8 @@ impl ExchangeMetrics {
     fn commit_reports(&mut self, updates: BTreeMap<usize, UsageSample>) {
         for (index, sample) in updates {
             let previous = self.reports.get(index).map(|entry| &entry.report);
-            self.accounting_fingerprint.replace_report(index, previous, &sample);
+            self.accounting_fingerprint
+                .replace_report(index, previous, &sample);
             if index == self.reports.len() {
                 self.remember_turn(&sample.address);
                 self.report_index
@@ -926,7 +950,8 @@ impl ExchangeMetrics {
 
     fn remember_completion(&mut self, timing: TurnDuration) {
         self.remember_turn(&timing.address);
-        self.accounting_fingerprint.toggle("completion", self.completed_timing.len(), &timing);
+        self.accounting_fingerprint
+            .toggle("completion", self.completed_timing.len(), &timing);
         self.completed_timing.push(timing);
     }
 
@@ -949,7 +974,9 @@ impl ExchangeMetrics {
     }
 
     pub(crate) fn history_reports(&self) -> impl Iterator<Item = (&TurnAddress, &TurnUsageReport)> {
-        self.reports.iter().map(|sample| (&sample.address, &sample.report))
+        self.reports
+            .iter()
+            .map(|sample| (&sample.address, &sample.report))
     }
 
     pub(crate) fn history_completions(&self) -> impl Iterator<Item = (&TurnAddress, Option<u64>)> {

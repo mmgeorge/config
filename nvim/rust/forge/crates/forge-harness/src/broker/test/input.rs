@@ -636,13 +636,19 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
                 continue;
             };
             for operation in patch.operation {
-                if matches!(&operation, crate::timeline::stream::TimelineOperation::ClockPaused { .. }) {
+                if matches!(
+                    &operation,
+                    crate::timeline::stream::TimelineOperation::ClockPaused { .. }
+                ) {
                     clock_pause = Some(patch.revision);
                 }
                 if let crate::timeline::stream::TimelineOperation::Insert { entry, .. }
                 | crate::timeline::stream::TimelineOperation::Replace { entry, .. }
-                | crate::timeline::stream::TimelineOperation::ClockPaused { entry, .. } = operation
-                    && let crate::timeline::stream::EntryDetail::Exchange { finished, activity, .. } = entry.detail
+                | crate::timeline::stream::TimelineOperation::ClockPaused { entry, .. } =
+                    operation
+                    && let crate::timeline::stream::EntryDetail::Exchange {
+                        finished, activity, ..
+                    } = entry.detail
                 {
                     snapshots.push((finished, activity));
                 }
@@ -684,7 +690,9 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
             lifecycle,
             ["turn_finished", "exchange_finalizing", "exchange_closed"]
         );
-        let id = response["exchange"]["id"].as_str().context("exchange response ID")?;
+        let id = response["exchange"]["id"]
+            .as_str()
+            .context("exchange response ID")?;
         let exchange = broker.store.load_exchange(id)?.context("closed exchange")?;
         let close = events
             .iter()
@@ -704,7 +712,10 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     let (snapshots, clock_pause) = snapshots.await?;
     let clock_pause = clock_pause.context("finalization did not publish a clock update")?;
     let (settled, settled_ms) = if let Some((revision, elapsed_ms)) = indexed_close {
-        assert!(clock_pause < revision, "the exchange closed before the clock pause");
+        assert!(
+            clock_pause < revision,
+            "the exchange closed before the clock pause"
+        );
         (snapshots.len(), elapsed_ms)
     } else {
         let settled = snapshots
@@ -950,12 +961,8 @@ async fn steered_publications(
     if indexed {
         admit_steering(&observer.input, "steer-message", &input, InputPurpose::User)?;
     }
-    let submission = journal.prepare_input(
-        &catalog,
-        input,
-        provider_id,
-        Some("steer-message".into()),
-    )?;
+    let submission =
+        journal.prepare_input(&catalog, input, provider_id, Some("steer-message".into()))?;
     lane.steer(crate::provider::SteeringInput::User {
         text: "prefer the short form".into(),
         attachments: Vec::new(),
@@ -1081,7 +1088,12 @@ async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<
         .filter(|block| block.id.0.ends_with(":prompt"))
         .map(|block| block.metadata.transcript_exchange.as_deref())
         .collect::<Vec<_>>();
-    let follow_up = exchange.conversation_sections().unwrap().next_back().unwrap().snapshot();
+    let follow_up = exchange
+        .conversation_sections()
+        .unwrap()
+        .next_back()
+        .unwrap()
+        .snapshot();
     assert_eq!(
         prompt_owners,
         [Some(exchange.id.as_str()), Some(follow_up.id.as_str())]

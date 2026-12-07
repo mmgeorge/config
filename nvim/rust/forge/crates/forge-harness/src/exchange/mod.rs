@@ -81,42 +81,42 @@ pub(crate) mod tool_duration;
 pub use change::ProviderChangeIndex;
 pub(crate) use change::{ProviderDiffBuilder, change_paths};
 pub(crate) use change_result::{CheckpointComparison, ExchangeChangeResult};
-pub use checklist::{ChecklistItem, ChecklistSnapshot, ChecklistTracker};
 pub(crate) use checklist::ChecklistAttribution;
+pub use checklist::{ChecklistItem, ChecklistSnapshot, ChecklistTracker};
 pub(crate) use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolClock};
-pub(crate) use metrics::UserWait;
 pub use metrics::ExchangeMetrics;
+pub(crate) use metrics::UserWait;
 pub(crate) use metrics::{
     AccountingFingerprint, RetainedUsage, ToolTiming, UsageCompletion, UsageMutation,
     WaitBlockerState, close_activity_interval,
 };
+pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
     ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
     InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
-pub(crate) use node::PlanSubmissionNodes;
 pub use opening::{ExchangeOpening, TaskStart};
-pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
-pub(crate) use record::{HostFileChangeEdit, MessagePredecessor};
 pub(crate) use record::tool_event;
+pub(crate) use record::{
+    AcceptedInputSourceEdit, ApprovalObservationEdit, CheckpointSettlement,
+    ChildSettlementProjection, CommittedBackgroundTool, CommittedInputPlacement,
+    CommittedObservedApproval, CommittedObservedTool, InputSourceAnchor, InputSourceGap,
+    MessageAppend, MessageUpdate, NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart,
+    PreparedInput, ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
+    ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
+};
+pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
 pub use record::{
     Exchange, ExchangeCollection, ExchangeComment, ExchangeOutcome, ExchangeState,
     HistoryDisposition,
 };
-pub(crate) use record::{
-    ApprovalObservationEdit, ChildSettlementProjection, CommittedObservedApproval,
-    CommittedObservedTool,
-    AcceptedInputSourceEdit, CheckpointSettlement, CommittedBackgroundTool, CommittedInputPlacement, InputSourceAnchor, InputSourceGap, MessageAppend, MessageUpdate, NativeInputHistoryEdit,
-    NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput, TerminalCompactionPolicy, TerminalTurn,
-    ToolLifecycleUpdate, ToolOutputAppend,
-    ToolMetadataUpdate, ToolOutputReplacement,
-};
+pub(crate) use record::{HostFileChangeEdit, MessagePredecessor};
 pub(crate) use thought::{
     CommentaryView, EntryPart, ExchangeContentView, ThoughtCall, ThoughtGroup,
 };
 
 pub use crate::turn::ToolCall;
 
-pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter};
 pub(crate) use content::ChecklistToolUndo;
+pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter};
 pub(crate) mod core_log;

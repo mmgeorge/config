@@ -120,12 +120,14 @@ impl NodeMap {
         // reader's explicit expansion across that boundary. Tools use the reader's choice
         // throughout their lifecycle.
         let keep_expansion = self.settling_choice.remove(&source.id.0);
-        if !keep_expansion && matches!(
-            source.kind,
-            forge_buffer::node::NodeKind::Exchange
-                | forge_buffer::node::NodeKind::Message
-                | forge_buffer::node::NodeKind::Thought
-        ) && source.lifecycle == forge_buffer::node::NodeLifecycle::Settled
+        if !keep_expansion
+            && matches!(
+                source.kind,
+                forge_buffer::node::NodeKind::Exchange
+                    | forge_buffer::node::NodeKind::Message
+                    | forge_buffer::node::NodeKind::Thought
+            )
+            && source.lifecycle == forge_buffer::node::NodeLifecycle::Settled
             && previous
                 .is_some_and(|state| state.lifecycle == forge_buffer::node::NodeLifecycle::Live)
         {

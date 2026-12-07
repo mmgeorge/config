@@ -444,9 +444,12 @@ fn capture_continuation(
             if !store.is_root_exchange(&snapshot.session.id, id)? {
                 return Ok(None);
             }
-            store.load_exchange_metadata(id)?
+            store
+                .load_exchange_metadata(id)?
                 .as_ref()
-                .map(|exchange| crate::broker::ExchangeContinuationSource::capture(exchange, current))
+                .map(|exchange| {
+                    crate::broker::ExchangeContinuationSource::capture(exchange, current)
+                })
                 .transpose()
         })
     };
@@ -517,9 +520,12 @@ fn capture_continuation(
                     retained = indexed_exchange(id)?;
                     retained.as_ref()
                 } else {
-                    snapshot.continuation_source.iter().find(|exchange| exchange.selection.id().as_str() == id)
+                    snapshot
+                        .continuation_source
+                        .iter()
+                        .find(|exchange| exchange.selection.id().as_str() == id)
                 }
-                    .context("selected question exchange is missing")?;
+                .context("selected question exchange is missing")?;
                 let questions = exchange
                     .questions
                     .clone()

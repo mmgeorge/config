@@ -461,9 +461,7 @@ impl SourceDiffProjection {
                     break;
                 }
             }
-            if self.published < sections.len()
-                || rows >= limits.rows
-                || bytes >= limits.text_bytes
+            if self.published < sections.len() || rows >= limits.rows || bytes >= limits.text_bytes
             {
                 return Ok(());
             }

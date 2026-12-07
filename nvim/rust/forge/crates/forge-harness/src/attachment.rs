@@ -136,7 +136,8 @@ impl Attachment {
     }
 
     fn path(&self, objects: &ObjectStore) -> Result<PathBuf> {
-        Ok(objects.attachment_storage()
+        Ok(objects
+            .attachment_storage()
             .join(self.identity()?)
             .join("file")
             .join(&self.name))
@@ -148,7 +149,8 @@ impl Attachment {
             identity.len() == 64 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "attachment identity is invalid"
         );
-        let path = objects.attachment_storage()
+        let path = objects
+            .attachment_storage()
             .join(identity)
             .join("metadata.json");
         let file = std::fs::File::open(&path)
@@ -178,7 +180,8 @@ impl InputAttachment {
     /// Get a journaled object's identity after verifying its version and root.
     pub(crate) fn retained_object_id(&self, root: &Path, version: u32) -> Result<&str> {
         ensure!(
-            self.state_version.unwrap_or(version) == version && dunce::canonicalize(&self.root)? == root,
+            self.state_version.unwrap_or(version) == version
+                && dunce::canonicalize(&self.root)? == root,
             "submission attachment belongs to a different state root or version"
         );
         Ok(self.attachment.object_id())
@@ -189,8 +192,13 @@ impl InputAttachment {
         &self,
         image_delivery: ImageAttachmentDelivery,
     ) -> std::result::Result<FileAttachment, AttachmentPreparationError> {
-        let objects = self.objects().map_err(|_| AttachmentPreparationError::Contents)?;
-        let path = self.attachment.path(&objects).map_err(|_| AttachmentPreparationError::Path)?;
+        let objects = self
+            .objects()
+            .map_err(|_| AttachmentPreparationError::Contents)?;
+        let path = self
+            .attachment
+            .path(&objects)
+            .map_err(|_| AttachmentPreparationError::Path)?;
         let object_id = &self.attachment.object_id;
         let media_type = retained_media_type(&objects, object_id)
             .map_err(|_| AttachmentPreparationError::Contents)?;
@@ -222,7 +230,10 @@ impl InputAttachment {
         self.attachment.path(&self.objects()?)
     }
     fn objects(&self) -> Result<ObjectStore> {
-        ObjectStore::open_version(&self.root, self.state_version.unwrap_or(crate::storage::state::VERSION))
+        ObjectStore::open_version(
+            &self.root,
+            self.state_version.unwrap_or(crate::storage::state::VERSION),
+        )
     }
     fn file_context(&self, path: &Path, media_type: &str) -> String {
         let tag = if media_type.starts_with("image/") {
@@ -328,20 +339,27 @@ pub(crate) async fn resolve_history_selections(
     let history = history.clone();
     tokio::task::spawn_blocking(move || {
         history.exclusive(|store| store.resolve_steering_attachments(selected))?
-    }).await.context("attachment admission worker failed")?
+    })
+    .await
+    .context("attachment admission worker failed")?
 }
 
 fn retained_media_type(objects: &ObjectStore, object_id: &str) -> Result<String> {
     // The content hash identifies the same immutable bytes across state versions.
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
-    if let Some(detected) = cache.lock().map_err(|_| anyhow::anyhow!("attachment media cache poisoned"))?
-        .get(object_id).cloned()
+    if let Some(detected) = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("attachment media cache poisoned"))?
+        .get(object_id)
+        .cloned()
     {
         return Ok(detected);
     }
     let detected = media_type(&objects.path(object_id)?)?;
-    cache.lock().map_err(|_| anyhow::anyhow!("attachment media cache poisoned"))?
+    cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("attachment media cache poisoned"))?
         .insert(object_id.to_owned(), detected.clone());
     Ok(detected)
 }

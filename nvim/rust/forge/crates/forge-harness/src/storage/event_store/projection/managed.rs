@@ -6,11 +6,22 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     agent::{Agent, Delegation},
-    buffer::{identity::DisplayRegistry, projection::{self, ProjectedEntry, ProjectionSource, RetainedAgentDisplay, RetainedAgentRun}},
-    exchange::{Exchange, ExchangeClock, ExchangeOpening, ExchangeOutcome, ExchangeState, ToolCounter},
+    buffer::{
+        identity::DisplayRegistry,
+        projection::{
+            self, ProjectedEntry, ProjectionSource, RetainedAgentDisplay, RetainedAgentRun,
+        },
+    },
+    exchange::{
+        Exchange, ExchangeClock, ExchangeOpening, ExchangeOutcome, ExchangeState, ToolCounter,
+    },
 };
 
-use super::super::{delegation, exchange::{self, ExchangeOwner}, file_paths, lineage, usage};
+use super::super::{
+    delegation,
+    exchange::{self, ExchangeOwner},
+    file_paths, lineage, usage,
+};
 use super::transcript;
 
 /// Assignments and immutable profiles selected for this parent transcript fragment.
@@ -27,15 +38,25 @@ impl ManagedSection {
         positions: RangeInclusive<i64>,
     ) -> Result<Self> {
         let reference: Vec<_> = delegation::parent_references_between(
-            connection, owner, *positions.start(), *positions.end(), false,
-        )?.into_iter().map(|reference| (reference.position, reference.display(owner.exchange_id))).collect();
+            connection,
+            owner,
+            *positions.start(),
+            *positions.end(),
+            false,
+        )?
+        .into_iter()
+        .map(|reference| (reference.position, reference.display(owner.exchange_id)))
+        .collect();
         let mut profile = HashMap::new();
         for (_, reference) in &reference {
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 profile.entry(reference.child_agent_id.clone())
             {
                 entry.insert(delegation::read_display_agent(
-                    connection, owner.session_id, &reference.child_agent_id, cutoff,
+                    connection,
+                    owner.session_id,
+                    &reference.child_agent_id,
+                    cutoff,
                 )?);
             }
         }
@@ -48,13 +69,24 @@ impl ManagedSection {
         width: &WidthProfile,
         display: &mut DisplayRegistry,
     ) -> Result<ProjectedEntry> {
-        let index = self.reference.binary_search_by_key(&event_id, |(position, _)| *position)
-            .ok().context("indexed delegation has no original assignment")?;
+        let index = self
+            .reference
+            .binary_search_by_key(&event_id, |(position, _)| *position)
+            .ok()
+            .context("indexed delegation has no original assignment")?;
         let delegation = &self.reference[index].1;
-        let run = self.profile.get(&delegation.child_agent_id).and_then(Option::as_ref);
+        let run = self
+            .profile
+            .get(&delegation.child_agent_id)
+            .and_then(Option::as_ref);
         projection::project(
             ProjectionSource::RetainedAgentSpawn { delegation, run },
-            width, 0, false, &HashMap::new(), &HashMap::new(), display,
+            width,
+            0,
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+            display,
         )
     }
 
@@ -74,8 +106,9 @@ impl ManagedSection {
         let phase = owner.phase_through(connection, cutoff, &opening)?;
         let closed = phase.completed_at_ms().is_some();
         let clock = exchange::runtime::clock_observation(connection, owner, cutoff)?;
-        let stop_started_ms = if !closed && (phase.outcome() == Some(ExchangeOutcome::Cancelled)
-            || clock.is_some_and(|clock| clock.cancellation_requested))
+        let stop_started_ms = if !closed
+            && (phase.outcome() == Some(ExchangeOutcome::Cancelled)
+                || clock.is_some_and(|clock| clock.cancellation_requested))
         {
             let started: Option<i64> = connection.query_row(
                 "SELECT json_extract(details, '$.native_started_at_ms') FROM session_event
@@ -90,19 +123,35 @@ impl ManagedSection {
             None
         };
         let runs = self.runs(connection, cutoff)?;
-        if !runs.iter().any(|run| run.exchange.is_finished() && !stop_started_ms.is_some_and(|start| {
-            run.exchange.state() == ExchangeState::Cancelled
-                && run.exchange.completed_at_ms().is_none_or(|end| end >= start)
-        })) {
+        if !runs.iter().any(|run| {
+            run.exchange.is_finished()
+                && !stop_started_ms.is_some_and(|start| {
+                    run.exchange.state() == ExchangeState::Cancelled
+                        && run
+                            .exchange
+                            .completed_at_ms()
+                            .is_none_or(|end| end >= start)
+                })
+        }) {
             return Ok(None);
         }
         let identity = format!("{}:agents", owner.exchange_id);
         projection::project(
             ProjectionSource::RetainedAgentSummary {
-                exchange_id: owner.exchange_id, identity: &identity, runs: &runs, closed, stop_started_ms,
+                exchange_id: owner.exchange_id,
+                identity: &identity,
+                runs: &runs,
+                closed,
+                stop_started_ms,
             },
-            width, 0, false, &HashMap::new(), &HashMap::new(), display,
-        ).map(Some)
+            width,
+            0,
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+            display,
+        )
+        .map(Some)
     }
 
     /// Capture the completed results visible on a settled parent without retaining child exchanges.
@@ -112,7 +161,9 @@ impl ManagedSection {
         cutoff: i64,
     ) -> Result<Option<RetainedAgentDisplay>> {
         let section = Self::read(connection, owner, cutoff, i64::MIN..=cutoff)?;
-        Ok(RetainedAgentDisplay::capture(&section.runs(connection, cutoff)?))
+        Ok(RetainedAgentDisplay::capture(
+            &section.runs(connection, cutoff)?,
+        ))
     }
 
     fn runs(&self, connection: &Connection, cutoff: i64) -> Result<Vec<RetainedAgentRun<'_>>> {
@@ -134,24 +185,40 @@ impl ManagedSection {
         }
         let mut runs = Vec::with_capacity(latest.len());
         for delegation in latest {
-            let Some(run) = self.profile.get(&delegation.child_agent_id).and_then(Option::as_ref) else {
+            let Some(run) = self
+                .profile
+                .get(&delegation.child_agent_id)
+                .and_then(Option::as_ref)
+            else {
                 continue;
             };
             if let Some(exchange) = child_summary(connection, delegation, cutoff)? {
                 let files = if exchange.is_finished() {
-                    let child = ExchangeOwner { session_id: &exchange.session_id, exchange_id: &exchange.id };
+                    let child = ExchangeOwner {
+                        session_id: &exchange.session_id,
+                        exchange_id: &exchange.id,
+                    };
                     file_paths::count(connection, child, cutoff)?
                 } else {
                     None
                 };
-                runs.push(RetainedAgentRun { delegation, run, exchange, files });
+                runs.push(RetainedAgentRun {
+                    delegation,
+                    run,
+                    exchange,
+                    files,
+                });
             }
         }
         Ok(runs)
     }
 }
 
-fn child_summary(connection: &Connection, delegation: &Delegation, cutoff: i64) -> Result<Option<Exchange>> {
+fn child_summary(
+    connection: &Connection,
+    delegation: &Delegation,
+    cutoff: i64,
+) -> Result<Option<Exchange>> {
     let owner = ExchangeOwner {
         session_id: &delegation.child_agent_id,
         exchange_id: &delegation.child_exchange_id,
@@ -168,14 +235,20 @@ fn child_summary(connection: &Connection, delegation: &Delegation, cutoff: i64) 
     let opening: exchange::Opening = serde_json::from_str(&opening)?;
     // The child summary only uses lifecycle, timing and accounting facts.
     let mut child = Exchange::retained_root(
-        owner.exchange_id.to_owned(), owner.session_id.to_owned(), opening.ordinal,
-        String::new(), ExchangeOpening::user_text(String::new()), opening.state, created_at_ms,
+        owner.exchange_id.to_owned(),
+        owner.session_id.to_owned(),
+        opening.ordinal,
+        String::new(),
+        ExchangeOpening::user_text(String::new()),
+        opening.state,
+        created_at_ms,
     )?;
     child.phase = owner.phase_through(connection, cutoff, &opening)?;
     if let Some(completed_at_ms) = child.completed_at_ms() {
         child.metrics = usage::ledger(connection, owner.session_id, owner.exchange_id, cutoff)?;
-        let (started_at_ms, error, finalizing_at_ms): (Option<i64>, Option<String>, Option<i64>) = connection.query_row(
-            "SELECT (
+        let (started_at_ms, error, finalizing_at_ms): (Option<i64>, Option<String>, Option<i64>) =
+            connection.query_row(
+                "SELECT (
                  SELECT occurred_at_ms FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
                   AND kind = 'exchange_started' AND event_id <= ?3 ORDER BY event_id LIMIT 1
              ), (
@@ -186,11 +259,12 @@ fn child_summary(connection: &Connection, delegation: &Delegation, cutoff: i64) 
                  SELECT occurred_at_ms FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
                    AND kind = 'exchange_finalizing' AND event_id <= ?3 ORDER BY event_id LIMIT 1
              )",
-            params![owner.session_id, owner.exchange_id, cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+                params![owner.session_id, owner.exchange_id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
         let stopped_at_ms = finalizing_at_ms.unwrap_or(completed_at_ms);
-        let elapsed_ms = started_at_ms.and_then(|start| u64::try_from(stopped_at_ms.saturating_sub(start)).ok())
+        let elapsed_ms = started_at_ms
+            .and_then(|start| u64::try_from(stopped_at_ms.saturating_sub(start)).ok())
             .unwrap_or_default();
         child.clock = ExchangeClock::Paused { elapsed_ms };
         exchange::runtime::restore_clock(connection, &mut child, cutoff)?;
@@ -201,7 +275,11 @@ fn child_summary(connection: &Connection, delegation: &Delegation, cutoff: i64) 
     Ok(Some(child))
 }
 
-pub(super) fn tool_counts(connection: &Connection, owner: ExchangeOwner<'_>, cutoff: i64) -> Result<ToolCounter> {
+pub(super) fn tool_counts(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    cutoff: i64,
+) -> Result<ToolCounter> {
     let (total, completed, failed, denied): (i64, i64, i64, i64) = connection.query_row(
         "SELECT count(opened.event_id),
                 count(CASE WHEN json_extract(finished.details, '$.outcome.kind') = 'succeeded' THEN 1 END),

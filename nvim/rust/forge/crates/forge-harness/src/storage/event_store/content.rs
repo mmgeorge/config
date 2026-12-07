@@ -39,7 +39,10 @@ pub(super) fn append(
     byte_offset: usize,
     text: &str,
 ) -> Result<AppendDisposition> {
-    ensure!(!transaction.is_autocommit(), "content append requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "content append requires a write transaction"
+    );
     ensure!(!text.is_empty(), "content chunk must contain text");
     let byte_offset = i64::try_from(byte_offset)?;
     let existing = transaction
@@ -172,7 +175,10 @@ fn read_page(
         ),
     };
     let total = usize::try_from(total)?;
-    ensure!(offset <= total, "content page offset exceeds the stream end");
+    ensure!(
+        offset <= total,
+        "content page offset exceeds the stream end"
+    );
     let end = offset.saturating_add(limit).min(total);
     let mut page = ContentPage {
         content: Vec::new(),
@@ -192,8 +198,11 @@ fn read_page(
          )
          AND {column} < ?3 ORDER BY {column}"
     ))?;
-    let mut rows =
-        statement.query(params![stream_id, i64::try_from(offset)?, i64::try_from(end)?])?;
+    let mut rows = statement.query(params![
+        stream_id,
+        i64::try_from(offset)?,
+        i64::try_from(end)?
+    ])?;
     let mut observed = offset;
     while let Some(row) = rows.next()? {
         let start = usize::try_from(row.get::<_, i64>(0)?)?;
@@ -236,7 +245,10 @@ fn read_page(
 
 fn copy_characters(bytes: &[u8], start: usize, end: usize, page: &mut Vec<u8>) -> Result<usize> {
     let text = std::str::from_utf8(bytes)?;
-    let mut boundaries = text.char_indices().map(|(byte, _)| byte).chain([text.len()]);
+    let mut boundaries = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain([text.len()]);
     let first = boundaries.nth(start).context("invalid character offset")?;
     let mut count = 0;
     let mut last = first;

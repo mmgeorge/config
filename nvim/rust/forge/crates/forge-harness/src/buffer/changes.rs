@@ -137,7 +137,14 @@ impl ChangeTree {
         } else {
             "file"
         };
-        let heading = summary_heading(renderer, BlockId(id.into()), label, unit, suffix, patch.stats())?;
+        let heading = summary_heading(
+            renderer,
+            BlockId(id.into()),
+            label,
+            unit,
+            suffix,
+            patch.stats(),
+        )?;
         tree.push_action(
             heading,
             TranscriptAction::Diff {
@@ -321,9 +328,14 @@ pub(super) fn summary_heading(
     suffix: &str,
     stats: PatchStats,
 ) -> Result<BufferBlock> {
-    let PatchStats { file_count, additions, deletions } = stats;
+    let PatchStats {
+        file_count,
+        additions,
+        deletions,
+    } = stats;
     let plural = if file_count == 1 { "" } else { "s" };
-    let summary = format!("▸ {label} {file_count} {unit}{plural} +{additions} -{deletions}{suffix}");
+    let summary =
+        format!("▸ {label} {file_count} {unit}{plural} +{additions} -{deletions}{suffix}");
     let mut heading = renderer.literal(id, &summary, 2)?;
     TranscriptRenderer::heading_marker(&mut heading, "Normal");
     decorate_counts(&mut heading, additions, deletions);

@@ -202,9 +202,11 @@ pub(in crate::tools) fn decode_arguments<T>(invocation: &ControlToolInvocation) 
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_path_to_error::deserialize(serde_stacker::Deserializer::new(invocation.arguments.as_ref()))
-        .map_err(|error| {
-            crate::tools::error::rejected!("{} at JSON path {}", error.inner(), error.path())
-        })
-        .with_context(|| format!("decode {} arguments", invocation.name))
+    serde_path_to_error::deserialize(serde_stacker::Deserializer::new(
+        invocation.arguments.as_ref(),
+    ))
+    .map_err(|error| {
+        crate::tools::error::rejected!("{} at JSON path {}", error.inner(), error.path())
+    })
+    .with_context(|| format!("decode {} arguments", invocation.name))
 }

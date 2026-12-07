@@ -178,6 +178,9 @@ its selection covers all eligible changes, even when queued behind another
 write. Forge checks that coverage when it runs the command. File, hunk, and
 Visual selections never become whole-worktree operations.
 
+When staging a whole file moves the same diff to **Staged changes**, its
+displayed line counts move with it.
+
 Quitting Neovim does not wait for Status stage, unstage or submitted commit actions. If the
 host has accepted them, it finishes them in worktree queue order after the
 editor exits. Requests still waiting in the editor are not accepted writes.
@@ -341,6 +344,8 @@ their source view preserves that historical comparison after worktree edits.
 During a merge, **About** shows the subject Git prepared for this worktree.
 Forge skips automatic AI generation, even after you resolve all conflicts.
 `cc` opens a local draft immediately, even while staging is in progress.
+Its footer shows the staged and unstaged files visible in Status when the draft
+opens. Untracked files appear under **Changes not staged for commit**.
 During a merge it starts with the worktree's full `MERGE_MSG`. Press `Ctrl-A`
 only if you want an AI rewrite. `Ctrl-C Ctrl-C` queues the message and takes
 you straight back to Status. Earlier staging goes into this commit and later

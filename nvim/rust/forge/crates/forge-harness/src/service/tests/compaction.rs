@@ -224,7 +224,12 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
                 .iter()
                 .any(|exchange| exchange.is_finished());
             if settled
-                && controller.coordinator.submissions.snapshot()?.messages.is_empty()
+                && controller
+                    .coordinator
+                    .submissions
+                    .snapshot()?
+                    .messages
+                    .is_empty()
                 && let Ok(control) = controller.coordinator.control.clone().try_acquire_owned()
             {
                 break control;
@@ -247,12 +252,16 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
                 .map_err(|error| anyhow::anyhow!("compaction failed: {error}"))
         });
         let journal = crate::exchange::journal::CommandJournal::open_metadata(
-            &controller.data_root, controller.observer.session_id(),
+            &controller.data_root,
+            controller.observer.session_id(),
         )?;
         let operation = crate::exchange::command::CommandId::new("waiting-compaction")?;
         loop {
             let active = journal.lookup(&operation)?.is_some_and(|record| {
-                matches!(record.state, crate::exchange::journal::CommandState::Active { .. })
+                matches!(
+                    record.state,
+                    crate::exchange::journal::CommandState::Active { .. }
+                )
             });
             if active {
                 break;
@@ -295,7 +304,9 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
             "{phases:?}"
         );
         assert!(
-            phases[..phases.len() - 1].iter().all(|phase| phase != "idle"),
+            phases[..phases.len() - 1]
+                .iter()
+                .all(|phase| phase != "idle"),
             "the session published an idle phase while its compaction waited: {phases:?}"
         );
         Ok::<(), anyhow::Error>(())

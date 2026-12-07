@@ -354,7 +354,10 @@ impl SessionObservationInbox {
         &self,
         scope: &crate::provider::InvocationScope,
     ) -> Result<Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>> {
-        Ok(self.watchdogs.lock().map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?
+        Ok(self
+            .watchdogs
+            .lock()
+            .map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?
             .get(&WatchdogKey::of(scope))
             .and_then(|watchdogs| watchdogs.iter().rev().find_map(Weak::upgrade)))
     }
@@ -914,7 +917,8 @@ mod tests {
             };
             let (sink, _events) = crate::provider::events::channel(scope.clone());
             let running = engine.clone();
-            let mut result = tokio::spawn(async move { running.run_once(input, sink, &store).await });
+            let mut result =
+                tokio::spawn(async move { running.run_once(input, sink, &store).await });
             tokio::select! {
                 started = crate::provider::test_support::wait_gate(&started) => started?,
                 outcome = &mut result => anyhow::bail!("timeout fixture settled before native start: {:?}", outcome?),

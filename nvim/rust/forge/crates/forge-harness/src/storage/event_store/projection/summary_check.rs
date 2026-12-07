@@ -6,7 +6,11 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    super::{HISTORY_SCHEMA, check::{self, CheckOwner}, exchange::ExchangeOwner},
+    super::{
+        HISTORY_SCHEMA,
+        check::{self, CheckOwner},
+        exchange::ExchangeOwner,
+    },
     summary::deferred_block,
 };
 use crate::{
@@ -76,18 +80,23 @@ impl SettledChecks {
             runs.push((id, row.get::<_, i64>(5)?, facts));
         }
         runs.sort_by(|(left_id, _, left), (right_id, _, right)| {
-            left.started_at_ms.cmp(&right.started_at_ms).then_with(|| left_id.cmp(right_id))
+            left.started_at_ms
+                .cmp(&right.started_at_ms)
+                .then_with(|| left_id.cmp(right_id))
         });
         let Some(admission_event_id) = runs.iter().map(|(_, event_id, _)| *event_id).min() else {
             return Ok(None);
         };
-        let (run_ids, facts): (Vec<_>, Vec<_>) = runs.into_iter().map(|(id, _, facts)| (id, facts)).unzip();
-        Ok(CheckRunFacts::group(&facts).map(|(heading, has_details)| Self {
-            heading,
-            admission_event_id,
-            run_ids,
-            has_details,
-        }))
+        let (run_ids, facts): (Vec<_>, Vec<_>) =
+            runs.into_iter().map(|(id, _, facts)| (id, facts)).unzip();
+        Ok(
+            CheckRunFacts::group(&facts).map(|(heading, has_details)| Self {
+                heading,
+                admission_event_id,
+                run_ids,
+                has_details,
+            }),
+        )
     }
 
     /// Check whether a run already has a result under this Checks heading.
@@ -104,16 +113,40 @@ impl SettledChecks {
         section_id: &str,
     ) -> Result<ProjectedEntry> {
         let identity = format!("{section_id}:results");
-        if self.has_details && let Some((connection, history_root)) = expansion {
+        if self.has_details
+            && let Some((connection, history_root)) = expansion
+        {
             let objects = ObjectStore::open_version(history_root, HISTORY_SCHEMA.version)?;
-            let runs = self.run_ids.iter().map(|id| {
-                let run = check::retained_run(connection, &objects, CheckOwner { exchange: owner, check_id: id })?;
-                anyhow::ensure!(run.state != CheckState::Running, "saved check group owns a running attempt");
-                Ok(run)
-            }).collect::<Result<Vec<_>>>()?;
+            let runs = self
+                .run_ids
+                .iter()
+                .map(|id| {
+                    let run = check::retained_run(
+                        connection,
+                        &objects,
+                        CheckOwner {
+                            exchange: owner,
+                            check_id: id,
+                        },
+                    )?;
+                    anyhow::ensure!(
+                        run.state != CheckState::Running,
+                        "saved check group owns a running attempt"
+                    );
+                    Ok(run)
+                })
+                .collect::<Result<Vec<_>>>()?;
             return projection::project(
-                ProjectionSource::RetainedCheckGroup { exchange_id: section_id, identity: &identity, runs: &runs },
-                width, 0, false, &HashMap::new(), &HashMap::new(),
+                ProjectionSource::RetainedCheckGroup {
+                    exchange_id: section_id,
+                    identity: &identity,
+                    runs: &runs,
+                },
+                width,
+                0,
+                false,
+                &HashMap::new(),
+                &HashMap::new(),
                 &mut DisplayRegistry::for_history(self.admission_event_id),
             );
         }

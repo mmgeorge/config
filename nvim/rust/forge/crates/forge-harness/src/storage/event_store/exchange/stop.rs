@@ -12,8 +12,7 @@ use crate::{
 use super::{ExchangeOwner, hydrate};
 
 use super::super::{
-    check,
-    exchange_summary,
+    check, exchange_summary,
     message::{MessageOwner, Opening},
     recovery,
     tool::ToolFinish,
@@ -40,12 +39,21 @@ impl SqliteStore {
             exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
             "exchange has no committed Stop decision"
         );
-        let stopped_at = exchange.completed_at_ms().context("stopped exchange has no completion time")?;
+        let stopped_at = exchange
+            .completed_at_ms()
+            .context("stopped exchange has no completion time")?;
         self.retire_late_tool_streams(&exchange.id);
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        interrupt_unsettled_execution(&transaction, exchange, stopped_at, Some(InterruptionCause::Stopped))?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        interrupt_unsettled_execution(
+            &transaction,
+            exchange,
+            stopped_at,
+            Some(InterruptionCause::Stopped),
+        )?;
         let owner = ExchangeOwner {
             session_id: &exchange.session_id,
             exchange_id: &exchange.id,
@@ -63,19 +71,29 @@ impl SqliteStore {
     /// Keep native requests, prompt references, and the preceding historical boundary.
     pub(in crate::storage) fn retract_event_exchange(&mut self, exchange_id: &str) -> Result<()> {
         self.settle_write_behind();
-        let session_id: Option<String> = self.connection.query_row(
-            "SELECT session_id FROM exchange WHERE id = ?1",
-            [exchange_id],
-            |row| row.get(0),
-        ).optional()?;
-        let Some(session_id) = session_id else { return Ok(()) };
+        let session_id: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT session_id FROM exchange WHERE id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_id) = session_id else {
+            return Ok(());
+        };
         if let Some(failure) = self.write_behind_failure(&session_id) {
             return Err(failure.into());
         }
         let now = SystemClock.now_ms();
-        let owner = ExchangeOwner { session_id: &session_id, exchange_id };
+        let owner = ExchangeOwner {
+            session_id: &session_id,
+            exchange_id,
+        };
         let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let retracted: bool = transaction.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_retracted')",
@@ -87,12 +105,18 @@ impl SqliteStore {
                 owner.disposition(&transaction, i64::MAX)? == HistoryDisposition::Current,
                 "rollback history cannot be retracted"
             );
-            let mut exchange = hydrate::load(&transaction, exchange_id, Some(&self.data_root), true)?
-                .context("retracted exchange has no retained opening")?;
+            let mut exchange =
+                hydrate::load(&transaction, exchange_id, Some(&self.data_root), true)?
+                    .context("retracted exchange has no retained opening")?;
             if !exchange.is_finished() {
                 exchange.cancellation_requested = true;
                 exchange.finish(ExchangeOutcome::Cancelled, now)?;
-                interrupt_unsettled_execution(&transaction, &exchange, now, Some(InterruptionCause::Stopped))?;
+                interrupt_unsettled_execution(
+                    &transaction,
+                    &exchange,
+                    now,
+                    Some(InterruptionCause::Stopped),
+                )?;
                 Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, now)?;
                 check::retire_outstanding(&transaction, owner, now)?;
                 Self::write_event_exchange_close(&transaction, &exchange)?;
@@ -125,16 +149,23 @@ pub(super) fn settle_failed_execution(
     now_ms: i64,
 ) -> Result<()> {
     settle_unfinished_execution(connection, exchange, now_ms, None, |owner| {
-        let Some(turn) = exchange.turn.iter().find(|turn| {
-            turn.provider().scope.turn_id.as_str() == owner.turn_id
-        }) else {
+        let Some(turn) = exchange
+            .turn
+            .iter()
+            .find(|turn| turn.provider().scope.turn_id.as_str() == owner.turn_id)
+        else {
             return Ok((now_ms, TurnOutcome::Interrupted));
         };
         let crate::turn::TurnState::Finished { outcome } = turn.state() else {
             anyhow::bail!("foreground failure still owns a running turn");
         };
-        ensure!(turn.completed().is_none(), "native completion was not retained");
-        let completed_at = turn.completed_at_ms().context("settled turn has no completion time")?;
+        ensure!(
+            turn.completed().is_none(),
+            "native completion was not retained"
+        );
+        let completed_at = turn
+            .completed_at_ms()
+            .context("settled turn has no completion time")?;
         Ok((completed_at, outcome))
     })
 }
@@ -147,33 +178,51 @@ fn settle_unfinished_execution(
     terminal: impl Fn(TurnOwner<'_>) -> Result<(i64, TurnOutcome)>,
 ) -> Result<()> {
     let outstanding = recovery::outstanding(connection, &exchange.session_id)?;
-    let turns: Vec<_> = outstanding.turns.iter().map(|turn| turn.owner())
-        .filter(|turn| turn.exchange_id == exchange.id).collect();
-    for tool in outstanding.tools.iter().map(|tool| tool.owner())
-        .filter(|tool| tool.turn.exchange_id == exchange.id
-            && turns.iter().any(|turn| turn.turn_id == tool.turn.turn_id))
+    let turns: Vec<_> = outstanding
+        .turns
+        .iter()
+        .map(|turn| turn.owner())
+        .filter(|turn| turn.exchange_id == exchange.id)
+        .collect();
+    for tool in outstanding
+        .tools
+        .iter()
+        .map(|tool| tool.owner())
+        .filter(|tool| {
+            tool.turn.exchange_id == exchange.id
+                && turns.iter().any(|turn| turn.turn_id == tool.turn.turn_id)
+        })
     {
         let observed_duration_ms = tool.observed_duration(connection)?;
-        tool.finish(connection, now_ms, &ToolFinish {
-            outcome: ToolOutcome::Interrupted,
-            observed_duration_ms,
-            cause,
-        })?;
+        tool.finish(
+            connection,
+            now_ms,
+            &ToolFinish {
+                outcome: ToolOutcome::Interrupted,
+                observed_duration_ms,
+                cause,
+            },
+        )?;
     }
     for turn in turns {
         let (completed_at, outcome) = terminal(turn)?;
         finish_messages(connection, turn, exchange, completed_at)?;
-        let observed_duration_ms = turn.timing(connection)?
-            .and_then(|(_, timing)| timing.observed_duration_ms.or_else(|| {
+        let observed_duration_ms = turn.timing(connection)?.and_then(|(_, timing)| {
+            timing.observed_duration_ms.or_else(|| {
                 u64::try_from(completed_at.checked_sub(timing.native_started_at_ms?)?).ok()
-            }));
-        turn.finish(connection, completed_at, &TurnFinish {
-            outcome,
-            checkpoint_id: None,
-            observed_duration_ms,
-            reported_duration_ms: None,
-            cause,
-        })?;
+            })
+        });
+        turn.finish(
+            connection,
+            completed_at,
+            &TurnFinish {
+                outcome,
+                checkpoint_id: None,
+                observed_duration_ms,
+                reported_duration_ms: None,
+                cause,
+            },
+        )?;
     }
     Ok(())
 }
@@ -184,7 +233,10 @@ fn finish_messages(
     exchange: &Exchange,
     interrupted_at: i64,
 ) -> Result<()> {
-    let settled = exchange.turn.iter().find(|settled| settled.provider().scope.turn_id.as_str() == turn.turn_id);
+    let settled = exchange
+        .turn
+        .iter()
+        .find(|settled| settled.provider().scope.turn_id.as_str() == turn.turn_id);
     let mut statement = connection.prepare_cached(
         "SELECT opening.item_id, opening.details, EXISTS (
             SELECT 1 FROM session_event AS classification
@@ -202,9 +254,16 @@ fn finish_messages(
             )
          ORDER BY opening.event_id",
     )?;
-    let messages = statement.query_map(params![turn.session_id, turn.exchange_id, turn.turn_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
-    })?;
+    let messages = statement.query_map(
+        params![turn.session_id, turn.exchange_id, turn.turn_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
     for message in messages {
         let (id, opening, classified) = message?;
         let owner = MessageOwner { turn, item_id: &id };
@@ -213,7 +272,9 @@ fn finish_messages(
             if opening.classification == MessageClassification::Unclassified
                 && matches!(opening.kind, MessageKind::Assistant | MessageKind::Unknown)
             {
-                let role = settled.and_then(|turn| turn.message(&id)).and_then(|message| message.role())
+                let role = settled
+                    .and_then(|turn| turn.message(&id))
+                    .and_then(|message| message.role())
                     .context("interrupted prose has no settled classification")?;
                 owner.classify(connection, interrupted_at, role, &[])?;
             }
@@ -252,15 +313,30 @@ mod tests {
                 turn_id: kept_address.scope.turn_id.as_str(),
             };
             kept_turn.request(&transaction, 1)?;
-            kept_turn.finish(&transaction, 2, &TurnFinish {
-                outcome: TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
-                checkpoint_id: Some(kept_boundary.clone()),
-                observed_duration_ms: None,
-                reported_duration_ms: None,
-                cause: None,
-            })?;
-            ExchangeOwner { session_id: &kept.session_id, exchange_id: &kept.id }
-                .close(&transaction, 2, ExchangeOutcome::Complete, None, PendingWork::default())?;
+            kept_turn.finish(
+                &transaction,
+                2,
+                &TurnFinish {
+                    outcome: TurnOutcome::Completed {
+                        stop_reason: TurnCompletionReason::Normal,
+                    },
+                    checkpoint_id: Some(kept_boundary.clone()),
+                    observed_duration_ms: None,
+                    reported_duration_ms: None,
+                    cause: None,
+                },
+            )?;
+            ExchangeOwner {
+                session_id: &kept.session_id,
+                exchange_id: &kept.id,
+            }
+            .close(
+                &transaction,
+                2,
+                ExchangeOutcome::Complete,
+                None,
+                PendingWork::default(),
+            )?;
             transaction.commit()?;
         }
         let mut exchange = running_exchange("retracted");
@@ -285,18 +361,35 @@ mod tests {
         assert!(store.has_exchange_summary(&kept.session_id, &kept.id)?);
 
         let current = store.list_exchange(&exchange.session_id)?;
-        assert_eq!(current.iter().map(|exchange| exchange.id.as_str()).collect::<Vec<_>>(), ["kept"]);
+        assert_eq!(
+            current
+                .iter()
+                .map(|exchange| exchange.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
         assert!(store.load_exchange(&exchange.id)?.is_none());
         let finish = super::super::super::lineage::turn_finish(
             &store.connection,
             address.scope.turn_id.as_str(),
-        )?.context("retraction did not settle the requested turn")?;
-        assert_eq!((finish.session_id, finish.exchange_id), (exchange.session_id.clone(), exchange.id.clone()));
-        let details = finish.details.context("retracted turn has no finish payload")?;
+        )?
+        .context("retraction did not settle the requested turn")?;
+        assert_eq!(
+            (finish.session_id, finish.exchange_id),
+            (exchange.session_id.clone(), exchange.id.clone())
+        );
+        let details = finish
+            .details
+            .context("retracted turn has no finish payload")?;
         assert_eq!(details.outcome, TurnOutcome::Interrupted);
         assert!(matches!(details.cause, Some(InterruptionCause::Stopped)));
-        let resumed = store.load_session(&exchange.session_id)?.context("retraction lost its session")?;
-        assert_eq!(resumed.provider_checkpoint_id.as_deref(), Some(kept_boundary.as_str()));
+        let resumed = store
+            .load_session(&exchange.session_id)?
+            .context("retraction lost its session")?;
+        assert_eq!(
+            resumed.provider_checkpoint_id.as_deref(),
+            Some(kept_boundary.as_str())
+        );
         let reference: String = store.connection.query_row(
             "SELECT exchange_id FROM prompt WHERE id = 'original' AND state = 'removed'",
             [],
@@ -307,7 +400,10 @@ mod tests {
             "SELECT kind FROM session_event WHERE exchange_id = ?1
              AND kind IN ('turn_finished', 'exchange_closed', 'exchange_retracted') ORDER BY event_id",
         )?.query_map([&exchange.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        assert_eq!(events, ["turn_finished", "exchange_closed", "exchange_retracted"]);
+        assert_eq!(
+            events,
+            ["turn_finished", "exchange_closed", "exchange_retracted"]
+        );
         Ok(())
     }
 }

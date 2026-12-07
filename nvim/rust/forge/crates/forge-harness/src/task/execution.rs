@@ -58,23 +58,31 @@ impl SessionTaskController {
         } = settlement;
         let indexed = store.uses_event_history();
         self.settle_with_effects(store, permit, now_ms, true, |task| {
-            let (phase_completion, revised_manual, amendment_source, implementation_report) = match kind {
-                ExecutionSettlementKind::PhaseFinished { turn_id, report } => (
-                    true,
-                    None,
-                    None,
-                    report.filter(|_| indexed).map(|node| crate::storage::ImplementationReportHistory {
-                        exchange_id: &exchange.id,
+            let (phase_completion, revised_manual, amendment_source, implementation_report) =
+                match kind {
+                    ExecutionSettlementKind::PhaseFinished { turn_id, report } => (
+                        true,
+                        None,
+                        None,
+                        report.filter(|_| indexed).map(|node| {
+                            crate::storage::ImplementationReportHistory {
+                                exchange_id: &exchange.id,
+                                turn_id,
+                                node,
+                            }
+                        }),
+                    ),
+                    ExecutionSettlementKind::RevisionSubmitted {
+                        manual_verification,
                         turn_id,
-                        node,
-                    }),
-                ),
-                ExecutionSettlementKind::RevisionSubmitted {
-                    manual_verification,
-                    turn_id,
-                    artifact,
-                } => (false, Some(manual_verification), Some((turn_id, artifact)), None),
-            };
+                        artifact,
+                    } => (
+                        false,
+                        Some(manual_verification),
+                        Some((turn_id, artifact)),
+                        None,
+                    ),
+                };
             let WorkflowSnapshot::Implement {
                 execution: previous,
             } = &task.workflow
@@ -150,7 +158,11 @@ impl SessionTaskController {
                     turn_id,
                     artifact,
                     execution_id: record.id.clone(),
-                    lifecycle: record.lifecycle.last().cloned().context("amendment has no review lifecycle")?,
+                    lifecycle: record
+                        .lifecycle
+                        .last()
+                        .cloned()
+                        .context("amendment has no review lifecycle")?,
                 })
             } else {
                 None

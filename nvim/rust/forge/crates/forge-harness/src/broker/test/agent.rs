@@ -104,7 +104,9 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
                 &admission.task.id,
                 child_event(
                     &address,
-                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
+                    crate::provider::TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(0),
+                    ),
                 ),
                 &mut event,
             )
@@ -142,7 +144,11 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             forge_provider_api::agent::AgentId::new(admission.agent.id.clone()).unwrap(),
         )
         .expect("registered session and agent identities are nonempty");
-        let history = if broker.store.uses_event_history() { "session_event" } else { "exchange_turn_header" };
+        let history = if broker.store.uses_event_history() {
+            "session_event"
+        } else {
+            "exchange_turn_header"
+        };
         database.execute_batch(&format!(
             "CREATE TRIGGER freeze_child_approval_turn BEFORE UPDATE ON {history}
              BEGIN SELECT RAISE(ABORT,'managed approval rewrote child turn history'); END;",
@@ -152,7 +158,11 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             .observe_child_fixture(owner.clone(), &admission.task.id, requested, &mut event)
             .await?;
         database.execute_batch("DROP TRIGGER freeze_child_approval_turn")?;
-        assert!(event[before_approval..].iter().all(|event| event.payload["kind"] != "agent_updated"));
+        assert!(
+            event[before_approval..]
+                .iter()
+                .all(|event| event.payload["kind"] != "agent_updated")
+        );
         let activity = query_child(
             &mut broker,
             crate::agent::AgentOperation::Activity {
@@ -168,7 +178,8 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
                 .any(|event| event.payload["kind"] == "approval_requested"
                     && event.payload["data"]["scope"]["Turn"]["turn_id"]
                         == address.turn_id.as_str()
-                    && event.payload["data"]["execution_owner"]["agent_id"] == execution_owner.agent_id().as_str())
+                    && event.payload["data"]["execution_owner"]["agent_id"]
+                        == execution_owner.agent_id().as_str())
         );
     }
     broker
@@ -181,17 +192,39 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     assert!(!waiters[0].is_finished());
     assert_eq!(broker.permission_coordinator.pending_list()?.len(), 1);
     if broker.store.uses_event_history() {
-        let exact = approval_streams[0].recv().await?.context("approval cancellation missing")?;
-        let crate::provider::session_execution::OwnerObservation::Event(crate::provider::HarnessEvent::Host {
-            event: crate::provider::HostEvent::PermissionApproval { event: terminal, .. }, ..
-        }) = &exact else {
+        let exact = approval_streams[0]
+            .recv()
+            .await?
+            .context("approval cancellation missing")?;
+        let crate::provider::session_execution::OwnerObservation::Event(
+            crate::provider::HarnessEvent::Host {
+                event:
+                    crate::provider::HostEvent::PermissionApproval {
+                        event: terminal, ..
+                    },
+                ..
+            },
+        ) = &exact
+        else {
             anyhow::bail!("expected the original approval cancellation");
         };
-        let retained = broker.store.load_exchange(&first.task.id)?.context("stopped child exchange missing")?;
-        assert_eq!(serde_json::to_value(retained.approval_resolution)?, json!([terminal]));
+        let retained = broker
+            .store
+            .load_exchange(&first.task.id)?
+            .context("stopped child exchange missing")?;
+        assert_eq!(
+            serde_json::to_value(retained.approval_resolution)?,
+            json!([terminal])
+        );
         let before = event.len();
-        broker.observe_child_fixture(first.owner().clone(), &first.task.id, exact, &mut event).await?;
-        assert_eq!(event.len(), before, "the delayed cancellation was published twice");
+        broker
+            .observe_child_fixture(first.owner().clone(), &first.task.id, exact, &mut event)
+            .await?;
+        assert_eq!(
+            event.len(),
+            before,
+            "the delayed cancellation was published twice"
+        );
     }
     let first_activity = query_child(
         &mut broker,
@@ -216,7 +249,8 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         event
             .iter()
             .any(|event| event.payload["kind"] == "approval_cancelled"
-                && event.payload["data"]["execution_owner"]["agent_id"] == first_owner.agent_id().as_str())
+                && event.payload["data"]["execution_owner"]["agent_id"]
+                    == first_owner.agent_id().as_str())
     );
     let owner = crate::provider::ThreadOwner::new(
         (broker.session.id.clone()).into(),
@@ -225,10 +259,14 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     .expect("registered session and agent identities are nonempty");
     if broker.store.uses_event_history() {
         let address = child_address(&broker, &owner, &sibling.task.id);
-        broker.observe_child_fixture(
-            owner.clone(), &sibling.task.id,
-            child_completed(&address, crate::turn::TurnOutcome::Interrupted, 100), &mut event,
-        ).await?;
+        broker
+            .observe_child_fixture(
+                owner.clone(),
+                &sibling.task.id,
+                child_completed(&address, crate::turn::TurnOutcome::Interrupted, 100),
+                &mut event,
+            )
+            .await?;
     }
     broker
         .complete_managed_agent(
@@ -274,7 +312,9 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
                 &admission.task.id,
                 child_event(
                     &child_address(&broker, &owner, &admission.task.id),
-                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
+                    crate::provider::TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(0),
+                    ),
                 ),
                 &mut event,
             )
@@ -298,7 +338,9 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
     );
     let thread_id = broker.managed_execution_owner(&owner).thread_id();
     let identity = crate::provider::test_support::native_event(
-        forge_provider_api::EventScope::Binding { thread_id: thread_id.clone() },
+        forge_provider_api::EventScope::Binding {
+            thread_id: thread_id.clone(),
+        },
         ProviderEvent::Thread {
             thread_id,
             event: forge_provider_api::ThreadEvent::IdentityResolved(
@@ -531,7 +573,9 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         .await?;
     assert_eq!(message["delivery"], "queued");
     assert_eq!(
-        broker.agent_coordinator.resolve(&first.agent.id)?.inbox[0].message.as_str(),
+        broker.agent_coordinator.resolve(&first.agent.id)?.inbox[0]
+            .message
+            .as_str(),
         "Retain after rejected steering"
     );
     update = child_message(
@@ -545,10 +589,14 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         .await?;
     if broker.store.uses_event_history() {
         let address = child_address(&broker, &owner, &first.task.id);
-        broker.observe_child_fixture(
-            owner.clone(), &first.task.id,
-            child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110), &mut event,
-        ).await?;
+        broker
+            .observe_child_fixture(
+                owner.clone(),
+                &first.task.id,
+                child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110),
+                &mut event,
+            )
+            .await?;
     }
     broker
         .complete_managed_agent(
@@ -1289,7 +1337,8 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
             params: json!({"text":"Inspect the sources"}),
         },
         sink,
-    )? else {
+    )?
+    else {
         unreachable!();
     };
     let mut dispatch = TurnTransaction::Running {
@@ -1338,7 +1387,10 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
         "restart finalization selected a report for native steering"
     );
     assert_eq!(
-        broker.agent_coordinator.unreported_results(|task| task.id == report.id).len(),
+        broker
+            .agent_coordinator
+            .unreported_results(|task| task.id == report.id)
+            .len(),
         1
     );
     Ok(())
@@ -1721,7 +1773,9 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
             vec![
                 child_event(
                     &address,
-                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(100)),
+                    crate::provider::TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(100),
+                    ),
                 ),
                 ProviderEvent::Item {
                     thread_id: address.thread_id.clone(),
@@ -1754,13 +1808,15 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
         .context("child runtime is missing")?;
     let store = &mut broker.store;
     let now = broker.clock.now_ms();
-    runtime.exchange.commit_host_file_change(&previous, |staged, edit| {
-        if store.uses_event_history() {
-            store.save_managed_host_file_change(staged, &previous, now)
-        } else {
-            store.save_addressed_host_file_change(staged, edit, false)
-        }
-    })?;
+    runtime
+        .exchange
+        .commit_host_file_change(&previous, |staged, edit| {
+            if store.uses_event_history() {
+                store.save_managed_host_file_change(staged, &previous, now)
+            } else {
+                store.save_addressed_host_file_change(staged, edit, false)
+            }
+        })?;
     broker
         .observe_child_fixture(
             owner.clone(),
@@ -1775,13 +1831,20 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
             &mut events,
         )
         .await?;
-    let original = broker.store.load_exchange(&work.task.id)?.context("native terminal owner")?;
+    let original = broker
+        .store
+        .load_exchange(&work.task.id)?
+        .context("native terminal owner")?;
     assert!(original.turn[0].completed().is_some());
     assert_eq!(original.state(), ExchangeState::Running);
-    assert!(original.tool_history_record(&crate::turn::ToolAddress {
-        turn: address.clone(),
-        item_id: item_id.clone(),
-    }).is_some());
+    assert!(
+        original
+            .tool_history_record(&crate::turn::ToolAddress {
+                turn: address.clone(),
+                item_id: item_id.clone(),
+            })
+            .is_some()
+    );
 
     let mut correlated = previous.clone();
     correlated.native_item_id = Some(item_id);
@@ -1815,19 +1878,31 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
             None,
         )
     };
-    let rejection = cleanup(&mut broker).err().context("managed outcome must roll back")?;
+    let rejection = cleanup(&mut broker)
+        .err()
+        .context("managed outcome must roll back")?;
     assert!(format!("{rejection:#}").contains("managed agent completion rejected"));
-    let reloaded = broker.store.load_exchange(&work.task.id)?.context("rolled back child")?;
+    let reloaded = broker
+        .store
+        .load_exchange(&work.task.id)?
+        .context("rolled back child")?;
     assert_eq!(reloaded.state(), ExchangeState::Running);
     assert_eq!(reloaded.host_file_changes, vec![previous]);
-    assert!(broker.store.list_agent_task(&broker.session.id)?[0].completed_at_ms.is_none());
+    assert!(
+        broker.store.list_agent_task(&broker.session.id)?[0]
+            .completed_at_ms
+            .is_none()
+    );
 
     database.execute_batch("DROP TRIGGER reject_managed_agent_finish")?;
     if broker.store.uses_event_history() {
         database.execute_batch("DROP TRIGGER freeze_settled_child_turn")?;
     }
     cleanup(&mut broker).context("commit and publish the correlated managed cleanup")?;
-    let finished = broker.store.load_exchange(&work.task.id)?.context("finished child")?;
+    let finished = broker
+        .store
+        .load_exchange(&work.task.id)?
+        .context("finished child")?;
     assert_eq!(finished.state(), ExchangeState::Complete);
     assert_eq!(finished.host_file_changes, vec![correlated, appended]);
     assert_eq!(finished.turn[0].completed(), original.turn[0].completed());
@@ -1857,7 +1932,9 @@ async fn child_file_change_reservation_requires_durable_completion() -> Result<(
             &work.task.id,
             child_event(
                 &address,
-                crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(100)),
+                crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(
+                    100,
+                )),
             ),
             &mut Vec::new(),
         )
@@ -1998,7 +2075,10 @@ async fn root_failure_settles_unfinished_children_before_finalizing() -> Result<
         (ExchangeState::Failed, None)
     );
     if broker.store.uses_event_history() {
-        assert_eq!(tasks[0].parent_reported, tasks[0].state != ExchangeState::Cancelled);
+        assert_eq!(
+            tasks[0].parent_reported,
+            tasks[0].state != ExchangeState::Cancelled
+        );
     }
     Ok(())
 }
@@ -2432,7 +2512,9 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
         100,
     )?;
     assert!(
-        broker.store.load_exchange(&parent.id)?
+        broker
+            .store
+            .load_exchange(&parent.id)?
             .context("cancelled parent retained its finalization")?
             .cancellation_requested
     );
@@ -2638,8 +2720,10 @@ async fn run_parent_with_user_cancelled_child(
         label: "Normalized delegating root".into(),
         capability: crate::provider::test_support::fixture_capability(),
     };
-    std::fs::write(workspace.join(".rulesync/subagents/reader.md"),
-        "---\nname: reader\n---\nInspect the workspace.\n")?;
+    std::fs::write(
+        workspace.join(".rulesync/subagents/reader.md"),
+        "---\nname: reader\n---\nInspect the workspace.\n",
+    )?;
     // Retain an exclusive operation until the interrupt has captured its targets.
     let reservation = Arc::new(std::sync::Mutex::new(Some(
         crate::repository_access::RepositoryReservation::acquire(
@@ -2887,16 +2971,22 @@ async fn child_settlement_orders_every_refresh_around_its_stop_instant() -> Resu
             &work.task.id,
             child_event(
                 &address,
-                crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(100)),
+                crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(
+                    100,
+                )),
             ),
             &mut Vec::new(),
         )
         .await?;
     if broker.store.uses_event_history() {
-        broker.observe_child_fixture(
-            owner.clone(), &work.task.id,
-            child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110), &mut Vec::new(),
-        ).await?;
+        broker
+            .observe_child_fixture(
+                owner.clone(),
+                &work.task.id,
+                child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110),
+                &mut Vec::new(),
+            )
+            .await?;
     }
     let probe = Arc::new(PresentationProbeClock {
         now_ms: std::sync::atomic::AtomicI64::new(broker.clock.now_ms() + 1_000),
@@ -3037,13 +3127,28 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
         ["Committed before Stop"]
     );
     if broker.store.uses_event_history() {
-        broker.observe_child_fixture(
-            owner.clone(), &admission.task.id,
-            child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110), &mut event,
-        ).await?;
-        assert!(event.is_empty(), "the collected turn published stopped output: {event:?}");
-        let retained = broker.store.load_exchange(&admission.task.id)?.context("stopped child exchange missing")?;
-        assert!(retained.turn_by_address(&address).and_then(|turn| turn.completed()).is_some());
+        broker
+            .observe_child_fixture(
+                owner.clone(),
+                &admission.task.id,
+                child_completed(&address, crate::turn::TurnOutcome::Interrupted, 110),
+                &mut event,
+            )
+            .await?;
+        assert!(
+            event.is_empty(),
+            "the collected turn published stopped output: {event:?}"
+        );
+        let retained = broker
+            .store
+            .load_exchange(&admission.task.id)?
+            .context("stopped child exchange missing")?;
+        assert!(
+            retained
+                .turn_by_address(&address)
+                .and_then(|turn| turn.completed())
+                .is_some()
+        );
     }
     broker
         .complete_managed_agent(
@@ -3077,9 +3182,9 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
     use crate::timeline::stream::TimelineOperation;
     use forge_provider_api::usage::TokenUsage;
     use forge_provider_api::{
-        AgentMessageRole, AgentMessageStart, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
-        MessageClassification, MessageItemEvent, TextUpdate, ToolCompletion, ToolDescriptor, ToolItemEvent,
-        ToolOutcome, TurnUsageReport, UsageReportId,
+        AgentMessageRole, AgentMessageStart, InspectableArguments, ItemCompletion, ItemEvent,
+        ItemId, ItemStart, MessageClassification, MessageItemEvent, TextUpdate, ToolCompletion,
+        ToolDescriptor, ToolItemEvent, ToolOutcome, TurnUsageReport, UsageReportId,
     };
     let repository = repository();
     let data = tempfile::tempdir()?;
@@ -3106,7 +3211,9 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
             vec![
                 child_event(
                     &address,
-                    crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
+                    crate::provider::TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(0),
+                    ),
                 ),
                 item(
                     "prose",
@@ -3175,18 +3282,42 @@ async fn managed_child_content_publishes_item_patches() -> Result<()> {
                 TimelineOperation::ToolOutput { exchange_id, offset: 0, delta, .. }
             ] if exchange_id == task_id && delta == "bytes λ"))));
 
-    let completed = apply(&mut broker, item("tool", ItemEvent::Completed(ItemCompletion::ToolCall(
-        ToolCompletion { outcome: ToolOutcome::Succeeded, descriptor: None, output: None, changes: Default::default() },
-    )))?)?;
-    assert!(matches!(completed, AppliedProviderEvent::Effects(ref effects)
+    let completed = apply(
+        &mut broker,
+        item(
+            "tool",
+            ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+                outcome: ToolOutcome::Succeeded,
+                descriptor: None,
+                output: None,
+                changes: Default::default(),
+            })),
+        )?,
+    )?;
+    assert!(
+        matches!(completed, AppliedProviderEvent::Effects(ref effects)
         if effects.iter().any(|effect| matches!(effect, AppliedProviderEvent::Timeline(patch)
             if patch.operation.iter().any(|operation| matches!(operation,
-                TimelineOperation::ToolLifecycle { exchange_id, .. } if exchange_id == task_id))))));
+                TimelineOperation::ToolLifecycle { exchange_id, .. } if exchange_id == task_id)))))
+    );
 
-    let usage = apply(&mut broker, child_event(&address, crate::provider::TurnEvent::Usage(
-        TurnUsageReport::tokens(UsageReportId::new("child-usage")?, None, 0,
-            Some(TokenUsage { output: Some(37), ..Default::default() }), None, None)?,
-    )))?;
+    let usage = apply(
+        &mut broker,
+        child_event(
+            &address,
+            crate::provider::TurnEvent::Usage(TurnUsageReport::tokens(
+                UsageReportId::new("child-usage")?,
+                None,
+                0,
+                Some(TokenUsage {
+                    output: Some(37),
+                    ..Default::default()
+                }),
+                None,
+                None,
+            )?),
+        ),
+    )?;
     assert!(matches!(usage, AppliedProviderEvent::Effects(ref effects)
         if matches!(effects.as_slice(), [AppliedProviderEvent::Timeline(patch)]
             if matches!(patch.operation.as_slice(), [TimelineOperation::ExchangeUsage { exchange_id, .. }]
@@ -3331,7 +3462,10 @@ async fn child_backlog_publishes_the_agent_snapshot_once_it_drains() -> Result<(
 /// the `/undo` picker included, so its prompt names the follow-up and the child it went to.
 #[tokio::test]
 async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
-    use forge_buffer::{identity::{DocumentId, ViewId}, width::WidthProfile};
+    use forge_buffer::{
+        identity::{DocumentId, ViewId},
+        width::WidthProfile,
+    };
 
     let repository = repository();
     let data = tempfile::tempdir()?;
@@ -3369,7 +3503,10 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
     let document = DocumentId("manual-child-followup".into());
     if indexed {
         broker.presentation.lock().unwrap().open_with_history(
-            &broker.store, document.clone(), ViewId("manual-child-view".into()), WidthProfile::default(),
+            &broker.store,
+            document.clone(),
+            ViewId("manual-child-view".into()),
+            WidthProfile::default(),
         )?;
     }
     event.clear();
@@ -3393,13 +3530,18 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
         "Follow-up to child {}: Check the edge case",
         first.agent.label()
     );
-    let admission = exchanges.iter().find(|exchange| exchange.prompt == expected)
+    let admission = exchanges
+        .iter()
+        .find(|exchange| exchange.prompt == expected)
         .context("manual follow-up was not named in history")?;
     if indexed {
         let snapshot = broker.presentation.lock().unwrap().snapshot(&document)?;
-        assert!(snapshot.block.iter().any(|block| {
-            block.metadata.transcript_exchange.as_deref() == Some(admission.id.as_str())
-        }), "the new admission was missing from the already-open transcript");
+        assert!(
+            snapshot.block.iter().any(|block| {
+                block.metadata.transcript_exchange.as_deref() == Some(admission.id.as_str())
+            }),
+            "the new admission was missing from the already-open transcript"
+        );
         assert!(event.iter().any(|event| event.event == "document_changed"));
     }
     Ok(())

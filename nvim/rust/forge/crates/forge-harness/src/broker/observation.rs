@@ -61,8 +61,13 @@ pub(super) struct ObservationMetadata {
 }
 
 enum SnapshotSource<'exchange> {
-    Timeline { retained: &'exchange [String] },
-    OwnedTimeline { retained: &'exchange [String], notice_frontier: Option<i64> },
+    Timeline {
+        retained: &'exchange [String],
+    },
+    OwnedTimeline {
+        retained: &'exchange [String],
+        notice_frontier: Option<i64>,
+    },
     Opening(&'exchange Exchange),
     ClientState,
 }
@@ -403,9 +408,13 @@ impl BrokerObserver {
         project: impl FnOnce(&SqliteStore, BrokerSnapshot) -> Result<T>,
     ) -> Result<T> {
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        let snapshot = self.read_snapshot_from(&store, SnapshotSource::OwnedTimeline {
-            retained, notice_frontier: self.task_notice_frontier,
-        })?;
+        let snapshot = self.read_snapshot_from(
+            &store,
+            SnapshotSource::OwnedTimeline {
+                retained,
+                notice_frontier: self.task_notice_frontier,
+            },
+        )?;
         project(&store, snapshot)
     }
 
@@ -414,7 +423,11 @@ impl BrokerObserver {
         self.read_snapshot_from(&store, source)
     }
 
-    fn read_snapshot_from(&self, store: &SqliteStore, source: SnapshotSource<'_>) -> Result<BrokerSnapshot> {
+    fn read_snapshot_from(
+        &self,
+        store: &SqliteStore,
+        source: SnapshotSource<'_>,
+    ) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         store.read_snapshot(|| {
             let session = store
@@ -468,10 +481,18 @@ impl BrokerObserver {
     }
 
     /// Refresh the local exchanges already attached to the live timeline.
-    pub(super) fn reconcile(&self, broker: &HarnessBroker, retained: &[String]) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::OwnedTimeline {
-            retained, notice_frontier: self.task_notice_frontier,
-        })
+    pub(super) fn reconcile(
+        &self,
+        broker: &HarnessBroker,
+        retained: &[String],
+    ) -> Result<BrokerSnapshot> {
+        self.publish_snapshot(
+            broker,
+            SnapshotSource::OwnedTimeline {
+                retained,
+                notice_frontier: self.task_notice_frontier,
+            },
+        )
     }
 
     fn publish_snapshot(
@@ -519,9 +540,10 @@ impl BrokerObserver {
         let indexed = store.uses_event_history();
         let (opening, retained, include_timeline, notice_frontier) = match source {
             SnapshotSource::Timeline { retained } => (None, retained, true, None),
-            SnapshotSource::OwnedTimeline { retained, notice_frontier } => {
-                (None, retained, true, notice_frontier)
-            }
+            SnapshotSource::OwnedTimeline {
+                retained,
+                notice_frontier,
+            } => (None, retained, true, notice_frontier),
             SnapshotSource::Opening(opening) => (Some(opening), &[][..], false, None),
             SnapshotSource::ClientState => (None, &[][..], !indexed, None),
         };
@@ -754,13 +776,18 @@ impl BrokerObserver {
         if indexed {
             session_event_list.retain(|event| {
                 event.owner.exchange_id().is_none_or(|owner| {
-                    interaction.iter().chain(&agent_exchange_list).any(|exchange| exchange.id == owner)
+                    interaction
+                        .iter()
+                        .chain(&agent_exchange_list)
+                        .any(|exchange| exchange.id == owner)
                 })
             });
         }
         let continuation_source = interaction
             .iter()
-            .map(|exchange| ExchangeContinuationSource::capture(exchange, session.active_task.as_ref()))
+            .map(|exchange| {
+                ExchangeContinuationSource::capture(exchange, session.active_task.as_ref())
+            })
             .collect::<Result<Vec<_>>>()?;
         let agent_summary = agent_summaries(&agent_run_list, &agent_exchange_list);
         let exchange_id: std::collections::HashSet<_> = interaction
@@ -780,7 +807,8 @@ impl BrokerObserver {
                 continue;
             };
             if exchange_id.contains(id)
-                || ((opening.is_some() || indexed) && store.is_root_exchange(&source_session.id, id)?)
+                || ((opening.is_some() || indexed)
+                    && store.is_root_exchange(&source_session.id, id)?)
             {
                 approval.push(candidate);
             }
@@ -794,7 +822,9 @@ impl BrokerObserver {
             if indexed {
                 // Indexed history pages project checks outside the exchanges retained here.
                 check_history.retain(|run| {
-                    run.owner.exchange_id().is_none_or(|owner| exchange_id.contains(owner))
+                    run.owner
+                        .exchange_id()
+                        .is_none_or(|owner| exchange_id.contains(owner))
                 });
             }
             let retired = TimelineProjector::retired_exchange_ids(
@@ -915,7 +945,8 @@ impl BrokerObserver {
             RuntimeMethod::SessionTaskGet => {
                 let store = crate::storage::HistoryReader::current(&self.data_root)?;
                 let task = store.read_snapshot(|| {
-                    let session = store.load_session(&self.session_id)?
+                    let session = store
+                        .load_session(&self.session_id)?
                         .context("observed session is missing")?;
                     Ok(session.active_task)
                 })?;
@@ -1039,7 +1070,11 @@ impl BrokerObserver {
     /// Save a link in the current session.
     pub(super) fn status_question_save(&self, params: Value) -> Result<Value> {
         let store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        store.status_question_save(&self.session_id, serde_json::from_value(params)?, SystemClock.now_ms())?;
+        store.status_question_save(
+            &self.session_id,
+            serde_json::from_value(params)?,
+            SystemClock.now_ms(),
+        )?;
         Ok(json!({ "saved": true }))
     }
 
@@ -1159,7 +1194,9 @@ impl BrokerObserver {
             .before
             .as_deref()
             .map(|value| -> Result<i64> {
-                let order = value.parse::<i64>().context("invalid prompt recall cursor")?;
+                let order = value
+                    .parse::<i64>()
+                    .context("invalid prompt recall cursor")?;
                 anyhow::ensure!(
                     order > 0 && order.to_string() == value,
                     "invalid prompt recall cursor"
@@ -1371,11 +1408,8 @@ mod tests {
     fn client_snapshot_keeps_live_status_and_recall_without_indexed_timeline() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let mut broker = crate::broker::test::planning_question_broker(
-            workspace.path(),
-            data.path(),
-            false,
-        );
+        let mut broker =
+            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
         let (exchange, _, _, _) =
             broker.stage_interaction_for_turn("Working prompt", "Fixture", true, 100, None)?;
         let indexed = broker.store.uses_event_history();
@@ -1389,12 +1423,17 @@ mod tests {
             session_id: broker.session.id.clone(),
             owner: crate::timeline::TimelineOwner::session(&broker.session.id),
             created_at_ms: 10,
-            detail: SessionEventKind::TaskAdvancement { message: "Prior task progress".into() },
+            detail: SessionEventKind::TaskAdvancement {
+                message: "Prior task progress".into(),
+            },
         };
         broker.store.save_session_event(&notice)?;
         broker.store.record_prompt_history(
             &broker.session.id,
-            &crate::attachment::PromptDraft { text: "Recalled prompt".into(), attachments: Vec::new() },
+            &crate::attachment::PromptDraft {
+                text: "Recalled prompt".into(),
+                attachments: Vec::new(),
+            },
             20,
         )?;
 

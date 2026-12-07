@@ -90,7 +90,8 @@ pub(super) fn synchronize(connection: &Connection, exchange: &Exchange) -> Resul
          ON CONFLICT(exchange_id) DO UPDATE SET fingerprint=excluded.fingerprint,
            observed_elapsed_ms=max(observed_elapsed_ms,excluded.observed_elapsed_ms)",
         params![
-            exchange.id, exchange.metrics.accounting_fingerprint().0.as_slice(),
+            exchange.id,
+            exchange.metrics.accounting_fingerprint().0.as_slice(),
             i64::try_from(exchange.metrics.observed_elapsed_ms)?,
         ],
     )?;
@@ -184,19 +185,25 @@ impl SqliteStore {
             super::decode(clock.as_deref().context("usage owner has no clock")?)?;
         let (fingerprint, observed_elapsed_ms) = load_fingerprint(&transaction, &exchange_id)?;
         let retained = projected.filter(|candidate| {
-            candidate.exchange_id == exchange_id && candidate.turn_id == turn_id
+            candidate.exchange_id == exchange_id
+                && candidate.turn_id == turn_id
                 && candidate.fingerprint == fingerprint
         });
         let (turn_count, mutation, observed_elapsed_ms) = if let Some(candidate) = retained
-            && matches_retained_usage(
-                &transaction, &candidate, address, report,
-            )?
+            && matches_retained_usage(&transaction, &candidate, address, report)?
         {
-            (candidate.turn_count, candidate.mutation, observed_elapsed_ms)
+            (
+                candidate.turn_count,
+                candidate.mutation,
+                observed_elapsed_ms,
+            )
         } else {
             let (metrics, count) = load_metrics_with_turn_count(&transaction, &exchange_id)?;
-            (count, metrics.prepare_usage_report(address, report)?,
-             observed_elapsed_ms.max(metrics.observed_elapsed_ms))
+            (
+                count,
+                metrics.prepare_usage_report(address, report)?,
+                observed_elapsed_ms.max(metrics.observed_elapsed_ms),
+            )
         };
         let Some(mutation) = mutation else {
             return Ok(SettledUsage::Duplicate);
@@ -270,7 +277,15 @@ fn write_usage_mutation(
     mutation: &UsageMutation,
 ) -> Result<()> {
     let (position, previous, report) = mutation.record();
-    write_report(connection, exchange_id, turn_id, elapsed_ms, position, previous, report)?;
+    write_report(
+        connection,
+        exchange_id,
+        turn_id,
+        elapsed_ms,
+        position,
+        previous,
+        report,
+    )?;
     advance_fingerprint(connection, exchange_id, elapsed_ms, mutation.fingerprints())
 }
 
@@ -282,17 +297,24 @@ fn matches_retained_usage(
 ) -> Result<bool> {
     let turn_count: i64 = connection.query_row(
         "SELECT coalesce(max(ordinal)+1,0) FROM exchange_turn_header WHERE exchange_id=?1",
-        [&candidate.exchange_id], |row| row.get(0),
+        [&candidate.exchange_id],
+        |row| row.get(0),
     )?;
     if turn_count != i64::try_from(candidate.turn_count)? {
         return Ok(false);
     }
-    let durable: Option<(i64, String)> = connection.query_row(
-        "SELECT position,payload FROM exchange_usage_report
+    let durable: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT position,payload FROM exchange_usage_report
          WHERE exchange_id=?1 AND turn_id=?2 AND report_id=?3",
-        params![candidate.exchange_id, candidate.turn_id, received.report_id().as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+            params![
+                candidate.exchange_id,
+                candidate.turn_id,
+                received.report_id().as_str()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     let Some((stored_position, payload)) = durable else {
         return Ok(candidate.mutation.as_ref().is_some_and(|mutation| {
             let (_, previous, merged) = mutation.record();
@@ -307,8 +329,10 @@ fn matches_retained_usage(
     let stored_position = usize::try_from(stored_position)?;
     Ok(candidate.mutation.as_ref().is_some_and(|mutation| {
         let (position, retained, next) = mutation.record();
-        mutation.address() == address && position == stored_position
-            && retained == Some(&previous) && next == &merged
+        mutation.address() == address
+            && position == stored_position
+            && retained == Some(&previous)
+            && next == &merged
     }))
 }
 
@@ -335,9 +359,17 @@ pub(super) fn advance_fingerprint(
         "UPDATE exchange_usage_fingerprint
          SET fingerprint=?3,observed_elapsed_ms=max(observed_elapsed_ms,?4)
          WHERE exchange_id=?1 AND (fingerprint=?2 OR fingerprint=?3)",
-        params![exchange_id, previous.0.as_slice(), next.0.as_slice(), i64::try_from(elapsed_ms)?],
+        params![
+            exchange_id,
+            previous.0.as_slice(),
+            next.0.as_slice(),
+            i64::try_from(elapsed_ms)?
+        ],
     )?;
-    ensure!(updated == 1, "usage changed its durable accounting predecessor");
+    ensure!(
+        updated == 1,
+        "usage changed its durable accounting predecessor"
+    );
     Ok(())
 }
 
@@ -437,15 +469,18 @@ fn load_metrics_with_turn_count(
     connection: &Connection,
     exchange_id: &str,
 ) -> Result<(ExchangeMetrics, usize)> {
-    let payload: String = connection.query_row(
-        "SELECT json_object('id',id,'session_id',session_id,'agent_id',agent_id,
+    let payload: String = connection
+        .query_row(
+            "SELECT json_object('id',id,'session_id',session_id,'agent_id',agent_id,
                        'turn_format',json_extract(payload,'$.turn_format'),
                        'usage_format',json_extract(payload,'$.usage_format'),
                        'completion_format',json_extract(payload,'$.completion_format'),
                        'metrics',json_extract(payload,'$.metrics'))
          FROM exchange_record WHERE id=?1",
-        [exchange_id], |row| row.get(0),
-    ).context("accounting owner disappeared")?;
+            [exchange_id],
+            |row| row.get(0),
+        )
+        .context("accounting owner disappeared")?;
     hydrate_metrics(connection, exchange_id, super::decode(&payload)?)
 }
 
@@ -455,13 +490,18 @@ fn hydrate_metrics(
     mut header: Value,
 ) -> Result<(ExchangeMetrics, usize)> {
     super::history_message::hydrate_accounting_turns(connection, &mut header)?;
-    let turn_count = header["turn"].as_array().context("stored exchange has no turns")?.len();
+    let turn_count = header["turn"]
+        .as_array()
+        .context("stored exchange has no turns")?
+        .len();
     let Value::Object(mut accounting) = header else {
         anyhow::bail!("hydrated accounting is not an object");
     };
     hydrate_usage(connection, exchange_id, &mut accounting, false)?;
     let mut metrics = serde_json::from_value(
-        accounting.remove("metrics").context("stored exchange has no metrics")?,
+        accounting
+            .remove("metrics")
+            .context("stored exchange has no metrics")?,
     )?;
     verify_fingerprint(connection, exchange_id, &mut metrics)?;
     Ok((metrics, turn_count))
@@ -560,7 +600,10 @@ fn hydrate_usage(
                 let parsed = text
                     .parse::<u64>()
                     .context("stored completion duration is not a u64")?;
-                ensure!(parsed.to_string() == text, "stored completion duration is not canonical");
+                ensure!(
+                    parsed.to_string() == text,
+                    "stored completion duration is not canonical"
+                );
                 Ok(Value::from(parsed))
             })
             .transpose()?;
@@ -610,33 +653,47 @@ mod tests {
         Ok(exchange)
     }
 
-    fn start_usage_turn(store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress, at: i64) -> Result<()> {
+    fn start_usage_turn(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+        at: i64,
+    ) -> Result<()> {
         if !store.uses_event_history() {
             return exchange.start_turn(address.clone(), at);
         }
         super::super::test::seed_event_turn_request(store, &address.scope, at)?;
-        let start = exchange.observe_provider_evidence(
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
-            },
-            at,
-            Vec::new(),
-        )?.turn_start.context("missing usage owner start")?;
+        let start = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
+                },
+                at,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("missing usage owner start")?;
         assert!(store.save_native_turn_start(exchange, &start)?);
         Ok(())
     }
 
     fn finish_indexed_usage_turn(
-        store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress,
-        outcome: crate::turn::TurnOutcome, at: i64,
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+        outcome: crate::turn::TurnOutcome,
+        at: i64,
     ) -> Result<()> {
         let receipt = crate::provider::test_support::completed_turn(
-            address.scope.clone(), forge_provider_api::TurnResult::new(outcome, at, None, vec![], vec![], None)?,
+            address.scope.clone(),
+            forge_provider_api::TurnResult::new(outcome, at, None, vec![], vec![], None)?,
         )?;
-        let terminal = exchange.prepare_terminal_turn(address, &receipt, at)?.context("missing usage owner finish")?;
+        let terminal = exchange
+            .prepare_terminal_turn(address, &receipt, at)?
+            .context("missing usage owner finish")?;
         store.save_terminal_turn(exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
         Ok(())
@@ -646,21 +703,30 @@ mod tests {
         exchange.finish(crate::exchange::ExchangeOutcome::Complete, 45)?;
         if store.uses_event_history() {
             store.save_event_exchange_close(exchange)?;
-            *exchange = store.load_exchange(&exchange.id)?.context("missing durable usage owner")?;
+            *exchange = store
+                .load_exchange(&exchange.id)?
+                .context("missing durable usage owner")?;
         } else {
             store.save_exchange(exchange)?;
         }
         Ok(())
     }
 
-    fn break_source_history(store: &SqliteStore, connection: &Connection, exchange_id: &str) -> Result<()> {
+    fn break_source_history(
+        store: &SqliteStore,
+        connection: &Connection,
+        exchange_id: &str,
+    ) -> Result<()> {
         if store.uses_event_history() {
             connection.execute(
                 "UPDATE session_event SET details = '{}' WHERE exchange_id = ?1 AND kind = 'exchange_opened'",
                 [exchange_id],
             )?;
         } else {
-            connection.execute("DELETE FROM exchange_source_order WHERE exchange_id = ?1", [exchange_id])?;
+            connection.execute(
+                "DELETE FROM exchange_source_order WHERE exchange_id = ?1",
+                [exchange_id],
+            )?;
         }
         assert!(store.load_exchange(exchange_id).is_err());
         Ok(())
@@ -696,7 +762,9 @@ mod tests {
             SettledUsage::Unresolved
         ));
 
-        let outcome = crate::turn::TurnOutcome::Completed { stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal };
+        let outcome = crate::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        };
         if store.uses_event_history() {
             finish_indexed_usage_turn(&mut store, &mut exchange, &address, outcome, 44)?;
         } else {
@@ -770,8 +838,11 @@ mod tests {
 
         let prior_id = UsageReportId::new("prior")?;
         let prior = TurnUsageReport::timing(prior_id.clone(), 43, 7);
-        let SettledUsage::Committed { elapsed_ms, mutation, .. } =
-            store.save_settled_usage(&exchange.session_id, &first, &prior, 50, None)?
+        let SettledUsage::Committed {
+            elapsed_ms,
+            mutation,
+            ..
+        } = store.save_settled_usage(&exchange.session_id, &first, &prior, 50, None)?
         else {
             anyhow::bail!("prior usage was not committed");
         };
@@ -788,15 +859,25 @@ mod tests {
         let late = TurnUsageReport::timing(UsageReportId::new("late")?, 51, 2);
         let stale = candidate(&exchange, &late)?;
         let amendment = TurnUsageReport::tokens(
-            prior_id, None, 43, Some(TokenUsage { output: Some(17), ..Default::default() }),
-            None, None,
+            prior_id,
+            None,
+            43,
+            Some(TokenUsage {
+                output: Some(17),
+                ..Default::default()
+            }),
+            None,
+            None,
         )?;
         assert!(matches!(
             store.save_settled_usage(&exchange.session_id, &first, &amendment, 52, None)?,
             SettledUsage::Committed { .. }
         ));
-        let SettledUsage::Committed { elapsed_ms, mutation, .. } =
-            store.save_settled_usage(&exchange.session_id, &target, &late, 53, Some(stale))?
+        let SettledUsage::Committed {
+            elapsed_ms,
+            mutation,
+            ..
+        } = store.save_settled_usage(&exchange.session_id, &target, &late, 53, Some(stale))?
         else {
             anyhow::bail!("stale retained usage did not recover");
         };
@@ -821,8 +902,11 @@ mod tests {
         }
         let next = TurnUsageReport::timing(UsageReportId::new("next")?, 54, 3);
         let retained = candidate(&exchange, &next)?;
-        let SettledUsage::Committed { elapsed_ms, mutation, .. } =
-            store.save_settled_usage(&exchange.session_id, &target, &next, 55, Some(retained))?
+        let SettledUsage::Committed {
+            elapsed_ms,
+            mutation,
+            ..
+        } = store.save_settled_usage(&exchange.session_id, &target, &next, 55, Some(retained))?
         else {
             anyhow::bail!("certified usage was not committed");
         };
@@ -831,10 +915,18 @@ mod tests {
             let details: String = store.connection().query_row(
                 "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
                  AND turn_id = ?3 AND item_id = ?4 AND kind = 'turn_usage'",
-                params![exchange.session_id, exchange.id, target.scope.turn_id.as_str(), next.report_id().as_str()],
+                params![
+                    exchange.session_id,
+                    exchange.id,
+                    target.scope.turn_id.as_str(),
+                    next.report_id().as_str()
+                ],
                 |row| row.get(0),
             )?;
-            assert_eq!(serde_json::from_str::<Value>(&details)?["report"], serde_json::to_value(&next)?);
+            assert_eq!(
+                serde_json::from_str::<Value>(&details)?["report"],
+                serde_json::to_value(&next)?
+            );
         } else {
             assert_eq!(
                 load_fingerprint(store.connection(), &exchange.id)?.0,
@@ -842,8 +934,13 @@ mod tests {
             );
         }
         assert!(matches!(
-            store.save_settled_usage(&exchange.session_id, &target, &next, 56,
-                Some(candidate(&exchange, &next)?))?,
+            store.save_settled_usage(
+                &exchange.session_id,
+                &target,
+                &next,
+                56,
+                Some(candidate(&exchange, &next)?)
+            )?,
             SettledUsage::Duplicate
         ));
         Ok(())
@@ -861,7 +958,10 @@ mod tests {
                 "SELECT count(*) FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'turn_usage'",
                 params![exchange.session_id, exchange.id], |row| row.get(0),
             )?;
-            assert_eq!(reports, 0, "turn admission should not create accounting evidence");
+            assert_eq!(
+                reports, 0,
+                "turn admission should not create accounting evidence"
+            );
         } else {
             store.save_exchange(&exchange)?;
             let header: String = store.connection().query_row(
@@ -906,14 +1006,25 @@ mod tests {
         )?;
         let amendment = observe(&mut exchange, TurnUsageReport::timing(id, 42, 7))?;
         let error = store.save_usage_report(&exchange, &amendment).unwrap_err();
-        let missing_predecessor = if store.uses_event_history() { "durable predecessor" } else { "no predecessor" };
+        let missing_predecessor = if store.uses_event_history() {
+            "durable predecessor"
+        } else {
+            "no predecessor"
+        };
         assert!(error.to_string().contains(missing_predecessor), "{error:#}");
         store.save_usage_report(&exchange, &first)?;
         store.save_usage_report(&exchange, &amendment)?;
         store.save_usage_report(&exchange, &amendment)?;
         let error = store.save_usage_report(&exchange, &first).unwrap_err();
-        let conflicting_predecessor = if store.uses_event_history() { "durable predecessor" } else { "conflicting predecessor" };
-        assert!(error.to_string().contains(conflicting_predecessor), "{error:#}");
+        let conflicting_predecessor = if store.uses_event_history() {
+            "durable predecessor"
+        } else {
+            "conflicting predecessor"
+        };
+        assert!(
+            error.to_string().contains(conflicting_predecessor),
+            "{error:#}"
+        );
         drop(store);
 
         let reopened = SqliteStore::read_only(root.path())?;

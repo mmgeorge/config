@@ -135,22 +135,27 @@ pub(super) fn prepare(
         InputSubmissionTarget::Plan { .. }
         | InputSubmissionTarget::Interaction { .. }
         | InputSubmissionTarget::PlanReview { .. } => {
-            let replay = services.questions.has_clarification_operation(&operation.id)
+            let replay = services
+                .questions
+                .has_clarification_operation(&operation.id)
                 .map_err(InputCommandFailure::Domain)?;
-            if !replay && !is_current(
-                &services.root,
-                services.observer.session_id(),
-                target,
-                false,
-            )
-            .map_err(InputCommandFailure::Domain)?
+            if !replay
+                && !is_current(
+                    &services.root,
+                    services.observer.session_id(),
+                    target,
+                    false,
+                )
+                .map_err(InputCommandFailure::Domain)?
             {
                 return Err(reject());
             }
             message.purpose = InputPurpose::Clarification {
                 target: target.clone(),
             };
-            services.questions.submit_targeted_clarification(&operation.id, message)
+            services
+                .questions
+                .submit_targeted_clarification(&operation.id, message)
                 .map_err(InputCommandFailure::Domain)?;
             Ok(true)
         }

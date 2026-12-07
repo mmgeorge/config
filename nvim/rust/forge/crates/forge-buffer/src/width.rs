@@ -227,9 +227,13 @@ impl LayoutWidth<'_> {
         skip: usize,
         rows: usize,
     ) -> Result<WrappedRowPreview, ContractError> {
-        let length = text.row_byte_count(row).ok_or(ContractError("preview row is outside text"))?;
+        let length = text
+            .row_byte_count(row)
+            .ok_or(ContractError("preview row is outside text"))?;
         if text.row_boundary(row, skip) != Some(true) {
-            return Err(ContractError("preview starts outside the row or splits UTF-8"));
+            return Err(ContractError(
+                "preview starts outside the row or splits UTF-8",
+            ));
         }
         let remaining = length - skip;
         // Grow the sample until the measurement proves that the unseen suffix cannot
@@ -240,7 +244,9 @@ impl LayoutWidth<'_> {
             while text.row_boundary(row, end) != Some(true) {
                 end -= 1;
             }
-            let prefix = text.row_prefix(row, end).expect("validated sample boundary");
+            let prefix = text
+                .row_prefix(row, end)
+                .expect("validated sample boundary");
             let prefix = &prefix[skip..];
             let indentation_end = prefix.len() - prefix.trim_start().len();
             let indentation = self.cells(&prefix[..indentation_end], 0)?;
@@ -252,7 +258,12 @@ impl LayoutWidth<'_> {
             let stable = sealed && indentation_end < prefix.len();
             if end == length || stable {
                 let end = skip + retained;
-                return Ok(WrappedRowPreview { end, rows: used, more: end < length, stable });
+                return Ok(WrappedRowPreview {
+                    end,
+                    rows: used,
+                    more: end < length,
+                    stable,
+                });
             }
             sample = sample.saturating_mul(2).min(remaining);
         }
@@ -293,7 +304,8 @@ impl LayoutWidth<'_> {
                     if display_rows == rows {
                         // Future bytes can change an unfinished word's width or its
                         // final grapheme. A known following character seals this grapheme.
-                        let stable = complete || (!premeasure && index + cluster.len() < part.len());
+                        let stable =
+                            complete || (!premeasure && index + cluster.len() < part.len());
                         return Ok((offset, display_rows, stable));
                     }
                     display_rows += 1;
@@ -496,7 +508,10 @@ mod tests {
         let layout = LayoutWidth::from(&profile).inset(3);
         assert_eq!(layout.columns(), 5);
         assert_eq!(layout.cells("\tx·", 0)?, 7);
-        let narrowed = WidthProfile { columns: 5, ..profile.clone() };
+        let narrowed = WidthProfile {
+            columns: 5,
+            ..profile.clone()
+        };
         assert_eq!(
             layout.wrap_plain("\tx· example", 2)?,
             narrowed.wrap_plain("\tx· example", 2)?,
@@ -507,17 +522,28 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_preview_seals_only_after_its_word_or_grapheme_is_complete() -> Result<(), ContractError> {
-        let profile = WidthProfile { columns: 4, ..WidthProfile::default() };
+    fn wrapped_preview_seals_only_after_its_word_or_grapheme_is_complete()
+    -> Result<(), ContractError> {
+        let profile = WidthProfile {
+            columns: 4,
+            ..WidthProfile::default()
+        };
         for (initial, deltas, stable) in [
-            ("ab 👩", &["\u{200d}", "💻", " "][..], &[false, false, false, true][..]),
+            (
+                "ab 👩",
+                &["\u{200d}", "💻", " "][..],
+                &[false, false, false, true][..],
+            ),
             ("aaa❤", &["\u{fe0f}", "b"][..], &[false, false, true][..]),
         ] {
             let mut source = initial.to_owned();
             let mut text = BufferText::from_rows([initial])?;
             for (index, sealed) in stable.iter().copied().enumerate() {
                 let preview = profile.wrapped_row_preview(&text, 0, 0, 1)?;
-                assert_eq!((preview.end, preview.rows), profile.wrapped_prefix(&source, 1, 0)?);
+                assert_eq!(
+                    (preview.end, preview.rows),
+                    profile.wrapped_prefix(&source, 1, 0)?
+                );
                 assert_eq!(preview.stable, sealed, "{source:?}");
                 if let Some(&delta) = deltas.get(index) {
                     text = text.append_to_last_row(BufferText::from_rows([delta])?)?;

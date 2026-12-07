@@ -46,9 +46,17 @@ impl WriteScopeDrain {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let state = self.0.state.lock().map_err(|_| anyhow!("tool deadline lock poisoned"))?;
-                if state.permission_calls == 0 && state.approved.is_empty()
-                    && state.tools.values().all(|tool| matches!(tool, ToolDeadline::Finished))
+                let state = self
+                    .0
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                if state.permission_calls == 0
+                    && state.approved.is_empty()
+                    && state
+                        .tools
+                        .values()
+                        .all(|tool| matches!(tool, ToolDeadline::Finished))
                 {
                     return Ok(());
                 }
@@ -60,7 +68,11 @@ impl WriteScopeDrain {
 
 impl Drop for WriteScopeDrain {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).permission_drain = false;
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_drain = false;
     }
 }
 
@@ -81,7 +93,11 @@ impl PermissionCall {
 
 impl Drop for PermissionCall {
     fn drop(&mut self) {
-        let mut state = self.watchdog.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .watchdog
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.permission_calls -= 1;
         let finished = self.item.as_ref().is_some_and(|item_id| {
             let address = ToolAddress {
@@ -95,7 +111,9 @@ impl Drop for PermissionCall {
             matches!(state.tools.get(&address), Some(ToolDeadline::Finished))
         });
         if self.allowed && !finished && !state.foreground_finished && !state.idle_retired {
-            state.approved.insert((self.scope.clone(), self.item.take()));
+            state
+                .approved
+                .insert((self.scope.clone(), self.item.take()));
         }
         drop(state);
         self.watchdog.changed.notify_waiters();
@@ -248,8 +266,14 @@ fn timeout_label(duration: Duration) -> String {
 impl ToolWatchdog {
     /// Stop admitting callbacks racing with a write-scope restart.
     pub(crate) fn drain_write_scope(self: &Arc<Self>) -> Result<WriteScopeDrain> {
-        let mut state = self.state.lock().map_err(|_| anyhow!("tool deadline lock poisoned"))?;
-        anyhow::ensure!(!state.permission_drain, "write-scope drain already owns this turn");
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+        anyhow::ensure!(
+            !state.permission_drain,
+            "write-scope drain already owns this turn"
+        );
         state.permission_drain = true;
         Ok(WriteScopeDrain(self.clone()))
     }
@@ -260,7 +284,10 @@ impl ToolWatchdog {
         scope: &super::InvocationScope,
         subject: &forge_provider_api::permissions::PermissionSubject,
     ) -> Result<Option<PermissionCall>> {
-        let mut state = self.state.lock().map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
         if state.permission_drain {
             return Ok(None);
         }
@@ -269,7 +296,12 @@ impl ToolWatchdog {
             forge_provider_api::permissions::PermissionSubject::Unattached => None,
         };
         state.permission_calls += 1;
-        Ok(Some(PermissionCall { watchdog: self.clone(), scope: scope.clone(), item, allowed: false }))
+        Ok(Some(PermissionCall {
+            watchdog: self.clone(),
+            scope: scope.clone(),
+            item,
+            allowed: false,
+        }))
     }
 
     /// Create an invocation tracker with a required, finite execution deadline.
@@ -411,7 +443,9 @@ impl ToolWatchdog {
                 | ItemCompletion::FileChange(_)
                 | ItemCompletion::ToolCall(_),
             ) => {
-                state.approved.remove(&(address.turn.scope.clone(), Some(address.item_id.clone())));
+                state
+                    .approved
+                    .remove(&(address.turn.scope.clone(), Some(address.item_id.clone())));
                 state.tools.insert(address, ToolDeadline::Finished);
             }
             ItemEvent::Tool {
@@ -857,27 +891,40 @@ mod tests {
         let watchdog = Arc::new(watchdog()?);
         let tool = address("approved");
         let subject = PermissionSubject::Tool(tool.item_id.clone());
-        let mut existing = watchdog.permission_call(&tool.turn.scope, &subject)?.unwrap();
+        let mut existing = watchdog
+            .permission_call(&tool.turn.scope, &subject)?
+            .unwrap();
         let drain = watchdog.drain_write_scope()?;
-        assert!(watchdog.permission_call(&tool.turn.scope, &subject)?.is_none());
+        assert!(
+            watchdog
+                .permission_call(&tool.turn.scope, &subject)?
+                .is_none()
+        );
         let mut settled = Box::pin(drain.settled());
         assert!(futures_util::poll!(settled.as_mut()).is_pending());
         existing.allow();
         drop(existing);
         assert!(futures_util::poll!(settled.as_mut()).is_pending());
         watchdog.observe(&requested(&tool, TestTool::Tool, serde_json::json!({})))?;
-        watchdog.observe(&item(&tool, ItemEvent::Completed(ItemCompletion::ToolCall(
-            forge_provider_api::ToolCompletion {
-                outcome: forge_provider_api::ToolOutcome::Succeeded,
-                descriptor: None,
-                output: None,
-                changes: Default::default(),
-            },
-        ))))?;
+        watchdog.observe(&item(
+            &tool,
+            ItemEvent::Completed(ItemCompletion::ToolCall(
+                forge_provider_api::ToolCompletion {
+                    outcome: forge_provider_api::ToolOutcome::Succeeded,
+                    descriptor: None,
+                    output: None,
+                    changes: Default::default(),
+                },
+            )),
+        ))?;
         assert!(futures_util::poll!(settled.as_mut()).is_ready());
         drop(settled);
         drop(drain);
-        assert!(watchdog.permission_call(&tool.turn.scope, &subject)?.is_some());
+        assert!(
+            watchdog
+                .permission_call(&tool.turn.scope, &subject)?
+                .is_some()
+        );
         Ok(())
     }
 

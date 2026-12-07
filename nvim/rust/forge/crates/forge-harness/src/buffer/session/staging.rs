@@ -12,7 +12,10 @@ use super::tests::{StagedContent, StagedInput};
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
 use crate::exchange::command::AdmittedPrompt;
 use crate::exchange::{Exchange, ExchangeInput, InputIntent};
-use crate::input::{InputDelivery, InputIntent as QueueIntent, InputMessage, InputPurpose, InputRoute, InputSnapshot, UserInputContent};
+use crate::input::{
+    InputDelivery, InputIntent as QueueIntent, InputMessage, InputPurpose, InputRoute,
+    InputSnapshot, UserInputContent,
+};
 use crate::timeline::{
     TimelineEntry,
     stream::{EntryDetail, EntryPublication, TimelineOperation, TimelineStream},
@@ -68,7 +71,12 @@ impl From<&ExchangeInput> for WaitingInput {
 
 fn awaits_steer_echo(input: &ExchangeInput) -> bool {
     input.is_awaiting_consumption()
-        && matches!(&input.intent, InputIntent::User { content: UserInputContent::UserText { .. } })
+        && matches!(
+            &input.intent,
+            InputIntent::User {
+                content: UserInputContent::UserText { .. }
+            }
+        )
 }
 
 impl Staging {
@@ -91,7 +99,8 @@ impl Staging {
     }
 
     pub(super) fn has_awaiting_steer(&self, exchange: &str) -> bool {
-        self.waiting_by_exchange.get(exchange)
+        self.waiting_by_exchange
+            .get(exchange)
             .is_some_and(|waiting| waiting.iter().any(|input| input.awaiting_echo))
     }
 
@@ -108,15 +117,28 @@ impl Staging {
         for operation in operations {
             match operation {
                 TimelineOperation::Replace {
-                    entry: EntryPublication { id, accepted_input: Some(input), .. }, ..
+                    entry:
+                        EntryPublication {
+                            id,
+                            accepted_input: Some(input),
+                            ..
+                        },
+                    ..
                 } => {
                     let TimelineEntry::Exchange { exchange, .. } =
                         timeline.entry(id).expect("retained input owner")
                     else {
                         unreachable!("an accepted input requires a root exchange");
                     };
-                    let prompt = exchange.input_node(&input.id).expect("published input node");
-                    dirty |= self.record_input_acceptance(id, exchange, prompt, &mut previous_visibility);
+                    let prompt = exchange
+                        .input_node(&input.id)
+                        .expect("published input node");
+                    dirty |= self.record_input_acceptance(
+                        id,
+                        exchange,
+                        prompt,
+                        &mut previous_visibility,
+                    );
                 }
                 TimelineOperation::Replace { entry, .. } if !entry.adopted_inputs.is_empty() => {
                     let TimelineEntry::Exchange { exchange, .. } =
@@ -127,16 +149,26 @@ impl Staging {
                     for id in &entry.adopted_inputs {
                         let prompt = exchange.input_node(id).expect("published steering row");
                         dirty |= self.record_input_acceptance(
-                            &entry.id, exchange, prompt, &mut previous_visibility,
+                            &entry.id,
+                            exchange,
+                            prompt,
+                            &mut previous_visibility,
                         );
                     }
                 }
                 TimelineOperation::Replace {
-                    entry: EntryPublication { id, consumed_inputs: Some(input), .. }, ..
+                    entry:
+                        EntryPublication {
+                            id,
+                            consumed_inputs: Some(input),
+                            ..
+                        },
+                    ..
                 } => {
                     if let Some(waiting) = self.waiting_by_exchange.get_mut(id) {
                         let count = waiting.len();
-                        let consumed: HashSet<&str> = input.ids.iter().map(String::as_str).collect();
+                        let consumed: HashSet<&str> =
+                            input.ids.iter().map(String::as_str).collect();
                         waiting.retain(|row| !consumed.contains(row.id.as_str()));
                         dirty |= waiting.len() != count;
                         if waiting.is_empty() {
@@ -166,7 +198,10 @@ impl Staging {
                 _ => None,
             };
             if !settled.contains(owner) {
-                let inputs = exchange.into_iter().flat_map(history_inputs).collect::<HashSet<_>>();
+                let inputs = exchange
+                    .into_iter()
+                    .flat_map(history_inputs)
+                    .collect::<HashSet<_>>();
                 self.replace_inputs(owner, inputs, &mut previous_visibility);
             }
             dirty |= self.refresh_waiting(owner, exchange);
@@ -177,10 +212,22 @@ impl Staging {
 
     /// Keep the input ownership of an exchange now represented by a saved summary.
     pub(super) fn retain_summary_inputs(&mut self, owner: &str, blocks: &[BufferBlock]) {
-        let mut inputs = self.inputs_by_exchange.get(owner).cloned().unwrap_or_default();
-        inputs.extend(blocks.iter().filter_map(|block| block.metadata.prompt_input_id.clone()));
+        let mut inputs = self
+            .inputs_by_exchange
+            .get(owner)
+            .cloned()
+            .unwrap_or_default();
+        inputs.extend(
+            blocks
+                .iter()
+                .filter_map(|block| block.metadata.prompt_input_id.clone()),
+        );
         let mut previous = HashMap::new();
-        self.replace_inputs(owner, inputs.iter().map(String::as_str).collect(), &mut previous);
+        self.replace_inputs(
+            owner,
+            inputs.iter().map(String::as_str).collect(),
+            &mut previous,
+        );
         self.indexed_visibility_changed |= self.finish_visibility_change(previous);
     }
 
@@ -217,13 +264,23 @@ impl Staging {
         prompt: &ExchangeInput,
         previous_visibility: &mut HashMap<String, bool>,
     ) -> bool {
-        if self.inputs_by_exchange.entry(owner.to_owned()).or_default().insert(prompt.id.clone()) {
+        if self
+            .inputs_by_exchange
+            .entry(owner.to_owned())
+            .or_default()
+            .insert(prompt.id.clone())
+        {
             let count = self.input_owner_count.entry(prompt.id.clone()).or_default();
-            previous_visibility.entry(prompt.id.clone()).or_insert(*count != 0);
+            previous_visibility
+                .entry(prompt.id.clone())
+                .or_insert(*count != 0);
             *count += 1;
         }
         if exchange.input_waits_in_status(prompt) {
-            self.waiting_by_exchange.entry(owner.to_owned()).or_default().push(prompt.into());
+            self.waiting_by_exchange
+                .entry(owner.to_owned())
+                .or_default()
+                .push(prompt.into());
             return true;
         }
         false
@@ -305,15 +362,22 @@ impl Staging {
             .waiting_by_exchange
             .get(owner)
             .map_or(&[][..], Vec::as_slice);
-        if before.len() == next.len() && before.iter().zip(&next).all(|(before, after)| {
-            before.id == after.id && before.text == after.text && before.awaiting_echo == awaits_steer_echo(after)
-        }) {
+        if before.len() == next.len()
+            && before.iter().zip(&next).all(|(before, after)| {
+                before.id == after.id
+                    && before.text == after.text
+                    && before.awaiting_echo == awaits_steer_echo(after)
+            })
+        {
             return false;
         }
         if next.is_empty() {
             self.waiting_by_exchange.remove(owner);
         } else {
-            self.waiting_by_exchange.insert(owner.to_owned(), next.into_iter().map(WaitingInput::from).collect());
+            self.waiting_by_exchange.insert(
+                owner.to_owned(),
+                next.into_iter().map(WaitingInput::from).collect(),
+            );
         }
         true
     }
@@ -441,9 +505,13 @@ impl PendingInputRows {
         let mut applied_ids = HashSet::new();
         for message in &input.messages {
             applied_ids.insert(message.id.clone());
-            let question_reply = matches!(message.purpose, InputPurpose::Question { .. } | InputPurpose::Clarification { .. });
+            let question_reply = matches!(
+                message.purpose,
+                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
+            );
             if (!question_reply && !matches!(message.purpose, InputPurpose::User))
-                || message.delivery() == InputDelivery::Accepted || message.resend_unsettled()
+                || message.delivery() == InputDelivery::Accepted
+                || message.resend_unsettled()
             {
                 continue;
             }
@@ -451,8 +519,11 @@ impl PendingInputRows {
                 && message.route() == Some(InputRoute::Steering);
             let destination = if claimed_steer && !question_reply {
                 Some(InputRoute::Steering)
-            } else if question_reply || input.suspended || message.reservation().is_some()
-                || message.error().is_some() || message.intent == QueueIntent::Queue
+            } else if question_reply
+                || input.suspended
+                || message.reservation().is_some()
+                || message.error().is_some()
+                || message.intent == QueueIntent::Queue
             {
                 Some(InputRoute::Turn)
             } else if message.delivery() == InputDelivery::Delivering {
@@ -461,7 +532,10 @@ impl PendingInputRows {
                 automatic_route
             };
             if let Some(destination) = destination {
-                rows.push(destination, PresentedInput::from_message(message, question_reply));
+                rows.push(
+                    destination,
+                    PresentedInput::from_message(message, question_reply),
+                );
             }
         }
         for prompt in admitted {
@@ -474,10 +548,16 @@ impl PendingInputRows {
                 automatic_route
             };
             if let Some(destination) = destination {
-                rows.push(destination, PresentedInput {
-                    id: Some(prompt.id), text: prompt.text, failed: false,
-                    failure_notice: None, question_reply: false,
-                });
+                rows.push(
+                    destination,
+                    PresentedInput {
+                        id: Some(prompt.id),
+                        text: prompt.text,
+                        failed: false,
+                        failure_notice: None,
+                        question_reply: false,
+                    },
+                );
             }
         }
         (!rows.queue.is_empty() || !rows.steering.is_empty()).then_some(rows)
@@ -525,7 +605,11 @@ impl PresentedInput {
     fn from_message(message: &InputMessage, question_reply: bool) -> Self {
         let error = message.error();
         let text = if let Some(error) = error {
-            let label = if message.delivery() == InputDelivery::Unknown { "delivery unknown" } else { "failed" };
+            let label = if message.delivery() == InputDelivery::Unknown {
+                "delivery unknown"
+            } else {
+                "failed"
+            };
             format!("[{label}] {} — {error}", message.text)
         } else if message.reservation().is_some() {
             format!("[editing] {}", message.text)
@@ -535,8 +619,11 @@ impl PresentedInput {
             message.text.clone()
         };
         Self {
-            id: Some(message.id.clone()), text, failed: error.is_some(),
-            failure_notice: error.map(str::to_owned), question_reply,
+            id: Some(message.id.clone()),
+            text,
+            failed: error.is_some(),
+            failure_notice: error.map(str::to_owned),
+            question_reply,
         }
     }
 
@@ -583,11 +670,12 @@ impl PresentedInput {
 }
 
 fn history_inputs(exchange: &Exchange) -> impl Iterator<Item = &str> {
-    exchange
-        .input_message_id
-        .iter()
-        .map(String::as_str)
-        .chain(exchange.input_nodes().filter(|input| !input.is_check_result()).map(|input| input.id.as_str()))
+    exchange.input_message_id.iter().map(String::as_str).chain(
+        exchange
+            .input_nodes()
+            .filter(|input| !input.is_check_result())
+            .map(|input| input.id.as_str()),
+    )
 }
 
 fn queue_heading(paused: Option<&str>) -> Cow<'_, str> {

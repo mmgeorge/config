@@ -24,7 +24,10 @@ impl super::SqliteStore {
         if indexed {
             // The native terminal transaction already owns checkpoint and clock evidence.
             super::event_store::record_host_file_change(
-                &transaction, exchange, edit, crate::provider::retry::now_ms(),
+                &transaction,
+                exchange,
+                edit,
+                crate::provider::retry::now_ms(),
             )?;
             transaction.commit()?;
             return Ok(());
@@ -33,7 +36,11 @@ impl super::SqliteStore {
             .then_some(exchange.provider_checkpoint_id.as_deref())
             .flatten();
         write_file_change(
-            &transaction, exchange, edit, exchange.host_file_changes.len(), checkpoint,
+            &transaction,
+            exchange,
+            edit,
+            exchange.host_file_changes.len(),
+            checkpoint,
         )?;
         if retain_completion {
             let updated = transaction.execute(
@@ -57,11 +64,15 @@ pub(super) fn write_completion_file_changes(
     edits: &[HostFileChangeEdit],
 ) -> Result<()> {
     let appended = |edit: &HostFileChangeEdit| matches!(edit, HostFileChangeEdit::Append { .. });
-    let previous_count = exchange.host_file_changes.len()
+    let previous_count = exchange
+        .host_file_changes
+        .len()
         .checked_sub(edits.iter().filter(|edit| appended(edit)).count())
         .context("invalid host file completion boundary")?;
     // Correlate the retained prefix first so each append compares its final predecessor.
-    for edit in edits.iter().filter(|edit| !appended(edit))
+    for edit in edits
+        .iter()
+        .filter(|edit| !appended(edit))
         .chain(edits.iter().filter(|edit| appended(edit)))
     {
         write_file_change(connection, exchange, *edit, previous_count, None)?;
@@ -212,7 +223,10 @@ mod tests {
         };
         let first = effect("first")?;
         let last = effect("last")?;
-        let record = |exchange: &mut Exchange, store: &mut super::super::SqliteStore, change: &HostFileChange| -> Result<()> {
+        let record = |exchange: &mut Exchange,
+                      store: &mut super::super::SqliteStore,
+                      change: &HostFileChange|
+         -> Result<()> {
             assert!(exchange.commit_host_file_change(change, |current, edit| {
                 store.save_addressed_host_file_change(current, edit, false)
             })?);
@@ -227,35 +241,59 @@ mod tests {
         };
         if indexed {
             store.save_event_exchange_opening(&exchange)?;
-            let error = exchange.commit_host_file_change(&first, |current, edit| {
-                store.save_addressed_host_file_change(current, edit, false)
-            }).unwrap_err();
+            let error = exchange
+                .commit_host_file_change(&first, |current, edit| {
+                    store.save_addressed_host_file_change(current, edit, false)
+                })
+                .unwrap_err();
             assert!(format!("{error:#}").contains("no original admitted invocation"));
             assert!(exchange.host_file_changes.is_empty());
             super::super::test::seed_event_turn_request(&store, &address.scope, 29)?;
             record(&mut exchange, &mut store, &first)?;
-            let start = exchange.observe_provider_evidence(
-                &scope, &forge_provider_api::ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(30)),
-                }, 30, Vec::new(),
-            )?.turn_start.context("fixture turn did not start")?;
+            let start = exchange
+                .observe_provider_evidence(
+                    &scope,
+                    &forge_provider_api::ProviderEvent::Turn {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        event: forge_provider_api::TurnEvent::Started(
+                            forge_provider_api::turn::TurnStarted::new(30),
+                        ),
+                    },
+                    30,
+                    Vec::new(),
+                )?
+                .turn_start
+                .context("fixture turn did not start")?;
             assert!(store.save_native_turn_start(&exchange, &start)?);
-            let tool = exchange.observe_provider_evidence(
-                &scope, &forge_provider_api::ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: ItemId::new("native")?,
-                    event: forge_provider_api::ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
-                }, 40, Vec::new(),
-            )?.tool_lifecycle.context("fixture tool did not start")?;
+            let tool = exchange
+                .observe_provider_evidence(
+                    &scope,
+                    &forge_provider_api::ProviderEvent::Item {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        item_id: ItemId::new("native")?,
+                        event: forge_provider_api::ItemEvent::Started(ItemStart::CommandExecution(
+                            descriptor,
+                        )),
+                    },
+                    40,
+                    Vec::new(),
+                )?
+                .tool_lifecycle
+                .context("fixture tool did not start")?;
             assert!(store.save_addressed_item_admission(&exchange, None, Some(&tool))?);
         } else {
             store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
             exchange.start_turn(address.clone(), 30)?;
-            crate::turn::test_support::tool(&mut exchange, &address, "native",
-                ItemStart::CommandExecution(descriptor), [], 40)?;
+            crate::turn::test_support::tool(
+                &mut exchange,
+                &address,
+                "native",
+                ItemStart::CommandExecution(descriptor),
+                [],
+                40,
+            )?;
             store.save_exchange(&exchange)?;
             record(&mut exchange, &mut store, &first)?;
         }

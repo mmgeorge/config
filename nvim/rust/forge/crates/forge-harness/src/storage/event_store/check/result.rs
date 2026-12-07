@@ -18,7 +18,10 @@ pub(in crate::storage::event_store) fn record(
     position: &DeliveryPosition,
     occurred_at_ms: i64,
 ) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "check result evidence requires a write transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "check result evidence requires a write transaction"
+    );
     let details = serde_json::to_string(position)?;
     connection.prepare_cached(
         "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
@@ -41,13 +44,24 @@ pub(in crate::storage::event_store) fn precedes_response(
     message_position: i64,
     cutoff: i64,
 ) -> Result<bool> {
-    Ok(connection.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM session_event AS result
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_event AS result
          WHERE exchange_id = (SELECT exchange_id FROM session_event WHERE event_id = ?1)
            AND session_id = (SELECT session_id FROM session_event WHERE event_id = ?1)
            AND item_id = ?2 AND kind = 'check_result_delivered'
            AND CAST(json_extract(details, '$.source_event_id') AS INTEGER) > ?3
            AND CAST(json_extract(details, '$.source_event_id') AS INTEGER) < ?4
            AND CAST(json_extract(details, '$.acknowledgement_event_id') AS INTEGER) <= ?5)",
-    )?.query_row(params![opening_event_id, run_id, section_start, message_position, cutoff], |row| row.get(0))?)
+        )?
+        .query_row(
+            params![
+                opening_event_id,
+                run_id,
+                section_start,
+                message_position,
+                cutoff
+            ],
+            |row| row.get(0),
+        )?)
 }

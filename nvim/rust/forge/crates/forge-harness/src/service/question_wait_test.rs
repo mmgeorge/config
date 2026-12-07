@@ -29,7 +29,12 @@ async fn answer(
 /// Observe the reply recovered after the owner retires an abandoned wait.
 async fn await_outbox(controller: &SessionController, message: &str) -> Result<()> {
     loop {
-        if controller.questions.outbox()?.iter().any(|reply| reply.id == message) {
+        if controller
+            .questions
+            .outbox()?
+            .iter()
+            .any(|reply| reply.id == message)
+        {
             return Ok(());
         }
         tokio::task::yield_now().await;
@@ -87,7 +92,14 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
     await_outbox(&controller, "answer-before-abandonment").await?;
     controller.exchange_owner.reconcile_questions(None).await?;
     assert_eq!(controller.questions.outbox()?.len(), 1);
-    assert!(controller.coordinator.submissions.snapshot()?.messages.is_empty());
+    assert!(
+        controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .messages
+            .is_empty()
+    );
     controller.finish_exchange_owner().await?;
     Ok(())
 }

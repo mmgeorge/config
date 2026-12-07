@@ -2,8 +2,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::exchange::{
-    AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeNode, ExchangeResumePredecessor, InputConsumption,
-    InputSourceAnchor, InputSourceGap, MessageUpdate, NativeInputHistoryEdit,
+    AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeNode, ExchangeResumePredecessor,
+    InputConsumption, InputSourceAnchor, InputSourceGap, MessageUpdate, NativeInputHistoryEdit,
     NativeInputSourceEdit,
 };
 
@@ -29,9 +29,12 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.save_event_exchange_resume(exchange, previous);
         }
-        let transaction = self.connection
+        let transaction = self
+            .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let source_tail = exchange.source_node_count().checked_sub(1)
+        let source_tail = exchange
+            .source_node_count()
+            .checked_sub(1)
             .and_then(|position| exchange.source_node(position))
             .map(ExchangeNode::id);
         let updated = transaction.execute(
@@ -57,7 +60,13 @@ impl SqliteStore {
         )?;
         ensure!(updated == 1, "resume lost its durable exchange predecessor");
         for (id, before) in &previous.steering {
-            write_restarted_steering(&transaction, exchange, id, before.as_ref(), previous.submission)?;
+            write_restarted_steering(
+                &transaction,
+                exchange,
+                id,
+                before.as_ref(),
+                previous.submission,
+            )?;
         }
         super::tool_output::resume_clock(&transaction, exchange, previous)?;
         transaction.commit()?;
@@ -77,8 +86,17 @@ impl SqliteStore {
         }
         if Self::uses_event_prompts(&self.connection)? {
             return Ok(Self::has_event_prompt_acceptance(
-                &self.connection, &exchange.session_id, &exchange.id, input_id, receipt,
-            )? || Self::has_event_generated_acceptance(&self.connection, &exchange.session_id, input_id, receipt)?);
+                &self.connection,
+                &exchange.session_id,
+                &exchange.id,
+                input_id,
+                receipt,
+            )? || Self::has_event_generated_acceptance(
+                &self.connection,
+                &exchange.session_id,
+                input_id,
+                receipt,
+            )?);
         }
         let payload: Option<String> = self
             .connection
@@ -154,14 +172,21 @@ impl SqliteStore {
                         .is_none_or(|(scope, _)| scope == &address.scope),
                 "native input echo belongs to another invocation owner"
             );
-            let is_user_steering = record.is_user_input() && record.steering_target().is_some_and(|(_, delivery)| {
-                delivery == crate::provider::session_execution::AcceptedInputDelivery::Steering
-            });
+            let is_user_steering = record.is_user_input()
+                && record.steering_target().is_some_and(|(_, delivery)| {
+                    delivery == crate::provider::session_execution::AcceptedInputDelivery::Steering
+                });
             // A source move already proves consumption of an acknowledged input. A native echo
             // that merely reserves a source slot still waits for the original acceptance path.
             let consumed = matches!(update, MessageUpdate::Completed(_))
-                || is_user_steering && matches!(&edit.source, Some(NativeInputSourceEdit::MoveConsumed { .. }));
-            let input_id = record.input_message_id.as_deref()
+                || is_user_steering
+                    && matches!(
+                        &edit.source,
+                        Some(NativeInputSourceEdit::MoveConsumed { .. })
+                    );
+            let input_id = record
+                .input_message_id
+                .as_deref()
                 .filter(|_| consumed && record.is_user_input() && record.task_receipt.is_none());
             let now = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
             let transaction = self
@@ -170,16 +195,27 @@ impl SqliteStore {
             super::event_store::commit_message(&transaction, exchange, now, update)?;
             if is_user_steering && let Some(source) = &edit.source {
                 let follow_up_at_ms = match source {
-                    NativeInputSourceEdit::Append { id, follows_response, .. } => {
-                        exchange.follow_up_anchors.get(id).copied().filter(|_| *follows_response)
-                    }
-                    NativeInputSourceEdit::MoveConsumed { id, .. } => {
-                        exchange.input_node(id).and_then(|prompt| prompt.follow_up_at_ms)
-                    }
+                    NativeInputSourceEdit::Append {
+                        id,
+                        follows_response,
+                        ..
+                    } => exchange
+                        .follow_up_anchors
+                        .get(id)
+                        .copied()
+                        .filter(|_| *follows_response),
+                    NativeInputSourceEdit::MoveConsumed { id, .. } => exchange
+                        .input_node(id)
+                        .and_then(|prompt| prompt.follow_up_at_ms),
                 };
                 super::event_store::retain_steering_source_slot(
-                    &transaction, &exchange.session_id, &address.scope, receipt,
-                    message.id(), now, follow_up_at_ms,
+                    &transaction,
+                    &exchange.session_id,
+                    &address.scope,
+                    receipt,
+                    message.id(),
+                    now,
+                    follow_up_at_ms,
                 )?;
             }
             if !edit.restarted.is_empty() {
@@ -255,7 +291,9 @@ impl SqliteStore {
             consume_input(
                 &transaction,
                 &exchange.id,
-                exchange.input_node(id).context("consumed steering has no canonical row")?,
+                exchange
+                    .input_node(id)
+                    .context("consumed steering has no canonical row")?,
                 InputProof::Restarted(submission),
             )?;
         }
@@ -300,7 +338,9 @@ impl SqliteStore {
                 consume_input(
                     &transaction,
                     &exchange.id,
-                    exchange.input_node(id).context("consumed steering has no canonical row")?,
+                    exchange
+                        .input_node(id)
+                        .context("consumed steering has no canonical row")?,
                     InputProof::Original {
                         submission,
                         invocation: &address.scope,
@@ -344,7 +384,14 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         if Self::uses_event_prompts(&self.connection)? {
-            return self.save_indexed_input_acceptance_at(exchange, scope, receipt, prompt, Some(edit), now_ms);
+            return self.save_indexed_input_acceptance_at(
+                exchange,
+                scope,
+                receipt,
+                prompt,
+                Some(edit),
+                now_ms,
+            );
         }
         self.verify_addressed_input_acceptance(exchange, scope, receipt, prompt)?;
         let transaction = self
@@ -406,10 +453,15 @@ impl SqliteStore {
         self.verify_addressed_input_acceptance(exchange, scope, receipt, prompt)?;
         let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
         let id = crate::exchange::command::InputId::new(&prompt.id)?;
-        let transaction = self.connection
+        let transaction = self
+            .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !Self::retain_event_generated_acceptance(
-            &transaction, scope, &record, id.as_str(), prompt.consumption.is_consumed(),
+            &transaction,
+            scope,
+            &record,
+            id.as_str(),
+            prompt.consumption.is_consumed(),
         )? {
             if !record.is_user_input() && record.request.input.turn().is_question_response() {
                 use crate::provider::ScopeOwner;
@@ -419,7 +471,9 @@ impl SqliteStore {
                 ensure!(
                     record.input_message_id.as_deref() == Some(id.as_str())
                         && record.request.owner()? == scope.owner()
-                        && record.steering_target().is_some_and(|(target, _)| target == scope)
+                        && record
+                            .steering_target()
+                            .is_some_and(|(target, _)| target == scope)
                         && (matches!(record.delivery, SubmissionState::Accepted { .. })
                             || prompt.consumption.is_consumed()
                                 && matches!(record.delivery, SubmissionState::Sending { .. })),
@@ -429,13 +483,30 @@ impl SqliteStore {
                 transaction.commit()?;
                 return Ok(());
             }
-            let dispatch = edit.filter(|_| record.steering_target().is_some_and(|(_, delivery)| {
+            let dispatch = edit
+                .filter(|_| {
+                    record.steering_target().is_some_and(|(_, delivery)| {
                 delivery == crate::provider::session_execution::AcceptedInputDelivery::TurnPrompt
-            })).map(|edit| {
-                super::event_store::dispatch_source(&transaction, exchange, scope, edit, prompt.follow_up_at_ms)
-            }).transpose()?;
+            })
+                })
+                .map(|edit| {
+                    super::event_store::dispatch_source(
+                        &transaction,
+                        exchange,
+                        scope,
+                        edit,
+                        prompt.follow_up_at_ms,
+                    )
+                })
+                .transpose()?;
             Self::retain_event_prompt_acceptance_at(
-                &transaction, scope, &record, &id, prompt.consumption.is_consumed(), dispatch, now_ms,
+                &transaction,
+                scope,
+                &record,
+                &id,
+                prompt.consumption.is_consumed(),
+                dispatch,
+                now_ms,
             )?;
         }
         super::event_store::release_accepted_input_wait(&transaction, exchange, now_ms)?;
@@ -500,18 +571,25 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        let transaction = self.connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let durable_owner: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM exchange_record WHERE id=?1 AND session_id=?2 AND agent_id=?3)",
             params![exchange.id, exchange.session_id, exchange.agent_id],
             |row| row.get(0),
         )?;
-        ensure!(durable_owner, "accepted task start has no original durable exchange");
-        let existing: Option<String> = transaction.query_row(
-            "SELECT payload FROM session_event_record WHERE id=?1",
-            [&event.id],
-            |row| row.get(0),
-        ).optional()?;
+        ensure!(
+            durable_owner,
+            "accepted task start has no original durable exchange"
+        );
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT payload FROM session_event_record WHERE id=?1",
+                [&event.id],
+                |row| row.get(0),
+            )
+            .optional()?;
         if let Some(existing) = existing {
             let existing: crate::timeline::SessionEventRecord = super::decode(&existing)?;
             ensure!(
@@ -528,13 +606,18 @@ impl SqliteStore {
             );
             return Ok(false);
         }
-        let predecessor = exchange.source_node_count().checked_sub(1)
-            .and_then(|position| exchange.source_node(position)).map(ExchangeNode::id);
-        let durable_predecessor: Option<String> = transaction.query_row(
-            "SELECT last_node FROM exchange_source_order WHERE exchange_id=?1",
-            [&exchange.id],
-            |row| row.get(0),
-        ).context("accepted task start has no durable source order")?;
+        let predecessor = exchange
+            .source_node_count()
+            .checked_sub(1)
+            .and_then(|position| exchange.source_node(position))
+            .map(ExchangeNode::id);
+        let durable_predecessor: Option<String> = transaction
+            .query_row(
+                "SELECT last_node FROM exchange_source_order WHERE exchange_id=?1",
+                [&exchange.id],
+                |row| row.get(0),
+            )
+            .context("accepted task start has no durable source order")?;
         ensure!(
             durable_predecessor.as_deref() == predecessor,
             "task start disagrees with its durable source boundary"
@@ -548,14 +631,20 @@ impl SqliteStore {
     }
 }
 
-fn release_accepted_input_wait(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
+fn release_accepted_input_wait(
+    connection: &Connection,
+    exchange: &Exchange,
+    now_ms: i64,
+) -> Result<()> {
     let elapsed = exchange.elapsed(now_ms);
     if exchange.metrics.waiting_for_agent() {
         let remaining = remove_agent_wait(connection, exchange)?;
         super::tool_output::release_non_tool_blocker(connection, &exchange.id, remaining, elapsed)
     } else {
         history_order::advance_observed_elapsed(
-            connection, &exchange.id, elapsed.max(exchange.metrics.observed_elapsed_ms),
+            connection,
+            &exchange.id,
+            elapsed.max(exchange.metrics.observed_elapsed_ms),
         )
     }
 }
@@ -754,7 +843,9 @@ fn write_restarted_steering(
     before: Option<&forge_provider_api::SubmissionId>,
     submission: &forge_provider_api::SubmissionId,
 ) -> Result<()> {
-    let canonical = exchange.input_node(id).context("restart lost its input owner")?;
+    let canonical = exchange
+        .input_node(id)
+        .context("restart lost its input owner")?;
     let previous: String = connection.query_row(
         "SELECT payload FROM exchange_source_node WHERE exchange_id=?1 AND node_id=?2 AND kind='source'",
         params![exchange.id, id],
@@ -764,7 +855,10 @@ fn write_restarted_steering(
     let ExchangeNode::ExchangeInput { prompt } = &mut node else {
         anyhow::bail!("restart input changed its durable source kind");
     };
-    ensure!(prompt.restarted_submission.as_ref() == before, "restart lost its input receipt predecessor");
+    ensure!(
+        prompt.restarted_submission.as_ref() == before,
+        "restart lost its input receipt predecessor"
+    );
     prompt.restarted_submission = Some(submission.clone());
     ensure!(
         crate::codec::to_value(prompt)? == crate::codec::to_value(canonical)?,
@@ -800,7 +894,12 @@ pub(super) fn confirm_restarted_inputs(
         let mut consumed = input.clone();
         consumed.consumption = InputConsumption::Consumed;
         consumed.restarted_submission = None;
-        consume_input(connection, &exchange.id, &consumed, InputProof::Restarted(submission))?;
+        consume_input(
+            connection,
+            &exchange.id,
+            &consumed,
+            InputProof::Restarted(submission),
+        )?;
     }
     let changed = connection.execute(
         "UPDATE exchange_source_order SET revision=revision+1 WHERE exchange_id=?1",
@@ -1201,9 +1300,11 @@ mod tests {
     fn indexed_task_start_acceptance_releases_wait_and_retains_one_notice() -> Result<()> {
         use std::collections::BTreeSet;
 
+        use super::super::test::{
+            event_history, running_exchange, seed_event_turn_request, session,
+        };
         use crate::session::SessionStore;
         use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
-        use super::super::test::{event_history, running_exchange, seed_event_turn_request, session};
 
         let root = tempfile::tempdir()?;
         let mut store = event_history(root.path())?;
@@ -1216,8 +1317,12 @@ mod tests {
         exchange.commit_agent_wait(true, 35, |staged, previous| {
             store.save_agent_wait(staged, previous)
         })?;
-        exchange.commit_question_waits(&BTreeSet::from(["answer".into()]), 36,
-            |staged, clock, previous, blockers| store.save_question_waits(staged, clock, previous, blockers),
+        exchange.commit_question_waits(
+            &BTreeSet::from(["answer".into()]),
+            36,
+            |staged, clock, previous, blockers| {
+                store.save_question_waits(staged, clock, previous, blockers)
+            },
         )?;
         let event = |id, prompt: &str, created_at_ms| SessionEventRecord {
             id: format!("session:task-start:{id}"),
@@ -1240,21 +1345,46 @@ mod tests {
             "CREATE TEMP TRIGGER refuse_task_start BEFORE INSERT ON session_event
              WHEN NEW.kind = 'task_timeline' BEGIN SELECT RAISE(ABORT,'task event refused'); END;",
         )?;
-        assert!(store.save_task_start_acceptance(&exchange, scope, &accepted, false).is_err());
-        let rolled_back = store.load_exchange(&exchange.id)?.context("unchanged exchange")?;
+        assert!(
+            store
+                .save_task_start_acceptance(&exchange, scope, &accepted, false)
+                .is_err()
+        );
+        let rolled_back = store
+            .load_exchange(&exchange.id)?
+            .context("unchanged exchange")?;
         assert!(rolled_back.metrics.waiting_for_agent());
-        assert_eq!(rolled_back.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
+        assert_eq!(
+            rolled_back.metrics.observed_elapsed_ms,
+            exchange.metrics.observed_elapsed_ms
+        );
         assert!(store.load_session_event("session", &accepted.id)?.is_none());
 
-        store.connection().execute_batch("DROP TRIGGER refuse_task_start")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_task_start")?;
         assert!(store.save_task_start_acceptance(&exchange, scope, &accepted, false)?);
         exchange.observe_blocker("agent_wait".into(), false, 40);
-        let retained = store.load_exchange(&exchange.id)?.context("retained exchange")?;
+        let retained = store
+            .load_exchange(&exchange.id)?
+            .context("retained exchange")?;
         assert!(!retained.metrics.waiting_for_agent());
-        assert_eq!(retained.metrics.awaited_questions().collect::<Vec<_>>(), ["answer"]);
-        assert_eq!(retained.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
-        assert!(store.save_task_start_acceptance(&exchange, scope, &conflict, false).is_err());
-        let persisted = store.load_session_event("session", &accepted.id)?.context("task start")?;
+        assert_eq!(
+            retained.metrics.awaited_questions().collect::<Vec<_>>(),
+            ["answer"]
+        );
+        assert_eq!(
+            retained.metrics.observed_elapsed_ms,
+            exchange.metrics.observed_elapsed_ms
+        );
+        assert!(
+            store
+                .save_task_start_acceptance(&exchange, scope, &conflict, false)
+                .is_err()
+        );
+        let persisted = store
+            .load_session_event("session", &accepted.id)?
+            .context("task start")?;
         assert_eq!(persisted.owner, accepted.owner);
         assert_eq!(persisted.created_at_ms, 40);
         let notice_count: i64 = store.connection().query_row(
@@ -1266,43 +1396,69 @@ mod tests {
         let started = ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
-            event: forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(46)),
+            event: forge_provider_api::TurnEvent::Started(
+                forge_provider_api::turn::TurnStarted::new(46),
+            ),
         };
-        let start = exchange.observe_provider_evidence(&scope.clone().into(), &started, 46, Vec::new())?
-            .turn_start.context("admitted native start")?;
+        let start = exchange
+            .observe_provider_evidence(&scope.clone().into(), &started, 46, Vec::new())?
+            .turn_start
+            .context("admitted native start")?;
         assert!(store.save_native_turn_start(&exchange, &start)?);
         let response = ProviderEvent::Item {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
             item_id: ItemId::new("parent-message")?,
-            event: ItemEvent::Started(ItemStart::AgentMessage(forge_provider_api::AgentMessageStart {
-                text: "Inspecting the patch".to_owned().into(),
-                classification: forge_provider_api::MessageClassification::Known(AgentMessageRole::Commentary),
-            })),
+            event: ItemEvent::Started(ItemStart::AgentMessage(
+                forge_provider_api::AgentMessageStart {
+                    text: "Inspecting the patch".to_owned().into(),
+                    classification: forge_provider_api::MessageClassification::Known(
+                        AgentMessageRole::Commentary,
+                    ),
+                },
+            )),
         };
-        let message = exchange.observe_provider_evidence(&scope.clone().into(), &response, 47, Vec::new())?
-            .message.context("admitted native message")?;
+        let message = exchange
+            .observe_provider_evidence(&scope.clone().into(), &response, 47, Vec::new())?
+            .message
+            .context("admitted native message")?;
         store.event_save_message(&exchange, &message)?;
         let mut replay = replay;
         replay.owner = TimelineOwner::exchange(&exchange);
         assert!(!store.save_task_start_acceptance(&exchange, scope, &replay, false)?);
         let other_scope = crate::turn::test_support::address(&exchange, "different-turn").scope;
-        assert!(store.save_task_start_acceptance(&exchange, &other_scope, &replay, false).is_err());
+        assert!(
+            store
+                .save_task_start_acceptance(&exchange, &other_scope, &replay, false)
+                .is_err()
+        );
 
-        exchange.commit_agent_wait(true, 50, |staged, previous| store.save_agent_wait(staged, previous))?;
+        exchange.commit_agent_wait(true, 50, |staged, previous| {
+            store.save_agent_wait(staged, previous)
+        })?;
         let outdated = store.save_task_start_acceptance(&exchange, scope, &review, true);
         assert!(outdated.is_err());
         review.owner = TimelineOwner::exchange(&exchange);
         assert!(store.save_task_start_acceptance(&exchange, scope, &review, true)?);
         assert!(!store.save_task_start_acceptance(&exchange, scope, &review, true)?);
         assert!(store.load_session_event("session", &review.id)?.is_none());
-        let retained = store.load_exchange(&exchange.id)?.context("review exchange")?;
+        let retained = store
+            .load_exchange(&exchange.id)?
+            .context("review exchange")?;
         assert!(!retained.metrics.waiting_for_agent());
         assert_eq!(retained.metrics.activity_counts(), (0, 1));
         exchange.observe_blocker("agent_wait".into(), false, 55);
-        exchange.commit_agent_wait(true, 60, |staged, previous| store.save_agent_wait(staged, previous))?;
+        exchange.commit_agent_wait(true, 60, |staged, previous| {
+            store.save_agent_wait(staged, previous)
+        })?;
         assert!(!store.save_task_start_acceptance(&exchange, scope, &review, true)?);
-        assert!(store.load_exchange(&exchange.id)?.context("new child wait exchange")?.metrics.waiting_for_agent());
+        assert!(
+            store
+                .load_exchange(&exchange.id)?
+                .context("new child wait exchange")?
+                .metrics
+                .waiting_for_agent()
+        );
         Ok(())
     }
 
@@ -1336,9 +1492,13 @@ mod tests {
             exchange.commit_question_waits(
                 &BTreeSet::from(["answer".into()]),
                 32,
-                |staged, clock, previous, blockers| store.save_question_waits(staged, clock, previous, blockers),
+                |staged, clock, previous, blockers| {
+                    store.save_question_waits(staged, clock, previous, blockers)
+                },
             )?;
-            exchange.commit_agent_wait(true, 35, |staged, previous| store.save_agent_wait(staged, previous))?;
+            exchange.commit_agent_wait(true, 35, |staged, previous| {
+                store.save_agent_wait(staged, previous)
+            })?;
         } else {
             store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
             exchange.start_turn(address.clone(), 30)?;
@@ -1371,41 +1531,66 @@ mod tests {
              CREATE TEMP TRIGGER forbid_turn_rewrite BEFORE UPDATE ON exchange_turn_header
              BEGIN SELECT RAISE(ABORT,'task admission rewrote the turn'); END;"
         })?;
-        let error = store.save_task_start_acceptance(
-            &exchange, &address.scope, &accepted, false,
-        ).unwrap_err();
+        let error = store
+            .save_task_start_acceptance(&exchange, &address.scope, &accepted, false)
+            .unwrap_err();
         assert!(format!("{error:#}").contains("task event refused"));
-        let rolled_back = store.load_exchange(&exchange.id)?.context("unchanged exchange")?;
+        let rolled_back = store
+            .load_exchange(&exchange.id)?
+            .context("unchanged exchange")?;
         assert!(rolled_back.metrics.waiting_for_agent());
-        assert_eq!(rolled_back.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
+        assert_eq!(
+            rolled_back.metrics.observed_elapsed_ms,
+            exchange.metrics.observed_elapsed_ms
+        );
         assert!(store.load_session_event("session", &accepted.id)?.is_none());
 
-        store.connection().execute_batch("DROP TRIGGER refuse_task_start")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_task_start")?;
         assert!(store.save_task_start_acceptance(&exchange, &address.scope, &accepted, false)?);
         exchange.observe_blocker("agent_wait".into(), false, 40);
-        let retained = store.load_exchange(&exchange.id)?.context("retained exchange")?;
+        let retained = store
+            .load_exchange(&exchange.id)?
+            .context("retained exchange")?;
         assert!(!retained.metrics.waiting_for_agent());
         assert_eq!(retained.metrics.activity_counts(), (0, 1));
-        assert_eq!(retained.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
+        assert_eq!(
+            retained.metrics.observed_elapsed_ms,
+            exchange.metrics.observed_elapsed_ms
+        );
 
         exchange.append_content_node(ExchangeNode::instruction_read(
             exchange.turn[0].id(),
-            forge_provider_api::InstructionRead { path: "/work/AGENTS.md".into(), file_name: "AGENTS.md".into() },
+            forge_provider_api::InstructionRead {
+                path: "/work/AGENTS.md".into(),
+                file_name: "AGENTS.md".into(),
+            },
         ));
         assert!(store.save_addressed_read_rows(&exchange, &address, 0)?);
         let replay = event(&exchange, "entry", "Continue the work", 45);
         assert!(!store.save_task_start_acceptance(&exchange, &address.scope, &replay, false)?);
-        let persisted = store.load_session_event("session", &accepted.id)?.context("task start")?;
+        let persisted = store
+            .load_session_event("session", &accepted.id)?
+            .context("task start")?;
         assert_eq!(persisted.owner, accepted.owner);
         assert_eq!(persisted.created_at_ms, 40);
         let conflict = event(&exchange, "entry", "Different task text", 45);
-        assert!(store.save_task_start_acceptance(&exchange, &address.scope, &conflict, false).is_err());
+        assert!(
+            store
+                .save_task_start_acceptance(&exchange, &address.scope, &conflict, false)
+                .is_err()
+        );
 
-        exchange.commit_agent_wait(true, 50, |staged, previous| store.save_agent_wait(staged, previous))?;
+        exchange.commit_agent_wait(true, 50, |staged, previous| {
+            store.save_agent_wait(staged, previous)
+        })?;
         let review = event(&exchange, "review", "Internal review prompt", 55);
         assert!(store.save_task_start_acceptance(&exchange, &address.scope, &review, true)?);
         assert!(store.load_session_event("session", &review.id)?.is_none());
-        let retained = store.load_exchange(&exchange.id)?.context("review exchange")?;
+        let retained = store
+            .load_exchange(&exchange.id)?
+            .context("review exchange")?;
         assert!(!retained.metrics.waiting_for_agent());
         assert_eq!(retained.metrics.activity_counts(), (0, 1));
         Ok(())
@@ -1596,9 +1781,8 @@ mod tests {
             .execute_batch("DROP TRIGGER forbid_acknowledgement_header_update")?;
         let replacement = SubmissionId::try_from("replacement")?;
         let restarted_ids = ["restarted-one", "restarted-two"];
-        let before_resume = ExchangeResumePredecessor::capture(
-            &exchange, restarted_ids.into_iter(), &replacement,
-        );
+        let before_resume =
+            ExchangeResumePredecessor::capture(&exchange, restarted_ids.into_iter(), &replacement);
         for id in restarted_ids {
             exchange.bind_restarted_steering(id, replacement.clone())?;
         }
@@ -1609,20 +1793,34 @@ mod tests {
              CREATE TEMP TRIGGER forbid_resume_turn_write BEFORE UPDATE ON exchange_turn_header
              BEGIN SELECT RAISE(ABORT,'resume rewrote a turn header'); END;",
         )?;
-        let error = store.save_resumed_exchange(&exchange, &before_resume).unwrap_err();
+        let error = store
+            .save_resumed_exchange(&exchange, &before_resume)
+            .unwrap_err();
         assert!(format!("{error:#}").contains("resume clock write failed"));
-        let rejected = store.load_exchange(&exchange.id)?.context("retained steering owner")?;
+        let rejected = store
+            .load_exchange(&exchange.id)?
+            .context("retained steering owner")?;
         assert!(restarted_ids.iter().all(|id| {
-            rejected.input_node(id).is_some_and(|input| input.restarted_submission.is_none())
+            rejected
+                .input_node(id)
+                .is_some_and(|input| input.restarted_submission.is_none())
         }));
-        store.connection().execute_batch("DROP TRIGGER reject_resume_clock")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER reject_resume_clock")?;
         store.save_resumed_exchange(&exchange, &before_resume)?;
-        let resumed = store.load_exchange(&exchange.id)?.context("resumed steering owner")?;
+        let resumed = store
+            .load_exchange(&exchange.id)?
+            .context("resumed steering owner")?;
         assert_eq!(resumed.clock, exchange.clock);
         assert!(restarted_ids.iter().all(|id| {
-            resumed.input_node(id).is_some_and(|input| input.restarted_submission.as_ref() == Some(&replacement))
+            resumed
+                .input_node(id)
+                .is_some_and(|input| input.restarted_submission.as_ref() == Some(&replacement))
         }));
-        store.connection().execute_batch("DROP TRIGGER forbid_resume_turn_write")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER forbid_resume_turn_write")?;
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_steering_header_update BEFORE UPDATE ON exchange_record
              BEGIN SELECT RAISE(ABORT,'native input rewrote exchange history'); END;",

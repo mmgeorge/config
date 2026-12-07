@@ -350,7 +350,8 @@ impl SessionTaskController {
                     }
                     crate::storage::TaskEffects::default()
                 } else {
-                    let mut effects = clear_effect(&self.session_id, active.as_ref(), None, now_ms, None);
+                    let mut effects =
+                        clear_effect(&self.session_id, active.as_ref(), None, now_ms, None);
                     effects.event.clear();
                     *active = None;
                     effects
@@ -511,20 +512,25 @@ impl SessionTaskController {
                     if retire_completed && draft.status() == TaskStatus::Completed {
                         let owner = if indexed {
                             TimelineOwner::exchange(
-                                effects.borrowed_exchange.context("execution completion has no exchange")?,
+                                effects
+                                    .borrowed_exchange
+                                    .context("execution completion has no exchange")?,
                             )
                         } else {
                             TimelineOwner::session(&self.session_id)
                         };
                         let title = match &draft.workflow {
-                            WorkflowSnapshot::Implement { execution } if indexed => {
-                                execution.record.lifecycle.last()
-                                    .and_then(|entry| match &entry.event {
-                                        crate::plan::PlanExecutionLifecycleEvent::Completed { title } => Some(title.as_str()),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| draft.title())
-                            }
+                            WorkflowSnapshot::Implement { execution } if indexed => execution
+                                .record
+                                .lifecycle
+                                .last()
+                                .and_then(|entry| match &entry.event {
+                                    crate::plan::PlanExecutionLifecycleEvent::Completed {
+                                        title,
+                                    } => Some(title.as_str()),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| draft.title()),
                             _ => draft.title(),
                         };
                         let terminal = outcome_effect(
@@ -729,15 +735,7 @@ impl SessionTaskController {
         evidence: crate::goal::TurnEvidence,
         now_ms: i64,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
-        self.observe_goal_report(
-            store,
-            permit,
-            turn,
-            evidence,
-            now_ms,
-            None,
-            workspace,
-        )
+        self.observe_goal_report(store, permit, turn, evidence, now_ms, None, workspace)
     }
 
     /// Settle a terminal Goal request and its explanation in one observation commit.
@@ -782,7 +780,8 @@ impl SessionTaskController {
         } else {
             TimelineOwner::session(&self.session_id)
         };
-        let checkpoint_identity = workspace.as_ref()
+        let checkpoint_identity = workspace
+            .as_ref()
             .map(|(checkpoint, _)| store.checkpoint_identity(checkpoint))
             .transpose()?;
         store
@@ -994,7 +993,10 @@ impl SessionTaskController {
             let task = active.as_mut().context("session has no active task")?;
             if task.kind() == TaskKind::Plan
                 && task.entry_accepted()
-                && task.observed_turn.as_ref().is_none_or(|observed| observed < &completed)
+                && task
+                    .observed_turn
+                    .as_ref()
+                    .is_none_or(|observed| observed < &completed)
             {
                 task.edit(|task| {
                     super::close::retain_progress(task, &exchange.id, progressed, None);
@@ -1026,25 +1028,35 @@ impl SessionTaskController {
             exchange_ordinal: exchange.ordinal,
             turn_ordinal: exchange.turn.len(),
         };
-        store.commit_task_effects(
-            &self.session_id,
-            Some(permit.revision()),
-            now_ms,
-            |active| {
-                let task = active.as_mut().context("session has no active task")?;
-                permit.validate(Some(task))?;
-                if !task.entry_accepted()
-                    || task.observed_turn.as_ref().is_some_and(|observed| observed >= &completed)
-                {
-                    return Ok((None, crate::storage::TaskEffects::default()));
-                }
-                let (artifact, continuing, effects) = task.edit(|task| {
-                    apply_plan_observation(task, &completed, exchange, canonical_progress, now_ms)
-                })?;
-                Ok((Some((artifact, continuing)), effects))
-            },
-        )?
-        .context("planning observation unexpectedly reused a command")
+        store
+            .commit_task_effects(
+                &self.session_id,
+                Some(permit.revision()),
+                now_ms,
+                |active| {
+                    let task = active.as_mut().context("session has no active task")?;
+                    permit.validate(Some(task))?;
+                    if !task.entry_accepted()
+                        || task
+                            .observed_turn
+                            .as_ref()
+                            .is_some_and(|observed| observed >= &completed)
+                    {
+                        return Ok((None, crate::storage::TaskEffects::default()));
+                    }
+                    let (artifact, continuing, effects) = task.edit(|task| {
+                        apply_plan_observation(
+                            task,
+                            &completed,
+                            exchange,
+                            canonical_progress,
+                            now_ms,
+                        )
+                    })?;
+                    Ok((Some((artifact, continuing)), effects))
+                },
+            )?
+            .context("planning observation unexpectedly reused a command")
     }
 
     /// Records provider acceptance even if later user input cancelled the unsent intent.
@@ -1185,7 +1197,11 @@ impl SessionTaskController {
                 },
             };
             let mut effects = clear_effect(
-                &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                &self.session_id,
+                previous.as_ref(),
+                active.as_ref(),
+                now_ms,
+                notice_owner,
             );
             effects.retire_questions = matches!(command, TaskCommand::Clear(_));
             effects.owner_task_commit = Some(match command {
@@ -1292,7 +1308,12 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
+        let OwnerTaskCommit {
+            id,
+            permit,
+            now_ms,
+            notice_owner,
+        } = context;
         use crate::exchange::command::{TaskCommandCheckpoint, TaskCommandFailure, TaskSelection};
         let (task, work, mut effects) = prepared.into_parts();
         let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
@@ -1313,7 +1334,11 @@ impl SessionTaskController {
                 _ => return Err(TaskCommandFailure::IdentityConflict.into()),
             };
             let terminal = clear_effect(
-                &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                &self.session_id,
+                previous.as_ref(),
+                active.as_ref(),
+                now_ms,
+                notice_owner,
             );
             effects.event.extend(terminal.event);
             effects.plan.extend(terminal.plan);
@@ -1395,7 +1420,12 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
+        let OwnerTaskCommit {
+            id,
+            permit,
+            now_ms,
+            notice_owner,
+        } = context;
         use crate::exchange::command::{
             PlanSourceGuard, TaskCommandCheckpoint, TaskCommandFailure, TaskCommandOutcome,
             TaskSelection,
@@ -1417,7 +1447,11 @@ impl SessionTaskController {
             let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
                 let terminal = clear_effect(
-                    &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                    &self.session_id,
+                    previous.as_ref(),
+                    active.as_ref(),
+                    now_ms,
+                    notice_owner,
                 );
                 effects.event.extend(terminal.event);
                 effects.plan.extend(terminal.plan);
@@ -1517,7 +1551,12 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms, notice_owner } = context;
+        let OwnerTaskCommit {
+            id,
+            permit,
+            now_ms,
+            notice_owner,
+        } = context;
         use crate::exchange::command::{
             TaskCommand, TaskCommandCheckpoint, TaskCommandFailure, TaskCommandOutcome,
             TaskSelection,
@@ -1542,7 +1581,11 @@ impl SessionTaskController {
             let previous = Self::apply_change(active, change, now_ms)?;
             if installing {
                 let terminal = clear_effect(
-                    &self.session_id, previous.as_ref(), active.as_ref(), now_ms, notice_owner,
+                    &self.session_id,
+                    previous.as_ref(),
+                    active.as_ref(),
+                    now_ms,
+                    notice_owner,
                 );
                 effects.event.extend(terminal.event);
                 effects.plan.extend(terminal.plan);
@@ -1669,7 +1712,9 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandCheckpoint,
         crate::exchange::command::TaskCommandFailure,
     > {
-        let OwnerTaskCommit { id, permit, now_ms, .. } = context;
+        let OwnerTaskCommit {
+            id, permit, now_ms, ..
+        } = context;
         use crate::exchange::command::{
             InputId, TaskCommandCheckpoint, TaskCommandFailure, TaskSelection,
         };
@@ -1842,8 +1887,13 @@ impl SessionTaskController {
         store
             .commit_task_effects(&self.session_id, expected, now_ms, |active| {
                 let previous = Self::apply_change(active, change, now_ms)?;
-                let mut effects =
-                    clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms, None);
+                let mut effects = clear_effect(
+                    &self.session_id,
+                    previous.as_ref(),
+                    active.as_ref(),
+                    now_ms,
+                    None,
+                );
                 effects.retire_questions = retire_questions;
                 Ok((active.clone(), effects))
             })?
@@ -1864,8 +1914,13 @@ impl SessionTaskController {
         );
         store.commit_task_effects(&self.session_id, expected, now_ms, |active| {
             let previous = Self::apply_change(active, change, now_ms)?;
-            let terminal =
-                clear_effect(&self.session_id, previous.as_ref(), active.as_ref(), now_ms, None);
+            let terminal = clear_effect(
+                &self.session_id,
+                previous.as_ref(),
+                active.as_ref(),
+                now_ms,
+                None,
+            );
             effects.event.extend(terminal.event);
             effects.plan.extend(terminal.plan);
             effects.execution.extend(terminal.execution);
@@ -2192,7 +2247,9 @@ fn clear_effect(
             }
             .into(),
         };
-        let owner = notice_owner.cloned().unwrap_or_else(|| TimelineOwner::session(session_id));
+        let owner = notice_owner
+            .cloned()
+            .unwrap_or_else(|| TimelineOwner::session(session_id));
         outcome_effect(owner, task, outcome, now_ms)
     } else {
         crate::storage::TaskEffects::default()
@@ -2248,7 +2305,11 @@ pub(super) fn apply_plan_observation(
     exchange: &crate::exchange::Exchange,
     canonical_progress: bool,
     now_ms: i64,
-) -> Result<(crate::plan::PlanRecord, bool, crate::storage::TaskEffects<'static>)> {
+) -> Result<(
+    crate::plan::PlanRecord,
+    bool,
+    crate::storage::TaskEffects<'static>,
+)> {
     let anchor = crate::plan::ExchangeAnchor::capture(exchange);
     let session_id = &exchange.session_id;
     let mut effects = crate::storage::TaskEffects::default();
@@ -2277,8 +2338,7 @@ pub(super) fn apply_plan_observation(
             // returns to review at the last submitted revision; the user's
             // comments stay keyed to that unchanged working document.
             crate::plan::PlanState::Revising
-                if plan.artifact.model_revision > 0
-                    && plan.artifact.review_digest.is_some() =>
+                if plan.artifact.model_revision > 0 && plan.artifact.review_digest.is_some() =>
             {
                 crate::plan::state_machine::PlanStateMachine::apply(
                     &mut plan.artifact,
@@ -2329,8 +2389,7 @@ pub(super) fn apply_plan_observation(
                     display: None,
                     id: super::TaskInputId::fresh(),
                     work: super::TaskWork::Provider {
-                        instruction: if artifact.state
-                            == crate::plan::PlanState::ConfiguringChecks
+                        instruction: if artifact.state == crate::plan::PlanState::ConfiguringChecks
                         {
                             crate::plan::PlanPrompt::checks_setup(&artifact.request)
                         } else {
@@ -2340,8 +2399,7 @@ pub(super) fn apply_plan_observation(
                             )
                         },
                     },
-                    reason: "The planning exchange ended without submitting a plan"
-                        .into(),
+                    reason: "The planning exchange ended without submitting a plan".into(),
                     delivery: super::TaskInputDelivery::Pending,
                 })
             })
@@ -2415,18 +2473,28 @@ mod tests {
 
     #[test]
     fn task_transition_moves_snapshots_only_after_validation() -> Result<()> {
-        let mut active = Some(Task::goal("First goal".into(), ContinuationBudget::default(), 1));
+        let mut active = Some(Task::goal(
+            "First goal".into(),
+            ContinuationBudget::default(),
+            1,
+        ));
         let prior_title = active.as_ref().unwrap().title().as_ptr();
-        assert!(SessionTaskController::apply_change(&mut active, TaskChange::Preserve, 2)?.is_none());
+        assert!(
+            SessionTaskController::apply_change(&mut active, TaskChange::Preserve, 2)?.is_none()
+        );
         assert_eq!(active.as_ref().unwrap().updated_at_ms, 1);
         assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
 
-        let different_goal = || Task::goal("Replacement goal".into(), ContinuationBudget::default(), 2);
-        assert!(SessionTaskController::apply_change(
-            &mut active,
-            TaskChange::Update(Box::new(different_goal())),
-            2,
-        ).is_err());
+        let different_goal =
+            || Task::goal("Replacement goal".into(), ContinuationBudget::default(), 2);
+        assert!(
+            SessionTaskController::apply_change(
+                &mut active,
+                TaskChange::Update(Box::new(different_goal())),
+                2,
+            )
+            .is_err()
+        );
         assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
 
         let replacement = different_goal();
@@ -2435,7 +2503,8 @@ mod tests {
             &mut active,
             TaskChange::Install(Box::new(replacement)),
             3,
-        )?.expect("the first goal was displaced");
+        )?
+        .expect("the first goal was displaced");
         assert_eq!(displaced.title().as_ptr(), prior_title);
         assert_eq!(active.as_ref().unwrap().title().as_ptr(), replacement_title);
         Ok(())

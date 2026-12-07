@@ -64,15 +64,18 @@ impl OwnerServices {
         let session_id = self.observer.session_id();
         let updated = (|| -> anyhow::Result<()> {
             let store = crate::storage::HistoryReader::current(&self.root)?;
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
             if !patch.is_empty() {
-                self.publications.publish_batch(vec![forge_protocol::message::SessionEvent {
-                    session_id: session_id.to_owned(),
-                    event: "document_changed".into(),
-                    payload: patch.notification(),
-                }])?;
+                self.publications
+                    .publish_batch(vec![forge_protocol::message::SessionEvent {
+                        session_id: session_id.to_owned(),
+                        event: "document_changed".into(),
+                        payload: patch.notification(),
+                    }])?;
             }
             Ok(())
         })();

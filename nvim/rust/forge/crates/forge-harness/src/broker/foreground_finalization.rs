@@ -258,7 +258,8 @@ impl ForegroundFinalization {
             if broker.store.uses_event_history() {
                 let patch = broker.present_clock_stop(exchange)?;
                 if !patch.is_empty() {
-                    self.events.push(broker.event("document_changed", patch.notification())?);
+                    self.events
+                        .push(broker.event("document_changed", patch.notification())?);
                 }
             } else {
                 exchange.pause(broker.clock.now_ms());
@@ -271,12 +272,16 @@ impl ForegroundFinalization {
         }
         if exchange.state() == ExchangeState::Running
             && outcome != crate::exchange::ExchangeOutcome::Cancelled
-            && !broker.check_runner.pending_exchange_checks(&broker.store, exchange)?.is_empty()
+            && !broker
+                .check_runner
+                .pending_exchange_checks(&broker.store, exchange)?
+                .is_empty()
         {
             // Release this native turn while the same exchange still owns check delivery.
             let patch = broker.present_clock_stop(exchange)?;
             if !patch.is_empty() {
-                self.events.push(broker.event("document_changed", patch.notification())?);
+                self.events
+                    .push(broker.event("document_changed", patch.notification())?);
             }
             self.waiting_for_check_results = true;
             self.phase = FinalizationPhase::Checks;
@@ -292,8 +297,13 @@ impl ForegroundFinalization {
         }
         // A cancelled continuation can change the final outcome without replacing the
         // original finalization event that authorized the repair.
-        if !event_history || exchange.state() != ExchangeState::Finalizing
-            || !matches!(outcome, crate::exchange::ExchangeOutcome::Cancelled | crate::exchange::ExchangeOutcome::Interrupted)
+        if !event_history
+            || exchange.state() != ExchangeState::Finalizing
+            || !matches!(
+                outcome,
+                crate::exchange::ExchangeOutcome::Cancelled
+                    | crate::exchange::ExchangeOutcome::Interrupted
+            )
         {
             broker.persist_finalization_entry(exchange, outcome, broker.clock.now_ms())?;
         }
@@ -352,7 +362,9 @@ impl ForegroundFinalization {
         let previous_clock = exchange.clock;
         exchange.pause_for_restart(now_ms)?;
         if broker.store.uses_event_history() {
-            broker.store.save_event_restart_pause(exchange, previous_clock, now_ms)?;
+            broker
+                .store
+                .save_event_restart_pause(exchange, previous_clock, now_ms)?;
         } else {
             broker.store.save_exchange(exchange)?;
         }
@@ -398,7 +410,10 @@ impl ForegroundFinalization {
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
         anyhow::ensure!(
-            matches!(self.phase, FinalizationPhase::Checkpoint | FinalizationPhase::SettlementCheckpoint),
+            matches!(
+                self.phase,
+                FinalizationPhase::Checkpoint | FinalizationPhase::SettlementCheckpoint
+            ),
             "unexpected final checkpoint"
         );
         if broker.store.uses_event_history() {
@@ -411,14 +426,23 @@ impl ForegroundFinalization {
                 };
                 return Ok(ForegroundAction::Wait);
             }
-            let outcome = exchange.finalization_outcome().context("exchange has no finalization outcome")?;
+            let outcome = exchange
+                .finalization_outcome()
+                .context("exchange has no finalization outcome")?;
             return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
                 Box::new(broker.prepare_final_checkpoint(exchange, outcome)?),
             )));
         }
         let captured = result?;
-        let outcome = exchange.finalization_outcome().context("exchange has no finalization outcome")?;
-        match broker.commit_final_checkpoint_as(exchange, captured, outcome, Some(&mut self.events))? {
+        let outcome = exchange
+            .finalization_outcome()
+            .context("exchange has no finalization outcome")?;
+        match broker.commit_final_checkpoint_as(
+            exchange,
+            captured,
+            outcome,
+            Some(&mut self.events),
+        )? {
             checkpoint_settlement::FinalCheckpointCommit::Stale => {
                 let outcome = exchange
                     .finalization_outcome()
@@ -1080,11 +1104,12 @@ impl HarnessBroker {
                             .context("automatic repair exchange disappeared")?;
                         anyhow::ensure!(
                             latest.id == interaction.id
-                                && latest.state == if self.store.uses_event_history() {
-                                    ExchangeState::Finalizing
-                                } else {
-                                    ExchangeState::Complete
-                                }
+                                && latest.state
+                                    == if self.store.uses_event_history() {
+                                        ExchangeState::Finalizing
+                                    } else {
+                                        ExchangeState::Complete
+                                    }
                                 && interaction.check_owner.as_deref()
                                     == Some(change_owner.as_str()),
                             "automatic repair owner changed"
@@ -1173,8 +1198,11 @@ impl HarnessBroker {
                     .checks
                     .as_mut()
                     .context("automatic check transaction is missing")?;
-                let action = if self.store.uses_event_history() && finalization.collection.is_some() {
-                    check_admission::AutomaticCheckAction::Finish(self.take_automatic_check_result(checks))
+                let action = if self.store.uses_event_history() && finalization.collection.is_some()
+                {
+                    check_admission::AutomaticCheckAction::Finish(
+                        self.take_automatic_check_result(checks),
+                    )
                 } else {
                     self.apply_automatic_check_refresh(checks, (*result)?)?
                 };
@@ -1185,8 +1213,11 @@ impl HarnessBroker {
                     .checks
                     .as_mut()
                     .context("automatic check transaction is missing")?;
-                let action = if self.store.uses_event_history() && finalization.collection.is_some() {
-                    check_admission::AutomaticCheckAction::Finish(self.take_automatic_check_result(checks))
+                let action = if self.store.uses_event_history() && finalization.collection.is_some()
+                {
+                    check_admission::AutomaticCheckAction::Finish(
+                        self.take_automatic_check_result(checks),
+                    )
                 } else {
                     self.apply_automatic_check_result(checks, (*result)?)?
                 };
@@ -1286,7 +1317,11 @@ impl HarnessBroker {
                 )
             }
             ForegroundSignal::FinalCheckpoint(result) => {
-                let action = finalization.checkpoint_completed(self, &mut transaction.state.interaction, result)?;
+                let action = finalization.checkpoint_completed(
+                    self,
+                    &mut transaction.state.interaction,
+                    result,
+                )?;
                 if finalization.phase == FinalizationPhase::FinalDrain {
                     return self.complete_foreground_publication(transaction, admission);
                 }
@@ -1327,23 +1362,42 @@ impl HarnessBroker {
                 let closed_indexed_root = self.store.uses_event_history()
                     && interaction.state() == ExchangeState::Finalizing;
                 if closed_indexed_root {
-                    let outcome = if matches!(finalization.collection, Some(ForegroundCollection::Cancel(_))) {
+                    let outcome = if matches!(
+                        finalization.collection,
+                        Some(ForegroundCollection::Cancel(_))
+                    ) {
                         crate::exchange::ExchangeOutcome::Cancelled
                     } else {
-                        finalization.closing_outcome.context("missing admitted close outcome")?
+                        finalization
+                            .closing_outcome
+                            .context("missing admitted close outcome")?
                     };
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
                         anyhow::ensure!(
-                            matches!(self.commit_final_checkpoint_as(interaction, checkpoint, outcome, Some(&mut admission.events))?,
-                                checkpoint_settlement::FinalCheckpointCommit::Committed(_)),
+                            matches!(
+                                self.commit_final_checkpoint_as(
+                                    interaction,
+                                    checkpoint,
+                                    outcome,
+                                    Some(&mut admission.events)
+                                )?,
+                                checkpoint_settlement::FinalCheckpointCommit::Committed(_)
+                            ),
                             "closing checkpoint became stale after native settlement"
                         );
                     } else {
-                        self.close_foreground_without_checkpoint(interaction, outcome, &mut admission.events)?;
+                        self.close_foreground_without_checkpoint(
+                            interaction,
+                            outcome,
+                            &mut admission.events,
+                        )?;
                     }
-                    admission.events.push(self.event("exchange_complete", json!({
-                        "id": interaction.id, "state": interaction.state(),
-                    }))?);
+                    admission.events.push(self.event(
+                        "exchange_complete",
+                        json!({
+                            "id": interaction.id, "state": interaction.state(),
+                        }),
+                    )?);
                     if let Some(response) = finalization.prepared_response.as_mut()
                         && let Some(mut result) = response.result().cloned()
                     {
@@ -1379,7 +1433,9 @@ impl HarnessBroker {
                     .prepared_response
                     .take()
                     .context("settled response is missing")?;
-                if transaction.state.interaction.awaiting_input() || finalization.waiting_for_check_results {
+                if transaction.state.interaction.awaiting_input()
+                    || finalization.waiting_for_check_results
+                {
                     self.exchange_runtime = transaction.state.runtime.take();
                 } else {
                     transaction.state.runtime.take();
@@ -1741,7 +1797,11 @@ impl HarnessBroker {
             finalization.exchange_event_staged = true;
         }
         if finalization.waiting_for_check_results {
-            return self.prepare_final_response(finalization, admission.request.id, (value, events));
+            return self.prepare_final_response(
+                finalization,
+                admission.request.id,
+                (value, events),
+            );
         }
         if finalization.repair_active
             && finalization.collection.is_none()
@@ -1770,7 +1830,11 @@ impl HarnessBroker {
                 check_admission::AutomaticCheckAction::Finish((value, events)),
             )
         } else if self.store.uses_event_history() {
-            self.begin_foreground_automatic_checks((value, events), finalization.mode, &interaction.id)?
+            self.begin_foreground_automatic_checks(
+                (value, events),
+                finalization.mode,
+                &interaction.id,
+            )?
         } else {
             self.begin_automatic_checks((value, events), finalization.mode, Some(&interaction.id))?
         };
@@ -1807,11 +1871,15 @@ impl HarnessBroker {
                 && finalization.closing_checkpoint.is_some()
             {
                 let exchange = &transaction.state.interaction;
-                let outcome = exchange.finalization_outcome().context("missing admitted close outcome")?;
+                let outcome = exchange
+                    .finalization_outcome()
+                    .context("missing admitted close outcome")?;
                 let job = self.prepare_final_checkpoint(exchange, outcome)?;
                 finalization.checkpoint_needs_refresh = false;
                 finalization.phase = FinalizationPhase::SettlementCheckpoint;
-                return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(Box::new(job))));
+                return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
+                    Box::new(job),
+                )));
             }
             let action = finalization.checks_delivered()?;
             if let ForegroundAction::Effect(ForegroundJob::SettlementCommit {
@@ -1941,7 +2009,9 @@ impl HarnessBroker {
             )),
             AutomaticCheckAction::Run(job) => {
                 finalization.checkpoint_needs_refresh = true;
-                Ok(ForegroundAction::Effect(ForegroundJob::AutomaticCheckRun(job)))
+                Ok(ForegroundAction::Effect(ForegroundJob::AutomaticCheckRun(
+                    job,
+                )))
             }
             AutomaticCheckAction::Publish { update, result } => {
                 finalization.check_result = Some(result);
@@ -2771,7 +2841,9 @@ mod cancellation_tests {
             provider::{mock_response::MockResponseCommand, session_execution::OwnerObservation},
             storage::test::{event_history, seed_event_turn_request},
         };
-        use forge_provider_api::testing::{TestInputAcceptance, TestPromptScript, TestPromptTerminal};
+        use forge_provider_api::testing::{
+            TestInputAcceptance, TestPromptScript, TestPromptTerminal,
+        };
 
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
@@ -2782,26 +2854,45 @@ mod cancellation_tests {
         }))?)?;
         let id = broker.session.id.clone();
         broker.checkpoint = None;
-        broker.provider.mock_response_control().context("mock provider control")?
-            .dispatch(&id, MockResponseCommand::Script { script: TestPromptScript {
-                acceptance: TestInputAcceptance::BeforeResponse,
-                steps: Vec::new(),
-                terminal: TestPromptTerminal::Completed,
-            }}).await?;
+        broker
+            .provider
+            .mock_response_control()
+            .context("mock provider control")?
+            .dispatch(
+                &id,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: TestInputAcceptance::BeforeResponse,
+                        steps: Vec::new(),
+                        terminal: TestPromptTerminal::Completed,
+                    },
+                },
+            )
+            .await?;
 
         let (publication, _updates) = publication::channel();
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
-            Request { id: 1, method: "session.prompt.submit".into(), params: json!({"text":"finish"}) },
+            Request {
+                id: 1,
+                method: "session.prompt.submit".into(),
+                params: json!({"text":"finish"}),
+            },
             publication,
-        )? else {
+        )?
+        else {
             anyhow::bail!("fixture did not admit a prompt");
         };
         let mut staged = broker.stage_foreground_interaction(
-            "finish", PromptMode::Chat, Some(&ExchangeAdmission::chat("finish".into())),
+            "finish",
+            PromptMode::Chat,
+            Some(&ExchangeAdmission::chat("finish".into())),
             ProviderInput::from_user_text("finish"),
         )?;
         broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
-        let engine = broker.execution_registry().owner(crate::provider::ThreadOwner::root(&id)).await?;
+        let engine = broker
+            .execution_registry()
+            .owner(crate::provider::ThreadOwner::root(&id))
+            .await?;
         let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
 
         let exchange_id = transaction.state.interaction.id.clone();
@@ -2823,7 +2914,12 @@ mod cancellation_tests {
         }))?;
         assert!(broker.store.event_check_write(&check, None)?);
 
-        let attempt = transaction.native.pending_submission.take().context("no native submission")?.await?;
+        let attempt = transaction
+            .native
+            .pending_submission
+            .take()
+            .context("no native submission")?
+            .await?;
         let ProviderAttempt::Ready(outcome) = attempt else {
             anyhow::bail!("mock attempt was stale");
         };
@@ -2833,53 +2929,119 @@ mod cancellation_tests {
             if matches!(&observation, OwnerObservation::Event(crate::provider::HarnessEvent::Native { event, .. })
                 if matches!(event.as_ref(), forge_provider_api::ProviderEvent::Turn { .. }))
             {
-                broker.apply_foreground_observation(&mut transaction, observation)?.deliver().await?;
+                broker
+                    .apply_foreground_observation(&mut transaction, observation)?
+                    .deliver()
+                    .await?;
             }
         }
-        assert!(transaction.state.interaction.turn.last().is_some_and(|turn| turn.completed().is_some()));
+        assert!(
+            transaction
+                .state
+                .interaction
+                .turn
+                .last()
+                .is_some_and(|turn| turn.completed().is_some())
+        );
         transaction.settlement.seal_effects(&[])?;
         let mut finalization = ForegroundFinalization::new(
-            admission.take_submission()?, PromptMode::Chat, Vec::new(), Ok(outcome),
-            transaction.settlement.clone(), None, None,
+            admission.take_submission()?,
+            PromptMode::Chat,
+            Vec::new(),
+            Ok(outcome),
+            transaction.settlement.clone(),
+            None,
+            None,
         );
         finalization.phase = FinalizationPhase::AwaitingPublication;
         finalization.effects_delivered(
-            &mut broker, transaction.state.runtime.as_mut().context("no runtime")?,
-            &mut transaction.state.interaction, crate::exchange::ExchangeOutcome::Complete,
+            &mut broker,
+            transaction.state.runtime.as_mut().context("no runtime")?,
+            &mut transaction.state.interaction,
+            crate::exchange::ExchangeOutcome::Complete,
         )?;
         assert!(finalization.take_check_request());
         let reopened = event_history(data.path())?;
-        assert_eq!(reopened.load_exchange(&exchange_id)?.context("missing exchange")?.state(), ExchangeState::Finalizing);
+        assert_eq!(
+            reopened
+                .load_exchange(&exchange_id)?
+                .context("missing exchange")?
+                .state(),
+            ExchangeState::Finalizing
+        );
         check.state = CheckState::Interrupted;
         check.completed_at_ms = Some(3);
         broker.store.event_check_write(&check, None)?;
-        assert_eq!(reopened.load_exchange(&exchange_id)?.context("missing exchange")?.state(), ExchangeState::Finalizing);
+        assert_eq!(
+            reopened
+                .load_exchange(&exchange_id)?
+                .context("missing exchange")?
+                .state(),
+            ExchangeState::Finalizing
+        );
 
         finalization.set_collection(ForegroundCollection::Cancel(
             crate::exchange::command::CancelledInputPolicy::Retain,
         ));
         transaction.finalization = Some(finalization);
         let action = broker.prepare_foreground_final_checks(&mut transaction, &mut admission)?;
-        let mut dispatch = TurnTransaction::Finalizing { transaction: Box::new(transaction), admission };
-        let ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(publication)) = action else {
+        let mut dispatch = TurnTransaction::Finalizing {
+            transaction: Box::new(transaction),
+            admission,
+        };
+        let ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(publication)) = action
+        else {
             anyhow::bail!("check interruption did not prepare final publication");
         };
         let events = publication.deliver().await?;
-        broker.step_foreground(&mut dispatch, ForegroundSignal::FinalResponsePublished(Ok(events)))?;
+        broker.step_foreground(
+            &mut dispatch,
+            ForegroundSignal::FinalResponsePublished(Ok(events)),
+        )?;
         let ForegroundAction::Effect(commit @ ForegroundJob::SettlementCommit { .. }) =
             broker.step_foreground(&mut dispatch, ForegroundSignal::PublicationDrained)?
         else {
             anyhow::bail!("final publication did not request native settlement");
         };
-        assert_eq!(reopened.load_exchange(&exchange_id)?.context("missing exchange")?.state(), ExchangeState::Finalizing);
+        assert_eq!(
+            reopened
+                .load_exchange(&exchange_id)?
+                .context("missing exchange")?
+                .state(),
+            ExchangeState::Finalizing
+        );
         let acknowledged = commit.run().await?;
-        assert!(matches!(&acknowledged, ForegroundSignal::SettlementCommitted(Ok(()))));
-        assert_eq!(reopened.load_exchange(&exchange_id)?.context("missing exchange")?.state(), ExchangeState::Finalizing);
-        assert!(matches!(broker.step_foreground(&mut dispatch, acknowledged)?, ForegroundAction::Finish));
+        assert!(matches!(
+            &acknowledged,
+            ForegroundSignal::SettlementCommitted(Ok(()))
+        ));
+        assert_eq!(
+            reopened
+                .load_exchange(&exchange_id)?
+                .context("missing exchange")?
+                .state(),
+            ExchangeState::Finalizing
+        );
+        assert!(matches!(
+            broker.step_foreground(&mut dispatch, acknowledged)?,
+            ForegroundAction::Finish
+        ));
         drop(reopened);
         let reopened = event_history(data.path())?;
-        assert_eq!(reopened.load_exchange(&exchange_id)?.context("missing exchange")?.state(), ExchangeState::Cancelled);
-        assert_eq!(reopened.event_check_history(&id)?.context("no indexed checks")?[0].state, CheckState::Interrupted);
+        assert_eq!(
+            reopened
+                .load_exchange(&exchange_id)?
+                .context("missing exchange")?
+                .state(),
+            ExchangeState::Cancelled
+        );
+        assert_eq!(
+            reopened
+                .event_check_history(&id)?
+                .context("no indexed checks")?[0]
+                .state,
+            CheckState::Interrupted
+        );
         Ok(())
     }
 

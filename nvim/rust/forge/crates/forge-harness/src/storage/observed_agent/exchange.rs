@@ -198,10 +198,12 @@ pub(super) fn freeze_clocks(
         "SELECT id,clock FROM observed_exchange_record WHERE binding_id=?1 AND agent_id=?2
            AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL",
     )?;
-    let clocks = statement.query_map(
-        params![key.binding_id().as_str(), key.agent_id().as_str()],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let clocks = statement
+        .query_map(
+            params![key.binding_id().as_str(), key.agent_id().as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, prior) in clocks {
         let mut clock: ToolClock = decode(&prior)?;
         clock.clock.pause(boundary_ms);
@@ -209,7 +211,10 @@ pub(super) fn freeze_clocks(
             "UPDATE observed_exchange_record SET clock=?3 WHERE id=?1 AND clock=?2",
             params![id, prior, encode(&clock)?],
         )?;
-        ensure!(changed == 1, "observed exchange clock lost its durable predecessor");
+        ensure!(
+            changed == 1,
+            "observed exchange clock lost its durable predecessor"
+        );
     }
     Ok(())
 }

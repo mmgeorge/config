@@ -34,10 +34,16 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, Value)>
     Ok((root, controller, request))
 }
 
-async fn question_output(controller: &SessionController) -> Result<(MessageSender, MessageReceiver)> {
+async fn question_output(
+    controller: &SessionController,
+) -> Result<(MessageSender, MessageReceiver)> {
     let (sink, output) = forge_protocol::outbound::channel();
-    tokio::time::timeout(OWNER_TEST_BOUND, controller.exchange_owner.input_ready(sink.clone()))
-        .await.context("the plan question owner did not attach outbound delivery")??;
+    tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        controller.exchange_owner.input_ready(sink.clone()),
+    )
+    .await
+    .context("the plan question owner did not attach outbound delivery")??;
     Ok((sink, output))
 }
 
@@ -58,7 +64,8 @@ async fn published_answers(
     let mut updates = Vec::new();
     loop {
         let frame = tokio::time::timeout(OWNER_TEST_BOUND, output.recv())
-            .await.context("the plan answer publication boundary did not reach the wire")??
+            .await
+            .context("the plan answer publication boundary did not reach the wire")??
             .context("the owner closed its plan answer output")?;
         let event: forge_protocol::message::SessionEvent = serde_json::from_slice(frame.bytes())?;
         if event.event == "provider_event" && event.payload["text"] == boundary {
@@ -66,7 +73,9 @@ async fn published_answers(
         }
         if event.event == "question_updated" {
             let mut payload = event.payload;
-            let fields = payload.as_object_mut().context("the plan answer notification has no fields")?;
+            let fields = payload
+                .as_object_mut()
+                .context("the plan answer notification has no fields")?;
             fields.remove("_publication");
             fields.remove("_live_publication");
             updates.push(payload);
@@ -88,26 +97,35 @@ async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Re
         .await?;
     let broker = controller.broker.lock().await;
     let events = controller.exchange_owner.question_events();
-    let first = tokio::time::timeout(OWNER_TEST_BOUND, events
-        .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+    let first = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
-        )?)
-        ).await.context("the owner did not commit the first plan answer")??;
+        )?),
+    )
+    .await
+    .context("the owner did not commit the first plan answer")??;
     let first_update = first.notification_payload()?;
     let first = serde_json::to_value(first)?;
     let mut newer = request.clone();
     newer["operation_id"] = json!("newer-plan-answer");
     newer["answer_order"] = json!(["view", 2]);
     newer["response"] = json!({"kind":"other","text":"Extend the public API"});
-    let second_update = tokio::time::timeout(OWNER_TEST_BOUND, events
-        .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?)
-        ).await.context("the owner did not commit the newer plan answer")??
-        .notification_payload()?;
-    let replay = tokio::time::timeout(OWNER_TEST_BOUND, events
-        .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+    let second_update = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?),
+    )
+    .await
+    .context("the owner did not commit the newer plan answer")??
+    .notification_payload()?;
+    let replay = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
-        )?)
-        ).await.context("the owner did not replay the original plan answer")??;
+        )?),
+    )
+    .await
+    .context("the owner did not replay the original plan answer")??;
     assert_eq!(serde_json::to_value(replay)?, first);
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
@@ -131,9 +149,13 @@ async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Re
     drop(broker);
     drop(control);
     drop(execution);
-    assert_eq!(published_answers(&controller, &sink, output).await?, [first_update, second_update]);
+    assert_eq!(
+        published_answers(&controller, &sink, output).await?,
+        [first_update, second_update]
+    );
     tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
-        .await.context("the plan question owner did not finish shutdown")??;
+        .await
+        .context("the plan question owner did not finish shutdown")??;
     Ok(())
 }
 
@@ -162,17 +184,23 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     };
     database.execute_batch(reject)?;
     let events = controller.exchange_owner.question_events();
-    let error = tokio::time::timeout(OWNER_TEST_BOUND, events
-        .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+    let error = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
             request.clone(),
-        )?)
-        ).await.context("the owner did not report the injected plan answer failure")?
-        .err()
-        .context("answer committed despite rejecting its final retained fact")?;
+        )?),
+    )
+    .await
+    .context("the owner did not report the injected plan answer failure")?
+    .err()
+    .context("answer committed despite rejecting its final retained fact")?;
     database.execute_batch("DROP TRIGGER fail_plan_answer_publication")?;
     assert_eq!(error.code(), "question_answer_state_unavailable");
     let error = anyhow::Error::new(error);
-    assert!(format!("{error:#}").contains("answer receipt rejected"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("answer receipt rejected"),
+        "{error:#}"
+    );
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
@@ -189,22 +217,25 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
             .answer
             .is_empty()
     );
-    let receipt_count: i64 = database.query_row(
-        receipts,
-        [session],
-        |row| row.get(0),
-    )?;
+    let receipt_count: i64 = database.query_row(receipts, [session], |row| row.get(0))?;
     assert_eq!(receipt_count, 0);
-    let update = tokio::time::timeout(OWNER_TEST_BOUND, events
-        .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(request)?)
-        ).await.context("the owner did not retry the failed plan answer")??
-        .notification_payload()?;
+    let update = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(request)?),
+    )
+    .await
+    .context("the owner did not retry the failed plan answer")??
+    .notification_payload()?;
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
     assert_eq!(plan.elicitation.unwrap().answer_revision, 1);
-    assert_eq!(published_answers(&controller, &sink, output).await?, [update]);
+    assert_eq!(
+        published_answers(&controller, &sink, output).await?,
+        [update]
+    );
     tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
-        .await.context("the plan question owner did not finish shutdown")??;
+        .await
+        .context("the plan question owner did not finish shutdown")??;
     Ok(())
 }

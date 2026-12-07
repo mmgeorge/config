@@ -61,7 +61,12 @@ pub(in crate::storage::event_store) fn parent_references_between(
            AND event.kind = 'delegation' AND event.event_id BETWEEN ?3 AND ?4
          ORDER BY event.event_id",
     )?;
-    let mut rows = statement.query(params![parent.exchange_id, parent.session_id, first, cutoff])?;
+    let mut rows = statement.query(params![
+        parent.exchange_id,
+        parent.session_id,
+        first,
+        cutoff
+    ])?;
     let mut references = Vec::new();
     while let Some(row) = rows.next()? {
         let details: String = row.get(2)?;
@@ -69,7 +74,8 @@ pub(in crate::storage::event_store) fn parent_references_between(
         let child_exchange_id: String = row.get(4)?;
         let child_session_id: String = row.get(5)?;
         ensure!(
-            opening.child_exchange_id == child_exchange_id && opening.child_session_id == child_session_id,
+            opening.child_exchange_id == child_exchange_id
+                && opening.child_session_id == child_session_id,
             "delegation source disagrees with its admitted child"
         );
         references.push(ParentReference {
@@ -118,7 +124,9 @@ impl ParentReference {
             })
             .transpose()?;
         reference.task = match self.instruction_stream {
-            Some(stream) => String::from_utf8(content::read_bytes(connection, &stream, 0, usize::MAX)?.content)?,
+            Some(stream) => {
+                String::from_utf8(content::read_bytes(connection, &stream, 0, usize::MAX)?.content)?
+            }
             None => String::new(),
         };
         exchange.append_content_node(ExchangeNode::AgentReference { agent: reference });

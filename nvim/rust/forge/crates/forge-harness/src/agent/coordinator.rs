@@ -642,7 +642,10 @@ impl AgentStateStore {
     }
 
     fn retain_task(&mut self, task: AgentTask) {
-        if self.latest_task(&task.agent_id).is_none_or(|latest| latest.ordinal < task.ordinal) {
+        if self
+            .latest_task(&task.agent_id)
+            .is_none_or(|latest| latest.ordinal < task.ordinal)
+        {
             self.latest_task_by_agent
                 .insert(task.agent_id.clone(), task.id.clone());
         }
@@ -863,7 +866,11 @@ impl AgentCoordinator {
             .map(|(name, profile)| format!("{name}: {}", profile.description))
             .collect::<Vec<_>>()
             .join("\n");
-        let default = snapshot.document.default_profile.as_deref().unwrap_or("none");
+        let default = snapshot
+            .document
+            .default_profile
+            .as_deref()
+            .unwrap_or("none");
         if names.is_empty() {
             return None;
         }
@@ -899,9 +906,7 @@ impl AgentCoordinator {
         let mut result: Vec<_> = state
             .task_by_id
             .values()
-            .filter(|task| {
-                task.completed_at_ms.is_some() && !task.parent_reported && select(task)
-            })
+            .filter(|task| task.completed_at_ms.is_some() && !task.parent_reported && select(task))
             .cloned()
             .collect();
         drop(state);
@@ -1292,7 +1297,9 @@ impl AgentCoordinator {
         observed_task: Option<&str>,
     ) -> bool {
         let mut state = self.state.lock().expect("agent state poisoned");
-        let latest_task_id = state.latest_task(&target.agent_id).map(|task| task.id.clone());
+        let latest_task_id = state
+            .latest_task(&target.agent_id)
+            .map(|task| task.id.clone());
         if latest_task_id != target.task_id {
             return false;
         }
@@ -1373,7 +1380,10 @@ impl AgentCoordinator {
     /// Publish an addressed inbox receipt after the durable insertion succeeds.
     pub(crate) fn append_message(&self, agent_id: &str, message: super::AgentMessage) {
         let mut state = self.state.lock().expect("agent state poisoned");
-        let agent = state.agent_by_id.get_mut(agent_id).expect("committed managed inbox owner");
+        let agent = state
+            .agent_by_id
+            .get_mut(agent_id)
+            .expect("committed managed inbox owner");
         agent.inbox.push(message);
         self.activity
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -1382,7 +1392,9 @@ impl AgentCoordinator {
     /// Get the child's display path without retaining its conversation metadata.
     pub(crate) fn task_path(&self, target: &str) -> Result<String> {
         let state = self.state.lock().expect("agent state poisoned");
-        Ok(resolve_agent(&state, &self.session_id, target)?.task_path.to_string())
+        Ok(resolve_agent(&state, &self.session_id, target)?
+            .task_path
+            .to_string())
     }
 
     /// Selects the executing run before queued follow-ups, or the last run when idle.
@@ -1864,7 +1876,9 @@ impl AgentCoordinator {
             .map(|agent| {
                 (
                     agent.clone(),
-                    state.latest_task(&agent.id).map(|task| task.as_ref().clone()),
+                    state
+                        .latest_task(&agent.id)
+                        .map(|task| task.as_ref().clone()),
                 )
             })
             .collect();

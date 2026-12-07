@@ -3,7 +3,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{
     exchange::ExchangeOwner,
-    projection::{ExchangeSummary, refresh_exchange_summary, summarize_exchange, summarize_live_exchange},
+    projection::{
+        ExchangeSummary, refresh_exchange_summary, summarize_exchange, summarize_live_exchange,
+    },
 };
 use crate::{codec, exchange::Exchange, storage::SqliteStore};
 
@@ -79,7 +81,9 @@ pub(super) fn write_closed(
             "SELECT event_id FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_opened'",
         )?
-        .query_row(params![owner.session_id, owner.exchange_id], |row| row.get(0))?;
+        .query_row(params![owner.session_id, owner.exchange_id], |row| {
+            row.get(0)
+        })?;
     let summary = build(connection, owner, opening_event_id, closing_event_id, live)?;
     connection.execute(
         "INSERT INTO exchange_summary (exchange_id, opening_event_id, closing_event_id, summary)
@@ -87,14 +91,22 @@ pub(super) fn write_closed(
          ON CONFLICT(exchange_id) DO UPDATE SET
             closing_event_id = excluded.closing_event_id,
             summary = excluded.summary",
-        params![owner.exchange_id, opening_event_id, closing_event_id, summary],
+        params![
+            owner.exchange_id,
+            opening_event_id,
+            closing_event_id,
+            summary
+        ],
     )?;
     refresh_parent(connection, owner.exchange_id)
 }
 
 /// Remove the collapsed row when the exchange itself is retracted.
 pub(super) fn remove(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "summary retraction requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "summary retraction requires a transaction"
+    );
     connection.execute(
         "DELETE FROM exchange_summary WHERE exchange_id = ?2
          AND EXISTS (SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2)",
@@ -105,14 +117,20 @@ pub(super) fn remove(connection: &Connection, owner: ExchangeOwner<'_>) -> Resul
 
 /// Refresh collapsed facts through the latest source event while preserving the close boundary.
 pub(super) fn refresh_closed(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "summary refresh requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "summary refresh requires a transaction"
+    );
     refresh_local(connection, owner)?;
     refresh_parent(connection, owner.exchange_id)
 }
 
 /// Refresh the collapsed managed-agent outcome under the exact assigning exchange.
 pub(super) fn refresh_parent(connection: &Connection, child_exchange_id: &str) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "parent summary refresh requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "parent summary refresh requires a transaction"
+    );
     let parent: Option<(String, String)> = connection
         .prepare_cached(
             "SELECT parent.session_id, parent.id
@@ -123,7 +141,13 @@ pub(super) fn refresh_parent(connection: &Connection, child_exchange_id: &str) -
         .query_row([child_exchange_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((session_id, exchange_id)) = parent {
-        refresh_local(connection, ExchangeOwner { session_id: &session_id, exchange_id: &exchange_id })?;
+        refresh_local(
+            connection,
+            ExchangeOwner {
+                session_id: &session_id,
+                exchange_id: &exchange_id,
+            },
+        )?;
     }
     Ok(())
 }
@@ -146,8 +170,14 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
     let previous = codec::from_str(&previous)
         .with_context(|| format!("decode summary for exchange {}", owner.exchange_id))?;
     let refreshed = refresh_exchange_summary(
-        connection, owner.session_id, owner.exchange_id, opening_event_id, closing_event_id, &previous,
-    ).with_context(|| format!("refresh summary for exchange {}", owner.exchange_id))?;
+        connection,
+        owner.session_id,
+        owner.exchange_id,
+        opening_event_id,
+        closing_event_id,
+        &previous,
+    )
+    .with_context(|| format!("refresh summary for exchange {}", owner.exchange_id))?;
     let summary = codec::to_string(&refreshed)?;
     connection.execute(
         "UPDATE exchange_summary SET summary = ?2 WHERE exchange_id = ?1 AND summary != ?2",

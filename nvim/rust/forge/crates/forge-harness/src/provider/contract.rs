@@ -141,8 +141,12 @@ pub(crate) struct SubmissionInvocation {
 
 impl SubmissionInvocation {
     /// Verify that the sealed settings address the original receipt's owner and workspace.
-    pub(crate) fn matches_request(&self, request: &ProviderRequest) -> Result<bool, ThreadOwnerError> {
-        Ok(request.owner()? == ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)?
+    pub(crate) fn matches_request(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<bool, ThreadOwnerError> {
+        Ok(request.owner()?
+            == ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)?
             && self.harness_session_id == request.harness_session_id
             && self.workspace == request.workspace)
     }

@@ -11,8 +11,11 @@ impl HarnessBroker {
         let result = async {
             let attachments = if self.foreground_requires_attachments(&request)? {
                 crate::attachment::resolve_input_in(
-                    &self.data_root, self.store.attachment_state_version(), &request.params,
-                ).await?
+                    &self.data_root,
+                    self.store.attachment_state_version(),
+                    &request.params,
+                )
+                .await?
             } else {
                 Vec::new()
             };

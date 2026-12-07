@@ -40,25 +40,41 @@ impl SqliteStore {
         delivery: MessageDelivery,
         now_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
-        ensure!(delivery != MessageDelivery::Attached, "message must await or confirm steering");
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            delivery != MessageDelivery::Attached,
+            "message must await or confirm steering"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_child(&transaction, root, child)?;
         if let Some(previous) = message(&transaction, child, &id)? {
-            ensure!(previous.message == text, "operation identity was reused for a different informational message");
+            ensure!(
+                previous.message == text,
+                "operation identity was reused for a different informational message"
+            );
             return Ok((previous, false));
         }
-        let stream_id = format!("managed-message:{}", serde_json::to_string(&(child, id.as_str()))?);
+        let stream_id = format!(
+            "managed-message:{}",
+            serde_json::to_string(&(child, id.as_str()))?
+        );
         if !text.is_empty() {
             content::append(&transaction, &stream_id, 0, text.as_str())?;
         }
-        let recipient = RecipientDelivery { session_id: child, delivery_id: &id };
+        let recipient = RecipientDelivery {
+            session_id: child,
+            delivery_id: &id,
+        };
         let opened = recipient.open(
             &transaction,
             now_ms,
             None,
             &Opening {
                 operation_id: id.clone(),
-                source: Source::ChildMessage { sender_session_id: root.to_owned() },
+                source: Source::ChildMessage {
+                    sender_session_id: root.to_owned(),
+                },
             },
             Some(&stream_id),
         )?;
@@ -89,7 +105,9 @@ impl SqliteStore {
         task_id: &str,
         message_ids: &[String],
     ) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_child(&transaction, &agent.session_id, &agent.id)?;
         let assigned: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM delegation AS assignment
@@ -112,14 +130,22 @@ impl SqliteStore {
             _ => anyhow::bail!("managed assignment cannot start after settlement"),
         }
         for id in message_ids {
-            let recipient = RecipientDelivery { session_id: &agent.id, delivery_id: id };
+            let recipient = RecipientDelivery {
+                session_id: &agent.id,
+                delivery_id: id,
+            };
             let latest = recipient.latest(&transaction, i64::MAX)?;
             if Kind::parse(&latest.kind)? == Kind::Attached
                 && latest.exchange_id.as_deref() == Some(task_id)
             {
                 continue;
             }
-            recipient.transition(&transaction, agent.updated_at_ms, latest.event_id, Transition::Attach(task_id))?;
+            recipient.transition(
+                &transaction,
+                agent.updated_at_ms,
+                latest.event_id,
+                Transition::Attach(task_id),
+            )?;
         }
         transaction.commit()?;
         Ok(())
@@ -168,7 +194,8 @@ pub(in crate::storage::event_store) fn settle_assignment(
 }
 
 fn require_child(connection: &Connection, root: &str, child: &str) -> Result<()> {
-    let child = session::get(connection, child)?.context("managed inbox has no admitted child identity")?;
+    let child =
+        session::get(connection, child)?.context("managed inbox has no admitted child identity")?;
     ensure!(
         matches!(child.purpose, session::Purpose::ManagedChild { root_session_id, .. } if root_session_id == root),
         "managed inbox crosses agent tree ownership"
@@ -177,32 +204,51 @@ fn require_child(connection: &Connection, root: &str, child: &str) -> Result<()>
 }
 
 /// Restore pending managed messages in their original recipient order.
-pub(in crate::storage::event_store) fn inbox(connection: &Connection, child: &str) -> Result<Vec<AgentMessage>> {
+pub(in crate::storage::event_store) fn inbox(
+    connection: &Connection,
+    child: &str,
+) -> Result<Vec<AgentMessage>> {
     let mut statement = connection.prepare_cached(
         "SELECT item_id FROM session_event WHERE session_id = ?1
          AND kind GLOB 'delivery_*' AND kind = 'delivery_opened'
          AND json_extract(details, '$.source.kind') = 'child_message' ORDER BY event_id",
     )?;
-    let ids = statement.query_map([child], |row| row.get::<_, String>(0))?
+    let ids = statement
+        .query_map([child], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    ids.into_iter().filter_map(|id| message(connection, child, &id).transpose()).collect()
+    ids.into_iter()
+        .filter_map(|id| message(connection, child, &id).transpose())
+        .collect()
 }
 
 fn message(connection: &Connection, child: &str, id: &str) -> Result<Option<AgentMessage>> {
-    let opening = connection.query_row(
-        "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms
+    let opening = connection
+        .query_row(
+            "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms
          FROM session_event WHERE session_id = ?1 AND item_id = ?2
            AND kind GLOB 'delivery_*' ORDER BY event_id LIMIT 1",
-        params![child, id],
-        read_event,
-    ).optional()?;
-    let Some(opening) = opening else { return Ok(None) };
+            params![child, id],
+            read_event,
+        )
+        .optional()?;
+    let Some(opening) = opening else {
+        return Ok(None);
+    };
     let details: Opening = serde_json::from_str(&opening.details)?;
-    ensure!(Kind::parse(&opening.kind)? == Kind::Opened && matches!(details.source, Source::ChildMessage { .. }),
-        "operation does not identify a managed message");
-    let stream = opening.stream_id.context("managed message has no authored content")?;
+    ensure!(
+        Kind::parse(&opening.kind)? == Kind::Opened
+            && matches!(details.source, Source::ChildMessage { .. }),
+        "operation does not identify a managed message"
+    );
+    let stream = opening
+        .stream_id
+        .context("managed message has no authored content")?;
     let bytes = content::read_bytes(connection, &stream, 0, usize::MAX)?;
-    let latest = RecipientDelivery { session_id: child, delivery_id: id }.latest(connection, i64::MAX)?;
+    let latest = RecipientDelivery {
+        session_id: child,
+        delivery_id: id,
+    }
+    .latest(connection, i64::MAX)?;
     let delivery = match Kind::parse(&latest.kind)? {
         Kind::Opened | Kind::Returned => MessageDelivery::Queued,
         Kind::Attached => MessageDelivery::Attached,
@@ -215,7 +261,9 @@ fn message(connection: &Connection, child: &str, id: &str) -> Result<Option<Agen
         ordinal: u64::try_from(opening.event_id)?,
         message: Arc::new(String::from_utf8(bytes.content)?),
         delivery,
-        task_id: (delivery == MessageDelivery::Attached).then_some(latest.exchange_id).flatten(),
+        task_id: (delivery == MessageDelivery::Attached)
+            .then_some(latest.exchange_id)
+            .flatten(),
         created_at_ms: opening.occurred_at_ms,
     }))
 }

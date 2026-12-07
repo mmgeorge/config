@@ -196,18 +196,28 @@ impl HarnessService {
             }
             crate::buffer::projection::TranscriptAction::CheckpointDiff { source } => {
                 crate::buffer::saved_diff::capture_indexed(
-                    &controller.data_root, source, &self.repositories.reads, &self.diff,
-                ).await
+                    &controller.data_root,
+                    source,
+                    &self.repositories.reads,
+                    &self.diff,
+                )
+                .await
             }
             crate::buffer::projection::TranscriptAction::ProviderChanges { source } => {
                 crate::buffer::saved_diff::capture_reported(
-                    &controller.data_root, source, &self.repositories.reads,
-                ).await
+                    &controller.data_root,
+                    source,
+                    &self.repositories.reads,
+                )
+                .await
             }
             crate::buffer::projection::TranscriptAction::IndexedPlanPatch { source } => {
                 crate::buffer::saved_diff::capture_plan_patch(
-                    &controller.data_root, source, &self.repositories.reads,
-                ).await
+                    &controller.data_root,
+                    source,
+                    &self.repositories.reads,
+                )
+                .await
             }
             _ => anyhow::bail!("transcript target is not a saved diff"),
         }
@@ -251,7 +261,9 @@ impl HarnessService {
                     if store.uses_event_history() {
                         crate::provider::text_generation::indexed_history(&store, &session_id)?
                     } else {
-                        controller.presentation.lock()
+                        controller
+                            .presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .conversation_history()?
                     }
@@ -529,24 +541,40 @@ impl HarnessService {
         let indexed = if crate::storage::database::EVENT_HISTORY_ACTIVE
             && matches!(&request, PresentationRequest::Open { .. })
         {
-            Some(crate::storage::HistoryReader::current(&controller.data_root)?)
+            Some(crate::storage::HistoryReader::current(
+                &controller.data_root,
+            )?)
         } else {
             None
         };
-        let mut presentation = controller.presentation.lock()
+        let mut presentation = controller
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-        if matches!(&request, PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }) {
+        if matches!(
+            &request,
+            PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }
+        ) {
             // Read under the document lock so overlapping syncs cannot apply an older queue.
             let admitted = controller.exchange_owner.admitted_prompts()?;
             let input = controller.coordinator.submissions.snapshot()?;
             let route = controller.automatic_prompt_status_route()?;
-            let steering = controller.parent_input.capture()
+            let steering = controller
+                .parent_input
+                .capture()
                 .filter(crate::provider::SteeringTarget::is_open);
-            let exchange = steering.as_ref().and_then(|target| target.exchange()).cloned();
+            let exchange = steering
+                .as_ref()
+                .and_then(|target| target.exchange())
+                .cloned();
             presentation.replace_pending_input(admitted, &input, route, exchange)?;
         }
         if let Some(store) = &indexed
-            && let PresentationRequest::Open { document, view, width } = request
+            && let PresentationRequest::Open {
+                document,
+                view,
+                width,
+            } = request
         {
             let opened = presentation.open_with_history(store, document, view, width)?;
             return Ok(serde_json::to_value(opened)?);
@@ -957,7 +985,8 @@ impl HarnessService {
                 .submit_wait(input_bytes, move |cancellation| {
                     cancellation.check()?;
                     let objects = crate::storage::writer::HistoryWriter::lease_for(&root)?
-                        .objects.clone();
+                        .objects
+                        .clone();
                     let attachment = crate::attachment::Attachment::import_in(&objects, &path)?;
                     cancellation.check()?;
                     Ok(serde_json::to_value(attachment.selection(number)?)?)
@@ -2422,8 +2451,12 @@ impl SessionControllerRegistry {
                 }
                 match controller.broker.lock().await.provider_fork_state() {
                     ProviderForkState::Ready => return Ok(()),
-                    ProviderForkState::BoundaryUnavailable { message, .. } => anyhow::bail!("{message}"),
-                    ProviderForkState::WaitingForTurn { .. } => anyhow::bail!("fork is waiting for source turn {turn_id}"),
+                    ProviderForkState::BoundaryUnavailable { message, .. } => {
+                        anyhow::bail!("{message}")
+                    }
+                    ProviderForkState::WaitingForTurn { .. } => {
+                        anyhow::bail!("fork is waiting for source turn {turn_id}")
+                    }
                     ProviderForkState::Preparing { .. } | ProviderForkState::Failed { .. } => {}
                 }
             }
@@ -2556,8 +2589,14 @@ async fn run_provider_fork(
         Ok(reservation) => (provider.thread_fork(provider_request).await, reservation),
         Err(message) => {
             return publish_provider_fork(
-                registry, child_controller, gate, Err(message), announcement, message_sink,
-            ).await;
+                registry,
+                child_controller,
+                gate,
+                Err(message),
+                announcement,
+                message_sink,
+            )
+            .await;
         }
     };
     // The source started a turn after the fork selected its live conversation. The recorded
@@ -2588,7 +2627,15 @@ async fn run_provider_fork(
             duration_ms: provider_started.elapsed().as_secs_f64() * 1000.0,
         });
     }
-    publish_provider_fork(registry, child_controller, gate, result, announcement, message_sink).await;
+    publish_provider_fork(
+        registry,
+        child_controller,
+        gate,
+        result,
+        announcement,
+        message_sink,
+    )
+    .await;
 }
 
 async fn publish_provider_fork(
@@ -2611,7 +2658,9 @@ async fn publish_provider_fork(
         let mut broker = child_controller.broker.lock().await;
         broker.complete_provider_fork(result).map(|event| {
             if matches!(broker.provider_fork_state(), ProviderForkState::Ready) {
-                child_controller.provider_fork_ready.store(true, Ordering::Release);
+                child_controller
+                    .provider_fork_ready
+                    .store(true, Ordering::Release);
             }
             let mut events = vec![event];
             match broker.provider_fork_status_events() {
@@ -3428,16 +3477,34 @@ async fn start_session_fork(
         && let Some(exchange) = params.get("retained_exchange_id").and_then(Value::as_str)
         && !exchange.is_empty()
     {
-        let candidate = crate::storage::HistoryReader::current(data_root)?.event_inherited_fork_candidate(
-            source_session_id, exchange, registry.initialize.provider.kind.as_str(),
-        )?;
+        let candidate = crate::storage::HistoryReader::current(data_root)?
+            .event_inherited_fork_candidate(
+                source_session_id,
+                exchange,
+                registry.initialize.provider.kind.as_str(),
+            )?;
         if let Some(candidate) = candidate {
-            let reservation = controller.coordinator.execution.try_acquire()
-                .map_err(|_| anyhow::anyhow!("the inherited native checkpoint requires an idle source reservation"))?;
+            let reservation = controller
+                .coordinator
+                .execution
+                .try_acquire()
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "the inherited native checkpoint requires an idle source reservation"
+                    )
+                })?;
             let owner = crate::provider::ThreadOwner::root(source_session_id);
-            let unavailable = "inherited checkpoint is unavailable in the selected native conversation";
-            let binding = provider.checkpoint_binding(&owner, &candidate.provider_session_id, &candidate.checkpoint)
-                .await.with_context(|| unavailable)?.context(unavailable)?;
+            let unavailable =
+                "inherited checkpoint is unavailable in the selected native conversation";
+            let binding = provider
+                .checkpoint_binding(
+                    &owner,
+                    &candidate.provider_session_id,
+                    &candidate.checkpoint,
+                )
+                .await
+                .with_context(|| unavailable)?
+                .context(unavailable)?;
             Some((candidate, binding, reservation))
         } else {
             None
@@ -3448,11 +3515,15 @@ async fn start_session_fork(
     let (mut preparation, mut idle_reservation, event_history) = {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
         if store.uses_event_history() {
-            let source_execution = source.as_ref().map(|source| source.coordinator.execution.as_ref());
-            let checkpoint = inherited.as_ref().map(|(candidate, _, _)| crate::storage::InheritedForkCheckpoint {
-                event_id: candidate.finish_event_id,
-                thread_id: candidate.provider_session_id.as_str(),
-                checkpoint_id: &candidate.checkpoint,
+            let source_execution = source
+                .as_ref()
+                .map(|source| source.coordinator.execution.as_ref());
+            let checkpoint = inherited.as_ref().map(|(candidate, _, _)| {
+                crate::storage::InheritedForkCheckpoint {
+                    event_id: candidate.finish_event_id,
+                    thread_id: candidate.provider_session_id.as_str(),
+                    checkpoint_id: &candidate.checkpoint,
+                }
             });
             let (preparation, reservation) = HarnessBroker::prepare_event_fork(
                 &mut store,
@@ -3481,7 +3552,9 @@ async fn start_session_fork(
         }
     };
     if let Some((_, binding, reservation)) = inherited {
-        let request = preparation.provider_request.as_mut()
+        let request = preparation
+            .provider_request
+            .as_mut()
             .expect("admitted inherited checkpoint has a native fork request");
         request.checkpoint_binding = Some(binding);
         idle_reservation = Some(reservation);
@@ -3518,14 +3591,23 @@ async fn start_session_fork(
     let (announced, announcement) = tokio::sync::oneshot::channel::<()>();
     let child_result = Arc::clone(&child_controller);
     let gate_result = Arc::clone(&gate);
-    let provider_pending = !matches!(&preparation.child.provider_fork_state, ProviderForkState::Ready);
+    let provider_pending = !matches!(
+        &preparation.child.provider_fork_state,
+        ProviderForkState::Ready
+    );
     let mut task = registry.fork_task.lock().await;
-    match (preparation.provider_request, &preparation.child.provider_fork_state) {
+    match (
+        preparation.provider_request,
+        &preparation.child.provider_fork_state,
+    ) {
         (Some(provider_request), _) => {
             let reservation = if event_history
-                && (provider_request.checkpoint_id.is_none() || provider_request.checkpoint_binding.is_some())
+                && (provider_request.checkpoint_id.is_none()
+                    || provider_request.checkpoint_binding.is_some())
             {
-                idle_reservation.take().map(Some).ok_or_else(|| "source advanced before the inherited fork head could be reserved".into())
+                idle_reservation.take().map(Some).ok_or_else(|| {
+                    "source advanced before the inherited fork head could be reserved".into()
+                })
             } else {
                 Ok(None)
             };
@@ -3540,14 +3622,37 @@ async fn start_session_fork(
                 message_sink.clone(),
             ));
         }
-        (None, ProviderForkState::WaitingForTurn { source_session_id, turn_id }) => {
+        (
+            None,
+            ProviderForkState::WaitingForTurn {
+                source_session_id,
+                turn_id,
+            },
+        ) => {
             match fork_boundary::waiting(
-                &registry, Arc::clone(&child_controller), source_session_id.clone(), turn_id.clone(),
+                &registry,
+                Arc::clone(&child_controller),
+                source_session_id.clone(),
+                turn_id.clone(),
             ) {
                 Ok(waiting) => fork_boundary::spawn_waiting(
-                    &registry, &mut task, child_controller, gate, waiting, Some(announcement), message_sink.clone(),
+                    &registry,
+                    &mut task,
+                    child_controller,
+                    gate,
+                    waiting,
+                    Some(announcement),
+                    message_sink.clone(),
                 ),
-                Err(error) => complete_fork_gate(&registry, &child_session_id, &gate, Err(format!("{error:#}"))).await,
+                Err(error) => {
+                    complete_fork_gate(
+                        &registry,
+                        &child_session_id,
+                        &gate,
+                        Err(format!("{error:#}")),
+                    )
+                    .await
+                }
             }
         }
         // The source held no native history, so the child is ready without provider work.
@@ -3560,7 +3665,13 @@ async fn start_session_fork(
                 .remove(&child_session_id);
         }
         (None, _) => {
-            complete_fork_gate(&registry, &child_session_id, &gate, Err("fork admission produced no runnable boundary".into())).await;
+            complete_fork_gate(
+                &registry,
+                &child_session_id,
+                &gate,
+                Err("fork admission produced no runnable boundary".into()),
+            )
+            .await;
         }
     }
     drop(idle_reservation);

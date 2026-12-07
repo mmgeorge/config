@@ -31,7 +31,9 @@ impl SqliteStore {
                 return Err(failure.into());
             }
             let writer = self.connection.writer(&self.data_root)?.clone();
-            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::event_store::commit_terminal(&transaction, &exchange.session_id, terminal)?;
             transaction.commit()?;
             writer.publish_commit();
@@ -58,14 +60,18 @@ impl SqliteStore {
             return Ok(false);
         }
         if self.uses_event_history() {
-            ensure!(terminal.turn.address.scope.exchange_id.as_str() == exchange_id,
-                "retained terminal belongs to another exchange");
+            ensure!(
+                terminal.turn.address.scope.exchange_id.as_str() == exchange_id,
+                "retained terminal belongs to another exchange"
+            );
             self.settle_write_behind();
             if let Some(failure) = self.write_behind_failure(session_id) {
                 return Err(failure.into());
             }
-            return Ok(matches!(self.commit_event_late_collection(session_id, terminal)?,
-                SettledTerminal::Committed { .. }));
+            return Ok(matches!(
+                self.commit_event_late_collection(session_id, terminal)?,
+                SettledTerminal::Committed { .. }
+            ));
         }
         self.commit_terminal_turn(session_id, exchange_id, terminal, Some(now_ms))
     }
@@ -86,7 +92,8 @@ impl SqliteStore {
             let Some(exchange_id) = self.event_settled_turn_owner(session_id, address)? else {
                 return Ok(SettledTerminal::Unresolved);
             };
-            let exchange = self.load_event_exchange_metadata(&exchange_id)?
+            let exchange = self
+                .load_event_exchange_metadata(&exchange_id)?
                 .context("settled turn lost its exchange")?;
             let Some(terminal) = exchange.prepare_terminal_turn(address, completed, now_ms)? else {
                 return Ok(SettledTerminal::Duplicate);
@@ -112,31 +119,48 @@ impl SqliteStore {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         // A settled turn has no streaming messages to classify at the terminal boundary.
-        ensure!(!streaming, "settled terminal turn still owns streaming messages");
+        ensure!(
+            !streaming,
+            "settled terminal turn still owns streaming messages"
+        );
         let previous: Turn = super::decode(&payload)?;
         let Some(turn) = previous.prepare_completion(completed)? else {
             return Ok(SettledTerminal::Duplicate);
         };
         let clock: ToolClock = super::decode(
-            owner.clock.as_deref().context("settled terminal owner has no clock")?,
+            owner
+                .clock
+                .as_deref()
+                .context("settled terminal owner has no clock")?,
         )?;
         let elapsed_ms = clock.elapsed(now_ms);
         let usage = history_usage::load_metrics(&transaction, &owner.exchange_id)?
             .prepare_usage_completion(address, completed.result())?;
-        let (finishes, blockers) =
-            tool_output::prepare_settled_turn_tools(&transaction, &owner.exchange_id, &turn, &clock)?;
+        let (finishes, blockers) = tool_output::prepare_settled_turn_tools(
+            &transaction,
+            &owner.exchange_id,
+            &turn,
+            &clock,
+        )?;
 
         // Install the accepted receipt without touching source nodes or output bodies.
         write_terminal_accounting(&transaction, &owner.exchange_id, &turn, &usage, elapsed_ms)?;
         tool_output::settle_turn_tools(
-            &transaction, &owner.exchange_id, &turn, &finishes, &blockers, elapsed_ms,
+            &transaction,
+            &owner.exchange_id,
+            &turn,
+            &finishes,
+            &blockers,
+            elapsed_ms,
         )?;
         write_terminal_header(&transaction, &owner.exchange_id, &turn)?;
         transaction.commit()?;
         for finish in finishes {
             self.late_tool_output.get_mut().remove(&finish.call);
         }
-        Ok(SettledTerminal::Committed { exchange_id: owner.exchange_id })
+        Ok(SettledTerminal::Committed {
+            exchange_id: owner.exchange_id,
+        })
     }
 
     fn commit_terminal_turn(
@@ -153,19 +177,32 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        history_turn_metadata::verify_terminal_owner(&transaction, session_id, exchange_id, &terminal.turn)?;
+        history_turn_metadata::verify_terminal_owner(
+            &transaction,
+            session_id,
+            exchange_id,
+            &terminal.turn,
+        )?;
         if let Some(now_ms) = validate_elapsed_at
             && !retained_predecessor(&transaction, exchange_id, terminal, now_ms)?
         {
             return Ok(false);
         }
         write_terminal_accounting(
-            &transaction, exchange_id, &terminal.turn, &terminal.usage, terminal.elapsed_ms,
+            &transaction,
+            exchange_id,
+            &terminal.turn,
+            &terminal.usage,
+            terminal.elapsed_ms,
         )?;
         write_terminal_messages(&transaction, exchange_id, terminal)?;
         tool_output::settle_turn_tools(
-            &transaction, exchange_id, &terminal.turn, &terminal.tool_finishes,
-            &terminal.tool_blockers, terminal.elapsed_ms,
+            &transaction,
+            exchange_id,
+            &terminal.turn,
+            &terminal.tool_finishes,
+            &terminal.tool_blockers,
+            terminal.elapsed_ms,
         )?;
         history_compaction::settle_terminal_compactions(&transaction, exchange_id, terminal)?;
         write_terminal_header(&transaction, exchange_id, &terminal.turn)?;
@@ -186,11 +223,23 @@ fn write_terminal_accounting(
 ) -> Result<()> {
     for (position, previous, report) in usage.records() {
         history_usage::write_report(
-            connection, exchange_id, &turn.turn_id, elapsed_ms, position, previous, report,
+            connection,
+            exchange_id,
+            &turn.turn_id,
+            elapsed_ms,
+            position,
+            previous,
+            report,
         )?;
     }
     if let Some((position, duration)) = usage.duration() {
-        history_usage::write_completion(connection, exchange_id, &turn.turn_id, position, duration)?;
+        history_usage::write_completion(
+            connection,
+            exchange_id,
+            &turn.turn_id,
+            position,
+            duration,
+        )?;
     }
     history_usage::advance_fingerprint(connection, exchange_id, elapsed_ms, usage.fingerprints())
 }
@@ -203,7 +252,10 @@ fn retained_predecessor(
 ) -> Result<bool> {
     use crate::turn::TurnOutcome;
 
-    let keeps_background = matches!(terminal.turn.completed.result().outcome(), TurnOutcome::Completed { .. });
+    let keeps_background = matches!(
+        terminal.turn.completed.result().outcome(),
+        TurnOutcome::Completed { .. }
+    );
     let (clock, active_compaction, affected): (String, bool, bool) = connection.query_row(
         "SELECT clock,
             EXISTS(SELECT 1 FROM exchange_source_node WHERE exchange_id=?1 AND kind='compaction'
@@ -216,12 +268,14 @@ fn retained_predecessor(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let clock: crate::exchange::ToolClock = super::decode(&clock)?;
-    if affected || active_compaction != terminal.active_compaction
+    if affected
+        || active_compaction != terminal.active_compaction
         || terminal.elapsed_ms != clock.elapsed(now_ms)
     {
         return Ok(false);
     }
-    Ok(history_usage::load_fingerprint(connection, exchange_id)?.0 == terminal.usage.fingerprints().0)
+    Ok(history_usage::load_fingerprint(connection, exchange_id)?.0
+        == terminal.usage.fingerprints().0)
 }
 
 fn write_terminal_messages(
@@ -309,19 +363,32 @@ mod tests {
     use crate::session::SessionStore;
     use forge_provider_api::{
         InspectableArguments, ItemEvent, ItemStart, ProviderEvent, ToolDescriptor, ToolItemEvent,
-        TurnEvent, TurnResult, TurnUsageReport, UsageReportId, turn::{TurnCompletionReason, TurnStarted},
+        TurnEvent, TurnResult, TurnUsageReport, UsageReportId,
+        turn::{TurnCompletionReason, TurnStarted},
     };
 
-    fn start_fixture_turn(store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress) -> Result<()> {
+    fn start_fixture_turn(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+    ) -> Result<()> {
         if store.uses_event_history() {
             store.save_event_exchange_opening(exchange)?;
             super::super::test::seed_event_turn_request(store, &address.scope, 9)?;
             let evidence = ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(10)),
             };
-            let start = exchange.observe_provider_evidence(&address.scope.clone().into(), &evidence, 10, Vec::new())?
-                .turn_start.context("fixture native start")?;
+            let start = exchange
+                .observe_provider_evidence(
+                    &address.scope.clone().into(),
+                    &evidence,
+                    10,
+                    Vec::new(),
+                )?
+                .turn_start
+                .context("fixture native start")?;
             assert!(store.save_native_turn_start(exchange, &start)?);
         } else {
             exchange.start_turn(address.clone(), 10)?;
@@ -329,14 +396,20 @@ mod tests {
         Ok(())
     }
 
-    fn admit_fixture_message(store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress) -> Result<()> {
+    fn admit_fixture_message(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+    ) -> Result<()> {
         let message = crate::turn::test_support::message(address, "prose", None, "partial answer");
         if store.uses_event_history() {
             let crate::provider::events::HarnessEvent::Native { event, .. } = message else {
                 unreachable!("fixture carries native message evidence");
             };
-            let update = exchange.observe_provider_evidence(&address.scope.clone().into(), &event, 11, Vec::new())?
-                .message.context("fixture message admission")?;
+            let update = exchange
+                .observe_provider_evidence(&address.scope.clone().into(), &event, 11, Vec::new())?
+                .message
+                .context("fixture message admission")?;
             let transaction = store.connection_mut().transaction()?;
             super::super::event_store::commit_message(&transaction, exchange, 11, &update)?;
             transaction.commit()?;
@@ -346,26 +419,46 @@ mod tests {
         Ok(())
     }
 
-    fn admit_fixture_tool(store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress, title: &str) -> Result<()> {
+    fn admit_fixture_tool(
+        store: &mut SqliteStore,
+        exchange: &mut Exchange,
+        address: &TurnAddress,
+        title: &str,
+    ) -> Result<()> {
         let indexed = store.uses_event_history();
         for item in [
             ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-                name: "exec".into(), title: title.into(), semantics: Default::default(),
+                name: "exec".into(),
+                title: title.into(),
+                semantics: Default::default(),
                 arguments: InspectableArguments::new(serde_json::Value::Null),
             })),
-            ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+            ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            },
         ] {
             let native = crate::turn::test_support::item_event(address, "tool", item);
             if indexed {
                 let crate::provider::events::HarnessEvent::Native { event, .. } = native else {
                     unreachable!("fixture carries native tool evidence");
                 };
-                let lifecycle = exchange.observe_provider_evidence(&address.scope.clone().into(), &event, 12, Vec::new())?
-                    .tool_lifecycle.context("fixture tool lifecycle")?;
+                let lifecycle = exchange
+                    .observe_provider_evidence(
+                        &address.scope.clone().into(),
+                        &event,
+                        12,
+                        Vec::new(),
+                    )?
+                    .tool_lifecycle
+                    .context("fixture tool lifecycle")?;
                 if lifecycle.updates_existing_tool() {
                     store.save_tool_lifecycle(exchange, &lifecycle)?;
                 } else {
-                    assert!(store.save_addressed_item_admission(exchange, None, Some(&lifecycle))?);
+                    assert!(store.save_addressed_item_admission(
+                        exchange,
+                        None,
+                        Some(&lifecycle)
+                    )?);
                 }
             } else {
                 assert!(exchange.observe_event(&native, 12)?);
@@ -397,8 +490,18 @@ mod tests {
         };
         let mut other_thread = compaction.clone();
         if indexed {
-            let saved = store.retain_active_exchange_compaction(&exchange.session_id, &exchange, &compaction, 16, Some(&address))?;
-            assert!(exchange.project_retained_compaction_edit(&saved.node, &saved.predecessor)?.is_some());
+            let saved = store.retain_active_exchange_compaction(
+                &exchange.session_id,
+                &exchange,
+                &compaction,
+                16,
+                Some(&address),
+            )?;
+            assert!(
+                exchange
+                    .project_retained_compaction_edit(&saved.node, &saved.predecessor)?
+                    .is_some()
+            );
             store.save_session(&super::super::test::session("other", "D:/work"))?;
             let mut other = super::super::test::running_exchange("unrelated-compaction");
             other.session_id = "other".into();
@@ -406,7 +509,13 @@ mod tests {
             let other_address = crate::turn::test_support::address(&other, "turn");
             start_fixture_turn(&mut store, &mut other, &other_address)?;
             other_thread.thread_id = other_address.thread_id.as_str().into();
-            store.retain_active_exchange_compaction(&other.session_id, &other, &other_thread, 16, Some(&other_address))?;
+            store.retain_active_exchange_compaction(
+                &other.session_id,
+                &other,
+                &other_thread,
+                16,
+                Some(&other_address),
+            )?;
         } else {
             exchange.observe_compaction(compaction, 16);
             other_thread.thread_id = "unrelated-thread".into();
@@ -459,7 +568,11 @@ mod tests {
         let restored = store
             .load_exchange(&exchange.id)?
             .expect("durable exchange");
-        assert!(restored.compactions().all(|row| row.state == crate::provider::CompactionState::Running));
+        assert!(
+            restored
+                .compactions()
+                .all(|row| row.state == crate::provider::CompactionState::Running)
+        );
         assert_eq!(serde_json::to_value(restored)?, before);
         assert!(exchange.can_apply_terminal_turn(&terminal));
 
@@ -478,12 +591,23 @@ mod tests {
         let restored = store
             .load_exchange(&exchange.id)?
             .expect("durable exchange");
-        let mut compactions = restored.compactions().map(|row| (row.state, row.completed_at_ms)).collect::<Vec<_>>();
+        let mut compactions = restored
+            .compactions()
+            .map(|row| (row.state, row.completed_at_ms))
+            .collect::<Vec<_>>();
         if indexed {
-            let unrelated = store.load_exchange("unrelated-compaction")?.context("unrelated exchange")?;
-            compactions.extend(unrelated.compactions().map(|row| (row.state, row.completed_at_ms)));
+            let unrelated = store
+                .load_exchange("unrelated-compaction")?
+                .context("unrelated exchange")?;
+            compactions.extend(
+                unrelated
+                    .compactions()
+                    .map(|row| (row.state, row.completed_at_ms)),
+            );
         }
-        assert_eq!(compactions, [
+        assert_eq!(
+            compactions,
+            [
                 (crate::provider::CompactionState::Unconfirmed, Some(16)),
                 (crate::provider::CompactionState::Running, None),
             ],
@@ -528,11 +652,17 @@ mod tests {
         }
         let completed = |at| -> Result<CompletedTurn> {
             let result = TurnResult::new(
-                outcome, at, indexed.then_some(6), Vec::new(),
+                outcome,
+                at,
+                indexed.then_some(6),
+                Vec::new(),
                 vec![TurnUsageReport::timing(UsageReportId::new("final")?, at, 6)],
                 None,
             )?;
-            Ok(crate::provider::test_support::completed_turn(address.scope.clone(), result)?)
+            Ok(crate::provider::test_support::completed_turn(
+                address.scope.clone(),
+                result,
+            )?)
         };
         let received = completed(16)?;
         remove_fixture_source(&store, &exchange.id)?;
@@ -548,7 +678,8 @@ mod tests {
         })?;
         let failure = store
             .save_settled_terminal_turn(&exchange.session_id, &address, &received, 18)
-            .err().context("terminal header trigger must fail")?;
+            .err()
+            .context("terminal header trigger must fail")?;
         assert!(format!("{failure:#}").contains("late terminal rejected"));
         let read_tool = |store: &SqliteStore| -> Result<(String, bool)> {
             Ok(store.connection().query_row(
@@ -565,17 +696,29 @@ mod tests {
                 [&exchange.id], |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
         };
-        assert_eq!(read_tool(&store)?, if indexed { ("interrupted".into(), false) } else { ("running".into(), true) });
+        assert_eq!(
+            read_tool(&store)?,
+            if indexed {
+                ("interrupted".into(), false)
+            } else {
+                ("running".into(), true)
+            }
+        );
         assert!(!store.settled_terminal_replay(&exchange.session_id, &address, &received)?);
         let usage_reports = |store: &SqliteStore| -> Result<usize> {
             if indexed {
                 let count: i64 = store.connection().query_row(
                     "SELECT count(*) FROM session_event WHERE exchange_id=?1 AND kind='turn_usage'",
-                    [&exchange.id], |row| row.get(0),
+                    [&exchange.id],
+                    |row| row.get(0),
                 )?;
                 Ok(usize::try_from(count)?)
             } else {
-                Ok(history_usage::load_metrics(store.connection(), &exchange.id)?.history_reports().count())
+                Ok(
+                    history_usage::load_metrics(store.connection(), &exchange.id)?
+                        .history_reports()
+                        .count(),
+                )
             }
         };
         assert_eq!(usage_reports(&store)?, 0);
@@ -599,7 +742,8 @@ mod tests {
         if indexed {
             let details: String = store.connection().query_row(
                 "SELECT details FROM session_event WHERE exchange_id=?1 AND kind='turn_collected'",
-                [&exchange.id], |row| row.get(0),
+                [&exchange.id],
+                |row| row.get(0),
             )?;
             let durable: CompletedTurn = crate::codec::from_str(&details)?;
             assert_eq!(durable, received);
@@ -608,7 +752,8 @@ mod tests {
             let duration: i64 = store.connection().query_row(
                 "SELECT json_extract(payload,'$.reported_duration_ms') FROM exchange_turn_header
                  WHERE exchange_id=?1",
-                [&exchange.id], |row| row.get(0),
+                [&exchange.id],
+                |row| row.get(0),
             )?;
             assert_eq!(duration, 6);
         }
@@ -616,9 +761,11 @@ mod tests {
             store.save_settled_terminal_turn(&exchange.session_id, &address, &received, 19)?,
             SettledTerminal::Duplicate
         ));
-        assert!(store.save_settled_terminal_turn(
-            &exchange.session_id, &address, &completed(17)?, 19,
-        ).is_err());
+        assert!(
+            store
+                .save_settled_terminal_turn(&exchange.session_id, &address, &completed(17)?, 19,)
+                .is_err()
+        );
         Ok(())
     }
 

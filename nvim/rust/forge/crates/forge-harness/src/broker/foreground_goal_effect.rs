@@ -374,7 +374,11 @@ mod tests {
                 params: json!({"objective":"Fail while recording progress"}),
             })
             .await;
-        assert!(admitted.response.error().is_none(), "{:?}", admitted.response.error());
+        assert!(
+            admitted.response.error().is_none(),
+            "{:?}",
+            admitted.response.error()
+        );
         let error = dispatch_task_input(&mut broker)
             .await
             .expect_err("the refused observation did not fail the turn");
@@ -383,7 +387,10 @@ mod tests {
             "{error:#}"
         );
         if indexed {
-            crate::storage::test::execute_fixture_sql(&broker.store, "DROP TRIGGER refuse_goal_observation")?;
+            crate::storage::test::execute_fixture_sql(
+                &broker.store,
+                "DROP TRIGGER refuse_goal_observation",
+            )?;
         } else {
             database.execute_batch("DROP TRIGGER refuse_goal_observation;")?;
         }

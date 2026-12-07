@@ -7,8 +7,7 @@ use std::{
 use super::{
     Commentary, CommentarySource, CommentaryTools, Exchange, ExchangeClock, ExchangeEntry,
     ExchangeInput, ExchangeNode, ExchangeOpening, ExchangeOutcome, ExchangeQuestion,
-    HistoryDisposition, InputIntent, ToolClock,
-    source_sequence::SourcePosition,
+    HistoryDisposition, InputIntent, ToolClock, source_sequence::SourcePosition,
 };
 use crate::turn::TurnItem;
 
@@ -35,18 +34,23 @@ impl Exchange {
     ) -> Option<impl DoubleEndedIterator<Item = ConversationSection<'_>> + '_> {
         let boundaries = &self.content_index.follow_ups;
         self.has_follow_up().then(|| {
-            std::iter::once(None).chain(boundaries.iter().map(Some)).map(move |opening| {
-                let next = match opening {
-                    Some(opening) => boundaries.range((Excluded(opening), Unbounded)).next(),
-                    None => boundaries.first(),
-                };
-                self.section_between(opening, next)
-            })
+            std::iter::once(None)
+                .chain(boundaries.iter().map(Some))
+                .map(move |opening| {
+                    let next = match opening {
+                        Some(opening) => boundaries.range((Excluded(opening), Unbounded)).next(),
+                        None => boundaries.first(),
+                    };
+                    self.section_between(opening, next)
+                })
         })
     }
 
     /// Get the section containing a retained content node between follow-up boundaries.
-    pub(crate) fn conversation_section_for_node(&self, id: &str) -> Option<ConversationSection<'_>> {
+    pub(crate) fn conversation_section_for_node(
+        &self,
+        id: &str,
+    ) -> Option<ConversationSection<'_>> {
         let handle = self.content_node_handle(id)?;
         if !self.has_follow_up() {
             return Some(ConversationSection::whole(self));
@@ -57,7 +61,9 @@ impl Exchange {
         if next == Some(&position) {
             return None;
         }
-        let opening = boundaries.range((Unbounded, Excluded(&position))).next_back();
+        let opening = boundaries
+            .range((Unbounded, Excluded(&position)))
+            .next_back();
         Some(self.section_between(opening, next))
     }
 
@@ -120,7 +126,11 @@ impl<'source> ConversationSection<'source> {
     }
 
     pub(crate) fn state(&self) -> super::ExchangeState {
-        if self.is_last() { self.exchange.state() } else { super::ExchangeState::Complete }
+        if self.is_last() {
+            self.exchange.state()
+        } else {
+            super::ExchangeState::Complete
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -128,12 +138,17 @@ impl<'source> ConversationSection<'source> {
     }
 
     pub(crate) fn input_id(&self) -> Option<&'source str> {
-        self.opening.map(|(prompt, _)| prompt.id.as_str()).or(self.exchange.input_message_id.as_deref())
+        self.opening
+            .map(|(prompt, _)| prompt.id.as_str())
+            .or(self.exchange.input_message_id.as_deref())
     }
 
     /// Borrow the opening prompt text stored for inspection.
     pub(crate) fn prompt(&self) -> &'source str {
-        self.opening.map_or(self.exchange.prompt.as_str(), |(prompt, _)| prompt.text.as_str())
+        self.opening
+            .map_or(self.exchange.prompt.as_str(), |(prompt, _)| {
+                prompt.text.as_str()
+            })
     }
 
     /// Get the canonical opening for the first section or the borrowed user follow-up.
@@ -151,7 +166,8 @@ impl<'source> ConversationSection<'source> {
     }
 
     pub(crate) fn created_at_ms(&self) -> i64 {
-        self.opening.map_or(self.exchange.created_at_ms, |(_, at)| at)
+        self.opening
+            .map_or(self.exchange.created_at_ms, |(_, at)| at)
     }
 
     pub(crate) fn collection(&self) -> Option<super::ExchangeCollection> {
@@ -159,7 +175,9 @@ impl<'source> ConversationSection<'source> {
     }
 
     pub(crate) fn finalization_error(&self) -> Option<&'source str> {
-        self.is_last().then_some(self.exchange.finalization_error.as_deref()).flatten()
+        self.is_last()
+            .then_some(self.exchange.finalization_error.as_deref())
+            .flatten()
     }
 
     pub(crate) fn activity(&self) -> super::ExchangeActivity {
@@ -172,9 +190,12 @@ impl<'source> ConversationSection<'source> {
         }
         if self.tool_clock().clock.started_at_ms().is_none() {
             if self.turns().last().is_some_and(|turn| {
-                matches!(turn.state(), crate::turn::TurnState::Finished {
-                    outcome: crate::turn::TurnOutcome::Interrupted,
-                })
+                matches!(
+                    turn.state(),
+                    crate::turn::TurnState::Finished {
+                        outcome: crate::turn::TurnOutcome::Interrupted,
+                    }
+                )
             }) {
                 return ExchangeActivity::Paused;
             }
@@ -182,12 +203,15 @@ impl<'source> ConversationSection<'source> {
                 return ExchangeActivity::AwaitingInput;
             }
         }
-        self.compaction_started_at_ms().map_or(ExchangeActivity::Active, |started_at_ms| {
-            ExchangeActivity::Compacting { started_at_ms }
-        })
+        self.compaction_started_at_ms()
+            .map_or(ExchangeActivity::Active, |started_at_ms| {
+                ExchangeActivity::Compacting { started_at_ms }
+            })
     }
 
-    pub(crate) fn compactions(&self) -> impl DoubleEndedIterator<Item = &'source crate::provider::Compaction> {
+    pub(crate) fn compactions(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &'source crate::provider::Compaction> {
         self.nodes().filter_map(|node| match node {
             ExchangeNode::Compaction { compaction, .. } => Some(compaction.as_ref()),
             _ => None,
@@ -217,24 +241,39 @@ impl<'source> ConversationSection<'source> {
                 positions.insert(*position);
             }
         }
-        positions.into_iter().map(|position| &self.exchange.turn[position]).collect()
+        positions
+            .into_iter()
+            .map(|position| &self.exchange.turn[position])
+            .collect()
     }
 
     /// Resolve tools by admitted node without walking tools from other sections.
-    pub(crate) fn tools(&self) -> impl Iterator<Item = (&'source crate::turn::Turn, &'source crate::turn::ToolCall)> {
+    pub(crate) fn tools(
+        &self,
+    ) -> impl Iterator<Item = (&'source crate::turn::Turn, &'source crate::turn::ToolCall)> {
         let exchange = self.exchange;
         self.nodes().filter_map(move |node| {
-            let ExchangeNode::TurnContent { turn_id, item: TurnItem::Tool { id }, .. } = node else {
+            let ExchangeNode::TurnContent {
+                turn_id,
+                item: TurnItem::Tool { id },
+                ..
+            } = node
+            else {
                 return None;
             };
-            exchange.tool_content(turn_id, id).map(|(_, _, _, tool)| (exchange.turn_by_id(turn_id).expect("indexed turn"), tool))
+            exchange
+                .tool_content(turn_id, id)
+                .map(|(_, _, _, tool)| (exchange.turn_by_id(turn_id).expect("indexed turn"), tool))
         })
     }
 
     /// Visit section tools in turn and commentary order as shown by history inspection.
     pub(crate) fn visit_tools_in_history_order(
         &self,
-        mut visit: impl FnMut(&'source crate::turn::Turn, &'source crate::turn::ToolCall) -> anyhow::Result<()>,
+        mut visit: impl FnMut(
+            &'source crate::turn::Turn,
+            &'source crate::turn::ToolCall,
+        ) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let exchange = self.exchange;
         if !self.split {
@@ -245,16 +284,25 @@ impl<'source> ConversationSection<'source> {
             }
             return Ok(());
         }
-        let mut tools = self.nodes().filter_map(|node| {
-            let ExchangeNode::TurnContent { turn_id, item: TurnItem::Tool { id }, .. } = node else {
-                return None;
-            };
-            let (entry_position, entry, item_position, tool) = exchange.tool_content(turn_id, id)?;
-            let turn = *exchange.content_index.turn.get(turn_id)?;
-            // Materialized sections place inherited commentary before local anchors.
-            let anchored_here = self.contains_node(entry.anchor());
-            Some(((turn, anchored_here, entry_position, item_position), tool))
-        }).collect::<Vec<_>>();
+        let mut tools = self
+            .nodes()
+            .filter_map(|node| {
+                let ExchangeNode::TurnContent {
+                    turn_id,
+                    item: TurnItem::Tool { id },
+                    ..
+                } = node
+                else {
+                    return None;
+                };
+                let (entry_position, entry, item_position, tool) =
+                    exchange.tool_content(turn_id, id)?;
+                let turn = *exchange.content_index.turn.get(turn_id)?;
+                // Materialized sections place inherited commentary before local anchors.
+                let anchored_here = self.contains_node(entry.anchor());
+                Some(((turn, anchored_here, entry_position, item_position), tool))
+            })
+            .collect::<Vec<_>>();
         tools.sort_unstable_by_key(|(position, _)| *position);
         for ((turn, _, _, _), tool) in tools {
             visit(&exchange.turn[turn], tool)?;
@@ -267,11 +315,15 @@ impl<'source> ConversationSection<'source> {
     }
 
     pub(super) fn contains_node(&self, id: &str) -> bool {
-        self.exchange.content_node_position(id).is_some_and(|position| self.range().contains(&position))
+        self.exchange
+            .content_node_position(id)
+            .is_some_and(|position| self.range().contains(&position))
     }
 
     /// Resolve only committed host effects admitted in this section.
-    pub(crate) fn host_file_changes(&self) -> impl Iterator<Item = &'source crate::tools::lsp::HostFileChange> + '_ {
+    pub(crate) fn host_file_changes(
+        &self,
+    ) -> impl Iterator<Item = &'source crate::tools::lsp::HostFileChange> + '_ {
         self.exchange.host_file_changes.iter().filter(|change| {
             if !self.split {
                 return true;
@@ -279,20 +331,26 @@ impl<'source> ConversationSection<'source> {
             let Some(item) = &change.native_item_id else {
                 return self.is_first();
             };
-            self.exchange.turn_by_invocation.get(&change.scope).is_some_and(|&position| {
-                self.contains_tool(self.exchange.turn[position].id(), item.as_str())
-            })
+            self.exchange
+                .turn_by_invocation
+                .get(&change.scope)
+                .is_some_and(|&position| {
+                    self.contains_tool(self.exchange.turn[position].id(), item.as_str())
+                })
         })
     }
 
     /// Resolve only the timeouts whose native tool belongs to this section.
-    pub(crate) fn tool_timeouts(&self) -> impl Iterator<Item = &'source crate::provider::tool_timeout::ToolTimeoutRecord> + '_ {
+    pub(crate) fn tool_timeouts(
+        &self,
+    ) -> impl Iterator<Item = &'source crate::provider::tool_timeout::ToolTimeoutRecord> + '_ {
         self.exchange.tool_timeout.iter().filter(|record| {
-            !self.split || self.tools().any(|(turn, tool)| {
-                tool.id == record.item_id.as_str()
-                    && turn.provider().turn_id == record.turn_id
-                    && turn.provider().thread_id == record.thread_id
-            })
+            !self.split
+                || self.tools().any(|(turn, tool)| {
+                    tool.id == record.item_id.as_str()
+                        && turn.provider().turn_id == record.turn_id
+                        && turn.provider().thread_id == record.thread_id
+                })
         })
     }
 
@@ -374,7 +432,10 @@ impl<'source> ConversationSection<'source> {
         let mut node_positions = HashMap::with_capacity(self.end - self.start);
         let mut items: HashMap<&str, (HashSet<&str>, HashSet<&str>)> = HashMap::new();
         for (position, node) in source.node_list.range(self.start..self.end).enumerate() {
-            node_positions.insert(node.id(), super::source_sequence::SourceOrder::initial(position));
+            node_positions.insert(
+                node.id(),
+                super::source_sequence::SourceOrder::initial(position),
+            );
             if let ExchangeNode::TurnContent { turn_id, item, .. } = node {
                 let (messages, tools) = items.entry(turn_id).or_default();
                 match item {
@@ -551,7 +612,11 @@ impl<'source> ConversationSection<'source> {
             session_id: source.session_id.clone(),
             ordinal: source.ordinal,
             prompt,
-            opening_access_label: self.opening.is_none().then(|| source.opening_access_label.clone()).flatten(),
+            opening_access_label: self
+                .opening
+                .is_none()
+                .then(|| source.opening_access_label.clone())
+                .flatten(),
             approval_mode: source.approval_mode,
             phase,
             checkpoint_before: if self.opening.is_none() {
@@ -569,7 +634,11 @@ impl<'source> ConversationSection<'source> {
             host_file_changes,
             check_setup: source.check_setup.clone(),
             created_at_ms,
-            node_list: source.node_list.range(self.start..self.end).cloned().collect(),
+            node_list: source
+                .node_list
+                .range(self.start..self.end)
+                .cloned()
+                .collect(),
             entry,
             tool_counter: Default::default(),
             content_index: Default::default(),

@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{agent::AgentSource, exchange::{ExchangeOutcome, ExchangeState}};
+use crate::{
+    agent::AgentSource,
+    exchange::{ExchangeOutcome, ExchangeState},
+};
 
 use super::{
     content,
@@ -263,13 +266,33 @@ pub(super) fn retire_stopped_assignments(
     )?;
     let children = query
         .query_map([parent.exchange_id], |row| {
-            Ok((row.get::<_, String>(0)?, super::exchange::read_state(row, 1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                super::exchange::read_state(row, 1)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (child, state) in children {
-        settle_report(connection, parent, &child, Settlement::Retired, occurred_at_ms)?;
-        if matches!(state, ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing | ExchangeState::Cancelled) {
-            super::delivery::stopped_child::retain(connection, parent.session_id, &child, occurred_at_ms)?;
+        settle_report(
+            connection,
+            parent,
+            &child,
+            Settlement::Retired,
+            occurred_at_ms,
+        )?;
+        if matches!(
+            state,
+            ExchangeState::Queued
+                | ExchangeState::Running
+                | ExchangeState::Finalizing
+                | ExchangeState::Cancelled
+        ) {
+            super::delivery::stopped_child::retain(
+                connection,
+                parent.session_id,
+                &child,
+                occurred_at_ms,
+            )?;
         }
     }
     Ok(())
@@ -283,11 +306,18 @@ pub(super) fn retire_failed_reports(
 ) -> Result<()> {
     for report in ready_reports(connection, parent)? {
         settle_report(
-            connection, parent, &report.child_exchange_id, Settlement::Retired, occurred_at_ms,
+            connection,
+            parent,
+            &report.child_exchange_id,
+            Settlement::Retired,
+            occurred_at_ms,
         )?;
         if report.state == ExchangeState::Cancelled {
             super::delivery::stopped_child::retain(
-                connection, parent.session_id, &report.child_exchange_id, occurred_at_ms,
+                connection,
+                parent.session_id,
+                &report.child_exchange_id,
+                occurred_at_ms,
             )?;
         }
     }
@@ -301,9 +331,18 @@ pub(super) fn carry_stopped_reports(
     occurred_at_ms: i64,
 ) -> Result<()> {
     for child in pending_stopped_reports(connection, parent)? {
-        settle_report(connection, parent, &child, Settlement::Retired, occurred_at_ms)?;
+        settle_report(
+            connection,
+            parent,
+            &child,
+            Settlement::Retired,
+            occurred_at_ms,
+        )?;
         super::delivery::stopped_child::retain_report(
-            connection, parent.session_id, &child, occurred_at_ms,
+            connection,
+            parent.session_id,
+            &child,
+            occurred_at_ms,
         )?;
     }
     Ok(())
@@ -325,7 +364,9 @@ pub(super) fn retire_pending_reports(
         return Ok(());
     }
     let carried = if outcome == Some(ExchangeOutcome::Complete) {
-        pending_stopped_reports(connection, parent)?.into_iter().collect::<HashSet<_>>()
+        pending_stopped_reports(connection, parent)?
+            .into_iter()
+            .collect::<HashSet<_>>()
     } else {
         HashSet::new()
     };
@@ -337,13 +378,25 @@ pub(super) fn retire_pending_reports(
     let children = query
         .query_map([parent.exchange_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for child in children.into_iter().filter(|child| !carried.contains(child)) {
-        settle_report(connection, parent, &child, Settlement::Retired, occurred_at_ms)?;
+    for child in children
+        .into_iter()
+        .filter(|child| !carried.contains(child))
+    {
+        settle_report(
+            connection,
+            parent,
+            &child,
+            Settlement::Retired,
+            occurred_at_ms,
+        )?;
     }
     Ok(())
 }
 
-fn pending_stopped_reports(connection: &Connection, parent: ExchangeOwner<'_>) -> Result<Vec<String>> {
+fn pending_stopped_reports(
+    connection: &Connection,
+    parent: ExchangeOwner<'_>,
+) -> Result<Vec<String>> {
     let mut query = connection.prepare_cached(
         "SELECT child.id FROM delegation AS edge
          JOIN exchange AS parent ON parent.id = edge.parent_exchange_id
@@ -365,7 +418,9 @@ fn pending_stopped_reports(connection: &Connection, parent: ExchangeOwner<'_>) -
          ORDER BY child.id",
     )?;
     Ok(query
-        .query_map(params![parent.exchange_id, parent.session_id], |row| row.get(0))?
+        .query_map(params![parent.exchange_id, parent.session_id], |row| {
+            row.get(0)
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -497,7 +552,10 @@ mod tests {
             profile: "writer".into(),
         };
         session::create(&transaction, &child)?;
-        let parent = ExchangeOwner { session_id: "root", exchange_id: "parent" };
+        let parent = ExchangeOwner {
+            session_id: "root",
+            exchange_id: "parent",
+        };
         parent.open(&transaction, 1, ExchangeState::Running)?;
         let cancelled = Assignment {
             parent,
@@ -515,10 +573,22 @@ mod tests {
             ..cancelled
         };
         live.admit(&transaction, 3)?;
-        let live = ExchangeOwner { session_id: "child", exchange_id: "live-assignment" };
+        let live = ExchangeOwner {
+            session_id: "child",
+            exchange_id: "live-assignment",
+        };
         live.start(&transaction, 3)?;
-        let cancelled = ExchangeOwner { session_id: "child", exchange_id: "cancelled-assignment" };
-        cancelled.close(&transaction, 4, ExchangeOutcome::Cancelled, None, PendingWork::default())?;
+        let cancelled = ExchangeOwner {
+            session_id: "child",
+            exchange_id: "cancelled-assignment",
+        };
+        cancelled.close(
+            &transaction,
+            4,
+            ExchangeOutcome::Cancelled,
+            None,
+            PendingWork::default(),
+        )?;
         parent.begin_finalization(&transaction, 5, ExchangeOutcome::Failed)?;
 
         retire_pending_reports(&transaction, parent, 6)?;
@@ -526,11 +596,24 @@ mod tests {
         retire_failed_reports(&transaction, parent, 7)?;
         assert!(ready_reports(&transaction, parent)?.is_empty());
         assert!(super::super::delivery::stopped_child::cancellation_pending(
-            &transaction, parent.session_id, cancelled.exchange_id,
+            &transaction,
+            parent.session_id,
+            cancelled.exchange_id,
         )?);
-        let error = parent.close(&transaction, 7, ExchangeOutcome::Failed, None, PendingWork::default())
+        let error = parent
+            .close(
+                &transaction,
+                7,
+                ExchangeOutcome::Failed,
+                None,
+                PendingWork::default(),
+            )
             .expect_err("a live assignment must still block failure settlement");
-        assert!(error.to_string().contains("outstanding delegation obligations"));
+        assert!(
+            error
+                .to_string()
+                .contains("outstanding delegation obligations")
+        );
         assert_eq!(parent.state(&transaction)?, ExchangeState::Finalizing);
         assert_eq!(live.state(&transaction)?, ExchangeState::Running);
         Ok(())

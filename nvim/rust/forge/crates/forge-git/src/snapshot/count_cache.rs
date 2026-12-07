@@ -34,6 +34,7 @@ pub(super) struct CountEntry {
     pub input: CountInput,
     pub worktree: Option<CountStamp>,
     pub count: LineStats,
+    pub worktree_blob: Option<gix::ObjectId>,
     pub analysis: Option<PreparedAnalysis>,
 }
 

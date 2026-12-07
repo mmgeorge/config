@@ -358,7 +358,10 @@ impl CheckSupervisor {
                         .insert(receipt.run_id);
                 }
             }
-            *sources = Some(CheckResultSourceIndex { generation, runs_by_exchange });
+            *sources = Some(CheckResultSourceIndex {
+                generation,
+                runs_by_exchange,
+            });
         }
         Ok(read(sources.as_ref().expect("loaded check result sources")))
     }
@@ -404,9 +407,11 @@ impl CheckSupervisor {
             return Ok(None);
         }
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        store.event_check_tool_receipts(&self.session_id, exchange_id)?
+        store
+            .event_check_tool_receipts(&self.session_id, exchange_id)?
             .map(|receipts| {
-                receipts.into_iter()
+                receipts
+                    .into_iter()
                     .map(|bytes| Ok(crate::codec::from_slice(&bytes)?))
                     .collect()
             })
@@ -427,7 +432,8 @@ impl CheckSupervisor {
             *sources = None;
             return;
         }
-        index.runs_by_exchange
+        index
+            .runs_by_exchange
             .entry(receipt.scope.exchange_id.as_str().to_owned())
             .or_default()
             .insert(receipt.run_id.clone());
@@ -482,7 +488,9 @@ impl CheckOwnerRuns {
             source
                 .runs_by_exchange
                 .iter()
-                .flat_map(|(exchange, runs)| runs.iter().map(move |run| (run.clone(), exchange.clone())))
+                .flat_map(|(exchange, runs)| {
+                    runs.iter().map(move |run| (run.clone(), exchange.clone()))
+                })
                 .collect()
         })
     }
@@ -502,7 +510,8 @@ impl CheckOwnerRuns {
     /// Retire the result authority of every tool check admitted before an explicit Stop.
     pub(crate) fn retire_results(&self) -> anyhow::Result<()> {
         let no_results = if crate::storage::database::EVENT_HISTORY_ACTIVE {
-            self.runner.read_result_sources(|sources| sources.runs_by_exchange.is_empty())?
+            self.runner
+                .read_result_sources(|sources| sources.runs_by_exchange.is_empty())?
         } else {
             !self.runner.root.join("owner-receipts").try_exists()?
         };
@@ -597,10 +606,14 @@ impl CheckOwnerRuns {
             return Ok(());
         }
         let receipt_path = self.receipt_path(&scope, &call_id)?;
-        let indexed = self.runner.indexed_tool_receipts(Some(scope.exchange_id.as_str()))
+        let indexed = self
+            .runner
+            .indexed_tool_receipts(Some(scope.exchange_id.as_str()))
             .map_err(CheckOwnerFailure::Worker)?;
         if let Some(receipt) = indexed.as_ref().and_then(|receipts| {
-            receipts.iter().find(|receipt| receipt.scope == scope && receipt.call_id == call_id)
+            receipts
+                .iter()
+                .find(|receipt| receipt.scope == scope && receipt.call_id == call_id)
         }) {
             let _ = reply.send(receipt.replay(&scope, &call_id, &request));
             return Ok(());
@@ -865,12 +878,18 @@ mod tests {
         for (exchange, expected) in [("exchange", "run"), ("other", "other-run")] {
             let mut exchange = crate::storage::test::running_exchange(exchange);
             exchange.session_id.clone_from(&owner.runner.session_id);
-            assert_eq!(owner.runner.pending_exchange_checks(&store, &exchange)?, [expected.to_owned()]);
+            assert_eq!(
+                owner.runner.pending_exchange_checks(&store, &exchange)?,
+                [expected.to_owned()]
+            );
         }
-        assert_eq!(owner.result_sources()?, [
-            ("run".to_owned(), "exchange".to_owned()),
-            ("other-run".to_owned(), "other".to_owned()),
-        ]);
+        assert_eq!(
+            owner.result_sources()?,
+            [
+                ("run".to_owned(), "exchange".to_owned()),
+                ("other-run".to_owned(), "other".to_owned()),
+            ]
+        );
         if unreadable.is_file() {
             std::fs::remove_file(unreadable)?;
         }
@@ -893,7 +912,10 @@ mod tests {
     }
 
     /// Commit an admission through the active backend without starting a check process.
-    fn retain_fixture_receipt(owner: &CheckOwnerRuns, receipt: &CheckToolReceipt) -> anyhow::Result<()> {
+    fn retain_fixture_receipt(
+        owner: &CheckOwnerRuns,
+        receipt: &CheckToolReceipt,
+    ) -> anyhow::Result<()> {
         let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
         if !store.uses_event_history() {
             return write_receipt(
@@ -925,12 +947,11 @@ mod tests {
     fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        let broker = crate::broker::HarnessBroker::initialize(serde_json::from_value(
-            serde_json::json!({
+        let broker =
+            crate::broker::HarnessBroker::initialize(serde_json::from_value(serde_json::json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"ordered",
                 "provider":{"kind":"mock","command":[]}
-            }),
-        )?)?;
+            }))?)?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
         let scope = InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
         let command = |purpose, id| -> anyhow::Result<_> {
@@ -963,19 +984,34 @@ mod tests {
             command(CheckPurpose::Prepare, "fix")?,
             command(CheckPurpose::Verify, "last")?,
         ]);
-        owner.scopes.insert("active".into(), (scope.clone(), CheckPurpose::Verify));
-        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "first"));
+        owner
+            .scopes
+            .insert("active".into(), (scope.clone(), CheckPurpose::Verify));
+        assert!(
+            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "first")
+        );
         assert!(owner.next_tool(&mut queue, true).is_none());
         queue.push_back(PendingCheckTool::Cancel {
-            scope: scope.clone(), run_id: "active".into(), reply: oneshot::channel().0,
+            scope: scope.clone(),
+            run_id: "active".into(),
+            reply: oneshot::channel().0,
         });
-        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Cancel { .. })));
+        assert!(matches!(
+            owner.next_tool(&mut queue, true),
+            Some(PendingCheckTool::Cancel { .. })
+        ));
         owner.scopes.clear();
-        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "fix"));
-        owner.scopes.insert("fix".into(), (scope, CheckPurpose::Prepare));
+        assert!(
+            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "fix")
+        );
+        owner
+            .scopes
+            .insert("fix".into(), (scope, CheckPurpose::Prepare));
         assert!(owner.next_tool(&mut queue, true).is_none());
         owner.scopes.clear();
-        assert!(matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "last"));
+        assert!(
+            matches!(owner.next_tool(&mut queue, true), Some(PendingCheckTool::Run(request)) if request.call_id.as_str() == "last")
+        );
         Ok(())
     }
 

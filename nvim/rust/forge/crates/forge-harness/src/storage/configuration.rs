@@ -39,7 +39,8 @@ impl SqliteStore {
             return crate::settings::SettingsStore::open(&self.data_root);
         }
         let connection = database::HistoryConnection::read_only_schema(
-            &self.data_root, event_store::HISTORY_SCHEMA,
+            &self.data_root,
+            event_store::HISTORY_SCHEMA,
         )?;
         crate::settings::SettingsStore::with_layer_view(connection)
     }
@@ -158,9 +159,13 @@ impl SqliteStore {
         intent: &ConfigurationIntent,
     ) -> Result<()> {
         if self.uses_event_history() {
-            let pending = self.event_session_pending_configuration(&intent.session)?
+            let pending = self
+                .event_session_pending_configuration(&intent.session)?
                 .context("configuration intent disappeared before completion")?;
-            anyhow::ensure!(pending.id == intent.id, "configuration intent changed before completion");
+            anyhow::ensure!(
+                pending.id == intent.id,
+                "configuration intent changed before completion"
+            );
             anyhow::ensure!(
                 self.recover_owned_event_configuration(&intent.session)?,
                 "configuration intent disappeared before completion"
@@ -189,7 +194,10 @@ impl SqliteStore {
     }
 
     fn recover_owned_event_configuration(&self, session: &str) -> Result<bool> {
-        let owner = self.session_lock.get(session).context("configuration recovery requires a session owner")?;
+        let owner = self
+            .session_lock
+            .get(session)
+            .context("configuration recovery requires a session owner")?;
         self.event_session_recover_configuration(session, &owner.client_id, SystemClock.now_ms())
     }
 }

@@ -199,12 +199,14 @@ impl HarnessBroker {
                     .iter()
                     .rev()
                     .find_map(|exchange| match exchange.disposition() {
-                        crate::exchange::HistoryDisposition::Current => {
-                            exchange.checkpoint_after.as_ref().map(|_| (exchange, ExchangeCheckpointRole::Closing))
-                        }
-                        crate::exchange::HistoryDisposition::RolledBack => {
-                            exchange.checkpoint_before.as_ref().map(|_| (exchange, ExchangeCheckpointRole::Initial))
-                        }
+                        crate::exchange::HistoryDisposition::Current => exchange
+                            .checkpoint_after
+                            .as_ref()
+                            .map(|_| (exchange, ExchangeCheckpointRole::Closing)),
+                        crate::exchange::HistoryDisposition::RolledBack => exchange
+                            .checkpoint_before
+                            .as_ref()
+                            .map(|_| (exchange, ExchangeCheckpointRole::Initial)),
                         crate::exchange::HistoryDisposition::Superseded => None,
                     })
                     .ok_or(RollbackFailure::PreparationFailed)?;

@@ -571,9 +571,10 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
         ),
     ] {
         let observed = Arc::new(MessageObserver::default());
-        let (state, _, mut stream) =
-            activate_with_sink(AcpKind::Antigravity, |sink| sink.with_observer(observed.clone()))
-                .await;
+        let (state, _, mut stream) = activate_with_sink(AcpKind::Antigravity, |sink| {
+            sink.with_observer(observed.clone())
+        })
+        .await;
         let directory = tempfile::tempdir().unwrap();
         let session_id = "35b67ea7-0c3f-4fcb-b3c0-8932fa0a064e";
         let logs = directory

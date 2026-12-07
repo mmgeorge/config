@@ -32,11 +32,14 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.event_continuation_parent_state(session_id, exchange_id);
         }
-        let state: Option<String> = self.connection.query_row(
-            "SELECT payload -> '$.state' FROM exchange_record WHERE id=?1 AND session_id=?2",
-            params![exchange_id, session_id],
-            |row| row.get(0),
-        ).optional()?;
+        let state: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload -> '$.state' FROM exchange_record WHERE id=?1 AND session_id=?2",
+                params![exchange_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         state.as_deref().map(decode).transpose()
     }
 
@@ -59,10 +62,16 @@ impl SqliteStore {
         let tasks = statement.query_map(params![session_id, exchange_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
         })?;
-        tasks.map(|row| {
-            let (id, agent_id, state) = row?;
-            Ok(ContinuationTask { id, agent_id, state: decode(&state)? })
-        }).collect()
+        tasks
+            .map(|row| {
+                let (id, agent_id, state) = row?;
+                Ok(ContinuationTask {
+                    id,
+                    agent_id,
+                    state: decode(&state)?,
+                })
+            })
+            .collect()
     }
 
     /// Read the original managed child's ordered invocation scopes and last turn state.
@@ -74,11 +83,14 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.event_managed_continuation_exchange(session_id, task);
         }
-        let owner: Option<(String, String)> = self.connection.query_row(
-            "SELECT session_id,agent_id FROM exchange_record WHERE id=?1",
-            [&task.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
+        let owner: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT session_id,agent_id FROM exchange_record WHERE id=?1",
+                [&task.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         let Some((session, agent)) = owner else {
             return Ok(None);
         };
@@ -106,7 +118,8 @@ impl SqliteStore {
             let state: TurnState = decode(row.get_ref(2)?.as_str()?)?;
             let addressed: bool = row.get(4)?;
             ensure!(
-                addressed && row.get::<_, i64>(0)? == i64::try_from(invocations.len())?
+                addressed
+                    && row.get::<_, i64>(0)? == i64::try_from(invocations.len())?
                     && row.get::<_, bool>(3)? == (state != TurnState::Running),
                 "managed continuation lost its original turn boundary"
             );
@@ -114,7 +127,11 @@ impl SqliteStore {
             invocations.push(address.scope);
             last_turn = Some(state);
         }
-        Ok(Some(ContinuationExchange { id: task.id.clone(), last_turn, invocations }))
+        Ok(Some(ContinuationExchange {
+            id: task.id.clone(),
+            last_turn,
+            invocations,
+        }))
     }
 
     /// Read observed turns under the exact binding and native child identity.
@@ -134,7 +151,8 @@ impl SqliteStore {
              FROM observed_exchange_record
              WHERE binding_id=?1 AND agent_id=?2 ORDER BY ordinal",
         )?;
-        let mut rows = statement.query(params![key.binding_id().as_str(), key.agent_id().as_str()])?;
+        let mut rows =
+            statement.query(params![key.binding_id().as_str(), key.agent_id().as_str()])?;
         let mut exchanges = Vec::new();
         while let Some(row) = rows.next()? {
             let address: TurnAddress = decode(row.get_ref(2)?.as_str()?)?;

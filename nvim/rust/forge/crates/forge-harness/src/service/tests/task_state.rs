@@ -26,11 +26,19 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
     let session_id = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session_id).await?;
     let provider = controller.provider_handle();
-    let script = provider.mock_response_control().context("mock controls missing")?;
+    let script = provider
+        .mock_response_control()
+        .context("mock controls missing")?;
     let hold = || async {
-        let result = script.dispatch(&session_id, MockResponseCommand::Hold {
-            mode: None, any_session: false,
-        }).await?;
+        let result = script
+            .dispatch(
+                &session_id,
+                MockResponseCommand::Hold {
+                    mode: None,
+                    any_session: false,
+                },
+            )
+            .await?;
         Ok::<_, anyhow::Error>(result["id"].as_str().context("hold id missing")?.to_owned())
     };
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -40,8 +48,16 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
     });
     controller.attach_input(&sink).await?;
     let first = hold().await?;
-    service.dispatch(Some(session_id.clone()), goal_command_request("transition", "goal", 2), &sink).await?;
-    script.dispatch(&session_id, MockResponseCommand::Wait { id: first.clone() }).await?;
+    service
+        .dispatch(
+            Some(session_id.clone()),
+            goal_command_request("transition", "goal", 2),
+            &sink,
+        )
+        .await?;
+    script
+        .dispatch(&session_id, MockResponseCommand::Wait { id: first.clone() })
+        .await?;
     service.dispatch(Some(session_id.clone()), Request {
         id: 3,
         method: "session.input.apply".into(),
@@ -50,22 +66,47 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
         }}}),
     }, &sink).await?;
     let successor = hold().await?;
-    script.dispatch(&session_id, MockResponseCommand::Release { id: first }).await?;
-    script.dispatch(&session_id, MockResponseCommand::Wait { id: successor }).await?;
+    script
+        .dispatch(&session_id, MockResponseCommand::Release { id: first })
+        .await?;
+    script
+        .dispatch(&session_id, MockResponseCommand::Wait { id: successor })
+        .await?;
 
     let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
-    let first = exchanges.first().context("the first exchange disappeared")?;
+    let first = exchanges
+        .first()
+        .context("the first exchange disappeared")?;
     let second = exchanges.get(1).context("the successor did not open")?;
     assert_eq!(first.state(), crate::exchange::ExchangeState::Complete);
-    assert!(matches!(second.opening, crate::exchange::ExchangeOpening::TaskContinuation { .. }),
-        "a queued follow-up ran ahead of the goal: {:?}", second.opening);
+    assert!(
+        matches!(
+            second.opening,
+            crate::exchange::ExchangeOpening::TaskContinuation { .. }
+        ),
+        "a queued follow-up ran ahead of the goal: {:?}",
+        second.opening
+    );
     for exchange in [first, second] {
-        let id = exchange.input_message_id.as_deref().context("task input lost its receipt identity")?;
-        assert!(!controller.coordinator.submissions.owns(id)?,
-            "task input {id} was admitted to the shared queue");
+        let id = exchange
+            .input_message_id
+            .as_deref()
+            .context("task input lost its receipt identity")?;
+        assert!(
+            !controller.coordinator.submissions.owns(id)?,
+            "task input {id} was admitted to the shared queue"
+        );
     }
-    assert!(controller.coordinator.submissions.snapshot()?.messages.iter()
-        .any(|message| message.id == "follow-up" && message.delivery() == crate::input::InputDelivery::Queued));
+    assert!(
+        controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .messages
+            .iter()
+            .any(|message| message.id == "follow-up"
+                && message.delivery() == crate::input::InputDelivery::Queued)
+    );
     service.shutdown(Duration::from_secs(5)).await?;
     reader.abort();
     Ok(())
@@ -493,15 +534,17 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
     // transcript rather than from a fresh snapshot of durable state.
     let transcript = forge_buffer::identity::DocumentId("transcript:plan-acceptance".into());
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let published = service.document(
-        Some(session_id.clone()),
-        PresentationRequest::Open {
-            document: transcript.clone(),
-            view: forge_buffer::identity::ViewId("view:plan-acceptance".into()),
-            width: forge_buffer::width::WidthProfile::default(),
-        },
-        &sink,
-    ).await?;
+    let published = service
+        .document(
+            Some(session_id.clone()),
+            PresentationRequest::Open {
+                document: transcript.clone(),
+                view: forge_buffer::identity::ViewId("view:plan-acceptance".into()),
+                width: forge_buffer::width::WidthProfile::default(),
+            },
+            &sink,
+        )
+        .await?;
     let status_document: forge_buffer::identity::DocumentId =
         serde_json::from_value(published["status"]["document"].clone())?;
     let files = crate::plan::PlanFileStore::new(&controller.data_root, root.path())?;
@@ -710,13 +753,19 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                     script: TestPromptScript {
                         acceptance: TestInputAcceptance::BeforeResponse,
                         steps: vec![
-                            TestPromptStep::Barrier { id: TestHoldId::new("implement-ready")? },
+                            TestPromptStep::Barrier {
+                                id: TestHoldId::new("implement-ready")?,
+                            },
                             TestPromptStep::ToolCall {
                                 name: "plan_complete".into(),
                                 arguments: json!({"summary":"Added the owner"}),
                             },
-                            TestPromptStep::CollectionBarrier { id: TestHoldId::new("implement-collected")? },
-                            TestPromptStep::Barrier { id: TestHoldId::new("implement-requested")? },
+                            TestPromptStep::CollectionBarrier {
+                                id: TestHoldId::new("implement-collected")?,
+                            },
+                            TestPromptStep::Barrier {
+                                id: TestHoldId::new("implement-requested")?,
+                            },
                             TestPromptStep::Message {
                                 content: forge_provider_api::testing::TestMessageContent::Response,
                                 text: "Implementation finished; Harness will check it.".into(),
@@ -949,17 +998,26 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             ),
         };
         assert_eq!(
-            rows.iter().filter(|row| row.contains("◇ Plan complete: Structured plan")).count(),
+            rows.iter()
+                .filter(|row| row.contains("◇ Plan complete: Structured plan"))
+                .count(),
             1,
             "the completed plan should have one transcript notice",
         );
-        let execution = store.list_plan_execution(&session_id)?.into_iter()
+        let execution = store
+            .list_plan_execution(&session_id)?
+            .into_iter()
             .find(|execution| execution.state == crate::plan::PlanExecutionState::Complete)
             .context("the completed task has no saved execution")?;
-        let reference = execution.implementation_report.as_ref()
+        let reference = execution
+            .implementation_report
+            .as_ref()
             .context("the completed execution has no saved report reference")?;
-        let report = crate::plan::implementation_report::ImplementationReport::load(&store.objects, reference)
-            .context("the saved implementation report cannot be reopened")?;
+        let report = crate::plan::implementation_report::ImplementationReport::load(
+            &store.objects,
+            reference,
+        )
+        .context("the saved implementation report cannot be reopened")?;
         assert_eq!(report.accepted_revision, execution.revision);
         assert_eq!(report.file.len(), reference.files);
         let summary = reference.summary();
@@ -969,7 +1027,9 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
         );
         if store.uses_event_history() {
             let mut reopened = crate::buffer::session::SessionPresentation::new(session_id.clone());
-            let document = forge_buffer::identity::DocumentId("transcript:reopened-implementation-report".into());
+            let document = forge_buffer::identity::DocumentId(
+                "transcript:reopened-implementation-report".into(),
+            );
             let view = forge_buffer::identity::ViewId("view:reopened-implementation-report".into());
             let width = forge_buffer::width::WidthProfile::default();
             let indexed = reopened.open_with_history(
@@ -978,34 +1038,55 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
                 view.clone(),
                 width.clone(),
             )?;
-            let heading = indexed.transcript.block.iter()
+            let heading = indexed
+                .transcript
+                .block
+                .iter()
                 .find(|block| block.text.rows().any(|row| row.contains(&summary)))
-                .context("the saved implementation report is absent from reopened indexed history")?;
-            let node = heading.metadata.node.as_ref().context("the reopened report has no expansion node")?;
+                .context(
+                    "the saved implementation report is absent from reopened indexed history",
+                )?;
+            let node = heading
+                .metadata
+                .node
+                .as_ref()
+                .context("the reopened report has no expansion node")?;
             let revision_provenance = format!(
                 "Original revision {} · accepted revision {}",
                 report.original_revision, report.accepted_revision,
             );
-            assert!(!indexed.transcript.block.iter().flat_map(|block| block.text.rows())
-                .any(|row| row.contains(&revision_provenance)), "the unopened report should keep its body deferred");
-            reopened.dispatch(
-                serde_json::from_value(json!({
-                    "operation": "node",
-                    "document": document,
-                    "view": view,
-                    "sequence": 1,
-                    "node": node.id,
-                    "generation": node.generation,
-                    "action": "set_expansion",
-                    "expanded": true,
-                    "rows": 64,
-                    "width": width,
-                }))?,
-            )?;
-            let details = reopened.snapshot(&document)?.block.iter()
-                .flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n");
-            assert!(details.contains(&revision_provenance),
-                "reopened implementation report lost its revision provenance: {details}");
+            assert!(
+                !indexed
+                    .transcript
+                    .block
+                    .iter()
+                    .flat_map(|block| block.text.rows())
+                    .any(|row| row.contains(&revision_provenance)),
+                "the unopened report should keep its body deferred"
+            );
+            reopened.dispatch(serde_json::from_value(json!({
+                "operation": "node",
+                "document": document,
+                "view": view,
+                "sequence": 1,
+                "node": node.id,
+                "generation": node.generation,
+                "action": "set_expansion",
+                "expanded": true,
+                "rows": 64,
+                "width": width,
+            }))?)?;
+            let details = reopened
+                .snapshot(&document)?
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                details.contains(&revision_provenance),
+                "reopened implementation report lost its revision provenance: {details}"
+            );
         }
         assert!(controller.task_controller.current()?.is_none());
         assert!(
@@ -1534,7 +1615,9 @@ async fn task_resume_publishes_the_resumed_task_before_dispatch_confirmation() -
                 {
                     Some("task input".to_owned())
                 }
-                _ if event["id"] == 10 && event["error"].is_null() => Some("task dispatched".into()),
+                _ if event["id"] == 10 && event["error"].is_null() => {
+                    Some("task dispatched".into())
+                }
                 _ => None,
             };
             if let Some(entry) = entry {
@@ -1571,7 +1654,10 @@ async fn task_resume_publishes_the_resumed_task_before_dispatch_confirmation() -
         .iter()
         .position(|entry| entry == "task dispatched")
         .unwrap();
-    assert!(order.iter().all(|entry| entry != "task input"), "resume published a queued task: {order:?}");
+    assert!(
+        order.iter().all(|entry| entry != "task input"),
+        "resume published a queued task: {order:?}"
+    );
     assert!(
         order[..dispatched]
             .iter()
@@ -1763,15 +1849,17 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
     let (sink, mut output) = forge_protocol::outbound::channel();
     let transcript = forge_buffer::identity::DocumentId("active-task-clear".into());
     if action == "clear" {
-        service.document(
-            Some(session_id.clone()),
-            PresentationRequest::Open {
-                document: transcript.clone(),
-                view: forge_buffer::identity::ViewId("active-task-clear-view".into()),
-                width: forge_buffer::width::WidthProfile::default(),
-            },
-            &sink,
-        ).await?;
+        service
+            .document(
+                Some(session_id.clone()),
+                PresentationRequest::Open {
+                    document: transcript.clone(),
+                    view: forge_buffer::identity::ViewId("active-task-clear-view".into()),
+                    width: forge_buffer::width::WidthProfile::default(),
+                },
+                &sink,
+            )
+            .await?;
     }
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -1853,13 +1941,28 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             crate::exchange::ExchangeState::Cancelled,
             "the cleared task's exchange did not settle before the command answered"
         );
-        let snapshot = controller.presentation.lock().unwrap().snapshot(&transcript)?;
-        let owners = snapshot.block.iter()
-            .filter(|block| block.text.rows().any(|row| row.contains("Goal cleared: Collect selected task work")))
+        let snapshot = controller
+            .presentation
+            .lock()
+            .unwrap()
+            .snapshot(&transcript)?;
+        let owners = snapshot
+            .block
+            .iter()
+            .filter(|block| {
+                block
+                    .text
+                    .rows()
+                    .any(|row| row.contains("Goal cleared: Collect selected task work"))
+            })
             .map(|block| block.metadata.transcript_exchange.as_deref())
             .collect::<Vec<_>>();
         let expected_owner = store.uses_event_history().then_some(original.as_str());
-        assert_eq!(owners, [expected_owner], "the open transcript was missing its clear notice when the command answered");
+        assert_eq!(
+            owners,
+            [expected_owner],
+            "the open transcript was missing its clear notice when the command answered"
+        );
     }
     service
         .dispatch(Some(session_id.clone()), request, &sink)
@@ -2016,12 +2119,16 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
             }
         ));
         if store.uses_event_history() {
-            let replaced = store.list_session_event(&session_id)?.into_iter()
-                .find(|event| matches!(
-                    &event.detail,
-                    crate::timeline::SessionEventKind::TaskFinished { outcome }
-                        if outcome.summary == "Task replaced"
-                ))
+            let replaced = store
+                .list_session_event(&session_id)?
+                .into_iter()
+                .find(|event| {
+                    matches!(
+                        &event.detail,
+                        crate::timeline::SessionEventKind::TaskFinished { outcome }
+                            if outcome.summary == "Task replaced"
+                    )
+                })
                 .context("replacing the running task should archive its outcome")?;
             assert_eq!(replaced.owner.exchange_id(), Some(exchanges[0].id.as_str()));
         }

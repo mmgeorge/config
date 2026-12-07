@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use forge_buffer::{identity::BlockId, width::WidthProfile};
-use forge_provider_api::{ProviderFailure, ToolDescriptor, turn::{TurnCompletionReason, TurnOutcome}};
+use forge_provider_api::{
+    ProviderFailure, ToolDescriptor,
+    turn::{TurnCompletionReason, TurnOutcome},
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -12,14 +15,29 @@ use crate::{
     turn::{ToolCall, ToolState},
 };
 
-use super::super::{exchange::ExchangeOwner, tool, transcript::SourcePosition, turn::{self, TurnOwner}};
+use super::super::{
+    exchange::ExchangeOwner,
+    tool,
+    transcript::SourcePosition,
+    turn::{self, TurnOwner},
+};
 
 /// Preserve foreground notices that remain visible after the exchange response.
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) enum TerminalNotice {
-    ToolTimeout { index: usize, label: String },
-    Diagnostic { turn_id: String, index: usize, failure: ProviderFailure },
-    Stop { turn_id: String, reason: TurnCompletionReason },
+    ToolTimeout {
+        index: usize,
+        label: String,
+    },
+    Diagnostic {
+        turn_id: String,
+        index: usize,
+        failure: ProviderFailure,
+    },
+    Stop {
+        turn_id: String,
+        reason: TurnCompletionReason,
+    },
 }
 
 impl TerminalNotice {
@@ -32,13 +50,19 @@ impl TerminalNotice {
     ) -> Result<ProjectedEntry> {
         let (suffix, label) = match self {
             Self::ToolTimeout { index, label } => (format!("tool-timeout:{index}"), label.clone()),
-            Self::Diagnostic { turn_id, index, failure } => {
-                (format!("turn:{turn_id}:error:{index}"), format!("Provider turn error: {failure}"))
-            }
+            Self::Diagnostic {
+                turn_id,
+                index,
+                failure,
+            } => (
+                format!("turn:{turn_id}:error:{index}"),
+                format!("Provider turn error: {failure}"),
+            ),
             Self::Stop { turn_id, reason } => (
                 format!("turn:{turn_id}:stop-reason"),
                 crate::buffer::projection::turn_stop_notice(*reason)
-                    .context("normal completion has no stop notice")?.to_owned(),
+                    .context("normal completion has no stop notice")?
+                    .to_owned(),
             ),
         };
         let mut block = renderer.literal(BlockId(format!("{section_id}:{suffix}")), &label, 0)?;
@@ -70,28 +94,41 @@ pub(super) fn capture(
                      AND diagnostic.event_id <= ?3))
          ORDER BY requested.event_id",
     )?;
-    let rows = requested.query_map(params![owner.session_id, owner.exchange_id, cutoff], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
+    let rows = requested.query_map(
+        params![owner.session_id, owner.exchange_id, cutoff],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    )?;
     for row in rows {
         let (turn_id, finish) = row?;
         if turns.is_some_and(|turns| !turns.contains(&turn_id)) {
             continue;
         }
-        let scoped = TurnOwner { session_id: owner.session_id, exchange_id: owner.exchange_id, turn_id: &turn_id };
+        let scoped = TurnOwner {
+            session_id: owner.session_id,
+            exchange_id: owner.exchange_id,
+            turn_id: &turn_id,
+        };
         if scoped.native_started_at(connection)?.is_none() {
             continue;
         }
         let presentation = turn::presentation_id(connection, scoped)?;
         let (_, failures) = scoped.metadata_through(connection, cutoff)?;
-        notices.extend(failures.into_iter().enumerate().map(|(index, failure)| TerminalNotice::Diagnostic {
-            turn_id: presentation.clone(), index, failure,
+        notices.extend(failures.into_iter().enumerate().map(|(index, failure)| {
+            TerminalNotice::Diagnostic {
+                turn_id: presentation.clone(),
+                index,
+                failure,
+            }
         }));
         if let Some(finish) = finish
-            && let TurnOutcome::Completed { stop_reason } = serde_json::from_str::<turn::TurnFinish>(&finish)?.outcome
+            && let TurnOutcome::Completed { stop_reason } =
+                serde_json::from_str::<turn::TurnFinish>(&finish)?.outcome
             && crate::buffer::projection::turn_stop_notice(stop_reason).is_some()
         {
-            notices.push(TerminalNotice::Stop { turn_id: presentation, reason: stop_reason });
+            notices.push(TerminalNotice::Stop {
+                turn_id: presentation,
+                reason: stop_reason,
+            });
         }
     }
     Ok(notices)
@@ -119,10 +156,18 @@ fn capture_timeouts(
            AND timeout.kind = 'tool_timed_out' AND timeout.event_id <= ?3
          ORDER BY timeout.event_id",
     )?;
-    let rows = statement.query_map(params![owner.session_id, owner.exchange_id, cutoff], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?))
-    })?;
+    let rows = statement.query_map(
+        params![owner.session_id, owner.exchange_id, cutoff],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )?;
     let mut notices = Vec::new();
     for row in rows {
         let (event_id, opening, timeout, item_id, revised) = row?;
@@ -132,16 +177,26 @@ fn capture_timeouts(
         }
         let opening: tool::ToolOpening = serde_json::from_str(&opening)?;
         let record: ToolTimeoutRecord = serde_json::from_str(&timeout)?;
-        let descriptor: ToolDescriptor = revised.as_deref().map(serde_json::from_str).transpose()?
+        let descriptor: ToolDescriptor = revised
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
             .unwrap_or(opening.descriptor);
         let mut call = ToolCall::projection(
-            item_id, opening.kind.label().to_owned(), descriptor.title, ToolState::Failed, None, None,
+            item_id,
+            opening.kind.label().to_owned(),
+            descriptor.title,
+            ToolState::Failed,
+            None,
+            None,
         );
-        if let forge_provider_api::tool::ToolSemantics::Command { shell, .. } = descriptor.semantics {
+        if let forge_provider_api::tool::ToolSemantics::Command { shell, .. } = descriptor.semantics
+        {
             call.command_shell = shell;
         }
         notices.push(TerminalNotice::ToolTimeout {
-            index: notices.len(), label: tool_outcome::timeout_notice_for(Some(&call), &record),
+            index: notices.len(),
+            label: tool_outcome::timeout_notice_for(Some(&call), &record),
         });
     }
     Ok(notices)

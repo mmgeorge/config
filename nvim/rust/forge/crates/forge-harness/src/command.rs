@@ -218,9 +218,7 @@ impl SessionCoordinator {
                 .is_none_or(|error| error.code != "not_admitted")
             {
                 return Ok(match &existing.response {
-                    Some(response) => {
-                        CommandAdmission::Recorded(response.for_request(request.id))
-                    }
+                    Some(response) => CommandAdmission::Recorded(response.for_request(request.id)),
                     None => CommandAdmission::Pending,
                 });
             }
@@ -330,7 +328,8 @@ mod tests {
         let status = coordinator.status_response(&identity.id, 3)?;
         assert_eq!(status.result().unwrap()["state"], "running");
 
-        let failure = Response::failure_with_data(2, "conflict", "lease held", json!({"owner":"a"}));
+        let failure =
+            Response::failure_with_data(2, "conflict", "lease held", json!({"owner":"a"}));
         coordinator.complete(&identity.id, retry.attempt, &failure)?;
         coordinator.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
 
@@ -339,7 +338,10 @@ mod tests {
             panic!("completed command must replay");
         };
         assert_eq!(replay.id, 4);
-        assert!(std::ptr::eq(replay.error().unwrap(), failure.error().unwrap()));
+        assert!(std::ptr::eq(
+            replay.error().unwrap(),
+            failure.error().unwrap()
+        ));
         let status = coordinator.status_response(&identity.id, 5)?;
         assert_eq!(
             status.result().unwrap(),

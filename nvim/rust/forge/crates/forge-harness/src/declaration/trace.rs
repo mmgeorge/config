@@ -61,10 +61,7 @@ impl DeclarationStage {
     /// Append bounded work counts and the outcome without recording source contents.
     pub(crate) fn complete(mut self, details: Value) {
         if let Value::Object(details) = details {
-            self.payload
-                .as_object_mut()
-                .unwrap()
-                .extend(details);
+            self.payload.as_object_mut().unwrap().extend(details);
         }
         self.payload["status"] = json!("completed");
         self.completed = true;

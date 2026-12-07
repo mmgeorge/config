@@ -452,7 +452,8 @@ impl ExchangeStop {
                 let view: crate::broker::ExchangeControlView =
                     broker.owner_control_view().map_err(transition_failure)?;
                 let target = view.selection.filter(|_| {
-                    !(view.parked_for_check_results && matches!(self.id, TransitionIdentity::Shutdown(_)))
+                    !(view.parked_for_check_results
+                        && matches!(self.id, TransitionIdentity::Shutdown(_)))
                 });
                 let input = match self.intent {
                     StopIntent::Cancel(_) => {
@@ -474,11 +475,16 @@ impl ExchangeStop {
                                 .map_err(transition_failure)?,
                         ))
                     }
-                    StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => None,
+                    StopIntent::Reconfigure { .. }
+                    | StopIntent::SteeringInterrupt
+                    | StopIntent::WriteScope => None,
                 };
-                let checks =
-                    Self::collect_checks(services, !matches!(self.id, TransitionIdentity::Input(_)) && self.intent.collects_checks())
-                        .map_err(transition_failure)?;
+                let checks = Self::collect_checks(
+                    services,
+                    !matches!(self.id, TransitionIdentity::Input(_))
+                        && self.intent.collects_checks(),
+                )
+                .map_err(transition_failure)?;
                 let TransitionStage::Preparing { ownership } =
                     std::mem::replace(&mut self.stage, TransitionStage::Consumed)
                 else {
@@ -535,7 +541,9 @@ impl ExchangeStop {
                             StopIntent::Cancel(_) => {
                                 crate::broker::ForegroundCollection::Cancel(self.intent.input())
                             }
-                            StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => {
+                            StopIntent::Reconfigure { .. }
+                            | StopIntent::SteeringInterrupt
+                            | StopIntent::WriteScope => {
                                 crate::broker::ForegroundCollection::Restart
                             }
                         }),
@@ -565,10 +573,7 @@ impl ExchangeStop {
                         task,
                     };
                 } else {
-                    self.stage = TransitionStage::Draining {
-                        target,
-                        ownership,
-                    };
+                    self.stage = TransitionStage::Draining { target, ownership };
                 }
                 Ok(TransitionProgress::Waiting {
                     events: view.events,
@@ -850,7 +855,8 @@ impl ExchangeStop {
         RetainedTransition {
             stage: self.stage,
             intent: self.intent,
-            collect_checks: !matches!(self.id, TransitionIdentity::Input(_)) && self.intent.collects_checks(),
+            collect_checks: !matches!(self.id, TransitionIdentity::Input(_))
+                && self.intent.collects_checks(),
             child_operation: matches!(self.intent, StopIntent::Cancel(_)).then_some(self.id),
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
@@ -1294,7 +1300,12 @@ impl TransitionReporting {
         let policy = match (id, intent) {
             (TransitionIdentity::Shutdown(_), _) => Some(forge_provider_api::CleanupPolicy::Close),
             (_, StopIntent::Cancel(_)) => Some(forge_provider_api::CleanupPolicy::Cancellation),
-            (_, StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope) => None,
+            (
+                _,
+                StopIntent::Reconfigure { .. }
+                | StopIntent::SteeringInterrupt
+                | StopIntent::WriteScope,
+            ) => None,
         };
         Self {
             admitted_at,
@@ -1422,7 +1433,9 @@ fn collection_completed_signal(
     });
     let disposition = match intent {
         StopIntent::Cancel(_) => crate::broker::ForegroundCollection::Cancel(intent.input()),
-        StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => crate::broker::ForegroundCollection::Restart,
+        StopIntent::Reconfigure { .. } | StopIntent::SteeringInterrupt | StopIntent::WriteScope => {
+            crate::broker::ForegroundCollection::Restart
+        }
     };
     crate::broker::ForegroundSignal::CollectionCompleted(disposition, withdrawn)
 }
@@ -1445,7 +1458,11 @@ async fn collect_resources(
     let session = services.observer.session_id();
     let owner = crate::provider::ThreadOwner::root(session);
     let approvals = if cancel_approvals {
-        services.permissions.cancel_owner(&owner, None).await.map_err(collection_failure)
+        services
+            .permissions
+            .cancel_owner(&owner, None)
+            .await
+            .map_err(collection_failure)
     } else {
         Ok(())
     };

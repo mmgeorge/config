@@ -39,9 +39,15 @@ impl Link {
 
 impl SqliteStore {
     /// Record an accepted input's inline presentation without duplicating its answer.
-    pub(crate) fn status_question_save(&self, session: &str, link: Link, now_ms: i64) -> Result<()> {
+    pub(crate) fn status_question_save(
+        &self,
+        session: &str,
+        link: Link,
+        now_ms: i64,
+    ) -> Result<()> {
         if self.uses_event_history() {
-            let transaction = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+            let transaction =
+                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
             question::link_status_question(&transaction, session, &link, now_ms)?;
             transaction.commit()?;
             return Ok(());

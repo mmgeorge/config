@@ -22,9 +22,15 @@ pub(crate) struct DirectoryPolicy {
 impl DirectoryPolicy {
     /// Resolve the invocation's own limit together with its live root's limit.
     pub(crate) fn write_access(&self) -> WriteScope {
-        self.root_write_scope.as_ref().map_or(self.access.write_access, |root| {
-            self.access.write_access.intersection(*root.read().unwrap_or_else(std::sync::PoisonError::into_inner))
-        })
+        self.root_write_scope
+            .as_ref()
+            .map_or(self.access.write_access, |root| {
+                self.access.write_access.intersection(
+                    *root
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            })
     }
 
     /// Resolve the live shell capability for the session that owns this invocation.
@@ -118,10 +124,11 @@ impl DirectoryPolicy {
             };
             let (resolved_decision, resolved_pattern) =
                 compiled.file_rule(&self.workspace, operation, path);
-            let (original_decision, original_pattern) = original.as_deref().map_or(
-                (resolved_decision, resolved_pattern),
-                |path| compiled.file_rule(&self.workspace, operation, path),
-            );
+            let (original_decision, original_pattern) = original
+                .as_deref()
+                .map_or((resolved_decision, resolved_pattern), |path| {
+                    compiled.file_rule(&self.workspace, operation, path)
+                });
             let covered = match target {
                 PermissionTarget::Write { .. } => {
                     access.effective_write_roots.as_ref().is_some_and(|roots| {
@@ -153,11 +160,12 @@ impl DirectoryPolicy {
             {
                 PermissionDecision::Deny
             } else if (!covered && !specific_allow)
-                || [(resolved_decision, resolved_pattern), (original_decision, original_pattern)]
-                    .into_iter()
-                    .any(|(decision, pattern)| {
-                        decision == PermissionDecision::Ask && pattern.is_some()
-                })
+                || [
+                    (resolved_decision, resolved_pattern),
+                    (original_decision, original_pattern),
+                ]
+                .into_iter()
+                .any(|(decision, pattern)| decision == PermissionDecision::Ask && pattern.is_some())
             {
                 PermissionDecision::Ask
             } else {

@@ -92,7 +92,10 @@ impl SqliteStore {
                     record.request.owner()? == ThreadOwner::root(owner.session_id)
                         && record.input_message_id.as_deref() == Some(id.as_str())
                         && record.steering_target().is_none_or(|(scope, _)| {
-                            exchange.turn.last().is_some_and(|turn| &turn.provider().scope == scope)
+                            exchange
+                                .turn
+                                .last()
+                                .is_some_and(|turn| &turn.provider().scope == scope)
                         })
                         && matches!(record.delivery, SubmissionState::Cancelled),
                     "steering transfer has no retired attempt for this prompt"
@@ -109,7 +112,14 @@ impl SqliteStore {
                 .turn
                 .last()
                 .map(|turn| turn.provider().scope.turn_id.as_str());
-            steering::retain_adoption(&transaction, owner, latest, prompt, transfer.operation_id, authored_stream.as_deref())?;
+            steering::retain_adoption(
+                &transaction,
+                owner,
+                latest,
+                prompt,
+                transfer.operation_id,
+                authored_stream.as_deref(),
+            )?;
         }
 
         for (id, message) in selected {

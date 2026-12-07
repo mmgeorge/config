@@ -361,20 +361,29 @@ async fn discard(
     let result = async {
         let id = id.to_string();
         let exists = {
-            let store = crate::storage::HistoryReader::current(Path::new(&registry.initialize.data_root))?;
+            let store =
+                crate::storage::HistoryReader::current(Path::new(&registry.initialize.data_root))?;
             if let Some(saved) = store.load_session(&id)? {
-                ensure!(saved.purpose == crate::session::SessionPurpose::PlanReviewAnswer &&
-                    store.session_forked_from(&id, source)?
-                    && store.latest_exchange(&id)?.is_none(), "marked fork is not an unused answer from this source");
+                ensure!(
+                    saved.purpose == crate::session::SessionPurpose::PlanReviewAnswer
+                        && store.session_forked_from(&id, source)?
+                        && store.latest_exchange(&id)?.is_none(),
+                    "marked fork is not an unused answer from this source"
+                );
                 true
-            } else { false }
+            } else {
+                false
+            }
         };
         if exists {
             let child = registry.resolve(&id).await?;
             require_idle_deletion(&child)?;
             child.input_stopping.store(true, Ordering::Release);
             child.coordinator.submissions.changed.notify_one();
-            child.provider_handle().session_terminate_owner(&ThreadOwner::root(&id)).await?;
+            child
+                .provider_handle()
+                .session_terminate_owner(&ThreadOwner::root(&id))
+                .await?;
             delete_stopping_session(registry, &id, Some(&child)).await?;
         }
         std::fs::remove_file(marker)?;

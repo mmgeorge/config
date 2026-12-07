@@ -289,32 +289,45 @@ fn splice_moves_changed_blocks_and_rebases_the_enclosing_fold() {
     let before = document.snapshot();
     let mut changed = block(2, &["updated"]);
     changed.metadata.decoration.push(Decoration {
-        range: TextRange { start: point(0), end: point(1) },
+        range: TextRange {
+            start: point(0),
+            end: point(1),
+        },
         capture: "OwnedCapture".into(),
         priority: 80,
     });
     let capture = changed.metadata.decoration[0].capture.as_ptr();
     let patch = document
-        .splice(1..6, vec![
-            block(1, &["unchanged"]),
-            changed,
-            block(3, &["unchanged"]),
-            block(5, &["unchanged"]),
-            block(6, &["new", "tail"]),
-        ])
+        .splice(
+            1..6,
+            vec![
+                block(1, &["unchanged"]),
+                changed,
+                block(3, &["unchanged"]),
+                block(5, &["unchanged"]),
+                block(6, &["new", "tail"]),
+            ],
+        )
         .unwrap()
         .unwrap();
     assert_eq!(patch.text_edit.len(), 3);
     let after = document.snapshot();
     assert_eq!(apply_snapshot_reference(&before, &patch).unwrap(), after);
-    assert_eq!(after.block[0].metadata.fold[0].end, BlockAnchor {
-        block: BlockId("block-6".into()),
-        position: point(2),
-    });
+    assert_eq!(
+        after.block[0].metadata.fold[0].end,
+        BlockAnchor {
+            block: BlockId("block-6".into()),
+            position: point(2),
+        }
+    );
     let changed = document.block(&BlockId("block-2".into())).unwrap();
     assert_eq!(changed.metadata.decoration[0].capture.as_ptr(), capture);
 
-    assert!(document.splice(1..2, vec![block(0, &["duplicate anchor"])]).is_err());
+    assert!(
+        document
+            .splice(1..2, vec![block(0, &["duplicate anchor"])])
+            .is_err()
+    );
     assert_eq!(document.snapshot(), after);
 }
 

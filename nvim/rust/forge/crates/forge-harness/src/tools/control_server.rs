@@ -486,14 +486,18 @@ async fn dispatch(
             "Invalid MCP request identity".into(),
         ))?));
     }
-    let result = match request.get("method").and_then(Value::as_str).unwrap_or_default() {
+    let result = match request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
         "ping" => Payload::Empty(Empty {}),
         "tools/list" => Payload::Tools(ToolList {
             tools: handler.definitions().await,
         }),
-        "tools/call" => Payload::Call(tool_result(
-            request.remove("params"), &id, handler, identity, session,
-        ).await?),
+        "tools/call" => Payload::Call(
+            tool_result(request.remove("params"), &id, handler, identity, session).await?,
+        ),
         _ => {
             return Ok(Some(serde_json::to_value(Response::failure(
                 &id,

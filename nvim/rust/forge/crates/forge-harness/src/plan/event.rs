@@ -220,7 +220,8 @@ mod tests {
                 source_node("ask"),
                 source_node("artifact"),
                 source_node("response"),
-            ].into();
+            ]
+            .into();
             source
         };
         let event = ExchangePlanEvent {
@@ -267,7 +268,8 @@ mod tests {
             projected_question("second"),
             source_node("removed"),
             projected_question("unanchored"),
-        ].into();
+        ]
+        .into();
         snapshot.reanchor_content();
         let event = |id: &str, created_at_ms| {
             Arc::new(TimelineEvent::Session {
@@ -295,7 +297,8 @@ mod tests {
             source_node("ask"),
             projected_question("second"),
             source_node("next"),
-        ].into();
+        ]
+        .into();
 
         let replaced = replacement_exchange(&snapshot, source, None).expect("replacement succeeds");
         assert_eq!(
@@ -316,8 +319,12 @@ mod tests {
         };
         assert!(Arc::ptr_eq(event, &earlier));
         let (
-            ExchangeNode::QuestionPresented { question: previous, .. },
-            ExchangeNode::QuestionPresented { question: carried, .. },
+            ExchangeNode::QuestionPresented {
+                question: previous, ..
+            },
+            ExchangeNode::QuestionPresented {
+                question: carried, ..
+            },
         ) = (&snapshot.node_list[0], &replaced.node_list[0])
         else {
             panic!("expected the carried leading question");

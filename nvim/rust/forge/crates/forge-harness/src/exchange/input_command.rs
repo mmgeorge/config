@@ -33,7 +33,10 @@ impl InputCommandRun {
         let stage = match input {
             InputCommand::Submit(input)
                 if !input.attachments.is_empty()
-                    || input.authored.as_ref().is_some_and(|draft| !draft.attachments.is_empty()) =>
+                    || input
+                        .authored
+                        .as_ref()
+                        .is_some_and(|draft| !draft.attachments.is_empty()) =>
             {
                 let mut drafts = vec![input.attachments.clone()];
                 if let Some(authored) = &input.authored
@@ -114,8 +117,8 @@ fn prepare_attachments(
     InputStage::Waiting(tokio::spawn(async move {
         for attachments in drafts {
             crate::attachment::resolve_history_selections(&history, attachments)
-            .await
-            .map_err(|_| CommandFailure::AttachmentUnavailable)?;
+                .await
+                .map_err(|_| CommandFailure::AttachmentUnavailable)?;
         }
         Ok(PreparedInput::Ordinary)
     }))
@@ -203,13 +206,12 @@ pub(super) fn apply_input(
             if committed_question {
                 return Ok(InputUpdate::question_committed(operation.id, policy));
             }
-            services
-                .input
-                .apply(operation)
-                .map_err(|error| match error.downcast::<crate::input::InputRejection>() {
+            services.input.apply(operation).map_err(|error| {
+                match error.downcast::<crate::input::InputRejection>() {
                     Ok(rejection) => InputCommandFailure::Rejected(rejection.into()),
                     Err(error) => InputCommandFailure::Domain(error),
-                })
+                }
+            })
         }
         PreparedInput::Reconciled {
             input,

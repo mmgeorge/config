@@ -34,8 +34,8 @@ mod model_label_test;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
 mod compaction;
 mod configuration;
-pub(crate) use configuration::InheritedModelCatalog;
 pub(crate) use compaction::{CompactionEvidenceError, CompactionProvenance, CompactionResult};
+pub(crate) use configuration::InheritedModelCatalog;
 pub(crate) use configuration::{
     ConfigurationCandidate, ConfigurationCatalogResult, ConfigurationEffect,
     ConfigurationPreparation, ConfigurationReconcileJob, ConfigurationReconcileResult,
@@ -91,8 +91,7 @@ use crate::agent::{Agent, AgentRegistry, AgentState};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
 use crate::exchange::{
-    ActiveWait, ChecklistTracker, Exchange, ExchangeNode, ExchangeState,
-    ProviderChangeIndex,
+    ActiveWait, ChecklistTracker, Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex,
 };
 use crate::goal::{ContinuationDecision, GoalRecord, GoalState};
 use crate::permissions::store::PermissionStore;
@@ -237,11 +236,24 @@ fn preview_lines(timeline: &[TimelineEntry], now_ms: i64) -> Result<Vec<String>>
         columns: 100,
         ..Default::default()
     };
-    let entries = timeline.iter().rev().take(20).rev().enumerate().map(|(index, entry)| {
-        crate::buffer::projection::project(
-            entry, &width, now_ms, index > 0, &Default::default(), &Default::default(), &mut display,
-        ).map(|projected| projected.entry)
-    });
+    let entries = timeline
+        .iter()
+        .rev()
+        .take(20)
+        .rev()
+        .enumerate()
+        .map(|(index, entry)| {
+            crate::buffer::projection::project(
+                entry,
+                &width,
+                now_ms,
+                index > 0,
+                &Default::default(),
+                &Default::default(),
+                &mut display,
+            )
+            .map(|projected| projected.entry)
+        });
     preview_projected_rows(entries)
 }
 
@@ -328,10 +340,12 @@ pub struct BrokerSnapshot {
 #[derive(Debug)]
 pub(crate) struct ExchangeContinuationSource {
     pub selection: crate::exchange::command::ExchangeContinuationSelection,
-    pub questions: Option<Result<
-        crate::exchange::command::PlanQuestionSetSelection,
-        crate::exchange::command::TaskCommandFailure,
-    >>,
+    pub questions: Option<
+        Result<
+            crate::exchange::command::PlanQuestionSetSelection,
+            crate::exchange::command::TaskCommandFailure,
+        >,
+    >,
 }
 
 impl ExchangeContinuationSource {
@@ -339,7 +353,9 @@ impl ExchangeContinuationSource {
         use crate::exchange::command::{ExchangeContinuationSelection, PlanQuestionSetSelection};
         Ok(Self {
             selection: ExchangeContinuationSelection::capture(exchange, task)?,
-            questions: exchange.elicitation().map(PlanQuestionSetSelection::capture),
+            questions: exchange
+                .elicitation()
+                .map(PlanQuestionSetSelection::capture),
         })
     }
 }
@@ -382,18 +398,28 @@ impl SessionPreview {
         let store = crate::storage::HistoryReader::current(data_root)?;
         let session = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
         if let Some(page) = store.indexed_session_preview(
-            session_id, 20,
-            &forge_buffer::width::WidthProfile { columns: 100, ..Default::default() },
+            session_id,
+            20,
+            &forge_buffer::width::WidthProfile {
+                columns: 100,
+                ..Default::default()
+            },
         )? {
             let origin_id = format!("{session_id}:fork-origin");
             let mut entries = page.entries.into_iter().peekable();
-            let origin = if entries.peek().is_some_and(|entry| entry.entry.id == origin_id) {
+            let origin = if entries
+                .peek()
+                .is_some_and(|entry| entry.entry.id == origin_id)
+            {
                 entries.next()
             } else {
                 None
             };
-            let mut lines = preview_projected_rows(origin.into_iter().map(|entry| Ok(entry.entry)))?;
-            lines.extend(preview_projected_rows(entries.map(|entry| Ok(entry.entry)))?);
+            let mut lines =
+                preview_projected_rows(origin.into_iter().map(|entry| Ok(entry.entry)))?;
+            lines.extend(preview_projected_rows(
+                entries.map(|entry| Ok(entry.entry)),
+            )?);
             return Ok(Self { lines });
         }
         let plans = PlanFileStore::new(data_root, session.workspace)?;
@@ -417,7 +443,8 @@ impl SessionPreview {
                 )?;
             }
         }
-        let retired = TimelineProjector::retired_exchange_ids(interaction.iter().chain(&agent_exchange_list));
+        let retired =
+            TimelineProjector::retired_exchange_ids(interaction.iter().chain(&agent_exchange_list));
         let timeline = TimelineProjector::build(TimelineProjection {
             interaction_list: interaction,
             plan_list: &plan_list,
@@ -1693,9 +1720,8 @@ impl ForegroundJob {
                 // run independently and their failures are reported together.
                 for item in &mut operation.items {
                     let cancelled = match &authority {
-                        Some(authority) => {
-                            authority.commit(|| coordinator.cancel_owner_immediate(&item.execution_owner))
-                        }
+                        Some(authority) => authority
+                            .commit(|| coordinator.cancel_owner_immediate(&item.execution_owner)),
                         None => coordinator.cancel_owner_immediate(&item.execution_owner),
                     };
                     match cancelled {
@@ -1753,7 +1779,10 @@ impl ForegroundJob {
                     .and_then(|authority| authority.task.clone());
                 let result = match registry.owner(owner.clone()).await {
                     Ok(engine) => engine
-                        .steer_current_authorized(crate::provider::SteeringInput::AgentMessage(message), authority)
+                        .steer_current_authorized(
+                            crate::provider::SteeringInput::AgentMessage(message),
+                            authority,
+                        )
                         .await
                         .map_err(anyhow::Error::from),
                     Err(error) => Err(error.into()),
@@ -2968,16 +2997,21 @@ impl HarnessBroker {
         let exchanged_inputs = if store.uses_event_history() {
             let owner = crate::provider::ThreadOwner::root(&session.id);
             for (exchange_id, input_id) in store.event_pending_openings(&session.id)? {
-                if submission_store.stop_restoration_receipt(&owner, &input_id)?.is_some()
+                if submission_store
+                    .stop_restoration_receipt(&owner, &input_id)?
+                    .is_some()
                     && let Some(exchange) = store.load_exchange(&exchange_id)?
                     && exchange.is_provisional_user_opening()
                 {
                     store.delete_exchange(&exchange_id)?;
                     let derived_name = automatic_session_name(&exchange.prompt);
-                    if !derived_name.is_empty() && session.name == derived_name
+                    if !derived_name.is_empty()
+                        && session.name == derived_name
                         && !store.has_current_root_exchange(&session.id)?
                     {
-                        session.name = store.release_session_name(&session.id, &request.client_id, &derived_name)?.name;
+                        session.name = store
+                            .release_session_name(&session.id, &request.client_id, &derived_name)?
+                            .name;
                     }
                 }
             }
@@ -2989,19 +3023,33 @@ impl HarnessBroker {
             let restores_opening = |exchange: &Exchange| {
                 exchange.agent_id == session.primary_agent_id
                     && exchange.is_provisional_user_opening()
-                    && exchange.input_message_id.as_ref().is_some_and(|input| restored.contains(input))
+                    && exchange
+                        .input_message_id
+                        .as_ref()
+                        .is_some_and(|input| restored.contains(input))
             };
-            for exchange in exchanges.iter().filter(|exchange| restores_opening(exchange)) {
+            for exchange in exchanges
+                .iter()
+                .filter(|exchange| restores_opening(exchange))
+            {
                 store.delete_exchange(&exchange.id)?;
             }
             exchanges.retain(|exchange| !restores_opening(exchange));
-            let input_ids: Option<Vec<_>> = exchanges.iter().map(|exchange| {
-                if exchange.agent_id == session.primary_agent_id && exchange.session_id == session.id {
-                    exchange.input_message_id.clone().filter(|id| !id.trim().is_empty())
-                } else {
-                    None
-                }
-            }).collect();
+            let input_ids: Option<Vec<_>> = exchanges
+                .iter()
+                .map(|exchange| {
+                    if exchange.agent_id == session.primary_agent_id
+                        && exchange.session_id == session.id
+                    {
+                        exchange
+                            .input_message_id
+                            .clone()
+                            .filter(|id| !id.trim().is_empty())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             // Provider-only preparation is disposable across runtimes.
             if session.background.is_none()
                 && session.purpose == crate::session::SessionPurpose::Conversation
@@ -3018,7 +3066,10 @@ impl HarnessBroker {
             {
                 session.provider_session_id = None;
             }
-            exchanges.into_iter().filter_map(|exchange| exchange.input_message_id).collect()
+            exchanges
+                .into_iter()
+                .filter_map(|exchange| exchange.input_message_id)
+                .collect()
         };
         store.save_session(&session)?;
         if store
@@ -3106,8 +3157,10 @@ impl HarnessBroker {
             &exchanged_inputs,
         )?);
         let observer = Arc::new(observation::BrokerObserver {
-            task_notice_frontier: store.uses_event_history()
-                .then(|| store.task_notice_frontier(&session.id)).transpose()?,
+            task_notice_frontier: store
+                .uses_event_history()
+                .then(|| store.task_notice_frontier(&session.id))
+                .transpose()?,
             check_inbox: Arc::new(crate::input::SessionInputQueue::open_channel(
                 &data_root,
                 &session.id,
@@ -3567,8 +3620,12 @@ impl HarnessBroker {
             Err(error) => Err(error),
             Ok(None) => {
                 match crate::attachment::resolve_input_in(
-                    &self.data_root, self.store.attachment_state_version(), &request.params,
-                ).await {
+                    &self.data_root,
+                    self.store.attachment_state_version(),
+                    &request.params,
+                )
+                .await
+                {
                     Ok(attachments) => {
                         self.submitted_attachments = attachments;
                         let outcome = self.dispatch_inner(method, request.params).await;
@@ -3881,12 +3938,10 @@ impl HarnessBroker {
                 serde_json::to_value(self.agent_provider_factory.profiles.snapshot()?)?,
                 Vec::new(),
             )),
-            RuntimeMethod::AgentProfileSave => {
-                Ok((
-                    serde_json::to_value(self.agent_provider_factory.profiles.save(params)?)?,
-                    Vec::new(),
-                ))
-            }
+            RuntimeMethod::AgentProfileSave => Ok((
+                serde_json::to_value(self.agent_provider_factory.profiles.save(params)?)?,
+                Vec::new(),
+            )),
             RuntimeMethod::PermissionsDocumentOpen => self.observer.open_permission_document(),
             RuntimeMethod::PermissionsDocumentSave => {
                 self.observer.save_permission_document(params)
@@ -4167,7 +4222,12 @@ impl HarnessBroker {
     }
 
     /// Read a previously accepted message without a second steering attempt.
-    fn replay_managed_message(&self, agent_id: &str, id: &str, text: &str) -> Result<Option<Value>> {
+    fn replay_managed_message(
+        &self,
+        agent_id: &str,
+        id: &str,
+        text: &str,
+    ) -> Result<Option<Value>> {
         let Some(message) = self.store.agent_message(agent_id, id)? else {
             return Ok(None);
         };
@@ -4367,7 +4427,12 @@ impl HarnessBroker {
                     )
                     .expect("registered session and agent identities are nonempty");
                     let engine = registry.owner(self.managed_execution_owner(&owner)).await?;
-                    match engine.steer_current(crate::provider::SteeringInput::AgentMessage(Arc::clone(message))).await {
+                    match engine
+                        .steer_current(crate::provider::SteeringInput::AgentMessage(Arc::clone(
+                            message,
+                        )))
+                        .await
+                    {
                         Ok(()) => delivery = crate::agent::MessageDelivery::Steered,
                         Err(error) => {
                             self.trace.record(&self.session.id, "agent.message_queued", json!({
@@ -4477,10 +4542,11 @@ impl HarnessBroker {
         } else {
             SqliteStore::admit_agent_task
         };
-        let (admission, launch) = match self.commit_agent_reservation(admitted_parent, admission, admit)? {
-            crate::agent::AgentCommit::Admitted(work) => (work, true),
-            crate::agent::AgentCommit::Existing(work) => (work, false),
-        };
+        let (admission, launch) =
+            match self.commit_agent_reservation(admitted_parent, admission, admit)? {
+                crate::agent::AgentCommit::Admitted(work) => (work, true),
+                crate::agent::AgentCommit::Existing(work) => (work, false),
+            };
         self.agent_registry.insert(admission.agent.clone());
         if owns_admission && !indexed_manual {
             admitted_parent.finish(
@@ -4589,28 +4655,52 @@ impl HarnessBroker {
         receipt: CancelledApproval,
     ) -> Result<Option<SessionUpdate>> {
         let CancelledApproval { view, scope, event } = receipt;
-        let execution_owner = view.execution_owner.clone().context("approval lost original owner")?;
-        anyhow::ensure!(execution_owner == self.managed_execution_owner(owner),
-            "approval cancellation crosses managed child ownership");
+        let execution_owner = view
+            .execution_owner
+            .clone()
+            .context("approval lost original owner")?;
+        anyhow::ensure!(
+            execution_owner == self.managed_execution_owner(owner),
+            "approval cancellation crosses managed child ownership"
+        );
         let now_ms = self.clock.now_ms();
         let indexed = self.store.uses_event_history();
-        let update = if indexed { event } else { approval_cancelled(&view, now_ms)? };
-        if let Some(runtime) = self.child_exchange_runtime_by_agent.get_mut(owner.agent_id().as_str()) {
+        let update = if indexed {
+            event
+        } else {
+            approval_cancelled(&view, now_ms)?
+        };
+        if let Some(runtime) = self
+            .child_exchange_runtime_by_agent
+            .get_mut(owner.agent_id().as_str())
+        {
             if indexed {
                 if let Some(scope) = scope.as_ref()
-                    && scope.invocation().is_some_and(|scope| scope.exchange_id.as_str() == runtime.exchange.id)
+                    && scope
+                        .invocation()
+                        .is_some_and(|scope| scope.exchange_id.as_str() == runtime.exchange.id)
                 {
-                    anyhow::ensure!(scope.owner() == execution_owner,
-                        "approval cancellation crosses original execution scope");
-                    let committed = runtime.exchange.commit_approval_observation(scope, &update, now_ms, |exchange, previous| {
-                        self.store.save_approval_observation(exchange, &update, previous)
-                    })?;
+                    anyhow::ensure!(
+                        scope.owner() == execution_owner,
+                        "approval cancellation crosses original execution scope"
+                    );
+                    let committed = runtime.exchange.commit_approval_observation(
+                        scope,
+                        &update,
+                        now_ms,
+                        |exchange, previous| {
+                            self.store
+                                .save_approval_observation(exchange, &update, previous)
+                        },
+                    )?;
                     if committed.is_none() {
                         return Ok(None);
                     }
                 }
             } else {
-                runtime.exchange.observe_blocker(format!("approval:{}", view.id), false, now_ms);
+                runtime
+                    .exchange
+                    .observe_blocker(format!("approval:{}", view.id), false, now_ms);
                 self.store.save_exchange(&runtime.exchange)?;
             }
         }
@@ -4820,142 +4910,167 @@ impl HarnessBroker {
             "child execution belongs to another session"
         );
         let mut child_lease = false;
-        let prepared = (|| -> Result<_> {
-            // Messages the parent queued before this task started travel with it, each as its
-            // own `<agent_message type="message">` after the task.
-            let mut task = forge_provider_api::forge::AgentTask {
-                task_id: admission.task.id.clone(),
-                from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
-                text: admission.task.message.clone(),
-                messages: Vec::new(),
-            };
-            let mut inbox_attachments = Vec::new();
-            for incoming in admission
-                .agent
-                .inbox
-                .iter_mut()
-                .filter(|message| message.delivery == crate::agent::MessageDelivery::Queued)
-            {
-                inbox_attachments.push(incoming.id.clone());
-                task.messages.push(parent_message(Arc::clone(&incoming.message)));
-                incoming.delivery = crate::agent::MessageDelivery::Attached;
-                incoming.task_id = Some(admission.task.id.clone());
-            }
-            let mut request = self.agent_provider_factory.request(
-                &self.provider_request(
-                    ProviderInput::from_user_text(String::new()),
-                    self.child_access_mode()?,
-                )?,
-                &admission,
-                task,
-            )?;
-            let event_child = self.store.uses_event_history();
-            if event_child {
-                let child = self.store.acquire_session_lease(&admission.agent.id, &self.client_id)?;
-                child_lease = true;
-                anyhow::ensure!(
-                    admission.agent.selection.as_ref().is_some_and(|selection| {
-                        selection.provider.as_str() == child.provider
-                    }),
-                    "managed child provider selection differs from its session"
-                );
-                request.execution_owner = Some(self.managed_execution_owner(&owner));
-                request.harness_session_id = child.id;
-                request.workspace = child.workspace;
-                request.model = child.model;
-                request.effort = child.effort;
-                request.context_window = child.context_window;
-                request.service_tier = child.service_tier;
-                request.provider_session_id = child.provider_session_id.map(TryInto::try_into).transpose()?;
-            }
-            let provider = self.agent_provider_factory.build(
-                admission
+        let prepared =
+            (|| -> Result<_> {
+                // Messages the parent queued before this task started travel with it, each as its
+                // own `<agent_message type="message">` after the task.
+                let mut task = forge_provider_api::forge::AgentTask {
+                    task_id: admission.task.id.clone(),
+                    from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+                    text: admission.task.message.clone(),
+                    messages: Vec::new(),
+                };
+                let mut inbox_attachments = Vec::new();
+                for incoming in admission
                     .agent
-                    .selection
-                    .as_ref()
-                    .context("child selection missing")?
-                    .provider
-                    .clone(),
-            )?;
-            let cancellation = self
-                .agent_coordinator
-                .cancellation(&admission.agent.id, &admission.task.id)?;
-            let tool_timeout = crate::settings::SettingsStore::read_only(&self.data_root)?
-                .get(&self.session.workspace, &self.session.id, &self.session.provider)?
-                .desired
-                .tool_timeout
-                .unwrap_or(self.session.tool_timeout);
-            let lsp_lease = if self.lsp.enabled(&self.session.id) {
-                let policy = self
-                    .permission_store
-                    .read()
-                    .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
-                    .compiled()
-                    .clone();
-                let (scope, lease) = self.lsp.scope(
-                    self.session.id.clone(),
-                    admission.task.id.clone(),
-                    self.data_root.clone(),
-                    PathBuf::from(&self.session.workspace),
-                    policy,
-                    cancellation.clone(),
+                    .inbox
+                    .iter_mut()
+                    .filter(|message| message.delivery == crate::agent::MessageDelivery::Queued)
+                {
+                    inbox_attachments.push(incoming.id.clone());
+                    task.messages
+                        .push(parent_message(Arc::clone(&incoming.message)));
+                    incoming.delivery = crate::agent::MessageDelivery::Attached;
+                    incoming.task_id = Some(admission.task.id.clone());
+                }
+                let mut request = self.agent_provider_factory.request(
+                    &self.provider_request(
+                        ProviderInput::from_user_text(String::new()),
+                        self.child_access_mode()?,
+                    )?,
+                    &admission,
+                    task,
+                )?;
+                let event_child = self.store.uses_event_history();
+                if event_child {
+                    let child = self
+                        .store
+                        .acquire_session_lease(&admission.agent.id, &self.client_id)?;
+                    child_lease = true;
+                    anyhow::ensure!(
+                        admission.agent.selection.as_ref().is_some_and(|selection| {
+                            selection.provider.as_str() == child.provider
+                        }),
+                        "managed child provider selection differs from its session"
+                    );
+                    request.execution_owner = Some(self.managed_execution_owner(&owner));
+                    request.harness_session_id = child.id;
+                    request.workspace = child.workspace;
+                    request.model = child.model;
+                    request.effort = child.effort;
+                    request.context_window = child.context_window;
+                    request.service_tier = child.service_tier;
+                    request.provider_session_id = child
+                        .provider_session_id
+                        .map(TryInto::try_into)
+                        .transpose()?;
+                }
+                let provider = self.agent_provider_factory.build(
+                    admission
+                        .agent
+                        .selection
+                        .as_ref()
+                        .context("child selection missing")?
+                        .provider
+                        .clone(),
+                )?;
+                let cancellation = self
+                    .agent_coordinator
+                    .cancellation(&admission.agent.id, &admission.task.id)?;
+                let tool_timeout = crate::settings::SettingsStore::read_only(&self.data_root)?
+                    .get(
+                        &self.session.workspace,
+                        &self.session.id,
+                        &self.session.provider,
+                    )?
+                    .desired
+                    .tool_timeout
+                    .unwrap_or(self.session.tool_timeout);
+                let lsp_lease = if self.lsp.enabled(&self.session.id) {
+                    let policy = self
+                        .permission_store
+                        .read()
+                        .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+                        .compiled()
+                        .clone();
+                    let (scope, lease) = self.lsp.scope(
+                        self.session.id.clone(),
+                        admission.task.id.clone(),
+                        self.data_root.clone(),
+                        PathBuf::from(&self.session.workspace),
+                        policy,
+                        cancellation.clone(),
+                    );
+                    let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+                    context.lsp = Some(scope);
+                    context.workspace_root = Some(PathBuf::from(&self.session.workspace));
+                    request.control_context = Some(context);
+                    Some(lease)
+                } else {
+                    None
+                };
+                if event_child {
+                    admission.agent.updated_at_ms = self.clock.now_ms();
+                }
+                self.store.start_agent_inbox_task(
+                    &admission.agent,
+                    &admission.task.id,
+                    &inbox_attachments,
+                )?;
+                if event_child {
+                    let mut exchange = self
+                        .store
+                        .load_exchange(&admission.task.id)?
+                        .context("started child exchange is unavailable")?;
+                    anyhow::ensure!(
+                        exchange.session_id == admission.agent.id
+                            && exchange.state() == ExchangeState::Running,
+                        "started exchange crosses managed child ownership"
+                    );
+                    exchange.resume(self.clock.now_ms())?;
+                    admission.task.state = ExchangeState::Running;
+                    self.child_exchange_runtime_by_agent.insert(
+                        admission.agent.id.clone(),
+                        ChildExchangeRuntime {
+                            checklist: exchange
+                                .checklist
+                                .as_ref()
+                                .cloned()
+                                .map(ChecklistTracker::from_snapshot)
+                                .unwrap_or_default(),
+                            exchange,
+                        },
+                    );
+                }
+                self.agent_registry.insert(admission.agent.clone());
+                self.agent_coordinator
+                    .retain(admission.agent.clone(), admission.task.clone())?;
+                self.child_provider_by_agent
+                    .insert(admission.agent.id.clone(), provider.clone());
+                let execution_registry = Arc::new(
+                    crate::provider::session_execution::SessionExecutionRegistry::new(
+                        provider.clone(),
+                        self.trace.clone(),
+                    ),
                 );
-                let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
-                context.lsp = Some(scope);
-                context.workspace_root = Some(PathBuf::from(&self.session.workspace));
-                request.control_context = Some(context);
-                Some(lease)
-            } else {
-                None
-            };
-            if event_child {
-                admission.agent.updated_at_ms = self.clock.now_ms();
-            }
-            self.store.start_agent_inbox_task(&admission.agent, &admission.task.id, &inbox_attachments)?;
-            if event_child {
-                let mut exchange = self.store.load_exchange(&admission.task.id)?
-                    .context("started child exchange is unavailable")?;
-                anyhow::ensure!(
-                    exchange.session_id == admission.agent.id && exchange.state() == ExchangeState::Running,
-                    "started exchange crosses managed child ownership"
-                );
-                exchange.resume(self.clock.now_ms())?;
-                admission.task.state = ExchangeState::Running;
-                self.child_exchange_runtime_by_agent.insert(admission.agent.id.clone(), ChildExchangeRuntime {
-                    checklist: exchange.checklist.as_ref().cloned()
-                        .map(ChecklistTracker::from_snapshot).unwrap_or_default(),
-                    exchange,
-                });
-            }
-            self.agent_registry.insert(admission.agent.clone());
-            self.agent_coordinator
-                .retain(admission.agent.clone(), admission.task.clone())?;
-            self.child_provider_by_agent
-                .insert(admission.agent.id.clone(), provider.clone());
-            let execution_registry = Arc::new(
-                crate::provider::session_execution::SessionExecutionRegistry::new(
-                    provider.clone(),
-                    self.trace.clone(),
-                ),
-            );
-            self.child_execution_by_agent
-                .insert(admission.agent.id.clone(), execution_registry.clone());
-            Ok(crate::agent::AgentRuntime {
-                assignment_owner: owner.clone(),
-                execution_registry,
-                provider,
-                tool_timeout,
-                trace: self.trace.clone(),
-                submission_store: self.submission_store.clone(),
-                permission: self.permission_coordinator.clone(),
-                request,
-                task_id: admission.task_id().to_string(),
-                cancellation,
-                coordinator: self.agent_coordinator.clone(),
-                sender: self.agent_coordinator.sender(),
-                lsp_lease,
-            })
-        })();
+                self.child_execution_by_agent
+                    .insert(admission.agent.id.clone(), execution_registry.clone());
+                Ok(crate::agent::AgentRuntime {
+                    assignment_owner: owner.clone(),
+                    execution_registry,
+                    provider,
+                    tool_timeout,
+                    trace: self.trace.clone(),
+                    submission_store: self.submission_store.clone(),
+                    permission: self.permission_coordinator.clone(),
+                    request,
+                    task_id: admission.task_id().to_string(),
+                    cancellation,
+                    coordinator: self.agent_coordinator.clone(),
+                    sender: self.agent_coordinator.sender(),
+                    lsp_lease,
+                })
+            })();
         match prepared {
             Ok(runtime) => {
                 let sender = self.agent_coordinator.sender();
@@ -4979,7 +5094,8 @@ impl HarnessBroker {
             }
             Err(error) => {
                 if child_lease {
-                    self.store.release_session_lease(&admission.agent.id, &self.client_id)?;
+                    self.store
+                        .release_session_lease(&admission.agent.id, &self.client_id)?;
                 }
                 return Ok(Some((owner, admission.task.id, error)));
             }
@@ -4988,7 +5104,10 @@ impl HarnessBroker {
     }
 
     /// Resolve provider ownership while keeping the assigning coordinator's agent ID.
-    fn managed_execution_owner(&self, assignment: &crate::provider::ThreadOwner) -> crate::provider::ThreadOwner {
+    fn managed_execution_owner(
+        &self,
+        assignment: &crate::provider::ThreadOwner,
+    ) -> crate::provider::ThreadOwner {
         if self.store.uses_event_history() {
             crate::provider::ThreadOwner::root(assignment.agent_id().as_str())
         } else {
@@ -5168,8 +5287,13 @@ impl HarnessBroker {
         provider_event: OwnerObservation,
         event: &mut Vec<SessionEvent>,
     ) -> Result<()> {
-        let effects =
-            self.apply_managed_agent_observation(owner, task_id, access_label, provider_event, event)?;
+        let effects = self.apply_managed_agent_observation(
+            owner,
+            task_id,
+            access_label,
+            provider_event,
+            event,
+        )?;
         event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
         Ok(())
     }
@@ -5214,11 +5338,19 @@ impl HarnessBroker {
                         scope == change.scope && scope.exchange_id.as_str() == task_id,
                         "managed host file effect crosses original assignment"
                     );
-                    let runtime = self.child_exchange_runtime_by_agent
-                        .get_mut(owner.agent_id().as_str()).context("managed file effect has no running assignment")?;
-                    runtime.exchange.commit_host_file_change(&change, |exchange, _| {
-                        self.store.save_managed_host_file_change(exchange, &change, self.clock.now_ms())
-                    })?;
+                    let runtime = self
+                        .child_exchange_runtime_by_agent
+                        .get_mut(owner.agent_id().as_str())
+                        .context("managed file effect has no running assignment")?;
+                    runtime
+                        .exchange
+                        .commit_host_file_change(&change, |exchange, _| {
+                            self.store.save_managed_host_file_change(
+                                exchange,
+                                &change,
+                                self.clock.now_ms(),
+                            )
+                        })?;
                     change.recorded()?;
                     return Ok(AppliedProviderEvent::None);
                 }
@@ -5382,8 +5514,12 @@ impl HarnessBroker {
                 }
                 exchange.phase = crate::exchange::ExchangePhase::Running;
                 exchange.resume(self.clock.now_ms())?;
-                let checklist = exchange.checklist.as_ref().cloned()
-                    .map(ChecklistTracker::from_snapshot).unwrap_or_default();
+                let checklist = exchange
+                    .checklist
+                    .as_ref()
+                    .cloned()
+                    .map(ChecklistTracker::from_snapshot)
+                    .unwrap_or_default();
                 ChildExchangeRuntime {
                     exchange,
                     checklist,
@@ -5450,7 +5586,12 @@ impl HarnessBroker {
                     }
                 };
                 if observed.turn_start.is_some() {
-                    runtime.exchange.turn.last_mut().expect("admitted child turn").record_access_label(access_label);
+                    runtime
+                        .exchange
+                        .turn
+                        .last_mut()
+                        .expect("admitted child turn")
+                        .record_access_label(access_label);
                 }
                 if !starting && !observed.changed {
                     self.child_exchange_runtime_by_agent
@@ -5481,19 +5622,26 @@ impl HarnessBroker {
                         let address = native_turn_address(&observation)
                             .context("accepted child checklist has no original turn")?;
                         match self.commit_provider_checklist(
-                            &mut runtime.exchange, &mut runtime.checklist,
-                            &address, update, previous_elapsed_ms,
+                            &mut runtime.exchange,
+                            &mut runtime.checklist,
+                            &address,
+                            update,
+                            previous_elapsed_ms,
                         ) {
                             Ok(previous) => checklist_update = Some((address, previous)),
                             Err(error) => {
-                                self.child_exchange_runtime_by_agent.insert(owner.agent_id().to_string(), runtime);
+                                self.child_exchange_runtime_by_agent
+                                    .insert(owner.agent_id().to_string(), runtime);
                                 return Err(error);
                             }
                         }
                     }
                 }
             }
-            HarnessEvent::Host { event: HostEvent::RetryUpdated { .. }, .. } if !starting => {
+            HarnessEvent::Host {
+                event: HostEvent::RetryUpdated { .. },
+                ..
+            } if !starting => {
                 match self.commit_provider_retry(&mut runtime.exchange, &observation) {
                     Ok(Some(update)) => retry_update = Some(update),
                     result => {
@@ -5503,25 +5651,39 @@ impl HarnessBroker {
                     }
                 }
             }
-            HarnessEvent::Host { scope, event: HostEvent::PermissionApproval { execution_kind, event } }
-                if !starting =>
-            {
+            HarnessEvent::Host {
+                scope,
+                event:
+                    HostEvent::PermissionApproval {
+                        execution_kind,
+                        event,
+                    },
+            } if !starting => {
                 let result = (|| -> Result<_> {
-                    if event.is_requested() && !self.permission_coordinator.has_pending_request(
-                        event.request_id().as_str(), scope, *execution_kind,
-                    )? {
+                    if event.is_requested()
+                        && !self.permission_coordinator.has_pending_request(
+                            event.request_id().as_str(),
+                            scope,
+                            *execution_kind,
+                        )?
+                    {
                         return Ok(None);
                     }
                     runtime.exchange.commit_approval_observation(
-                        scope, event, self.clock.now_ms(), |staged, previous| {
-                            self.store.save_approval_observation(staged, event, previous)
+                        scope,
+                        event,
+                        self.clock.now_ms(),
+                        |staged, previous| {
+                            self.store
+                                .save_approval_observation(staged, event, previous)
                         },
                     )
                 })();
                 match result {
                     Ok(Some(previous)) => approval_update = Some((event, previous)),
                     result => {
-                        self.child_exchange_runtime_by_agent.insert(owner.agent_id().to_string(), runtime);
+                        self.child_exchange_runtime_by_agent
+                            .insert(owner.agent_id().to_string(), runtime);
                         self.agent_coordinator.notify_activity();
                         return result.map(|_| AppliedProviderEvent::None);
                     }
@@ -5557,7 +5719,12 @@ impl HarnessBroker {
         let existing_tool = tool_lifecycle
             .as_ref()
             .filter(|update| update.updates_existing_tool());
-        match (&observation, tool_output.as_ref(), message_append, existing_tool) {
+        match (
+            &observation,
+            tool_output.as_ref(),
+            message_append,
+            existing_tool,
+        ) {
             _ if terminal.is_some() => {}
             _ if checklist_update.is_some() => {}
             _ if retry_update.is_some() => {}
@@ -5578,7 +5745,9 @@ impl HarnessBroker {
             _ if !starting && turn_metadata.is_some() => {
                 let edit = turn_metadata.as_ref().expect("accepted turn metadata");
                 if let Err(error) = self.store.save_turn_metadata(&runtime.exchange, edit) {
-                    runtime.exchange.restore_turn_metadata(edit, previous_elapsed_ms);
+                    runtime
+                        .exchange
+                        .restore_turn_metadata(edit, previous_elapsed_ms);
                     self.child_exchange_runtime_by_agent
                         .insert(owner.agent_id().to_string(), runtime);
                     return Err(error);
@@ -5586,16 +5755,24 @@ impl HarnessBroker {
             }
             _ if !starting && tool_metadata.is_some() => {
                 let update = tool_metadata.as_ref().expect("accepted tool metadata");
-                if let Err(error) = self.store.save_tool_metadata(&runtime.exchange, update, None) {
+                if let Err(error) = self
+                    .store
+                    .save_tool_metadata(&runtime.exchange, update, None)
+                {
                     runtime.exchange.restore_tool_metadata(update);
-                    self.child_exchange_runtime_by_agent.insert(owner.agent_id().to_string(), runtime);
+                    self.child_exchange_runtime_by_agent
+                        .insert(owner.agent_id().to_string(), runtime);
                     return Err(error);
                 }
             }
-            _ if !starting && tool_output_replacement.is_some() => self.store.save_tool_output_replacement(
-                &runtime.exchange,
-                tool_output_replacement.as_ref().expect("accepted replacement"),
-            )?,
+            _ if !starting && tool_output_replacement.is_some() => {
+                self.store.save_tool_output_replacement(
+                    &runtime.exchange,
+                    tool_output_replacement
+                        .as_ref()
+                        .expect("accepted replacement"),
+                )?
+            }
             _ if !starting && usage.is_some() => self.store.save_usage_report(
                 &runtime.exchange,
                 usage.as_ref().expect("checked usage mutation"),
@@ -5615,14 +5792,19 @@ impl HarnessBroker {
                 let saved = if starting {
                     false
                 } else if let Some((address, start)) = &read_rows {
-                    self.store.save_addressed_read_rows(&runtime.exchange, address, *start)?
+                    self.store
+                        .save_addressed_read_rows(&runtime.exchange, address, *start)?
                 } else {
                     self.store.save_addressed_native_input(
-                        &runtime.exchange, message.as_ref().zip(native_input.as_ref()),
-                    )?
-                        || self.store.save_addressed_message_lifecycle(&runtime.exchange, message.as_ref())?
+                        &runtime.exchange,
+                        message.as_ref().zip(native_input.as_ref()),
+                    )? || self
+                        .store
+                        .save_addressed_message_lifecycle(&runtime.exchange, message.as_ref())?
                         || self.store.save_addressed_item_admission(
-                            &runtime.exchange, message.as_ref(), tool_lifecycle.as_ref(),
+                            &runtime.exchange,
+                            message.as_ref(),
+                            tool_lifecycle.as_ref(),
                         )?
                 };
                 if !saved {
@@ -5681,25 +5863,30 @@ impl HarnessBroker {
                     let exchange =
                         &self.child_exchange_runtime_by_agent[owner.agent_id().as_str()].exchange;
                     if let Some(terminal) = &terminal {
-                        self.presentation.lock()
+                        self.presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_terminal_turn(&exchange.id, terminal, None)?
                     } else if let Some(edit) = &turn_metadata {
                         self.project_live_turn_metadata(&exchange.id, edit)?
                     } else if let Some((address, previous)) = &checklist_update {
-                        self.presentation.lock()
+                        self.presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_exchange_checklist(exchange, address, *previous, None, None)?
                     } else if let Some((address, previous)) = &retry_update {
-                        self.presentation.lock()
+                        self.presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_provider_retry(exchange, address, previous.as_ref(), None)?
                     } else if let Some((event, previous)) = &approval_update {
-                        self.presentation.lock()
+                        self.presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_approval_observation(exchange, event, previous, None)?
                     } else if let Some(update) = &tool_metadata {
-                        self.presentation.lock()
+                        self.presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_tool_metadata(exchange, update, false)?
                     } else if let Some((_, start)) = read_rows {
@@ -5709,8 +5896,12 @@ impl HarnessBroker {
                             .append_read_rows(exchange, start, None)?
                     } else {
                         self.project_live_item(
-                            exchange, tool_output, tool_output_replacement.as_ref(),
-                            tool_lifecycle.as_ref(), message.as_ref(), usage,
+                            exchange,
+                            tool_output,
+                            tool_output_replacement.as_ref(),
+                            tool_lifecycle.as_ref(),
+                            message.as_ref(),
+                            usage,
                         )?
                     }
                 } else {
@@ -5898,111 +6089,123 @@ impl HarnessBroker {
         {
             task.state = ExchangeState::Interrupted;
         }
-        let previous_finalization_error = std::mem::replace(
-            &mut exchange.finalization_error,
-            cleanup_error.clone(),
-        );
-        let (requires_authorization, cancelled_followups, settlement_projection) = exchange.commit_finish(
-            task.state.try_into()?,
-            settled_at_ms,
-            |exchange, settlement| {
-                if exchange.turn.is_empty() {
-                    for message in agent.inbox.iter_mut().filter(|message| {
-                        message.task_id.as_deref() == Some(task_id.as_str())
-                            && message.delivery == crate::agent::MessageDelivery::Attached
-                    }) {
-                        message.delivery = crate::agent::MessageDelivery::Queued;
-                        message.task_id = None;
+        let previous_finalization_error =
+            std::mem::replace(&mut exchange.finalization_error, cleanup_error.clone());
+        let (requires_authorization, cancelled_followups, settlement_projection) = exchange
+            .commit_finish(
+                task.state.try_into()?,
+                settled_at_ms,
+                |exchange, settlement| {
+                    if exchange.turn.is_empty() {
+                        for message in agent.inbox.iter_mut().filter(|message| {
+                            message.task_id.as_deref() == Some(task_id.as_str())
+                                && message.delivery == crate::agent::MessageDelivery::Attached
+                        }) {
+                            message.delivery = crate::agent::MessageDelivery::Queued;
+                            message.task_id = None;
+                        }
                     }
-                }
-                let assistant_message: Vec<_> = exchange
-                    .turn
-                    .iter()
-                    .flat_map(|turn| turn.messages())
-                    .filter(|message| message.kind() == crate::turn::MessageKind::Assistant)
-                    .collect();
-                let final_message: Vec<_> = assistant_message
-                    .iter()
-                    .filter(|message| message.delivery() == crate::turn::MessageDelivery::Final)
-                    .collect();
-                task.final_response = Some(if final_message.is_empty() {
-                    assistant_message
-                        .last()
-                        .map(|message| message.text().to_owned())
-                        .unwrap_or_default()
-                } else {
-                    final_message
+                    let assistant_message: Vec<_> = exchange
+                        .turn
                         .iter()
-                        .map(|message| message.text())
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                });
-                agent.state = if cleanup_error.is_some() {
-                    AgentState::Closing
-                } else {
-                    AgentState::Ready
-                };
-                agent.updated_at_ms = settled_at_ms;
-                let requires_authorization = matches!(
-                    task.state,
-                    ExchangeState::Interrupted | ExchangeState::Cancelled | ExchangeState::Failed
-                ) || self.requires_explicit_continuation(exchange)?;
-                let mut cancelled_followups = Vec::new();
-                if requires_authorization {
-                    agent.continuation = crate::agent::AgentContinuationPolicy::RequiresAuthorization {
-                        task_id: task.id.clone().into(),
+                        .flat_map(|turn| turn.messages())
+                        .filter(|message| message.kind() == crate::turn::MessageKind::Assistant)
+                        .collect();
+                    let final_message: Vec<_> = assistant_message
+                        .iter()
+                        .filter(|message| message.delivery() == crate::turn::MessageDelivery::Final)
+                        .collect();
+                    task.final_response = Some(if final_message.is_empty() {
+                        assistant_message
+                            .last()
+                            .map(|message| message.text().to_owned())
+                            .unwrap_or_default()
+                    } else {
+                        final_message
+                            .iter()
+                            .map(|message| message.text())
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    });
+                    agent.state = if cleanup_error.is_some() {
+                        AgentState::Closing
+                    } else {
+                        AgentState::Ready
                     };
-                    // Follow-ups already queued behind this task can never launch without a user grant,
-                    // so they settle now rather than holding their parent's delegation tree open.
-                    for queued in self
-                        .agent_coordinator
-                        .queued_followups(owner.agent_id().as_str())
-                    {
-                        let (queued, queued_exchange) = self.cancelled_queued_task(
-                            queued,
-                            QueuedTaskCancellation::PrerequisiteStopped {
-                                stopped_task_id: task.id.clone(),
-                            },
-                        )?;
-                        cancelled_followups.push((
-                            queued,
-                            queued_exchange.context("queued child follow-up has no exchange")?,
-                        ));
+                    agent.updated_at_ms = settled_at_ms;
+                    let requires_authorization = matches!(
+                        task.state,
+                        ExchangeState::Interrupted
+                            | ExchangeState::Cancelled
+                            | ExchangeState::Failed
+                    ) || self
+                        .requires_explicit_continuation(exchange)?;
+                    let mut cancelled_followups = Vec::new();
+                    if requires_authorization {
+                        agent.continuation =
+                            crate::agent::AgentContinuationPolicy::RequiresAuthorization {
+                                task_id: task.id.clone().into(),
+                            };
+                        // Follow-ups already queued behind this task can never launch without a user grant,
+                        // so they settle now rather than holding their parent's delegation tree open.
+                        for queued in self
+                            .agent_coordinator
+                            .queued_followups(owner.agent_id().as_str())
+                        {
+                            let (queued, queued_exchange) = self.cancelled_queued_task(
+                                queued,
+                                QueuedTaskCancellation::PrerequisiteStopped {
+                                    stopped_task_id: task.id.clone(),
+                                },
+                            )?;
+                            cancelled_followups.push((
+                                queued,
+                                queued_exchange
+                                    .context("queued child follow-up has no exchange")?,
+                            ));
+                        }
                     }
-                }
-                let mut outcomes = vec![(&task, exchange)];
-                outcomes.extend(
-                    cancelled_followups
-                        .iter()
-                        .map(|(queued, queued_exchange)| (queued, queued_exchange)),
-                );
-                let checkpoint_settlement = if self.store.uses_event_history() {
-                    None
-                } else {
-                    settlement.as_ref().map(|settlement| (settlement, file_changes.as_slice()))
-                };
-                self.store.complete_managed_agent_tasks(
-                    &agent,
-                    &outcomes,
-                    checkpoint_settlement,
-                )?;
-                let projection = settlement
-                    .filter(|_| !interrupted && cancelled_followups.is_empty())
-                    .map(|receipt| receipt.child_projection(
-                        exchange,
-                        previous_file_count,
-                        file_changes,
-                        previous_finalization_error,
-                    ));
-                Ok((requires_authorization, cancelled_followups, projection))
-            },
-        )?;
+                    let mut outcomes = vec![(&task, exchange)];
+                    outcomes.extend(
+                        cancelled_followups
+                            .iter()
+                            .map(|(queued, queued_exchange)| (queued, queued_exchange)),
+                    );
+                    let checkpoint_settlement = if self.store.uses_event_history() {
+                        None
+                    } else {
+                        settlement
+                            .as_ref()
+                            .map(|settlement| (settlement, file_changes.as_slice()))
+                    };
+                    self.store.complete_managed_agent_tasks(
+                        &agent,
+                        &outcomes,
+                        checkpoint_settlement,
+                    )?;
+                    let projection = settlement
+                        .filter(|_| !interrupted && cancelled_followups.is_empty())
+                        .map(|receipt| {
+                            receipt.child_projection(
+                                exchange,
+                                previous_file_count,
+                                file_changes,
+                                previous_finalization_error,
+                            )
+                        });
+                    Ok((requires_authorization, cancelled_followups, projection))
+                },
+            )?;
         for change in &exchange.host_file_changes {
             change.recorded()?;
         }
         let indexed_parent_exchanges = self.store.uses_event_history().then(|| {
             std::iter::once(task.parent_exchange_id.clone())
-                .chain(cancelled_followups.iter().map(|(queued, _)| queued.parent_exchange_id.clone()))
+                .chain(
+                    cancelled_followups
+                        .iter()
+                        .map(|(queued, _)| queued.parent_exchange_id.clone()),
+                )
                 .collect::<std::collections::BTreeSet<_>>()
         });
         self.agent_registry.insert(agent.clone());
@@ -6024,19 +6227,28 @@ impl HarnessBroker {
         if cleanup_error.is_none() {
             self.child_provider_by_agent
                 .remove(owner.agent_id().as_str());
-            let execution = self.child_execution_by_agent.remove(owner.agent_id().as_str());
+            let execution = self
+                .child_execution_by_agent
+                .remove(owner.agent_id().as_str());
             if execution.is_some() && self.store.uses_event_history() {
-                self.store.release_session_lease(owner.agent_id().as_str(), &self.client_id)?;
+                self.store
+                    .release_session_lease(owner.agent_id().as_str(), &self.client_id)?;
             }
         }
         let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
         let retained_patch = if !self.agent_coordinator.take_deferred_agent_publication()
             && let Some(receipt) = settlement_projection
         {
-            let background_child_count = self.active_wait_projection.is_none()
+            let background_child_count = self
+                .active_wait_projection
+                .is_none()
                 .then(|| self.agent_coordinator.visible_active_count());
             presentation.settle_retained_child(
-                &exchange, &agent, &receipt, status_thoughts, background_child_count,
+                &exchange,
+                &agent,
+                &receipt,
+                status_thoughts,
+                background_child_count,
             )?
         } else {
             None
@@ -6060,7 +6272,9 @@ impl HarnessBroker {
         ];
         for id in indexed_parent_exchanges.into_iter().flatten() {
             if self.store.has_exchange_summary(&self.session.id, &id)? {
-                effects.push(AppliedProviderEvent::Timeline(self.refresh_indexed_exchange(&id)?));
+                effects.push(AppliedProviderEvent::Timeline(
+                    self.refresh_indexed_exchange(&id)?,
+                ));
             }
         }
         Ok((AppliedProviderEvent::Effects(effects), next))
@@ -6259,7 +6473,8 @@ impl HarnessBroker {
             .elicitation_mut()
             .context("active interaction has no elicitation state")?
             .answer(&question_id, response)?;
-        self.store.save_interaction_question(&interaction, self.clock.now_ms())?;
+        self.store
+            .save_interaction_question(&interaction, self.clock.now_ms())?;
         let snapshot = self.snapshot()?;
         Ok((
             serde_json::to_value(&snapshot)?,
@@ -6294,7 +6509,8 @@ impl HarnessBroker {
                 .context("active interaction has no elicitation state")?;
             elicitation.answer_from_model(&answer.question_id, answer.response)?;
             has_pending_question = elicitation.current_question().is_some();
-            self.store.save_interaction_question(&interaction, self.clock.now_ms())?;
+            self.store
+                .save_interaction_question(&interaction, self.clock.now_ms())?;
         }
         if has_pending_question {
             event.push(self.event(
@@ -6351,7 +6567,8 @@ impl HarnessBroker {
         let mut interaction = self.active_interaction_elicitation()?;
         interaction.set_awaiting_input(false);
         interaction.set_elicitation(None);
-        self.store.settle_interaction_question(&interaction, Some(reason), self.clock.now_ms())?;
+        self.store
+            .settle_interaction_question(&interaction, Some(reason), self.clock.now_ms())?;
         event.push(self.event(
             "question_withdrawn",
             json!({ "exchange_id": interaction.id, "reason": reason }),
@@ -6409,7 +6626,8 @@ impl HarnessBroker {
             .elicitation_mut()
             .context("active interaction has no elicitation state")?
             .replace_question_set(question);
-        self.store.save_interaction_question(&owner, self.clock.now_ms())?;
+        self.store
+            .save_interaction_question(&owner, self.clock.now_ms())?;
         event.push(self.event(
             "question",
             json!({
@@ -6641,7 +6859,8 @@ impl HarnessBroker {
             },
             self.clock.now_ms(),
         )?;
-        self.store.settle_interaction_question(&interaction, None, self.clock.now_ms())?;
+        self.store
+            .settle_interaction_question(&interaction, None, self.clock.now_ms())?;
         let prompt = ProviderInput::new(match crate::plan::resolved_questions(&elicitation) {
             Some(answers) => forge_provider_api::forge::TurnInput::new(
                 forge_provider_api::forge::TurnKind::WorkflowAnswers { answers },
@@ -7285,7 +7504,9 @@ impl HarnessBroker {
         let mut event = Vec::new();
         let notice_owners = self.cancel_question_delivery()?;
         if !notice_owners.is_empty() {
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_settled_task_notice_exchanges(&self.store, &notice_owners)?;
             if !patch.is_empty() {
@@ -7474,7 +7695,8 @@ impl HarnessBroker {
             self.host_settlement.end_settlement(scope);
         }
         if !matches!(&result, Ok(Some(_))) {
-            interaction.finalization_error = result.as_ref().err().map(|error| format!("{error:#}"));
+            interaction.finalization_error =
+                result.as_ref().err().map(|error| format!("{error:#}"));
             if self.store.uses_event_history() {
                 if result.is_ok() {
                     self.store.save_event_exchange_close(interaction)?;
@@ -7509,7 +7731,9 @@ impl HarnessBroker {
                 continue;
             }
             if let Some(record) = self.store.load_delegated_exchange_metadata(
-                &self.session.id, &agent_id, &exchange_id,
+                &self.session.id,
+                &agent_id,
+                &exchange_id,
             )? {
                 visit(&record);
                 pending.extend(referenced_child_exchange_list(&record));
@@ -7679,7 +7903,11 @@ impl HarnessBroker {
         if let Some(runtime) = transaction.state.runtime.as_mut() {
             runtime.access_label = Some(transaction.request.access.abbreviation());
         }
-        let receipt = transaction.request.submission.as_ref().map(|submission| submission.receipt_id());
+        let receipt = transaction
+            .request
+            .submission
+            .as_ref()
+            .map(|submission| submission.receipt_id());
         let (applied, mut events) =
             self.apply_owned_foreground(&mut transaction.state, observation, receipt)?;
         if let Some(boundary) = retraction_boundary {
@@ -7738,8 +7966,13 @@ impl HarnessBroker {
         observation: OwnerObservation,
     ) -> Result<ForegroundAction> {
         let mut events = Vec::new();
-        let effects =
-            self.apply_managed_agent_observation(owner, task_id, access_label, observation, &mut events)?;
+        let effects = self.apply_managed_agent_observation(
+            owner,
+            task_id,
+            access_label,
+            observation,
+            &mut events,
+        )?;
         let mut delivery = self.prepare_provider_delivery(effects)?;
         events.append(&mut delivery.events);
         delivery.events = events;
@@ -8163,7 +8396,10 @@ impl HarnessBroker {
         owned: OwnedAgentRequest,
     ) -> Result<ForegroundAction> {
         use crate::agent::AgentOperation;
-        let task = match self.store.find_agent_task_operation(&self.session.id, &owned.request.operation_id) {
+        let task = match self
+            .store
+            .find_agent_task_operation(&self.session.id, &owned.request.operation_id)
+        {
             Ok(task) => task,
             Err(error) => {
                 let _ = owned.response.send(Err(error));
@@ -8335,15 +8571,15 @@ impl HarnessBroker {
                         .context("child activity exchange missing")?;
                     &saved
                 };
-                let awaiting = self
-                    .permission_coordinator
-                    .pending_list()?
-                    .iter()
-                    .any(|approval| {
-                        approval.execution_owner.as_ref().is_some_and(|owner| {
-                            self.matches_managed_execution(&agent.id, owner)
-                        })
-                    });
+                let awaiting =
+                    self.permission_coordinator
+                        .pending_list()?
+                        .iter()
+                        .any(|approval| {
+                            approval.execution_owner.as_ref().is_some_and(|owner| {
+                                self.matches_managed_execution(&agent.id, owner)
+                            })
+                        });
                 Ok(serde_json::to_value(crate::agent::AgentActivity::capture(
                     &agent,
                     &task,
@@ -8439,7 +8675,9 @@ impl HarnessBroker {
                     "child execution was replaced during message delivery"
                 );
             }
-            if let Some(replay) = self.replay_managed_message(&agent_id, &owned.request.operation_id, message)? {
+            if let Some(replay) =
+                self.replay_managed_message(&agent_id, &owned.request.operation_id, message)?
+            {
                 return Ok(replay);
             }
             let delivery = match result {
@@ -8458,7 +8696,12 @@ impl HarnessBroker {
                     crate::agent::MessageDelivery::Queued
                 }
             };
-            self.retain_managed_message(&agent_id, owned.request.operation_id.clone(), Arc::clone(message), delivery)
+            self.retain_managed_message(
+                &agent_id,
+                owned.request.operation_id.clone(),
+                Arc::clone(message),
+                delivery,
+            )
         };
         let applied = match authority {
             Some(authority) => authority.commit(apply),
@@ -8533,8 +8776,8 @@ impl HarnessBroker {
             };
             let value =
                 json!({"agent":work.agent,"task":work.task,"status":"admitted","warning":warning});
-            let admitted_child = (newly_admitted && spawn)
-                .then(|| (work.agent.clone(), work.task.id.clone()));
+            let admitted_child =
+                (newly_admitted && spawn).then(|| (work.agent.clone(), work.task.id.clone()));
             Ok((
                 value,
                 if newly_admitted && work.launch {
@@ -8592,12 +8835,15 @@ impl HarnessBroker {
         if self.agent_coordinator.take_deferred_agent_publication() {
             return self.prepare_agent_state();
         }
-        let mut child = self.store.load_exchange_metadata(child_id)?
+        let mut child = self
+            .store
+            .load_exchange_metadata(child_id)?
             .context("admitted child exchange is missing")?;
         child.output_store = Some(self.data_root.clone());
         let status = self.live_interaction_status(Some(parent))?;
         let snapshot = self.observer.agent_snapshot(self)?;
-        let patch = self.presentation
+        let patch = self
+            .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .publish_child_spawn(
@@ -8768,7 +9014,8 @@ impl HarnessBroker {
         self.child_provider_by_agent.remove(&agent_id);
         let execution = self.child_execution_by_agent.remove(&agent_id);
         if execution.is_some() && self.store.uses_event_history() {
-            self.store.release_session_lease(&agent_id, &self.client_id)?;
+            self.store
+                .release_session_lease(&agent_id, &self.client_id)?;
         }
         Ok(())
     }
@@ -8907,9 +9154,15 @@ impl HarnessBroker {
                 {
                     authority.advance(task.permit())?;
                 }
-                self.finish_foreground_control(response, &transaction.state.interaction, Ok(committed))
+                self.finish_foreground_control(
+                    response,
+                    &transaction.state.interaction,
+                    Ok(committed),
+                )
             }
-            Err(error) => self.finish_foreground_control(response, &transaction.state.interaction, Err(error)),
+            Err(error) => {
+                self.finish_foreground_control(response, &transaction.state.interaction, Err(error))
+            }
         }
     }
 
@@ -8973,9 +9226,11 @@ impl HarnessBroker {
             }
         };
         let _ = response.send(Ok(committed.value));
-        let patch = match committed.projection
+        let patch = match committed
+            .projection
             .map(|review| self.present_execution_review(interaction, review))
-            .transpose()?.flatten()
+            .transpose()?
+            .flatten()
         {
             Some(patch) => patch,
             None => self.reconcile_timeline()?,
@@ -9154,11 +9409,7 @@ impl HarnessBroker {
                     event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
                     ..
                 } => Ok(
-                    match self.apply_compaction_observation(
-                        runtime,
-                        interaction,
-                        observation,
-                    )? {
+                    match self.apply_compaction_observation(runtime, interaction, observation)? {
                         Some(patch) => AppliedProviderEvent::Timeline(patch),
                         None => AppliedProviderEvent::None,
                     },
@@ -9223,7 +9474,10 @@ impl HarnessBroker {
                     event,
                 } => {
                     let parent = crate::provider::TurnAddress {
-                        scope: scope.invocation().context("child wait has no parent invocation")?.clone(),
+                        scope: scope
+                            .invocation()
+                            .context("child wait has no parent invocation")?
+                            .clone(),
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                     };
@@ -9237,9 +9491,10 @@ impl HarnessBroker {
                         event.clone(),
                     )?))
                 }
-                HostEvent::RetryUpdated { .. } => self.apply_provider_retry(interaction, &observation),
-                HostEvent::SkillRead { .. }
-                | HostEvent::Failure { .. } => {
+                HostEvent::RetryUpdated { .. } => {
+                    self.apply_provider_retry(interaction, &observation)
+                }
+                HostEvent::SkillRead { .. } | HostEvent::Failure { .. } => {
                     self.apply_exchange_content(runtime, interaction, observation, None)
                 }
             },
@@ -9392,11 +9647,18 @@ impl HarnessBroker {
             return Ok(AppliedProviderEvent::None);
         };
         let status = self.live_interaction_status(Some(exchange))?;
-        let patch = self.presentation.lock()
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .update_provider_retry(
-                exchange, &address, previous.as_ref(),
-                Some((&status, self.observer.status_thoughts.load(Ordering::Relaxed))),
+                exchange,
+                &address,
+                previous.as_ref(),
+                Some((
+                    &status,
+                    self.observer.status_thoughts.load(Ordering::Relaxed),
+                )),
             )?;
         let patch = match patch {
             Some(patch) => patch,
@@ -9409,11 +9671,20 @@ impl HarnessBroker {
         &mut self,
         exchange: &mut Exchange,
         observation: &HarnessEvent,
-    ) -> Result<Option<(crate::provider::TurnAddress, Option<crate::provider::retry::ProviderRetry>)>> {
+    ) -> Result<
+        Option<(
+            crate::provider::TurnAddress,
+            Option<crate::provider::retry::ProviderRetry>,
+        )>,
+    > {
         let HarnessEvent::Host {
             scope,
-            event: event @ HostEvent::RetryUpdated { thread_id, turn_id, .. },
-        } = observation else {
+            event:
+                event @ HostEvent::RetryUpdated {
+                    thread_id, turn_id, ..
+                },
+        } = observation
+        else {
             unreachable!("retry observation");
         };
         let Some(invocation) = scope.invocation() else {
@@ -9433,9 +9704,9 @@ impl HarnessBroker {
         if exchange.provider_retry == previous && exchange.metrics.observed_elapsed_ms == elapsed {
             return Ok(None);
         }
-        if let Err(error) = self
-            .store
-            .save_provider_retry(exchange, &address, previous.as_ref(), now_ms)
+        if let Err(error) =
+            self.store
+                .save_provider_retry(exchange, &address, previous.as_ref(), now_ms)
         {
             exchange.provider_retry = previous;
             exchange.metrics.observed_elapsed_ms = elapsed;
@@ -9454,24 +9725,38 @@ impl HarnessBroker {
     ) -> Result<Option<PendingLivePublication>> {
         if update.is_requested()
             && !self.permission_coordinator.has_pending_request(
-                update.request_id().as_str(), &scope, execution_kind,
+                update.request_id().as_str(),
+                &scope,
+                execution_kind,
             )?
         {
             return Ok(None);
         }
         let Some(previous) = interaction.commit_approval_observation(
-            &scope, &update, self.clock.now_ms(), |staged, previous| {
-                self.store.save_approval_observation(staged, &update, previous)
+            &scope,
+            &update,
+            self.clock.now_ms(),
+            |staged, previous| {
+                self.store
+                    .save_approval_observation(staged, &update, previous)
             },
-        )? else {
+        )?
+        else {
             return Ok(None);
         };
         let status = self.live_interaction_status(Some(interaction))?;
-        let patch = self.presentation.lock()
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .update_approval_observation(
-                interaction, &update, &previous,
-                Some((&status, self.observer.status_thoughts.load(Ordering::Relaxed))),
+                interaction,
+                &update,
+                &previous,
+                Some((
+                    &status,
+                    self.observer.status_thoughts.load(Ordering::Relaxed),
+                )),
             )?;
         let timeline = match patch {
             Some(patch) => patch,
@@ -9532,9 +9817,10 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let previous = match update {
             ChildWaitEvent::Started { agent_count } => {
-                let previous = interaction.commit_agent_wait(true, now_ms, |staged, previous| {
-                    self.store.save_agent_wait(staged, previous)
-                })?;
+                let previous =
+                    interaction.commit_agent_wait(true, now_ms, |staged, previous| {
+                        self.store.save_agent_wait(staged, previous)
+                    })?;
                 runtime.active_wait = Some(ActiveWait {
                     exchange_id: interaction.id.clone(),
                     started_at_ms: now_ms,
@@ -9549,9 +9835,10 @@ impl HarnessBroker {
                 None
             }
             ChildWaitEvent::Finished => {
-                let previous = interaction.commit_agent_wait(false, now_ms, |staged, previous| {
-                    self.store.save_agent_wait(staged, previous)
-                })?;
+                let previous =
+                    interaction.commit_agent_wait(false, now_ms, |staged, previous| {
+                        self.store.save_agent_wait(staged, previous)
+                    })?;
                 runtime.active_wait = None;
                 previous
             }
@@ -9602,9 +9889,16 @@ impl HarnessBroker {
             // activity and an output-free cancellation may still retract it.
             InputPresentation::TaskStarted { start, prompt } => {
                 let task_event = match self.commit_accepted_task_start(
-                    interaction, scope, &input_id, start, prompt, now_ms,
+                    interaction,
+                    scope,
+                    &input_id,
+                    start,
+                    prompt,
+                    now_ms,
                 )? {
-                    TaskStartAcceptance::Replay => return Ok(AppliedProviderEvent::Effects(effects)),
+                    TaskStartAcceptance::Replay => {
+                        return Ok(AppliedProviderEvent::Effects(effects));
+                    }
                     TaskStartAcceptance::ReviewOnly => {
                         runtime.active_wait = None;
                         return Ok(AppliedProviderEvent::Effects(effects));
@@ -9613,10 +9907,16 @@ impl HarnessBroker {
                 };
                 runtime.active_wait = None;
                 let status = self.live_interaction_status(Some(interaction))?;
-                let patch = self.presentation.lock()
+                let patch = self
+                    .presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                    .publish_task_start(interaction, task_event, &status,
-                        self.observer.status_thoughts.load(Ordering::Relaxed))?;
+                    .publish_task_start(
+                        interaction,
+                        task_event,
+                        &status,
+                        self.observer.status_thoughts.load(Ordering::Relaxed),
+                    )?;
                 let patch = match patch {
                     Some(patch) => patch,
                     None => self.reconcile_timeline()?,
@@ -9637,27 +9937,45 @@ impl HarnessBroker {
                 // Accepted steering joins the native history, so retraction is no longer safe.
                 runtime.retraction_eligibility.consume();
                 if let Some(prompt) = interaction.input_node(&input_id)
-                    && self.store.has_durable_input_acceptance(interaction, &prompt.id, receipt.receipt_id())?
+                    && self.store.has_durable_input_acceptance(
+                        interaction,
+                        &prompt.id,
+                        receipt.receipt_id(),
+                    )?
                 {
                     receipt.mark_input_presented();
                     return Ok(AppliedProviderEvent::Effects(effects));
                 }
                 let waiting_for_agent = interaction.metrics.waiting_for_agent();
                 let prepared = interaction.prepare_accepted_input(
-                    scope, input_id, receipt.receipt_id().clone(), intent, text, *delivery, now_ms,
+                    scope,
+                    input_id,
+                    receipt.receipt_id().clone(),
+                    intent,
+                    text,
+                    *delivery,
+                    now_ms,
                 )?;
                 let (prompt_id, committed_placement) = self.commit_accepted_input(
-                    interaction, scope, receipt.receipt_id(), prepared, now_ms,
+                    interaction,
+                    scope,
+                    receipt.receipt_id(),
+                    prepared,
+                    now_ms,
                 )?;
                 let compatible = !waiting_for_agent
                     && runtime.active_wait.is_none()
                     && self.active_wait_projection.is_none()
-                    && !questions.questions.iter().any(|question| question.exchange_id == interaction.id);
+                    && !questions
+                        .questions
+                        .iter()
+                        .any(|question| question.exchange_id == interaction.id);
                 runtime.active_wait = None;
                 receipt.mark_input_presented();
                 let patch = if let Some(placement) = committed_placement.filter(|_| compatible) {
                     let status = self.live_interaction_status(Some(interaction))?;
-                    self.presentation.lock()
+                    self.presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .publish_root_input_acceptance(
                             interaction,
@@ -9672,14 +9990,21 @@ impl HarnessBroker {
                 };
                 // Consumption remains independent of presentation: typed answers are visible on
                 // acceptance, while this notification still reports only consumed prompts.
-                let prompt = interaction.input_node(&prompt_id)
+                let prompt = interaction
+                    .input_node(&prompt_id)
                     .expect("accepted input remains retained");
-                let prompt = prompt.consumption.is_consumed().then(|| Box::new(prompt.clone()));
+                let prompt = prompt
+                    .consumption
+                    .is_consumed()
+                    .then(|| Box::new(prompt.clone()));
                 let update = SessionUpdate::Timeline {
                     update: TimelineUpdate::Node { prompt },
                 };
                 if let Some(timeline) = patch {
-                    effects.push(AppliedProviderEvent::Live(PendingLivePublication { update, timeline }));
+                    effects.push(AppliedProviderEvent::Live(PendingLivePublication {
+                        update,
+                        timeline,
+                    }));
                     accepted_input_projected = true;
                 } else {
                     effects.push(self.prepare_live_interaction(update, interaction)?);
@@ -9731,9 +10056,21 @@ impl HarnessBroker {
                     crate::question::input_content(turn, text, &self.questions.snapshot()?)?;
                 let (intent, text) = content.exchange_input();
                 let prepared = interaction.prepare_accepted_input(
-                    scope, id, receipt.receipt_id().clone(), intent, text, *delivery, now_ms,
+                    scope,
+                    id,
+                    receipt.receipt_id().clone(),
+                    intent,
+                    text,
+                    *delivery,
+                    now_ms,
                 )?;
-                self.commit_accepted_input(interaction, scope, receipt.receipt_id(), prepared, now_ms)?;
+                self.commit_accepted_input(
+                    interaction,
+                    scope,
+                    receipt.receipt_id(),
+                    prepared,
+                    now_ms,
+                )?;
             }
             InputPresentation::TaskStarted { start, prompt } => {
                 self.commit_accepted_task_start(interaction, scope, &id, start, prompt, now_ms)?;
@@ -9769,7 +10106,10 @@ impl HarnessBroker {
                 prompt: prompt.to_owned(),
             },
         };
-        if !self.store.save_task_start_acceptance(interaction, scope, &event, review_only)? {
+        if !self
+            .store
+            .save_task_start_acceptance(interaction, scope, &event, review_only)?
+        {
             return Ok(TaskStartAcceptance::Replay);
         }
         interaction.observe_blocker("agent_wait".into(), false, now_ms);
@@ -9790,20 +10130,30 @@ impl HarnessBroker {
         now_ms: i64,
     ) -> Result<(String, Option<crate::exchange::CommittedInputPlacement>)> {
         let indexed = self.store.uses_event_history();
-        let committed_placement = if let Some(edit) = interaction.accepted_input_source_edit(&prepared) {
-            self.store.save_addressed_input_acceptance(
-                interaction, scope, receipt, prepared.prompt(interaction), edit, now_ms,
-            )?;
-            Some(edit.committed())
-        } else {
-            if indexed {
-                // The queue can commit acceptance before the transcript observes the receipt.
-                self.store.save_indexed_input_acceptance(
-                    interaction, scope, receipt, prepared.prompt(interaction), now_ms,
+        let committed_placement =
+            if let Some(edit) = interaction.accepted_input_source_edit(&prepared) {
+                self.store.save_addressed_input_acceptance(
+                    interaction,
+                    scope,
+                    receipt,
+                    prepared.prompt(interaction),
+                    edit,
+                    now_ms,
                 )?;
-            }
-            None
-        };
+                Some(edit.committed())
+            } else {
+                if indexed {
+                    // The queue can commit acceptance before the transcript observes the receipt.
+                    self.store.save_indexed_input_acceptance(
+                        interaction,
+                        scope,
+                        receipt,
+                        prepared.prompt(interaction),
+                        now_ms,
+                    )?;
+                }
+                None
+            };
         let prompt_id = interaction.apply_prepared_input(prepared).id.clone();
         // The wait ends when the input reaches the provider, before the model reads it.
         interaction.observe_blocker("agent_wait".into(), false, now_ms);
@@ -9830,9 +10180,15 @@ impl HarnessBroker {
                 AddressedTerminal::Committed(terminal) => {
                     let status = self.live_interaction_status(Some(interaction))?;
                     let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
-                    let patch = self.presentation.lock()
+                    let patch = self
+                        .presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                        .update_terminal_turn(&interaction.id, &terminal, Some((&status, status_thoughts)))?;
+                        .update_terminal_turn(
+                            &interaction.id,
+                            &terminal,
+                            Some((&status, status_thoughts)),
+                        )?;
                     let patch = match patch {
                         Some(patch) => patch,
                         None => self.reconcile_committed_live_interaction(interaction)?,
@@ -9854,15 +10210,14 @@ impl HarnessBroker {
         let mut turn_start = None;
         let mut turn_metadata = None;
         let previous_elapsed_ms = interaction.metrics.observed_elapsed_ms;
-        let checklist_tool = prepare_provider_tool_attribution(
-            interaction, &runtime.checklist, &observation,
-        );
+        let checklist_tool =
+            prepare_provider_tool_attribution(interaction, &runtime.checklist, &observation);
         let applied = match &observation {
             HarnessEvent::Native { scope, event, .. } => {
                 let event = event.as_ref();
-                let pending = self
-                    .check_runner
-                    .pending_response_checks(&self.store, interaction, event)?;
+                let pending =
+                    self.check_runner
+                        .pending_response_checks(&self.store, interaction, event)?;
                 let observed = interaction.observe_provider_evidence(
                     scope,
                     event,
@@ -9905,15 +10260,27 @@ impl HarnessBroker {
                     let address = native_turn_address(&observation)
                         .context("accepted checklist has no original turn")?;
                     let previous = self.commit_provider_checklist(
-                        interaction, &mut runtime.checklist, &address, update, previous_elapsed_ms,
+                        interaction,
+                        &mut runtime.checklist,
+                        &address,
+                        update,
+                        previous_elapsed_ms,
                     )?;
                     runtime.retraction_eligibility.consume();
                     let status = self.live_interaction_status(Some(interaction))?;
-                    let patch = self.presentation.lock()
+                    let patch = self
+                        .presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .update_exchange_checklist(
-                            interaction, &address, previous, None,
-                            Some((&status, self.observer.status_thoughts.load(Ordering::Relaxed))),
+                            interaction,
+                            &address,
+                            previous,
+                            None,
+                            Some((
+                                &status,
+                                self.observer.status_thoughts.load(Ordering::Relaxed),
+                            )),
                         )?;
                     let patch = match patch {
                         Some(patch) => patch,
@@ -9964,8 +10331,13 @@ impl HarnessBroker {
         if let Some((attribution, undo)) = checklist_tool {
             let previous = attribution.snapshot.revision;
             let result = self.commit_tool_checklist(
-                interaction, &mut runtime.checklist, &attribution, tool_lifecycle.as_ref(),
-                tool_output.as_ref(), tool_output_replacement.as_ref(), tool_metadata.as_ref(),
+                interaction,
+                &mut runtime.checklist,
+                &attribution,
+                tool_lifecycle.as_ref(),
+                tool_output.as_ref(),
+                tool_output_replacement.as_ref(),
+                tool_metadata.as_ref(),
             );
             if let Err(error) = result {
                 interaction.restore_checklist_tool(&attribution.call, undo, tool_metadata.as_ref());
@@ -9978,22 +10350,32 @@ impl HarnessBroker {
             }
             let status = self.live_interaction_status(Some(interaction))?;
             let patch = if let Some(tool) = &tool_lifecycle {
-                self.presentation.lock()
+                self.presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .update_exchange_checklist(
-                        interaction, &attribution.call.turn, Some(previous), Some(tool),
-                        Some((&status, self.observer.status_thoughts.load(Ordering::Relaxed))),
+                        interaction,
+                        &attribution.call.turn,
+                        Some(previous),
+                        Some(tool),
+                        Some((
+                            &status,
+                            self.observer.status_thoughts.load(Ordering::Relaxed),
+                        )),
                     )?
             } else if let Some(output) = tool_output {
-                self.presentation.lock()
+                self.presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .append_tool_output_with_checklist(interaction, output)?
             } else if let Some(replacement) = &tool_output_replacement {
-                self.presentation.lock()
+                self.presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .replace_live_tool_output_with_checklist(interaction, replacement)?
             } else if let Some(update) = &tool_metadata {
-                self.presentation.lock()
+                self.presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .update_tool_metadata(interaction, update, true)?
             } else {
@@ -10004,7 +10386,9 @@ impl HarnessBroker {
                 None => self.reconcile_committed_live_interaction(interaction)?,
             };
             let mut effects = SessionUpdate::from_observation(&observation)
-                .map(AppliedProviderEvent::Update).into_iter().collect::<Vec<_>>();
+                .map(AppliedProviderEvent::Update)
+                .into_iter()
+                .collect::<Vec<_>>();
             effects.push(AppliedProviderEvent::Timeline(patch));
             return Ok(AppliedProviderEvent::Effects(effects));
         }
@@ -10013,7 +10397,9 @@ impl HarnessBroker {
                 interaction.restore_tool_metadata(update);
                 return Err(error);
             }
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .update_tool_metadata(interaction, update, false)?;
             let patch = match patch {
@@ -10021,7 +10407,9 @@ impl HarnessBroker {
                 None => self.reconcile_committed_live_interaction(interaction)?,
             };
             let mut effects = SessionUpdate::from_observation(&observation)
-                .map(AppliedProviderEvent::Update).into_iter().collect::<Vec<_>>();
+                .map(AppliedProviderEvent::Update)
+                .into_iter()
+                .collect::<Vec<_>>();
             effects.push(AppliedProviderEvent::Timeline(patch));
             return Ok(AppliedProviderEvent::Effects(effects));
         }
@@ -10033,14 +10421,22 @@ impl HarnessBroker {
         let existing_tool = tool_lifecycle
             .as_ref()
             .filter(|update| update.updates_existing_tool());
-        match (&observation, tool_output.as_ref(), message_append, existing_tool) {
+        match (
+            &observation,
+            tool_output.as_ref(),
+            message_append,
+            existing_tool,
+        ) {
             _ if turn_start.is_some() => {
                 let start = turn_start.as_ref().expect("accepted native start");
                 let indexed = self.store.uses_event_history();
                 if indexed && interaction.collection.is_some() {
                     interaction.cancellation_requested = start.previous_cancellation_requested;
                 }
-                match self.store.save_root_native_turn_start(interaction, start, receipt) {
+                match self
+                    .store
+                    .save_root_native_turn_start(interaction, start, receipt)
+                {
                     Ok((true, confirmed)) => confirmed_resumed_steering = confirmed,
                     Ok((false, _)) if !indexed => self.store.save_exchange(interaction)?,
                     Ok((false, _)) => {
@@ -10062,12 +10458,13 @@ impl HarnessBroker {
             }
             _ if tool_output_replacement.is_some() => self.store.save_tool_output_replacement(
                 interaction,
-                tool_output_replacement.as_ref().expect("accepted replacement"),
+                tool_output_replacement
+                    .as_ref()
+                    .expect("accepted replacement"),
             )?,
-            _ if usage.is_some() => self.store.save_usage_report(
-                interaction,
-                usage.as_ref().expect("checked usage mutation"),
-            )?,
+            _ if usage.is_some() => self
+                .store
+                .save_usage_report(interaction, usage.as_ref().expect("checked usage mutation"))?,
             (_, Some(output), _, _) => self
                 .store
                 .save_tool_output_delta_behind(interaction, output)?,
@@ -10079,15 +10476,21 @@ impl HarnessBroker {
             }
             (_, None, _, _) => {
                 let saved = if let Some((address, start)) = &read_rows {
-                    self.store.save_addressed_read_rows(interaction, address, *start)?
+                    self.store
+                        .save_addressed_read_rows(interaction, address, *start)?
                 } else {
                     native_input_committed = self.store.save_addressed_native_input(
-                        interaction, message.as_ref().zip(native_input.as_ref()),
+                        interaction,
+                        message.as_ref().zip(native_input.as_ref()),
                     )?;
                     native_input_committed
-                        || self.store.save_addressed_message_lifecycle(interaction, message.as_ref())?
+                        || self
+                            .store
+                            .save_addressed_message_lifecycle(interaction, message.as_ref())?
                         || self.store.save_addressed_item_admission(
-                            interaction, message.as_ref(), tool_lifecycle.as_ref(),
+                            interaction,
+                            message.as_ref(),
+                            tool_lifecycle.as_ref(),
                         )?
                 };
                 if !saved {
@@ -10097,7 +10500,8 @@ impl HarnessBroker {
             }
         }
         if let Some(SessionUpdate::Runtime { runtime, .. }) = &runtime_update {
-            let previous = std::mem::replace(&mut self.session.resolved_model, runtime.model.clone());
+            let previous =
+                std::mem::replace(&mut self.session.resolved_model, runtime.model.clone());
             if let Err(error) = self.save_session() {
                 self.session.resolved_model = previous;
                 return Err(error);
@@ -10147,10 +10551,16 @@ impl HarnessBroker {
         update: &crate::provider::ProviderChecklistUpdate,
         previous_elapsed_ms: u64,
     ) -> Result<Option<u64>> {
-        let previous = exchange.checklist.as_ref().map(|snapshot| snapshot.revision);
+        let previous = exchange
+            .checklist
+            .as_ref()
+            .map(|snapshot| snapshot.revision);
         let mut next = tracker.clone();
         let snapshot = next.replace(update);
-        if let Err(error) = self.store.save_checklist_update(exchange, address, snapshot) {
+        if let Err(error) = self
+            .store
+            .save_checklist_update(exchange, address, snapshot)
+        {
             exchange.metrics.observed_elapsed_ms = previous_elapsed_ms;
             return Err(error);
         }
@@ -10171,35 +10581,49 @@ impl HarnessBroker {
         replacement: Option<&crate::exchange::ToolOutputReplacement>,
         metadata: Option<&crate::exchange::ToolMetadataUpdate>,
     ) -> Result<()> {
-        let (turn, tool, _) = exchange.tool_history_record(&attribution.call)
+        let (turn, tool, _) = exchange
+            .tool_history_record(&attribution.call)
             .context("staged checklist tool lost its original owner")?;
         anyhow::ensure!(
             tool.checklist_item_id.is_none()
-                && exchange.turn_by_address(&attribution.call.turn)
+                && exchange
+                    .turn_by_address(&attribution.call.turn)
                     .is_some_and(|turn| turn.state() == crate::turn::TurnState::Running),
             "staged tool attribution changed before commit"
         );
         let turn = turn.to_owned();
         let addressed = if let Some(append) = append {
-            self.store.save_checklist_tool_append(exchange, append, attribution)?;
+            self.store
+                .save_checklist_tool_append(exchange, append, attribution)?;
             true
         } else if let Some(replacement) = replacement {
-            self.store.save_checklist_tool_replacement(exchange, replacement, attribution)?;
+            self.store
+                .save_checklist_tool_replacement(exchange, replacement, attribution)?;
             true
         } else if let Some(admission) = lifecycle.filter(|update| !update.updates_existing_tool()) {
-            self.store.save_checklist_tool_admission(exchange, admission, attribution)?
+            self.store
+                .save_checklist_tool_admission(exchange, admission, attribution)?
         } else if let Some(update) = metadata {
-            self.store.save_tool_metadata(exchange, update, Some(attribution))?;
+            self.store
+                .save_tool_metadata(exchange, update, Some(attribution))?;
             true
         } else {
-            self.store.save_checklist_tool_metadata(exchange, attribution)?;
+            self.store
+                .save_checklist_tool_metadata(exchange, attribution)?;
             true
         };
-        assert!(exchange.attribute_tool(&turn, &attribution.call.item_id, &attribution.target)
-            .expect("validated checklist attribution"));
+        assert!(
+            exchange
+                .attribute_tool(&turn, &attribution.call.item_id, &attribution.target)
+                .expect("validated checklist attribution")
+        );
         let previous = exchange.checklist.replace(attribution.snapshot.clone());
         if !addressed && let Err(error) = self.store.save_exchange(exchange) {
-            exchange.restore_tool_attribution(&turn, &attribution.call.item_id, &attribution.target);
+            exchange.restore_tool_attribution(
+                &turn,
+                &attribution.call.item_id,
+                &attribution.target,
+            );
             exchange.checklist = previous;
             return Err(error);
         }
@@ -10218,10 +10642,13 @@ impl HarnessBroker {
         let ProviderEvent::Turn {
             event: forge_provider_api::TurnEvent::Completed(completed),
             ..
-        } = event.as_ref() else {
+        } = event.as_ref()
+        else {
             return Ok(None);
         };
-        let Some(address) = native_turn_address(observation).filter(|address| exchange.has_turn(address)) else {
+        let Some(address) =
+            native_turn_address(observation).filter(|address| exchange.has_turn(address))
+        else {
             return Ok(None);
         };
         let now_ms = self.clock.now_ms();
@@ -10233,11 +10660,18 @@ impl HarnessBroker {
             }
         };
         let Some(terminal) = exchange.prepare_terminal_turn_with_compactions(
-            &address, completed, now_ms, compactions,
-        )? else {
+            &address,
+            completed,
+            now_ms,
+            compactions,
+        )?
+        else {
             return Ok(Some(AddressedTerminal::Duplicate));
         };
-        anyhow::ensure!(exchange.can_apply_terminal_turn(&terminal), "terminal predecessor changed");
+        anyhow::ensure!(
+            exchange.can_apply_terminal_turn(&terminal),
+            "terminal predecessor changed"
+        );
         self.store.save_terminal_turn(exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
         Ok(Some(AddressedTerminal::Committed(Box::new(terminal))))
@@ -10265,7 +10699,9 @@ impl HarnessBroker {
                 .or_else(|| self.session.context_usage.as_ref().map(|usage| usage.used));
         }
         let previous_owner = self.compaction_exchange_owner(&compaction, scope.invocation())?;
-        let routed_owner = address.as_ref().map(|address| address.scope.exchange_id.as_str())
+        let routed_owner = address
+            .as_ref()
+            .map(|address| address.scope.exchange_id.as_str())
             .or(previous_owner.as_deref());
         let owns_other_exchange = routed_owner.is_some_and(|owner| {
             owner != interaction.id
@@ -10275,23 +10711,20 @@ impl HarnessBroker {
                     .any(|child| child.exchange.id == owner)
         });
         let owns_session_event = previous_owner.is_none()
-            && self.store.load_session_compaction(
-                &self.session.id,
-                &compaction.thread_id,
-                &compaction.id,
-            )?.is_some();
+            && self
+                .store
+                .load_session_compaction(&self.session.id, &compaction.thread_id, &compaction.id)?
+                .is_some();
         if owns_other_exchange || owns_session_event {
-            let committed = self.retain_external_compaction(
-                compaction,
-                address.as_ref(),
-                now_ms,
-            )?;
+            let committed =
+                self.retain_external_compaction(compaction, address.as_ref(), now_ms)?;
             if owns_other_exchange
                 && interaction.state() == ExchangeState::Running
                 && interaction.agent_id == HarnessSession::primary_agent_id(&self.session.id)
                 && let ExternalCompaction::Exchange(edit) = &committed
             {
-                let patch = self.presentation
+                let patch = self
+                    .presentation
                     .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .update_retained_exchange_compaction(
@@ -10312,7 +10745,9 @@ impl HarnessBroker {
             }
             let patch = match committed {
                 ExternalCompaction::Session(item) => self.reconcile_session_compaction(&item)?,
-                ExternalCompaction::Exchange(_) | ExternalCompaction::RestartedExchange(_) => self.reconcile_timeline()?,
+                ExternalCompaction::Exchange(_) | ExternalCompaction::RestartedExchange(_) => {
+                    self.reconcile_timeline()?
+                }
             };
             return Ok(Some(patch));
         }
@@ -10323,9 +10758,11 @@ impl HarnessBroker {
                 if let Some(owner) = routed_owner {
                     return child.exchange.id == owner;
                 }
-                child.exchange.turn.iter().any(|turn| {
-                    turn.provider().thread_id.as_str() == compaction.thread_id
-                })
+                child
+                    .exchange
+                    .turn
+                    .iter()
+                    .any(|turn| turn.provider().thread_id.as_str() == compaction.thread_id)
             })
             .map(|(id, _)| id.clone());
         if let Some(child_id) = child_id {
@@ -10334,7 +10771,12 @@ impl HarnessBroker {
                 .remove(&child_id)
                 .context("compaction owner disappeared")?;
             let result = self
-                .retain_live_exchange_compaction(&mut child.exchange, compaction, now_ms, address.as_ref())
+                .retain_live_exchange_compaction(
+                    &mut child.exchange,
+                    compaction,
+                    now_ms,
+                    address.as_ref(),
+                )
                 .and_then(|position| self.publish_exchange_compaction(&child.exchange, position));
             self.child_exchange_runtime_by_agent.insert(child_id, child);
             return Ok(Some(result?));
@@ -10347,9 +10789,16 @@ impl HarnessBroker {
                 .iter()
                 .any(|turn| turn.provider().thread_id.as_str() == compaction.thread_id)
         {
-            let position = self.retain_live_exchange_compaction(interaction, compaction, now_ms, address.as_ref())?;
+            let position = self.retain_live_exchange_compaction(
+                interaction,
+                compaction,
+                now_ms,
+                address.as_ref(),
+            )?;
             runtime.retraction_eligibility.consume();
-            return Ok(Some(self.publish_exchange_compaction(interaction, position)?));
+            return Ok(Some(
+                self.publish_exchange_compaction(interaction, position)?,
+            ));
         }
         Ok(None)
     }
@@ -10363,10 +10812,16 @@ impl HarnessBroker {
         if let Some(address) = Self::read_row_turn(observation)
             && !current.has_turn(&address)
             && let Some(patch) = self.publish_late_read_rows(
-                observation, &address, Some(current), self.clock.now_ms(),
+                observation,
+                &address,
+                Some(current),
+                self.clock.now_ms(),
             )?
         {
-            return Ok(Some(patch.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Timeline)));
+            return Ok(Some(patch.map_or(
+                AppliedProviderEvent::None,
+                AppliedProviderEvent::Timeline,
+            )));
         }
         let Some(address) = native_turn_address(observation) else {
             return Ok(None);
@@ -10374,24 +10829,37 @@ impl HarnessBroker {
         if current.has_turn(&address) {
             return Ok(None);
         }
-        if let Some(patch) = self.publish_retained_checklist(observation, &address, Some(current))? {
-            return Ok(Some(patch.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Timeline)));
+        if let Some(patch) =
+            self.publish_retained_checklist(observation, &address, Some(current))?
+        {
+            return Ok(Some(patch.map_or(
+                AppliedProviderEvent::None,
+                AppliedProviderEvent::Timeline,
+            )));
         }
         match self.commit_settled_turn_metadata(observation, &address)? {
             crate::storage::SettledTurnMetadata::Unresolved => {}
             crate::storage::SettledTurnMetadata::Duplicate => {
                 return Ok(Some(AppliedProviderEvent::None));
             }
-            crate::storage::SettledTurnMetadata::Committed { exchange_id, edit, .. } => {
-                let patch = self.publish_committed_turn_metadata(&exchange_id, &edit, Some(current))?;
+            crate::storage::SettledTurnMetadata::Committed {
+                exchange_id, edit, ..
+            } => {
+                let patch =
+                    self.publish_committed_turn_metadata(&exchange_id, &edit, Some(current))?;
                 let mut effects = SessionUpdate::from_observation(observation)
-                    .map(AppliedProviderEvent::Update).into_iter().collect::<Vec<_>>();
+                    .map(AppliedProviderEvent::Update)
+                    .into_iter()
+                    .collect::<Vec<_>>();
                 effects.push(AppliedProviderEvent::Timeline(patch));
                 return Ok(Some(AppliedProviderEvent::Effects(effects)));
             }
         }
         if let Some(patch) = self.publish_late_turn_update(observation, &address, Some(current))? {
-            return Ok(Some(patch.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Timeline)));
+            return Ok(Some(patch.map_or(
+                AppliedProviderEvent::None,
+                AppliedProviderEvent::Timeline,
+            )));
         }
         let HarnessEvent::Native { scope, event, .. } = observation else {
             return Ok(None);
@@ -10413,7 +10881,9 @@ impl HarnessBroker {
             && !terminal.active_compaction
         {
             self.store.save_terminal_turn(&owner, terminal)?;
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .update_terminal_turn(&owner.id, terminal, None)?;
             let patch = match patch {
@@ -10429,7 +10899,8 @@ impl HarnessBroker {
         if let Some(output) = &observed.tool_output {
             self.store.save_tool_output_delta_behind(&owner, output)?;
         } else if let Some(replacement) = &observed.tool_output_replacement {
-            self.store.save_tool_output_replacement(&owner, replacement)?;
+            self.store
+                .save_tool_output_replacement(&owner, replacement)?;
         } else if let Some(metadata) = &observed.tool_metadata {
             self.store.save_tool_metadata(&owner, metadata, None)?;
         } else if let Some(metadata) = &observed.turn_metadata {
@@ -10447,12 +10918,19 @@ impl HarnessBroker {
         } else if let Some(usage) = observed.usage.as_ref() {
             self.store.save_usage_report(&owner, usage)?;
         } else if !(self.store.save_addressed_native_input(
-                &owner, observed.message.as_ref().zip(observed.native_input.as_ref()),
-            )?
-                || self.store.save_addressed_message_lifecycle(&owner, observed.message.as_ref())?
-                || self.store.save_addressed_item_admission(
-                    &owner, observed.message.as_ref(), observed.tool_lifecycle.as_ref(),
-                )?)
+            &owner,
+            observed
+                .message
+                .as_ref()
+                .zip(observed.native_input.as_ref()),
+        )? || self
+            .store
+            .save_addressed_message_lifecycle(&owner, observed.message.as_ref())?
+            || self.store.save_addressed_item_admission(
+                &owner,
+                observed.message.as_ref(),
+                observed.tool_lifecycle.as_ref(),
+            )?)
         {
             self.store.save_exchange(&owner)?;
         }
@@ -10485,13 +10963,16 @@ impl HarnessBroker {
             return Ok(crate::storage::SettledTurnMetadata::Unresolved);
         };
         let ProviderEvent::Turn {
-            event: event @ (forge_provider_api::TurnEvent::ModelResolved(_)
+            event:
+                event @ (forge_provider_api::TurnEvent::ModelResolved(_)
                 | forge_provider_api::TurnEvent::Error { .. }),
             ..
-        } = event.as_ref() else {
+        } = event.as_ref()
+        else {
             return Ok(crate::storage::SettledTurnMetadata::Unresolved);
         };
-        self.store.save_settled_turn_metadata(&self.session.id, address, event, self.clock.now_ms())
+        self.store
+            .save_settled_turn_metadata(&self.session.id, address, event, self.clock.now_ms())
     }
 
     fn publish_committed_turn_metadata(
@@ -10517,23 +10998,33 @@ impl HarnessBroker {
             return Ok(None);
         };
         let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::ChecklistUpdated(update), ..
-        } = event.as_ref() else {
+            event: forge_provider_api::TurnEvent::ChecklistUpdated(update),
+            ..
+        } = event.as_ref()
+        else {
             return Ok(None);
         };
         let Some(edit) = self.store.save_retained_checklist(
-            &self.session.id, address, update, self.clock.now_ms(),
-        )? else {
+            &self.session.id,
+            address,
+            update,
+            self.clock.now_ms(),
+        )?
+        else {
             return Ok(Some(None));
         };
         let exchange_id = edit.exchange_id.clone();
-        let patch = self.presentation.lock()
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .update_retained_checklist(address, edit)?;
         if let Some(patch) = patch {
             return Ok(Some(Some(patch)));
         }
-        Ok(Some(Some(self.recover_late_projection(&exchange_id, current)?)))
+        Ok(Some(Some(
+            self.recover_late_projection(&exchange_id, current)?,
+        )))
     }
 
     /// Resolve native start replays and late evidence under the original turn address.
@@ -10552,31 +11043,52 @@ impl HarnessBroker {
         } = event.as_ref()
         {
             let replay =
-                self.store.native_start_replay(&self.session.id, address, start.started_at_ms)?;
+                self.store
+                    .native_start_replay(&self.session.id, address, start.started_at_ms)?;
             return Ok(replay.then_some(None));
         }
         if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Completed(completed), ..
-        } = event.as_ref() {
-            if self.store.settled_terminal_replay(&self.session.id, address, completed)? {
+            event: forge_provider_api::TurnEvent::Completed(completed),
+            ..
+        } = event.as_ref()
+        {
+            if self
+                .store
+                .settled_terminal_replay(&self.session.id, address, completed)?
+            {
                 return Ok(Some(None));
             }
             return self.publish_retained_terminal(address, completed, current);
         }
         if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Usage(report), ..
-        } = event.as_ref() {
+            event: forge_provider_api::TurnEvent::Usage(report),
+            ..
+        } = event.as_ref()
+        {
             use crate::storage::SettledUsage;
-            let retained = self.presentation.lock()
+            let retained = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .prepare_retained_usage(address, report);
             return match self.store.save_settled_usage(
-                &self.session.id, address, report, self.clock.now_ms(), retained,
+                &self.session.id,
+                address,
+                report,
+                self.clock.now_ms(),
+                retained,
             )? {
                 SettledUsage::Unresolved => Ok(None),
                 SettledUsage::Duplicate => Ok(Some(None)),
-                SettledUsage::Committed { exchange_id, turn_count, elapsed_ms, mutation } => {
-                    let patch = self.presentation.lock()
+                SettledUsage::Committed {
+                    exchange_id,
+                    turn_count,
+                    elapsed_ms,
+                    mutation,
+                } => {
+                    let patch = self
+                        .presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .update_exchange_usage(&exchange_id, turn_count, elapsed_ms, *mutation)?;
                     let patch = match patch {
@@ -10590,15 +11102,29 @@ impl HarnessBroker {
         let ProviderEvent::Item { item_id, event, .. } = event.as_ref() else {
             return Ok(None);
         };
-        let call = || crate::turn::ToolAddress { turn: address.clone(), item_id: item_id.clone() };
+        let call = || crate::turn::ToolAddress {
+            turn: address.clone(),
+            item_id: item_id.clone(),
+        };
         match event {
             forge_provider_api::ItemEvent::Tool {
-                event: forge_provider_api::ToolItemEvent::Output(forge_provider_api::TextUpdate::Append(delta)),
-            } => match self.store.append_settled_tool_output(&self.session.id, call(), delta)? {
+                event:
+                    forge_provider_api::ToolItemEvent::Output(forge_provider_api::TextUpdate::Append(
+                        delta,
+                    )),
+            } => match self
+                .store
+                .append_settled_tool_output(&self.session.id, call(), delta)?
+            {
                 crate::storage::SettledToolAppend::Unresolved => Ok(None),
                 crate::storage::SettledToolAppend::Ignored => Ok(Some(None)),
-                crate::storage::SettledToolAppend::Appended { exchange_id, output } => {
-                    let patch = self.presentation.lock()
+                crate::storage::SettledToolAppend::Appended {
+                    exchange_id,
+                    output,
+                } => {
+                    let patch = self
+                        .presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .append_settled_tool_output(&exchange_id, output)?;
                     let patch = match patch {
@@ -10609,14 +11135,25 @@ impl HarnessBroker {
                 }
             },
             forge_provider_api::ItemEvent::Tool {
-                event: forge_provider_api::ToolItemEvent::Output(forge_provider_api::TextUpdate::Replace(text)),
+                event:
+                    forge_provider_api::ToolItemEvent::Output(forge_provider_api::TextUpdate::Replace(
+                        text,
+                    )),
             } => {
                 let call = call();
-                match self.store.replace_settled_tool_output(&self.session.id, &call, text)? {
+                match self
+                    .store
+                    .replace_settled_tool_output(&self.session.id, &call, text)?
+                {
                     crate::storage::SettledToolReplacement::Unresolved => Ok(None),
                     crate::storage::SettledToolReplacement::Ignored => Ok(Some(None)),
-                    crate::storage::SettledToolReplacement::Replaced { exchange_id, output } => {
-                        let patch = self.presentation.lock()
+                    crate::storage::SettledToolReplacement::Replaced {
+                        exchange_id,
+                        output,
+                    } => {
+                        let patch = self
+                            .presentation
+                            .lock()
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .replace_background_tool_output(&exchange_id, call, output)?;
                         let patch = match patch {
@@ -10628,12 +11165,20 @@ impl HarnessBroker {
                 }
             }
             event if crate::exchange::tool_event(event) => match self.store.update_settled_tool(
-                &self.session.id, call(), event, self.clock.now_ms(),
+                &self.session.id,
+                call(),
+                event,
+                self.clock.now_ms(),
             )? {
                 crate::storage::SettledToolUpdate::Unresolved => Ok(None),
                 crate::storage::SettledToolUpdate::Ignored => Ok(Some(None)),
-                crate::storage::SettledToolUpdate::Updated { exchange_id, record } => {
-                    let patch = self.presentation.lock()
+                crate::storage::SettledToolUpdate::Updated {
+                    exchange_id,
+                    record,
+                } => {
+                    let patch = self
+                        .presentation
+                        .lock()
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .update_background_tool(&exchange_id, *record)?;
                     let patch = match patch {
@@ -10643,7 +11188,9 @@ impl HarnessBroker {
                     Ok(Some(Some(patch)))
                 }
             },
-            _ if self.store.provider_turn_settled(&self.session.id, address)? =>
+            _ if self
+                .store
+                .provider_turn_settled(&self.session.id, address)? =>
             {
                 Ok(Some(None))
             }
@@ -10663,24 +11210,41 @@ impl HarnessBroker {
             return Ok(None);
         };
         let now_ms = self.clock.now_ms();
-        let terminal = self.presentation.lock()
+        let terminal = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .prepare_retained_terminal(&exchange_id, address, completed, now_ms)?;
         if let Some(terminal) = terminal
-            && self.store.save_retained_terminal_turn(&self.session.id, &exchange_id, &terminal, now_ms)?
+            && self.store.save_retained_terminal_turn(
+                &self.session.id,
+                &exchange_id,
+                &terminal,
+                now_ms,
+            )?
         {
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .update_terminal_turn(&exchange_id, &terminal, None)?;
             if let Some(patch) = patch {
                 return Ok(Some(Some(patch)));
             }
         } else {
-            match self.store.save_settled_terminal_turn(&self.session.id, address, completed, now_ms)? {
+            match self.store.save_settled_terminal_turn(
+                &self.session.id,
+                address,
+                completed,
+                now_ms,
+            )? {
                 SettledTerminal::Unresolved => return Ok(None),
                 SettledTerminal::Duplicate => return Ok(Some(None)),
                 SettledTerminal::Committed { exchange_id: owner } => {
-                    anyhow::ensure!(owner == exchange_id, "settled terminal changed its durable owner");
+                    anyhow::ensure!(
+                        owner == exchange_id,
+                        "settled terminal changed its durable owner"
+                    );
                 }
             }
         }
@@ -10695,12 +11259,16 @@ impl HarnessBroker {
         current: Option<&Exchange>,
     ) -> Result<TimelinePatch> {
         if self.store.uses_event_history()
-            && self.store.has_exchange_summary(&self.session.id, exchange_id)?
+            && self
+                .store
+                .has_exchange_summary(&self.session.id, exchange_id)?
         {
             return self.refresh_indexed_exchange(exchange_id);
         }
         self.settle_late_projection_writes()?;
-        let mut owner = self.store.load_exchange_metadata(exchange_id)?
+        let mut owner = self
+            .store
+            .load_exchange_metadata(exchange_id)?
             .context("committed timeline owner disappeared")?;
         owner.output_store = Some(self.data_root.clone());
         self.present_owned_history(owner, current)
@@ -10712,7 +11280,9 @@ impl HarnessBroker {
         current: Option<&Exchange>,
     ) -> Result<TimelinePatch> {
         if self.store.uses_event_history()
-            && self.store.has_exchange_summary(&self.session.id, &exchange.id)?
+            && self
+                .store
+                .has_exchange_summary(&self.session.id, &exchange.id)?
         {
             return self.refresh_indexed_exchange(&exchange.id);
         }
@@ -10721,8 +11291,11 @@ impl HarnessBroker {
     }
 
     fn present_owned_interaction(&mut self, exchange: Exchange) -> Result<TimelinePatch> {
-        if self.store.uses_event_history() && exchange.is_finished()
-            && self.store.has_exchange_summary(&self.session.id, &exchange.id)?
+        if self.store.uses_event_history()
+            && exchange.is_finished()
+            && self
+                .store
+                .has_exchange_summary(&self.session.id, &exchange.id)?
         {
             return self.present_indexed_settlement(exchange);
         }
@@ -10762,7 +11335,11 @@ impl HarnessBroker {
             )
     }
 
-    fn publish_indexed_settlement(&self, exchange: Exchange, events: &mut Vec<SessionEvent>) -> Result<()> {
+    fn publish_indexed_settlement(
+        &self,
+        exchange: Exchange,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<()> {
         let patch = self.present_indexed_settlement(exchange)?;
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);
@@ -10789,10 +11366,12 @@ impl HarnessBroker {
     fn load_committed_live_interaction(&self, source: &Exchange) -> Result<Exchange> {
         self.store.verify_committed_exchange(source)?;
         let mut exchange = if self.store.uses_event_history() {
-            self.store.load_event_exchange_with_message_nodes(&source.id)?
+            self.store
+                .load_event_exchange_with_message_nodes(&source.id)?
         } else {
             self.store.load_exchange_metadata(&source.id)?
-        }.context("committed foreground timeline owner disappeared")?;
+        }
+        .context("committed foreground timeline owner disappeared")?;
         exchange.metrics.user_wait_resume = source.metrics.user_wait_resume;
         exchange.output_store = Some(self.data_root.clone());
         crate::timeline::restore_exchange_reports(&mut exchange, &self.plan_file);
@@ -10813,10 +11392,15 @@ impl HarnessBroker {
         status: crate::session::state_machine::SessionPhase,
         questions: Option<crate::question::QuestionRows>,
     ) -> Result<TimelinePatch> {
-        let patch = self.presentation.lock()
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .replace_owned_exchange(
-                exchange, status, self.observer.status_thoughts.load(Ordering::Relaxed), questions,
+                exchange,
+                status,
+                self.observer.status_thoughts.load(Ordering::Relaxed),
+                questions,
             )?;
         match patch {
             Some(patch) => Ok(patch),
@@ -10884,10 +11468,9 @@ impl HarnessBroker {
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .append_read_rows(interaction, start, Some((&status, status_thoughts)))?
                 } else if matches!(event.as_ref(), HarnessEvent::Native { event, .. }
-                    if matches!(event.as_ref(), ProviderEvent::Turn {
-                        event: forge_provider_api::TurnEvent::Started(_), ..
-                    }))
-                {
+                if matches!(event.as_ref(), ProviderEvent::Turn {
+                    event: forge_provider_api::TurnEvent::Started(_), ..
+                })) {
                     let status = self.live_interaction_status(Some(interaction))?;
                     self.presentation
                         .lock()
@@ -10941,16 +11524,22 @@ impl HarnessBroker {
         let (scope, thread_id, turn_id) = match observation {
             HarnessEvent::Native { scope, event, .. } => {
                 let ProviderEvent::Turn {
-                    thread_id, turn_id,
+                    thread_id,
+                    turn_id,
                     event: forge_provider_api::TurnEvent::InstructionRead(_),
-                } = event.as_ref() else {
+                } = event.as_ref()
+                else {
                     return None;
                 };
                 (scope, thread_id, turn_id)
             }
-            HarnessEvent::Host { scope, event: HostEvent::SkillRead { thread_id, turn_id, .. } } => {
-                (scope, thread_id, turn_id)
-            }
+            HarnessEvent::Host {
+                scope,
+                event:
+                    HostEvent::SkillRead {
+                        thread_id, turn_id, ..
+                    },
+            } => (scope, thread_id, turn_id),
             HarnessEvent::Host { .. } => return None,
         };
         Some(crate::provider::TurnAddress {
@@ -10969,34 +11558,47 @@ impl HarnessBroker {
     ) -> Result<Option<Option<TimelinePatch>>> {
         use crate::storage::{ReadEvidence, RetainedRead};
 
-        if address.thread_id != address.scope.thread_id || address.turn_id != address.scope.turn_id {
+        if address.thread_id != address.scope.thread_id || address.turn_id != address.scope.turn_id
+        {
             return Ok(Some(None));
         }
         let evidence = match observation {
             HarnessEvent::Native { event, .. } => match event.as_ref() {
                 ProviderEvent::Turn {
-                    event: forge_provider_api::TurnEvent::InstructionRead(read), ..
+                    event: forge_provider_api::TurnEvent::InstructionRead(read),
+                    ..
                 } => ReadEvidence::Instruction(read),
                 _ => return Ok(None),
             },
-            HarnessEvent::Host { event: HostEvent::SkillRead { read, .. }, .. } => ReadEvidence::Skills(read),
+            HarnessEvent::Host {
+                event: HostEvent::SkillRead { read, .. },
+                ..
+            } => ReadEvidence::Skills(read),
             HarnessEvent::Host { .. } => return Ok(None),
         };
         match self.store.save_retained_read_rows(
-            &self.session.id, address, evidence, current.is_some(), now_ms,
+            &self.session.id,
+            address,
+            evidence,
+            current.is_some(),
+            now_ms,
         )? {
             RetainedRead::Unresolved => Ok(None),
             RetainedRead::Unchanged => Ok(Some(None)),
             RetainedRead::Committed(edit) => {
                 let exchange_id = edit.exchange_id.clone();
                 let appended = !edit.rows.is_empty();
-                let patch = self.presentation.lock()
+                let patch = self
+                    .presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .append_retained_read_rows(address, edit)?;
                 if patch.is_some() || !appended {
                     return Ok(Some(patch));
                 }
-                Ok(Some(Some(self.recover_late_projection(&exchange_id, current)?)))
+                Ok(Some(Some(
+                    self.recover_late_projection(&exchange_id, current)?,
+                )))
             }
         }
     }
@@ -11021,8 +11623,11 @@ impl HarnessBroker {
         message: Option<&crate::exchange::MessageUpdate>,
         usage: Option<crate::exchange::UsageMutation>,
     ) -> Result<Option<TimelinePatch>> {
-        if tool_output.is_none() && tool_output_replacement.is_none()
-            && tool_lifecycle.is_none() && message.is_none() && usage.is_none()
+        if tool_output.is_none()
+            && tool_output_replacement.is_none()
+            && tool_lifecycle.is_none()
+            && message.is_none()
+            && usage.is_none()
         {
             return Ok(None);
         }
@@ -11041,7 +11646,10 @@ impl HarnessBroker {
         }
         if let Some(usage) = usage {
             return presentation.update_exchange_usage(
-                &exchange.id, exchange.turn.len(), exchange.metrics.observed_elapsed_ms, usage,
+                &exchange.id,
+                exchange.turn.len(),
+                exchange.metrics.observed_elapsed_ms,
+                usage,
             );
         }
         presentation.update_message(exchange, message.expect("a committed item is present"))
@@ -11082,19 +11690,24 @@ impl HarnessBroker {
 
     /// Reconcile durable state into the next session-local timeline revision.
     fn reconcile_timeline(&mut self) -> Result<TimelinePatch> {
-        self.reconcile_presentation_snapshot().map(|(_, patch)| patch)
+        self.reconcile_presentation_snapshot()
+            .map(|(_, patch)| patch)
     }
 
     fn reconcile_presentation_snapshot(&self) -> Result<(AgentSnapshot, TimelinePatch)> {
         let snapshot = if self.store.uses_event_history() {
-            let retained = self.presentation.lock()
+            let retained = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .live_root_exchange_ids();
             self.observer.reconcile(self, &retained)?
         } else {
             self.snapshot()?
         };
-        let patch = self.presentation.lock()
+        let patch = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .reconcile_with_status_thoughts(
                 &self.store,
@@ -11190,7 +11803,10 @@ impl HarnessBroker {
     /// question rows over from the previous frame, so an answer the store accepted while the turn
     /// that asked runs, such as one returned to a waiting `question_ask`, kept reading `Awaiting
     /// answer` until the next full snapshot. `None` means no question belongs to the exchange.
-    fn live_question_rows(&self, exchange: &Exchange) -> Result<Option<crate::question::QuestionRows>> {
+    fn live_question_rows(
+        &self,
+        exchange: &Exchange,
+    ) -> Result<Option<crate::question::QuestionRows>> {
         let questions = self.questions.exchange_questions(&exchange.id)?;
         crate::question::QuestionRows::for_exchange(exchange, &questions)
     }
@@ -11365,7 +11981,9 @@ impl HarnessBroker {
                 }
             } else {
                 // A repeated cumulative report in the next turn starts at this durable baseline.
-                metrics = self.store.following_exchange_metrics(&self.session.id, &latest.id)?;
+                metrics = self
+                    .store
+                    .following_exchange_metrics(&self.session.id, &latest.id)?;
             }
         }
         Ok((
@@ -11784,10 +12402,13 @@ impl HarnessBroker {
             .find(|item| item.disposition() != crate::exchange::HistoryDisposition::Superseded)
             .and_then(|item| match item.disposition() {
                 crate::exchange::HistoryDisposition::Current => item
-                    .checkpoint_after.as_ref().map(|_| (item, ExchangeCheckpointRole::Closing)),
-                crate::exchange::HistoryDisposition::RolledBack => {
-                    item.checkpoint_before.as_ref().map(|_| (item, ExchangeCheckpointRole::Initial))
-                }
+                    .checkpoint_after
+                    .as_ref()
+                    .map(|_| (item, ExchangeCheckpointRole::Closing)),
+                crate::exchange::HistoryDisposition::RolledBack => item
+                    .checkpoint_before
+                    .as_ref()
+                    .map(|_| (item, ExchangeCheckpointRole::Initial)),
                 crate::exchange::HistoryDisposition::Superseded => None,
             })
             .context("latest interaction has no checkpoint")?;
@@ -12013,8 +12634,13 @@ impl HarnessBroker {
     /// patch that removes the rolled-back exchanges. Lua treats
     /// `interaction_rolled_back` as a state refresh, which never rewrites the
     /// transcript document, so the patch must travel with the event.
-    pub(super) fn rolled_back_events(&mut self, exchange_ids: &[String]) -> Result<Vec<SessionEvent>> {
-        let first = exchange_ids.first().context("rollback requires an exchange")?;
+    pub(super) fn rolled_back_events(
+        &mut self,
+        exchange_ids: &[String],
+    ) -> Result<Vec<SessionEvent>> {
+        let first = exchange_ids
+            .first()
+            .context("rollback requires an exchange")?;
         let exchange = self
             .store
             .load_exchange(first)?
@@ -12023,7 +12649,9 @@ impl HarnessBroker {
         let mut events =
             vec![self.event("interaction_rolled_back", serde_json::to_value(exchange)?)?];
         if self.store.uses_event_history() {
-            let patch = self.presentation.lock()
+            let patch = self
+                .presentation
+                .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_rolled_back_exchanges(&self.store, exchange_ids)?;
             if !patch.is_empty() {
@@ -12186,9 +12814,15 @@ impl HarnessBroker {
         now_ms: i64,
         address: Option<&crate::provider::TurnAddress>,
     ) -> Result<usize> {
-        let retained =
-            self.store.retain_active_exchange_compaction(&self.session.id, exchange, &compaction, now_ms, address)?;
-        let (position, _) = exchange.project_retained_compaction_edit(&retained.node, &retained.predecessor)?
+        let retained = self.store.retain_active_exchange_compaction(
+            &self.session.id,
+            exchange,
+            &compaction,
+            now_ms,
+            address,
+        )?;
+        let (position, _) = exchange
+            .project_retained_compaction_edit(&retained.node, &retained.predecessor)?
             .context("committed compaction lost its live source row")?;
         Ok(position)
     }
@@ -12214,9 +12848,14 @@ impl HarnessBroker {
         self.save_session()?;
         let scope = address.map(|address| &address.scope);
         if let Some(exchange) = self.compaction_exchange_owner(&compaction, scope)? {
-            if self.store.uses_event_history() && self.store.merge_indexed_restart_compaction(
-                &self.session.id, &exchange, &compaction, now_ms,
-            )? {
+            if self.store.uses_event_history()
+                && self.store.merge_indexed_restart_compaction(
+                    &self.session.id,
+                    &exchange,
+                    &compaction,
+                    now_ms,
+                )?
+            {
                 return Ok(ExternalCompaction::RestartedExchange(exchange));
             }
             if let Some(address) = address
@@ -12230,12 +12869,15 @@ impl HarnessBroker {
             {
                 return Ok(ExternalCompaction::Exchange(edit));
             }
-            let edit = self.store.observe_retained_exchange_compaction(
-                &self.session.id,
-                &exchange,
-                &compaction,
-                now_ms,
-            )?.context("the retained compaction disappeared from its exchange")?;
+            let edit = self
+                .store
+                .observe_retained_exchange_compaction(
+                    &self.session.id,
+                    &exchange,
+                    &compaction,
+                    now_ms,
+                )?
+                .context("the retained compaction disappeared from its exchange")?;
             Ok(ExternalCompaction::Exchange(edit))
         } else {
             let existing = self.store.load_session_compaction(
@@ -12284,14 +12926,21 @@ impl HarnessBroker {
 
     fn reconcile_session_compaction(&mut self, item_id: &str) -> Result<TimelinePatch> {
         let document = if self.store.uses_event_history() {
-            Some(self.presentation.lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .refresh_indexed_compaction(&self.store, item_id)?)
+            Some(
+                self.presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .refresh_indexed_compaction(&self.store, item_id)?,
+            )
         } else {
             None
         };
         let status = self.reconcile_timeline()?;
-        Ok(if status.is_empty() { document.unwrap_or(status) } else { status })
+        Ok(if status.is_empty() {
+            document.unwrap_or(status)
+        } else {
+            status
+        })
     }
 
     fn publish_idle_exchange_compaction(
@@ -12304,7 +12953,10 @@ impl HarnessBroker {
         let settled_phase = if edit.exchange_id == root {
             // Required questions and session operations can override the finished exchange's
             // compaction phase. Reconcile their composed status when either is active.
-            if self.store.latest_session_compaction_start(&self.session.id)?.is_some()
+            if self
+                .store
+                .latest_session_compaction_start(&self.session.id)?
+                .is_some()
                 || self.questions.snapshot()?.required_pending()
             {
                 return Ok(None);
@@ -12479,20 +13131,25 @@ impl HarnessBroker {
                 } => {
                     let address = observed_compaction_address(&observation);
                     let (_, compaction) = into_compaction_observation(observation);
-                    let committed = self.retain_external_compaction(
-                        compaction,
-                        address.as_ref(),
-                        now_ms,
-                    )?;
+                    let committed =
+                        self.retain_external_compaction(compaction, address.as_ref(), now_ms)?;
                     let patch = match &committed {
-                        ExternalCompaction::Exchange(edit) => self.publish_idle_exchange_compaction(edit)?,
-                        ExternalCompaction::RestartedExchange(_) | ExternalCompaction::Session(_) => None,
+                        ExternalCompaction::Exchange(edit) => {
+                            self.publish_idle_exchange_compaction(edit)?
+                        }
+                        ExternalCompaction::RestartedExchange(_)
+                        | ExternalCompaction::Session(_) => None,
                     };
                     let patch = match patch {
                         Some(patch) => patch,
                         None => match &committed {
-                            ExternalCompaction::Session(item) => self.reconcile_session_compaction(item)?,
-                            ExternalCompaction::Exchange(_) | ExternalCompaction::RestartedExchange(_) => self.reconcile_timeline()?,
+                            ExternalCompaction::Session(item) => {
+                                self.reconcile_session_compaction(item)?
+                            }
+                            ExternalCompaction::Exchange(_)
+                            | ExternalCompaction::RestartedExchange(_) => {
+                                self.reconcile_timeline()?
+                            }
                         },
                     };
                     let mut events = Vec::new();
@@ -12517,17 +13174,22 @@ impl HarnessBroker {
             }
         }
         if let Some(address) = Self::read_row_turn(&observation)
-            && let Some(patch) = self.publish_late_read_rows(&observation, &address, None, now_ms)?
+            && let Some(patch) =
+                self.publish_late_read_rows(&observation, &address, None, now_ms)?
         {
             return Ok(match patch {
-                Some(patch) if !patch.is_empty() => vec![self.event("document_changed", patch.notification())?],
+                Some(patch) if !patch.is_empty() => {
+                    vec![self.event("document_changed", patch.notification())?]
+                }
                 _ => Vec::new(),
             });
         }
         if let Some(address) = native_turn_address(&observation) {
             if let Some(patch) = self.publish_retained_checklist(&observation, &address, None)? {
                 return Ok(match patch {
-                    Some(patch) if !patch.is_empty() => vec![self.event("document_changed", patch.notification())?],
+                    Some(patch) if !patch.is_empty() => {
+                        vec![self.event("document_changed", patch.notification())?]
+                    }
                     _ => Vec::new(),
                 });
             }
@@ -12536,14 +13198,29 @@ impl HarnessBroker {
                 crate::storage::SettledTurnMetadata::Duplicate => {
                     return self.idle_observation_events(&observation);
                 }
-                crate::storage::SettledTurnMetadata::Committed { exchange_id, turn_id, edit } => {
+                crate::storage::SettledTurnMetadata::Committed {
+                    exchange_id,
+                    turn_id,
+                    edit,
+                } => {
                     let mut updates = Vec::new();
                     if let crate::turn::TurnMetadataChange::Model { model, .. } = &edit.change
                         && let HarnessEvent::Native { source, scope, .. } = &observation
-                        && self.store.latest_root_turn_is(&self.session.id, &exchange_id, &turn_id)?
-                        && self.provider.binding_source_status(
-                            &source.binding_id, &scope.owner(), Some(&address.thread_id),
-                        ).is_ok_and(|status| status == crate::provider::NativeBindingStatus::Active)
+                        && self.store.latest_root_turn_is(
+                            &self.session.id,
+                            &exchange_id,
+                            &turn_id,
+                        )?
+                        && self
+                            .provider
+                            .binding_source_status(
+                                &source.binding_id,
+                                &scope.owner(),
+                                Some(&address.thread_id),
+                            )
+                            .is_ok_and(|status| {
+                                status == crate::provider::NativeBindingStatus::Active
+                            })
                     {
                         self.session.resolved_model = Some(model.model_id.as_str().to_owned());
                         self.save_session()?;
@@ -12571,7 +13248,9 @@ impl HarnessBroker {
             }
             if let Some(patch) = self.publish_late_turn_update(&observation, &address, None)? {
                 return Ok(match patch {
-                    Some(patch) if !patch.is_empty() => vec![self.event("document_changed", patch.notification())?],
+                    Some(patch) if !patch.is_empty() => {
+                        vec![self.event("document_changed", patch.notification())?]
+                    }
                     _ => Vec::new(),
                 });
             }
@@ -12765,7 +13444,10 @@ impl HarnessBroker {
     }
 
     /// Apply the write restriction of question discussions to the foreground's selected access.
-    fn foreground_access(&self, mut access: crate::session::AccessPolicy) -> crate::session::AccessPolicy {
+    fn foreground_access(
+        &self,
+        mut access: crate::session::AccessPolicy,
+    ) -> crate::session::AccessPolicy {
         if self.question_discussion {
             access.write_access = crate::session::WriteScope::Off;
             access.writable_directory.clear();
@@ -12879,27 +13561,40 @@ fn prepare_provider_tool_attribution(
     exchange: &Exchange,
     checklist: &ChecklistTracker,
     observation: &HarnessEvent,
-) -> Option<(crate::exchange::ChecklistAttribution, crate::exchange::ChecklistToolUndo)> {
+) -> Option<(
+    crate::exchange::ChecklistAttribution,
+    crate::exchange::ChecklistToolUndo,
+)> {
     let HarnessEvent::Native { event, .. } = observation else {
         return None;
     };
     let ProviderEvent::Item { item_id, event, .. } = event.as_ref() else {
         return None;
     };
-    if !matches!(event, forge_provider_api::ItemEvent::Started(_) | forge_provider_api::ItemEvent::Tool { .. })
-        || !crate::exchange::tool_event(event)
+    if !matches!(
+        event,
+        forge_provider_api::ItemEvent::Started(_) | forge_provider_api::ItemEvent::Tool { .. }
+    ) || !crate::exchange::tool_event(event)
     {
         return None;
     }
     let address = native_turn_address(observation)?;
     let target = checklist.attribution_target()?.to_owned();
-    let call = crate::turn::ToolAddress { turn: address, item_id: item_id.clone() };
+    let call = crate::turn::ToolAddress {
+        turn: address,
+        item_id: item_id.clone(),
+    };
     let undo = exchange.stage_checklist_tool(&call, event)?;
     let mut prepared = checklist.clone();
     prepared.mark_attributed(&target);
-    Some((crate::exchange::ChecklistAttribution {
-        call, target, snapshot: prepared.snapshot().clone(),
-    }, undo))
+    Some((
+        crate::exchange::ChecklistAttribution {
+            call,
+            target,
+            snapshot: prepared.snapshot().clone(),
+        },
+        undo,
+    ))
 }
 
 /// Distinguish why an admitted child task ends before it ever dispatched.
@@ -12928,10 +13623,7 @@ fn aggregate_failures(mut failures: Vec<anyhow::Error>) -> Result<()> {
 }
 
 /// Preserve cancellation ownership when clearing an approval from a child workflow.
-fn approval_cancelled(
-    view: &ApprovalRequestView,
-    now_ms: i64,
-) -> Result<PermissionApprovalEvent> {
+fn approval_cancelled(view: &ApprovalRequestView, now_ms: i64) -> Result<PermissionApprovalEvent> {
     let owner = view
         .execution_owner
         .as_ref()
@@ -12962,8 +13654,13 @@ fn observed_compaction_address(observation: &HarnessEvent) -> Option<crate::prov
     };
     let ProviderEvent::Thread {
         thread_id,
-        event: forge_provider_api::ThreadEvent::CompactionUpdated { turn_id: Some(turn_id), .. },
-    } = event.as_ref() else {
+        event:
+            forge_provider_api::ThreadEvent::CompactionUpdated {
+                turn_id: Some(turn_id),
+                ..
+            },
+    } = event.as_ref()
+    else {
         return None;
     };
     Some(crate::provider::TurnAddress {

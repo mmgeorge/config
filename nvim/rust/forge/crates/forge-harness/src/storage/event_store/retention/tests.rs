@@ -3,7 +3,11 @@ use forge_provider_api::turn::TurnOutcome;
 use rusqlite::{Connection, params};
 
 use super::{FrozenPlan, prune_deleted_history, reachable};
-use crate::storage::event_store::{schema, session::ForkState, turn::{TurnFinish, TurnOwner}};
+use crate::storage::event_store::{
+    schema,
+    session::ForkState,
+    turn::{TurnFinish, TurnOwner},
+};
 
 #[test]
 fn deleting_an_unrelated_session_keeps_the_live_task_baseline() -> Result<()> {
@@ -134,7 +138,11 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
         "INSERT INTO exchange (id, session_id, state) VALUES ('work', 'source', 'running')",
         [],
     )?;
-    let turn = TurnOwner { session_id: "source", exchange_id: "work", turn_id: "turn" };
+    let turn = TurnOwner {
+        session_id: "source",
+        exchange_id: "work",
+        turn_id: "turn",
+    };
     let transaction = store.connection.transaction()?;
     turn.request(&transaction, 1)?;
     let tool = event(&transaction, "tool_opened", Some("shared"), None)?;
@@ -156,17 +164,26 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     })?;
 
     store.mark_event_session_deleted("grandchild", 6)?;
-    assert!(store.sweep_event_session_deletions([("grandchild".into(), || {
-        anyhow::bail!("interrupted file cleanup")
-    })]).is_err());
+    assert!(
+        store
+            .sweep_event_session_deletions([("grandchild".into(), || {
+                anyhow::bail!("interrupted file cleanup")
+            })])
+            .is_err()
+    );
     drop(store);
 
     let mut reopened = crate::storage::SqliteStore::open_event_history(root.path())?;
-    assert_eq!(reopened.event_session_tombstones()?, ["child", "grandchild", "source"]);
+    assert_eq!(
+        reopened.event_session_tombstones()?,
+        ["child", "grandchild", "source"]
+    );
     reopened.sweep_event_session_deletions([("grandchild".into(), || Ok(()))])?;
     assert_eq!(reopened.event_session_tombstones()?, ["child", "source"]);
     reopened.sweep_event_session_deletions(
-        ["child", "source"].into_iter().map(|id| (id.to_owned(), || Ok(()))),
+        ["child", "source"]
+            .into_iter()
+            .map(|id| (id.to_owned(), || Ok(()))),
     )?;
     assert!(reopened.event_session_tombstones()?.is_empty());
     let exists: bool = reopened.connection.query_row(
@@ -300,7 +317,8 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
 }
 
 #[test]
-fn nested_fork_keeps_late_shared_tool_streams_and_referenced_history_after_deletion() -> Result<()> {
+fn nested_fork_keeps_late_shared_tool_streams_and_referenced_history_after_deletion() -> Result<()>
+{
     let mut connection = Connection::open_in_memory()?;
     schema::initialize(&mut connection, 107)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -325,18 +343,42 @@ fn nested_fork_keeps_late_shared_tool_streams_and_referenced_history_after_delet
          INSERT INTO session_event (session_id, exchange_id, kind, item_id, occurred_at_ms)
            VALUES ('source', 'work', 'check_admitted', 'check', 1);",
     )?;
-    let turn = TurnOwner { session_id: "source", exchange_id: "work", turn_id: "turn" };
+    let turn = TurnOwner {
+        session_id: "source",
+        exchange_id: "work",
+        turn_id: "turn",
+    };
     turn.request(&transaction, 1)?;
     let shared_tool = event(&transaction, "tool_opened", Some("shared"), None)?;
-    let clipped_event = event(&transaction, "message_updated", Some("unshared"), Some("clipped"))?;
+    let clipped_event = event(
+        &transaction,
+        "message_updated",
+        Some("unshared"),
+        Some("clipped"),
+    )?;
     let structural_cutoff = turn.finish(&transaction, 2, &interrupted())?;
-    session(&transaction, "child", Some("source"), Some(structural_cutoff), None)?;
-    session(&transaction, "grandchild", Some("child"), Some(shared_tool), None)?;
+    session(
+        &transaction,
+        "child",
+        Some("source"),
+        Some(structural_cutoff),
+        None,
+    )?;
+    session(
+        &transaction,
+        "grandchild",
+        Some("child"),
+        Some(shared_tool),
+        None,
+    )?;
     let late_tool_output = event(&transaction, "tool_output", Some("shared"), Some("late"))?;
     let late_tool_finish = event(&transaction, "tool_finished", Some("shared"), None)?;
     let new_tool = event(&transaction, "tool_opened", Some("new"), Some("new-stream"))?;
     let rollback = event(&transaction, "exchange_rolled_back", None, None)?;
-    transaction.execute("UPDATE session SET deleted = 1 WHERE id IN ('source', 'child')", [])?;
+    transaction.execute(
+        "UPDATE session SET deleted = 1 WHERE id IN ('source', 'child')",
+        [],
+    )?;
 
     let retained = reachable(&transaction)?;
     assert_eq!(retained, reachable(&transaction)?);
@@ -348,7 +390,10 @@ fn nested_fork_keeps_late_shared_tool_streams_and_referenced_history_after_delet
         assert!(!retained.events.contains(&event));
     }
     assert_eq!(retained.streams.into_iter().collect::<Vec<_>>(), ["late"]);
-    assert_eq!(retained.artifacts.into_iter().collect::<Vec<_>>(), ["capture", "log"]);
+    assert_eq!(
+        retained.artifacts.into_iter().collect::<Vec<_>>(),
+        ["capture", "log"]
+    );
     assert!(retained.checkpoints.contains("baseline"));
     assert!(retained.frozen_plans.contains(&FrozenPlan {
         session_id: "source".into(),
@@ -369,14 +414,22 @@ fn nested_fork_keeps_late_shared_tool_streams_and_referenced_history_after_delet
         "SELECT (SELECT count(*) FROM checkpoint), (SELECT count(*) FROM artifact),
                 (SELECT count(*) FROM artifact_reference)",
         [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
     )?;
     assert_eq!(kept, (1, 2, 1));
-    let lost: String = transaction.query_row("SELECT stream_id FROM content_chunk", [], |row| row.get(0))?;
+    let lost: String =
+        transaction.query_row("SELECT stream_id FROM content_chunk", [], |row| row.get(0))?;
     assert_eq!(lost, "late");
     let removed: bool = transaction.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM session_event WHERE event_id IN (?1, ?2, ?3))",
-        params![clipped_event, new_tool, rollback], |row| row.get(0),
+        params![clipped_event, new_tool, rollback],
+        |row| row.get(0),
     )?;
     assert!(removed);
     transaction.commit()?;
@@ -404,16 +457,36 @@ fn waiting_fork_holds_its_source_until_the_exact_finish_can_bound_cleanup() -> R
     schema::initialize(&mut connection, 107)?;
     let transaction = connection.transaction()?;
     session(&transaction, "source", None, None, None)?;
-    transaction.execute("INSERT INTO exchange (id, session_id, state) VALUES ('work', 'source', 'running')", [])?;
-    let turn = TurnOwner { session_id: "source", exchange_id: "work", turn_id: "selected" };
+    transaction.execute(
+        "INSERT INTO exchange (id, session_id, state) VALUES ('work', 'source', 'running')",
+        [],
+    )?;
+    let turn = TurnOwner {
+        session_id: "source",
+        exchange_id: "work",
+        turn_id: "selected",
+    };
     let request = turn.request(&transaction, 1)?;
-    let pending = ForkState::WaitingForTurn { turn_id: "selected".into() };
-    session(&transaction, "child", Some("source"), None, Some(&serde_json::to_string(&pending)?))?;
+    let pending = ForkState::WaitingForTurn {
+        turn_id: "selected".into(),
+    };
+    session(
+        &transaction,
+        "child",
+        Some("source"),
+        None,
+        Some(&serde_json::to_string(&pending)?),
+    )?;
     transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'source'", [])?;
     assert!(reachable(&transaction)?.events.contains(&request));
 
     let finished = turn.finish(&transaction, 2, &interrupted())?;
-    let later = event(&transaction, "message_updated", Some("unrelated"), Some("later"))?;
+    let later = event(
+        &transaction,
+        "message_updated",
+        Some("unrelated"),
+        Some("later"),
+    )?;
     let retained = reachable(&transaction)?;
     assert!(retained.events.contains(&request));
     assert!(retained.events.contains(&finished));
@@ -437,7 +510,12 @@ fn session(
     Ok(())
 }
 
-fn event(connection: &Connection, kind: &str, item: Option<&str>, stream: Option<&str>) -> Result<i64> {
+fn event(
+    connection: &Connection,
+    kind: &str,
+    item: Option<&str>,
+    stream: Option<&str>,
+) -> Result<i64> {
     Ok(connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, stream_id)
          VALUES ('source', 'work', 'turn', ?1, ?2, 2, ?3) RETURNING event_id",

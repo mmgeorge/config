@@ -95,8 +95,12 @@ async fn owner_reconnect_captures_latest_input_after_held_cancellation_publicati
             let initial = &initial_state["live_publication"];
             let latest = &response["live_publication"];
             assert_eq!(latest["epoch"], initial["epoch"]);
-            let initial_sequence = initial["sequence"].as_u64().context("initial live sequence missing")?;
-            let latest_sequence = latest["sequence"].as_u64().context("latest live sequence missing")?;
+            let initial_sequence = initial["sequence"]
+                .as_u64()
+                .context("initial live sequence missing")?;
+            let latest_sequence = latest["sequence"]
+                .as_u64()
+                .context("latest live sequence missing")?;
             assert!(latest_sequence > initial_sequence);
         } else {
             assert_eq!(

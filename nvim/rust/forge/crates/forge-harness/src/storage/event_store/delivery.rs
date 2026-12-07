@@ -133,9 +133,18 @@ impl RecipientDelivery<'_> {
         opening: &Opening,
         stream_id: Option<&str>,
     ) -> Result<i64> {
-        ensure!(!connection.is_autocommit(), "delivery writes require a transaction");
-        ensure!(!self.delivery_id.trim().is_empty(), "delivery identity is empty");
-        ensure!(!opening.operation_id.trim().is_empty(), "delivery operation identity is empty");
+        ensure!(
+            !connection.is_autocommit(),
+            "delivery writes require a transaction"
+        );
+        ensure!(
+            !self.delivery_id.trim().is_empty(),
+            "delivery identity is empty"
+        );
+        ensure!(
+            !opening.operation_id.trim().is_empty(),
+            "delivery operation identity is empty"
+        );
         let previous = connection
             .prepare_cached(
                 "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
@@ -150,7 +159,8 @@ impl RecipientDelivery<'_> {
                 delivery.original_exchange_id.as_deref() == exchange_id
                     && delivery.stream_id.as_deref() == stream_id
                     && delivery.opening == *opening,
-                "conflicting admission of delivery {}", self.delivery_id,
+                "conflicting admission of delivery {}",
+                self.delivery_id,
             );
             return Ok(delivery.identity.opening_event_id);
         }
@@ -175,7 +185,10 @@ impl RecipientDelivery<'_> {
         previous_event_id: i64,
         transition: Transition<'_>,
     ) -> Result<i64> {
-        ensure!(!connection.is_autocommit(), "delivery writes require a transaction");
+        ensure!(
+            !connection.is_autocommit(),
+            "delivery writes require a transaction"
+        );
         let previous = self.latest(connection, i64::MAX)?;
         let previous_kind = Kind::parse(&previous.kind)?;
         let active_exchange = if previous_kind == Kind::Returned {
@@ -189,12 +202,16 @@ impl RecipientDelivery<'_> {
             Transition::Acknowledge => (Kind::Acknowledged, active_exchange),
             Transition::Retire => (Kind::Retired, active_exchange),
         };
-        let predecessor = Predecessor { event_id: previous_event_id };
+        let predecessor = Predecessor {
+            event_id: previous_event_id,
+        };
         if previous.event_id != previous_event_id {
             ensure!(
-                previous_kind == kind && previous.exchange_id.as_deref() == exchange_id
+                previous_kind == kind
+                    && previous.exchange_id.as_deref() == exchange_id
                     && serde_json::from_str::<Predecessor>(&previous.details)? == predecessor,
-                "stale revision for delivery {}", self.delivery_id,
+                "stale revision for delivery {}",
+                self.delivery_id,
             );
             return Ok(previous.event_id);
         }
@@ -235,8 +252,9 @@ impl RecipientDelivery<'_> {
         details: &str,
         stream_id: Option<&str>,
     ) -> Result<i64> {
-        connection.query_row(
-            "INSERT INTO session_event (
+        connection
+            .query_row(
+                "INSERT INTO session_event (
                  session_id, item_id, exchange_id, kind, occurred_at_ms, details, stream_id
              )
              SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM session
@@ -244,17 +262,40 @@ impl RecipientDelivery<'_> {
                  ?3 IS NULL OR EXISTS (SELECT 1 FROM exchange WHERE id = ?3 AND session_id = ?1)
              )
              RETURNING event_id",
-            params![self.session_id, self.delivery_id, exchange_id, kind.key(), occurred_at_ms, details, stream_id],
-            |row| row.get(0),
-        ).with_context(|| format!("append {} for delivery {} under {}", kind.key(), self.delivery_id, self.session_id))
+                params![
+                    self.session_id,
+                    self.delivery_id,
+                    exchange_id,
+                    kind.key(),
+                    occurred_at_ms,
+                    details,
+                    stream_id
+                ],
+                |row| row.get(0),
+            )
+            .with_context(|| {
+                format!(
+                    "append {} for delivery {} under {}",
+                    kind.key(),
+                    self.delivery_id,
+                    self.session_id
+                )
+            })
     }
 }
 
 impl Delivery {
     fn from_opening(event: Event) -> Result<Self> {
-        ensure!(Kind::parse(&event.kind)? == Kind::Opened, "delivery {} has no opening", event.delivery_id);
+        ensure!(
+            Kind::parse(&event.kind)? == Kind::Opened,
+            "delivery {} has no opening",
+            event.delivery_id
+        );
         Ok(Self {
-            identity: PendingDelivery { delivery_id: event.delivery_id, opening_event_id: event.event_id },
+            identity: PendingDelivery {
+                delivery_id: event.delivery_id,
+                opening_event_id: event.event_id,
+            },
             latest_event_id: event.event_id,
             route: route_for_exchange(event.exchange_id.clone()),
             original_exchange_id: event.exchange_id,
@@ -268,7 +309,11 @@ impl Event {
     fn route(&self) -> Result<Option<Route>> {
         Ok(match Kind::parse(&self.kind)? {
             Kind::Opened => Some(route_for_exchange(self.exchange_id.clone())),
-            Kind::Attached => Some(Route::Attached(self.exchange_id.clone().context("attachment has no exchange")?)),
+            Kind::Attached => Some(Route::Attached(
+                self.exchange_id
+                    .clone()
+                    .context("attachment has no exchange")?,
+            )),
             Kind::Returned => Some(Route::Inbox),
             Kind::Acknowledged | Kind::Retired => None,
         })
@@ -306,10 +351,16 @@ pub(super) fn recover(
             continue;
         }
         let delivery = pending.get_mut(&event.delivery_id).with_context(|| {
-            format!("event {} has no pending delivery {}", event.event_id, event.delivery_id)
+            format!(
+                "event {} has no pending delivery {}",
+                event.event_id, event.delivery_id
+            )
         })?;
         let predecessor: Predecessor = serde_json::from_str(&event.details)?;
-        ensure!(predecessor.event_id == delivery.latest_event_id, "delivery transition skipped its predecessor");
+        ensure!(
+            predecessor.event_id == delivery.latest_event_id,
+            "delivery transition skipped its predecessor"
+        );
         validate_transition(&delivery.route, kind, event.exchange_id.as_deref())?;
         if let Some(route) = event.route()? {
             delivery.latest_event_id = event.event_id;
@@ -335,21 +386,39 @@ fn seed_pending(
         params![boundary.event_id, session_id],
         |row| row.get(0),
     )?;
-    ensure!(local, "delivery recovery boundary is outside recipient {session_id}");
+    ensure!(
+        local,
+        "delivery recovery boundary is outside recipient {session_id}"
+    );
     let mut opening = connection.prepare_cached(
         "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
          WHERE event_id = ?1 AND session_id = ?2 AND item_id = ?3 AND kind = 'delivery_opened'",
     )?;
     for identity in boundary.pending {
-        ensure!(identity.opening_event_id < boundary.event_id, "delivery opening follows recovery boundary");
-        let event = opening.query_row(
-            params![identity.opening_event_id, session_id, identity.delivery_id],
-            read_event,
-        ).with_context(|| format!("read carried delivery {} for {session_id}", identity.delivery_id))?;
+        ensure!(
+            identity.opening_event_id < boundary.event_id,
+            "delivery opening follows recovery boundary"
+        );
+        let event = opening
+            .query_row(
+                params![identity.opening_event_id, session_id, identity.delivery_id],
+                read_event,
+            )
+            .with_context(|| {
+                format!(
+                    "read carried delivery {} for {session_id}",
+                    identity.delivery_id
+                )
+            })?;
         let mut delivery = Delivery::from_opening(event)?;
-        let latest = RecipientDelivery { session_id, delivery_id: &identity.delivery_id }
-            .latest(connection, boundary.event_id)?;
-        delivery.route = latest.route()?.context("recovery boundary carried a settled delivery")?;
+        let latest = RecipientDelivery {
+            session_id,
+            delivery_id: &identity.delivery_id,
+        }
+        .latest(connection, boundary.event_id)?;
+        delivery.route = latest
+            .route()?
+            .context("recovery boundary carried a settled delivery")?;
         delivery.latest_event_id = latest.event_id;
         insert_pending(deliveries, delivery)?;
     }
@@ -358,7 +427,10 @@ fn seed_pending(
 
 fn insert_pending(pending: &mut HashMap<String, Delivery>, delivery: Delivery) -> Result<()> {
     let delivery_id = delivery.identity.delivery_id.clone();
-    ensure!(!pending.contains_key(&delivery_id), "duplicate delivery opening {delivery_id}");
+    ensure!(
+        !pending.contains_key(&delivery_id),
+        "duplicate delivery opening {delivery_id}"
+    );
     pending.insert(delivery_id, delivery);
     Ok(())
 }

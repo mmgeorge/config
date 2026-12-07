@@ -157,15 +157,25 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                  ORDER BY event_id",
             )?;
             let phase: Vec<String> = statement
-                .query_map(rusqlite::params![broker.session.id, original.id], |row| row.get(0))?
+                .query_map(rusqlite::params![broker.session.id, original.id], |row| {
+                    row.get(0)
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             if answer_before_completion {
                 assert_eq!(
                     phase,
-                    ["turn_requested", "exchange_closed", "turn_requested", "exchange_closed"]
+                    [
+                        "turn_requested",
+                        "exchange_closed",
+                        "turn_requested",
+                        "exchange_closed"
+                    ]
                 );
             } else {
-                assert_eq!(phase, ["turn_requested", "turn_requested", "exchange_closed"]);
+                assert_eq!(
+                    phase,
+                    ["turn_requested", "turn_requested", "exchange_closed"]
+                );
             }
         }
         assert!(

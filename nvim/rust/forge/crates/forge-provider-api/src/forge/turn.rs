@@ -702,7 +702,11 @@ impl TurnInput {
     }
 
     /// Describe one check result or the total number of results delivered together.
-    pub fn check_result_label(run_id: &str, state: super::CheckResultState, count: usize) -> String {
+    pub fn check_result_label(
+        run_id: &str,
+        state: super::CheckResultState,
+        count: usize,
+    ) -> String {
         if count == 1 {
             format!("Check {run_id} {}", state.as_str())
         } else {

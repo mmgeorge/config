@@ -9,7 +9,10 @@ use super::{SqliteStore, encode, tool_output};
 enum ExchangeSettlementWrite<'a> {
     Begin,
     Managed,
-    Checkpoint { previous_before: Option<&'a str>, previous_after: Option<&'a str> },
+    Checkpoint {
+        previous_before: Option<&'a str>,
+        previous_after: Option<&'a str>,
+    },
 }
 
 impl SqliteStore {
@@ -21,11 +24,18 @@ impl SqliteStore {
         checkpoint: Option<&super::ForegroundCloseCheckpoint<'_>>,
     ) -> Result<()> {
         if let Some(closing) = checkpoint {
-            let edits = exchange.checkpoint_diff_text.as_deref()
+            let edits = exchange
+                .checkpoint_diff_text
+                .as_deref()
                 .map(super::event_store::checkpoint::EditsSummary::from_patch);
             super::event_store::checkpoint::capture_final(
-                connection, objects, exchange, closing.checkpoint,
-                closing.previous_before, closing.previous_after, edits,
+                connection,
+                objects,
+                exchange,
+                closing.checkpoint,
+                closing.previous_before,
+                closing.previous_after,
+                edits,
             )?;
         }
         Self::write_event_exchange_close(connection, exchange)
@@ -38,15 +48,22 @@ impl SqliteStore {
         checkpoint: Option<&super::ForegroundCloseCheckpoint<'_>>,
     ) -> Result<()> {
         if let Some(closing) = checkpoint {
-            ensure!(closing.checkpoint.session_id == exchange.session_id
-                && exchange.checkpoint_after.as_deref() == Some(closing.checkpoint.id.as_str()),
-                "final checkpoint does not own this terminal exchange");
+            ensure!(
+                closing.checkpoint.session_id == exchange.session_id
+                    && exchange.checkpoint_after.as_deref() == Some(closing.checkpoint.id.as_str()),
+                "final checkpoint does not own this terminal exchange"
+            );
             if let Some(settlement) = &closing.settlement {
                 verify_native_predecessor(connection, exchange)?;
-                write_exchange_settlement(connection, exchange, settlement,
+                write_exchange_settlement(
+                    connection,
+                    exchange,
+                    settlement,
                     ExchangeSettlementWrite::Checkpoint {
-                        previous_before: closing.previous_before, previous_after: closing.previous_after,
-                    })?;
+                        previous_before: closing.previous_before,
+                        previous_after: closing.previous_after,
+                    },
+                )?;
                 settle_inputs(connection, exchange, settlement)?;
                 tool_output::settle_exchange_activity(connection, exchange, settlement)?;
                 return Self::write_owned_checkpoint(connection, closing.checkpoint);
@@ -64,16 +81,29 @@ impl SqliteStore {
         previous_before: Option<&str>,
         previous_after: Option<&str>,
     ) -> Result<()> {
-        ensure!(self.uses_event_history(), "closing checkpoint requires event history");
+        ensure!(
+            self.uses_event_history(),
+            "closing checkpoint requires event history"
+        );
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        let edits = exchange.checkpoint_diff_text.as_deref()
+        let edits = exchange
+            .checkpoint_diff_text
+            .as_deref()
             .map(super::event_store::checkpoint::EditsSummary::from_patch);
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::event_store::checkpoint::capture_final(
-            &transaction, &self.objects, exchange, checkpoint, previous_before, previous_after, edits,
+            &transaction,
+            &self.objects,
+            exchange,
+            checkpoint,
+            previous_before,
+            previous_after,
+            edits,
         )?;
         Self::write_event_exchange_close(&transaction, exchange)?;
         transaction.commit()?;
@@ -99,7 +129,10 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_native_predecessor(&transaction, exchange)?;
         write_exchange_settlement(
-            &transaction, exchange, settlement, ExchangeSettlementWrite::Begin,
+            &transaction,
+            exchange,
+            settlement,
+            ExchangeSettlementWrite::Begin,
         )?;
         tool_output::settle_exchange_activity(&transaction, exchange, settlement)?;
         transaction.commit()?;
@@ -130,8 +163,13 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_native_predecessor(&transaction, exchange)?;
         write_exchange_settlement(
-            &transaction, exchange, settlement,
-            ExchangeSettlementWrite::Checkpoint { previous_before, previous_after },
+            &transaction,
+            exchange,
+            settlement,
+            ExchangeSettlementWrite::Checkpoint {
+                previous_before,
+                previous_after,
+            },
         )?;
         settle_inputs(&transaction, exchange, settlement)?;
         tool_output::settle_exchange_activity(&transaction, exchange, settlement)?;
@@ -147,15 +185,26 @@ pub(super) fn write_managed_exchange_settlement(
     exchange: &Exchange,
     settlement: &CheckpointSettlement<'_>,
 ) -> Result<()> {
-    ensure!(exchange.is_finished(), "managed settlement requires a terminal exchange");
+    ensure!(
+        exchange.is_finished(),
+        "managed settlement requires a terminal exchange"
+    );
     verify_native_predecessor(connection, exchange)?;
-    write_exchange_settlement(connection, exchange, settlement, ExchangeSettlementWrite::Managed)?;
+    write_exchange_settlement(
+        connection,
+        exchange,
+        settlement,
+        ExchangeSettlementWrite::Managed,
+    )?;
     settle_inputs(connection, exchange, settlement)?;
     tool_output::settle_exchange_activity(connection, exchange, settlement)
 }
 
 fn verify_native_predecessor(connection: &Connection, exchange: &Exchange) -> Result<()> {
-    let terminal = exchange.turn.last().context("exchange settlement has no native turn")?;
+    let terminal = exchange
+        .turn
+        .last()
+        .context("exchange settlement has no native turn")?;
     let address = terminal.provider();
     let current: bool = connection.query_row(
         "SELECT EXISTS(
@@ -201,11 +250,14 @@ fn write_exchange_settlement(
     let write_cleanup = matches!(write, ExchangeSettlementWrite::Managed);
     let (write_checkpoint, previous_before, previous_after) = match write {
         ExchangeSettlementWrite::Begin | ExchangeSettlementWrite::Managed => (
-            false, exchange.checkpoint_before.as_deref(), exchange.checkpoint_after.as_deref(),
+            false,
+            exchange.checkpoint_before.as_deref(),
+            exchange.checkpoint_after.as_deref(),
         ),
-        ExchangeSettlementWrite::Checkpoint { previous_before, previous_after } => (
-            true, previous_before, previous_after,
-        ),
+        ExchangeSettlementWrite::Checkpoint {
+            previous_before,
+            previous_after,
+        } => (true, previous_before, previous_after),
     };
     let updated = connection.execute(
         "UPDATE exchange_record SET payload=json_set(
@@ -252,7 +304,10 @@ fn write_exchange_settlement(
             ":collection": encode(&exchange.collection)?,
         },
     )?;
-    ensure!(updated == 1, "exchange settlement lost its durable phase predecessor");
+    ensure!(
+        updated == 1,
+        "exchange settlement lost its durable phase predecessor"
+    );
     Ok(())
 }
 
@@ -274,14 +329,21 @@ fn settle_inputs(
     )?;
     let unconfirmed = encode(&InputConsumption::Unconfirmed)?;
     for (id, previous) in edits {
-        let updated = statement.execute(params![exchange.id, id, encode(previous)?, unconfirmed])?;
-        ensure!(updated == 1, "checkpoint input changed its durable consumption evidence");
+        let updated =
+            statement.execute(params![exchange.id, id, encode(previous)?, unconfirmed])?;
+        ensure!(
+            updated == 1,
+            "checkpoint input changed its durable consumption evidence"
+        );
     }
     let updated = connection.execute(
         "UPDATE exchange_source_order SET revision=revision+1 WHERE exchange_id=?1",
         [&exchange.id],
     )?;
-    ensure!(updated == 1, "checkpoint inputs lost their durable source owner");
+    ensure!(
+        updated == 1,
+        "checkpoint inputs lost their durable source owner"
+    );
     Ok(())
 }
 
@@ -290,7 +352,9 @@ mod tests {
     use super::*;
     use crate::exchange::{ExchangeOutcome, InputIntent};
     use crate::session::SessionStore;
-    use forge_provider_api::{InspectableArguments, ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent};
+    use forge_provider_api::{
+        InspectableArguments, ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent,
+    };
 
     #[test]
     fn addressed_finalization_entry_restores_clock_and_phase_on_write_failure() -> Result<()> {
@@ -325,12 +389,19 @@ mod tests {
              CREATE TRIGGER refuse_entry BEFORE UPDATE ON exchange_tool_timing
              BEGIN SELECT RAISE(ABORT,'timing transition refused'); END;",
         )?;
-        let error = exchange.commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, receipt| {
-            store.save_finalization_entry(staged, &receipt.context("expected addressed transition")?)
-        }).expect_err("the timing write must fail");
+        let error = exchange
+            .commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, receipt| {
+                store.save_finalization_entry(
+                    staged,
+                    &receipt.context("expected addressed transition")?,
+                )
+            })
+            .expect_err("the timing write must fail");
         assert!(format!("{error:#}").contains("timing transition refused"));
         assert_eq!(crate::codec::to_value(&exchange)?, before);
-        let saved = store.load_exchange(&exchange.id)?.context("missing exchange")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("missing exchange")?;
         assert_eq!(saved.state(), crate::exchange::ExchangeState::Running);
         assert_eq!(saved.execution_started_at_ms(), Some(30));
         assert!(saved.awaiting_input());
@@ -338,11 +409,17 @@ mod tests {
 
         database.execute_batch("DROP TRIGGER refuse_entry;")?;
         exchange.commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, receipt| {
-            store.save_finalization_entry(staged, &receipt.context("expected addressed transition")?)
+            store
+                .save_finalization_entry(staged, &receipt.context("expected addressed transition")?)
         })?;
-        let saved = store.load_exchange(&exchange.id)?.context("missing exchange")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("missing exchange")?;
         assert_eq!(saved.state(), crate::exchange::ExchangeState::Finalizing);
-        assert_eq!(saved.finalization_outcome(), Some(ExchangeOutcome::Complete));
+        assert_eq!(
+            saved.finalization_outcome(),
+            Some(ExchangeOutcome::Complete)
+        );
         assert_eq!(saved.execution_started_at_ms(), None);
         assert!(!saved.awaiting_input());
         assert_eq!(saved.metrics.activity_counts(), (0, 0));
@@ -369,13 +446,22 @@ mod tests {
                 semantics: Default::default(),
                 arguments: InspectableArguments::new(serde_json::Value::Null),
             })),
-            ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
             ItemEvent::Tool {
-                event: ToolItemEvent::Output(forge_provider_api::TextUpdate::Append("output".into())),
+                event: ToolItemEvent::ExecutionStarted,
             },
-            ItemEvent::Tool { event: ToolItemEvent::Backgrounded },
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(forge_provider_api::TextUpdate::Append(
+                    "output".into(),
+                )),
+            },
+            ItemEvent::Tool {
+                event: ToolItemEvent::Backgrounded,
+            },
         ] {
-            exchange.observe_event(&crate::turn::test_support::item_event(&address, "tool", event), 31)?;
+            exchange.observe_event(
+                &crate::turn::test_support::item_event(&address, "tool", event),
+                31,
+            )?;
         }
         exchange.observe_event(
             &crate::turn::test_support::completed_event(
@@ -390,7 +476,9 @@ mod tests {
         exchange.append_acknowledged_input(
             &address.scope,
             Some("pending".into()),
-            Some(forge_provider_api::SubmissionId::try_from("submission".to_owned())?),
+            Some(forge_provider_api::SubmissionId::try_from(
+                "submission".to_owned(),
+            )?),
             InputIntent::user_text("unconfirmed steer".into()),
             "unconfirmed steer".into(),
             33,
@@ -425,15 +513,24 @@ mod tests {
         exchange.checkpoint_after = Some(checkpoint.id.clone());
         let mut commit = |staged: &Exchange, receipt: Option<CheckpointSettlement<'_>>| {
             store.save_final_checkpoint(
-                &checkpoint, staged, None, None, &receipt.context("expected addressed settlement")?,
+                &checkpoint,
+                staged,
+                None,
+                None,
+                &receipt.context("expected addressed settlement")?,
             )
         };
-        let error = exchange.commit_finish(ExchangeOutcome::Complete, 36, &mut commit)
+        let error = exchange
+            .commit_finish(ExchangeOutcome::Complete, 36, &mut commit)
             .expect_err("checkpoint must fail");
         assert!(format!("{error:#}").contains("checkpoint refused"));
         assert_eq!(exchange.metrics.activity_counts(), (1, 1));
         assert_eq!(exchange.awaiting_inputs().count(), 1);
-        let retained = |store: &SqliteStore| store.load_exchange("final").and_then(|row| row.context("missing exchange"));
+        let retained = |store: &SqliteStore| {
+            store
+                .load_exchange("final")
+                .and_then(|row| row.context("missing exchange"))
+        };
         let saved = retained(&store)?;
         assert_eq!(saved.state(), crate::exchange::ExchangeState::Finalizing);
         assert!(saved.checkpoint_after.is_none());
@@ -444,16 +541,29 @@ mod tests {
         database.execute_batch("DROP TRIGGER reject_checkpoint;")?;
         exchange.commit_finish(ExchangeOutcome::Complete, 36, |staged, receipt| {
             store.save_final_checkpoint(
-                &checkpoint, staged, None, None, &receipt.context("expected addressed settlement")?,
+                &checkpoint,
+                staged,
+                None,
+                None,
+                &receipt.context("expected addressed settlement")?,
             )
         })?;
         let saved = retained(&store)?;
         assert!(saved.is_finished());
-        assert_eq!(saved.checkpoint_after.as_deref(), Some(checkpoint.id.as_str()));
+        assert_eq!(
+            saved.checkpoint_after.as_deref(),
+            Some(checkpoint.id.as_str())
+        );
         assert_eq!(saved.metrics.activity_counts(), (0, 0));
         assert_eq!(saved.awaiting_inputs().count(), 0);
-        assert_eq!(saved.input_node("pending").unwrap().consumption, InputConsumption::Unconfirmed);
-        let (_, _, tool) = saved.running_tools().next().context("missing retained background tool")?;
+        assert_eq!(
+            saved.input_node("pending").unwrap().consumption,
+            InputConsumption::Unconfirmed
+        );
+        let (_, _, tool) = saved
+            .running_tools()
+            .next()
+            .context("missing retained background tool")?;
         assert_eq!(tool.output.as_ref(), "output");
         Ok(())
     }
@@ -468,10 +578,13 @@ mod tests {
             store.save_agent_wait(staged, previous)
         })?;
         let live_before = crate::codec::to_value(&exchange)?;
-        let saved_before = store.load_exchange(&exchange.id)?.context("missing admitted exchange")?;
+        let saved_before = store
+            .load_exchange(&exchange.id)?
+            .context("missing admitted exchange")?;
         assert_eq!(saved_before.state(), ExchangeState::Running);
         assert_eq!(saved_before.metrics.activity_counts(), (0, 1));
-        execute_fixture_sql(store,
+        execute_fixture_sql(
+            store,
             "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON session_event
              BEGIN SELECT RAISE(ABORT,'finalization rewrote prior events'); END;
              CREATE TEMP TRIGGER refuse_entry BEFORE INSERT ON session_event
@@ -479,20 +592,32 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'finalization transition refused'); END;",
         )?;
 
-        let error = exchange.commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, _| {
-            store.save_event_finalization(staged, 35)
-        }).expect_err("finalization must fail after staging the clock");
+        let error = exchange
+            .commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, _| {
+                store.save_event_finalization(staged, 35)
+            })
+            .expect_err("finalization must fail after staging the clock");
         assert!(format!("{error:#}").contains("finalization transition refused"));
         assert_eq!(crate::codec::to_value(&exchange)?, live_before);
-        let unchanged = store.load_exchange(&exchange.id)?.context("missing original exchange")?;
-        assert_eq!(crate::codec::to_value(&unchanged)?, crate::codec::to_value(&saved_before)?);
+        let unchanged = store
+            .load_exchange(&exchange.id)?
+            .context("missing original exchange")?;
+        assert_eq!(
+            crate::codec::to_value(&unchanged)?,
+            crate::codec::to_value(&saved_before)?
+        );
 
         execute_fixture_sql(store, "DROP TRIGGER refuse_entry;")?;
         exchange.commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, _| {
             store.save_event_finalization(staged, 35)
         })?;
-        let saved = store.load_exchange(&exchange.id)?.context("missing finalizing exchange")?;
-        assert_eq!(saved.finalization_outcome(), Some(ExchangeOutcome::Complete));
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("missing finalizing exchange")?;
+        assert_eq!(
+            saved.finalization_outcome(),
+            Some(ExchangeOutcome::Complete)
+        );
         assert_eq!(saved.execution_started_at_ms(), None);
         assert_eq!(saved.metrics.activity_counts(), (0, 0));
         assert_eq!(saved.duration_ms(), exchange.duration_ms());
@@ -530,44 +655,67 @@ mod tests {
             item_id: item_id.clone(),
             event,
         };
-        let admitted = exchange.observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-                name: "exec".into(),
-                title: "Background tool".into(),
-                semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
-            }))),
-            31,
-            Vec::new(),
-        )?.tool_lifecycle.context("missing tool admission")?;
+        let admitted = exchange
+            .observe_provider_evidence(
+                &scope,
+                &event(ItemEvent::Started(ItemStart::CommandExecution(
+                    ToolDescriptor {
+                        name: "exec".into(),
+                        title: "Background tool".into(),
+                        semantics: Default::default(),
+                        arguments: InspectableArguments::new(serde_json::Value::Null),
+                    },
+                ))),
+                31,
+                Vec::new(),
+            )?
+            .tool_lifecycle
+            .context("missing tool admission")?;
         assert!(store.save_addressed_item_admission(&exchange, None, Some(&admitted))?);
         for update in [ToolItemEvent::ExecutionStarted, ToolItemEvent::Backgrounded] {
-            let observed = exchange.observe_provider_evidence(
-                &scope, &event(ItemEvent::Tool { event: update }), 32, Vec::new(),
-            )?.tool_lifecycle.context("missing tool activity")?;
+            let observed = exchange
+                .observe_provider_evidence(
+                    &scope,
+                    &event(ItemEvent::Tool { event: update }),
+                    32,
+                    Vec::new(),
+                )?
+                .tool_lifecycle
+                .context("missing tool activity")?;
             store.save_tool_lifecycle(&exchange, &observed)?;
         }
-        let output = exchange.observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append("output".into())) }),
-            33,
-            Vec::new(),
-        )?.tool_output.context("missing background output")?;
+        let output = exchange
+            .observe_provider_evidence(
+                &scope,
+                &event(ItemEvent::Tool {
+                    event: ToolItemEvent::Output(TextUpdate::Append("output".into())),
+                }),
+                33,
+                Vec::new(),
+            )?
+            .tool_output
+            .context("missing background output")?;
         store.save_tool_output_delta_behind(&exchange, &output)?;
         complete_indexed_checkpoint_turn(store, &mut exchange, &address, 34)?;
         exchange.commit_begin_finalization(ExchangeOutcome::Complete, 35, |staged, _| {
             store.save_event_finalization(staged, 35)
         })?;
-        let metadata = ItemEvent::Tool { event: ToolItemEvent::TitleChanged("Still running".into()) };
+        let metadata = ItemEvent::Tool {
+            event: ToolItemEvent::TitleChanged("Still running".into()),
+        };
         exchange.observe_provider_event(&scope, &event(metadata.clone()), 36)?;
-        let call = crate::turn::ToolAddress { turn: address, item_id };
+        let call = crate::turn::ToolAddress {
+            turn: address,
+            item_id,
+        };
         assert!(matches!(
             store.update_settled_tool(&exchange.session_id, call, &metadata, 36)?,
             crate::storage::SettledToolUpdate::Updated { .. }
         ));
         assert_eq!(exchange.metrics.activity_counts(), (1, 1));
-        let before = store.load_exchange(&exchange.id)?.context("missing finalizing exchange")?;
+        let before = store
+            .load_exchange(&exchange.id)?
+            .context("missing finalizing exchange")?;
         let clock = |store: &SqliteStore| -> Result<(i64, i64)> {
             Ok(store.connection().query_row(
                 "SELECT event_id, json_extract(details, '$.occupancy.active_tools')
@@ -581,7 +729,8 @@ mod tests {
         assert_eq!(before_clock.1, 1);
 
         // Reject the close after the manifest and capture have both been staged.
-        execute_fixture_sql(store,
+        execute_fixture_sql(
+            store,
             "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON session_event
              BEGIN SELECT RAISE(ABORT,'closing checkpoint rewrote prior events'); END;
              CREATE TEMP TRIGGER reject_close BEFORE INSERT ON session_event
@@ -592,14 +741,21 @@ mod tests {
         checkpoint.created_at_ms = 37;
         let closing = store.checkpoint_identity(&checkpoint)?;
         exchange.checkpoint_after = Some(closing.clone());
-        let error = exchange.commit_finish(ExchangeOutcome::Complete, 37, |staged, _| {
-            store.save_event_final_checkpoint(&checkpoint, staged, Some(&initial), None)
-        }).expect_err("closing checkpoint must roll back when closure fails");
+        let error = exchange
+            .commit_finish(ExchangeOutcome::Complete, 37, |staged, _| {
+                store.save_event_final_checkpoint(&checkpoint, staged, Some(&initial), None)
+            })
+            .expect_err("closing checkpoint must roll back when closure fails");
         assert!(format!("{error:#}").contains("checkpoint close refused"));
         assert_eq!(exchange.state(), ExchangeState::Finalizing);
         assert_eq!(exchange.metrics.activity_counts(), (1, 1));
-        let unchanged = store.load_exchange(&exchange.id)?.context("missing finalizing exchange")?;
-        assert_eq!(crate::codec::to_value(&unchanged)?, crate::codec::to_value(&before)?);
+        let unchanged = store
+            .load_exchange(&exchange.id)?
+            .context("missing finalizing exchange")?;
+        assert_eq!(
+            crate::codec::to_value(&unchanged)?,
+            crate::codec::to_value(&before)?
+        );
         assert_eq!(clock(store)?, before_clock);
         assert!(store.load_checkpoint(&closing)?.is_none());
 
@@ -607,12 +763,17 @@ mod tests {
         exchange.commit_finish(ExchangeOutcome::Complete, 37, |staged, _| {
             store.save_event_final_checkpoint(&checkpoint, staged, Some(&initial), None)
         })?;
-        let saved = store.load_exchange(&exchange.id)?.context("missing closed exchange")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("missing closed exchange")?;
         assert_eq!(saved.state(), ExchangeState::Complete);
         assert_eq!(saved.checkpoint_after.as_deref(), Some(closing.as_str()));
         assert_eq!(saved.metrics.activity_counts(), (0, 0));
         assert_eq!(clock(store)?.1, 0);
-        let (_, _, tool) = saved.running_tools().next().context("missing retained background tool")?;
+        let (_, _, tool) = saved
+            .running_tools()
+            .next()
+            .context("missing retained background tool")?;
         assert_eq!(tool.output.as_ref(), "output");
         Ok(())
     }
@@ -650,7 +811,8 @@ mod tests {
                 None,
             )?,
         )?;
-        let prepared = exchange.prepare_terminal_turn(address, &completion, now)?
+        let prepared = exchange
+            .prepare_terminal_turn(address, &completion, now)?
             .context("missing original turn completion")?;
         store.save_terminal_turn(exchange, &prepared)?;
         exchange.apply_terminal_turn(&prepared);

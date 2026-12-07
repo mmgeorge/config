@@ -68,7 +68,10 @@ pub(crate) fn begin_application(
     revision: u64,
     now_ms: i64,
 ) -> Result<()> {
-    ensure!(!operation.is_empty(), "configuration operation identity is empty");
+    ensure!(
+        !operation.is_empty(),
+        "configuration operation identity is empty"
+    );
     let mut application = application(transaction, id)?;
     application.begin(operation, revision);
     session::set_settings_application(transaction, id, &application)?;
@@ -114,7 +117,10 @@ pub(super) fn commit_effect(
     intent: ConfigurationIntent,
     preference: Option<HarnessPreference>,
 ) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "configuration effects require a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "configuration effects require a write transaction"
+    );
     let row = session::get(transaction, &configured.id)?
         .context("configuration session is unavailable")?;
     ensure!(
@@ -183,7 +189,8 @@ pub(super) fn recover_effect(
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(
-        pending_effect(&transaction, id)?.is_some_and(|pending| pending.intent.id == effect.intent.id),
+        pending_effect(&transaction, id)?
+            .is_some_and(|pending| pending.intent.id == effect.intent.id),
         "configuration intent changed before acknowledgement",
     );
     append(
@@ -192,7 +199,9 @@ pub(super) fn recover_effect(
         &effect.intent.id,
         ConfigurationEvent::EffectCompleted,
         now_ms,
-        &ApplicationEvidence { revision: effect.intent.revision },
+        &ApplicationEvidence {
+            revision: effect.intent.revision,
+        },
     )?;
     transaction.commit()?;
     Ok(true)
@@ -200,31 +209,40 @@ pub(super) fn recover_effect(
 
 /// Reject an independent provider write while the last configuration still has pending effects.
 pub(super) fn ensure_no_pending_effect(connection: &Connection, id: &str) -> Result<()> {
-    ensure!(pending_effect(connection, id)?.is_none(), "a configuration intent requires recovery");
+    ensure!(
+        pending_effect(connection, id)?.is_none(),
+        "a configuration intent requires recovery"
+    );
     Ok(())
 }
 
 /// Read the committed configuration intent if its cross-store effects still need recovery.
-pub(super) fn pending_intent(connection: &Connection, id: &str) -> Result<Option<ConfigurationIntent>> {
+pub(super) fn pending_intent(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<ConfigurationIntent>> {
     Ok(pending_effect(connection, id)?.map(|effect| effect.intent))
 }
 
 fn pending_effect(connection: &Connection, id: &str) -> Result<Option<PendingEffect>> {
-    let latest: Option<(String, String, String)> = connection.query_row(
-        "SELECT kind, item_id, details FROM session_event
+    let latest: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT kind, item_id, details FROM session_event
          WHERE session_id = ?1
            AND kind IN ('configuration_effect_pending', 'configuration_effect_completed')
          ORDER BY event_id DESC LIMIT 1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?;
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
     let Some((kind, operation, details)) = latest else {
         return Ok(None);
     };
     if kind == "configuration_effect_completed" {
         return Ok(None);
     }
-    let effect: PendingEffect = serde_json::from_str(&details).context("decode pending configuration effect")?;
+    let effect: PendingEffect =
+        serde_json::from_str(&details).context("decode pending configuration effect")?;
     ensure!(
         effect.intent.session == id && effect.intent.id == operation,
         "configuration effect identity mismatch",
@@ -243,7 +261,13 @@ fn append(
     transaction.execute(
         "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, operation, event.kind(), now_ms, serde_json::to_string(details)?],
+        params![
+            id,
+            operation,
+            event.kind(),
+            now_ms,
+            serde_json::to_string(details)?
+        ],
     )?;
     Ok(())
 }

@@ -6,7 +6,10 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 use serde::Serialize;
 
-use crate::agent::{Agent, AgentContinuationPolicy, AgentMessage, AgentSelection, AgentSource, AgentState, MessageDelivery};
+use crate::agent::{
+    Agent, AgentContinuationPolicy, AgentMessage, AgentSelection, AgentSource, AgentState,
+    MessageDelivery,
+};
 
 use super::SqliteStore;
 
@@ -56,7 +59,14 @@ impl SqliteStore {
         created_at_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
         if self.uses_event_history() {
-            return self.event_append_agent_message(session_id, agent_id, id, message, delivery, created_at_ms);
+            return self.event_append_agent_message(
+                session_id,
+                agent_id,
+                id,
+                message,
+                delivery,
+                created_at_ms,
+            );
         }
         let transaction = self
             .connection
@@ -77,14 +87,18 @@ impl SqliteStore {
         let delivery_key = match delivery {
             MessageDelivery::Queued => "queued",
             MessageDelivery::Steered => "steered",
-            MessageDelivery::Attached => anyhow::bail!("new managed input must await or confirm steering"),
+            MessageDelivery::Attached => {
+                anyhow::bail!("new managed input must await or confirm steering")
+            }
         };
         let previous: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(ordinal),0) FROM agent_message_record WHERE agent_id=?1",
             [agent_id],
             |row| row.get(0),
         )?;
-        let ordinal = previous.checked_add(1).context("managed inbox ordinal exhausted")?;
+        let ordinal = previous
+            .checked_add(1)
+            .context("managed inbox ordinal exhausted")?;
         transaction.execute(
             "INSERT INTO agent_message_record(agent_id,id,ordinal,message,delivery,task_id,created_at_ms)
              VALUES(?1,?2,?3,?4,?5,NULL,?6)",
@@ -133,7 +147,10 @@ impl SqliteStore {
                      WHERE agent_id=?1 AND id=?2 AND delivery='queued'",
                     params![agent.id, id, task_id],
                 )?;
-                ensure!(updated == 1, "managed inbox attachment lost its queued predecessor");
+                ensure!(
+                    updated == 1,
+                    "managed inbox attachment lost its queued predecessor"
+                );
             }
         }
         transaction.commit()?;
@@ -156,7 +173,11 @@ pub(super) fn load(connection: &Connection, agent_id: &str) -> Result<Vec<AgentM
 }
 
 /// Return messages to the inbox when an admitted task never reached a native turn.
-pub(super) fn return_attachment(connection: &Connection, agent_id: &str, task_id: &str) -> Result<()> {
+pub(super) fn return_attachment(
+    connection: &Connection,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<()> {
     connection.execute(
         "UPDATE agent_message_record SET delivery='queued',task_id=NULL
          WHERE agent_id=?1 AND task_id=?2 AND delivery='attached'",
@@ -224,7 +245,9 @@ mod tests {
         store.save_session(&root)?;
         store.save_agent_run(&Agent::primary("session", 0))?;
         let mut agent = Agent::pending("session", "review", "inspect changes", 1);
-        agent.selection = Some(super::super::test::managed_child_selection(&root, "review")?);
+        agent.selection = Some(super::super::test::managed_child_selection(
+            &root, "review",
+        )?);
         let mut parent = Exchange::agent_admission("session", 1, "review".into(), 1);
         if store.uses_event_history() {
             store.save_event_exchange_opening(&parent)?;
@@ -263,7 +286,12 @@ mod tests {
         let mut ordinals = Vec::new();
         for (id, created_at_ms) in [("z", 1), ("a", 2)] {
             let (accepted, inserted) = store.append_agent_message(
-                "session", &agent.id, id.into(), Arc::clone(&text), MessageDelivery::Queued, created_at_ms,
+                "session",
+                &agent.id,
+                id.into(),
+                Arc::clone(&text),
+                MessageDelivery::Queued,
+                created_at_ms,
             )?;
             assert!(inserted);
             assert!(Arc::ptr_eq(&accepted.message, &text));
@@ -272,41 +300,91 @@ mod tests {
         }
         assert!(ordinals[0] < ordinals[1]);
         let (replay, inserted) = store.append_agent_message(
-            "session", &agent.id, "z".into(), Arc::clone(&text), MessageDelivery::Steered, 3,
+            "session",
+            &agent.id,
+            "z".into(),
+            Arc::clone(&text),
+            MessageDelivery::Steered,
+            3,
         )?;
         assert!(!inserted);
         assert_eq!(replay.delivery, MessageDelivery::Queued);
         assert_eq!(replay.created_at_ms, 1);
         assert_eq!(replay.ordinal, ordinals[0]);
-        assert!(store.append_agent_message(
-            "session", &agent.id, "z".into(), Arc::new("another note".into()), MessageDelivery::Queued, 3,
-        ).is_err());
+        assert!(
+            store
+                .append_agent_message(
+                    "session",
+                    &agent.id,
+                    "z".into(),
+                    Arc::new("another note".into()),
+                    MessageDelivery::Queued,
+                    3,
+                )
+                .is_err()
+        );
         super::super::test::execute_fixture_sql(&store, "DROP TRIGGER reject_agent_header_update")?;
 
         agent.updated_at_ms = 4;
-        assert!(store.start_agent_inbox_task(&agent, &task.id, &["z".into(), "missing".into()]).is_err());
-        assert_eq!(store.agent_message(&agent.id, "z")?.unwrap().delivery, MessageDelivery::Queued);
-        let restored = store.list_agent_run("session")?.into_iter()
-            .find(|candidate| candidate.id == agent.id).unwrap();
+        assert!(
+            store
+                .start_agent_inbox_task(&agent, &task.id, &["z".into(), "missing".into()])
+                .is_err()
+        );
+        assert_eq!(
+            store.agent_message(&agent.id, "z")?.unwrap().delivery,
+            MessageDelivery::Queued
+        );
+        let restored = store
+            .list_agent_run("session")?
+            .into_iter()
+            .find(|candidate| candidate.id == agent.id)
+            .unwrap();
         assert_eq!(restored.updated_at_ms, 1);
 
         store.start_agent_inbox_task(&agent, &task.id, &["z".into()])?;
         let attachment = store.agent_message(&agent.id, "z")?.unwrap();
         assert_eq!(attachment.delivery, MessageDelivery::Attached);
         assert_eq!(attachment.task_id.as_deref(), Some(task.id.as_str()));
-        assert_eq!(store.agent_message(&agent.id, "a")?.unwrap().delivery, MessageDelivery::Queued);
+        assert_eq!(
+            store.agent_message(&agent.id, "a")?.unwrap().delivery,
+            MessageDelivery::Queued
+        );
         drop(store);
         let mut store = SqliteStore::open(directory.path())?;
         if store.uses_event_history() {
             store.acquire_session_lease("session", "replacement")?;
         }
         store.interrupt_detached_execution("session")?;
-        let restored = store.list_agent_run("session")?.into_iter()
-            .find(|candidate| candidate.id == agent.id).unwrap();
-        assert_eq!(restored.inbox.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["z", "a"]);
-        assert_eq!(restored.inbox.iter().map(|message| message.ordinal).collect::<Vec<_>>(), ordinals);
-        assert!(restored.inbox.iter().all(|message| message.delivery == MessageDelivery::Queued
-            && message.task_id.is_none() && message.message.as_str() == text.as_str()));
+        let restored = store
+            .list_agent_run("session")?
+            .into_iter()
+            .find(|candidate| candidate.id == agent.id)
+            .unwrap();
+        assert_eq!(
+            restored
+                .inbox
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert_eq!(
+            restored
+                .inbox
+                .iter()
+                .map(|message| message.ordinal)
+                .collect::<Vec<_>>(),
+            ordinals
+        );
+        assert!(
+            restored
+                .inbox
+                .iter()
+                .all(|message| message.delivery == MessageDelivery::Queued
+                    && message.task_id.is_none()
+                    && message.message.as_str() == text.as_str())
+        );
         Ok(())
     }
 }

@@ -15,7 +15,9 @@ pub(crate) fn capture(
     checkpoint: Option<&SavedCheckpoint>,
     text: impl Into<Arc<String>>,
 ) -> SavedDiffSource {
-    capture_sources(text.into(), || checkpoint.map(|checkpoint| load_checkpoint_pair(data_root, checkpoint)))
+    capture_sources(text.into(), || {
+        checkpoint.map(|checkpoint| load_checkpoint_pair(data_root, checkpoint))
+    })
 }
 
 /// Rebuild an indexed comparison from the original retained workspace boundaries on demand.
@@ -26,12 +28,23 @@ pub(crate) async fn capture_indexed(
     diff: &Arc<forge_diff::engine::DiffEngine>,
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
-    let (before, after, objects) = reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| source.load(&root))
-        .await?.finish().await?;
+    let (before, after, objects) = reads
+        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
+            source.load(&root)
+        })
+        .await?
+        .finish()
+        .await?;
     let text = crate::checkpoint::checkpoint_diff(&objects, reads, diff, &before, &after).await?;
-    reads.submit_wait(text.len(), move |_| {
-        Ok(capture_sources(Arc::new(text), || Some(Ok((before, after, objects)))))
-    }).await?.finish().await
+    reads
+        .submit_wait(text.len(), move |_| {
+            Ok(capture_sources(Arc::new(text), || {
+                Some(Ok((before, after, objects)))
+            }))
+        })
+        .await?
+        .finish()
+        .await
 }
 
 /// Read the structured operations at the selected tool's saved history boundary.
@@ -41,10 +54,14 @@ pub(crate) async fn capture_reported(
     reads: &forge_git::read_pool::BlockingReadPool,
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
-    reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-        let text = source.load(&root)?;
-        Ok(capture(&root, None, text))
-    }).await?.finish().await
+    reads
+        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
+            let text = source.load(&root)?;
+            Ok(capture(&root, None, text))
+        })
+        .await?
+        .finish()
+        .await
 }
 
 /// Open the exact patch stream used by a saved plan result.
@@ -54,10 +71,14 @@ pub(crate) async fn capture_plan_patch(
     reads: &forge_git::read_pool::BlockingReadPool,
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
-    reads.submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-        let text = source.load(&root)?;
-        Ok(capture(&root, None, text))
-    }).await?.finish().await
+    reads
+        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
+            let text = source.load(&root)?;
+            Ok(capture(&root, None, text))
+        })
+        .await?
+        .finish()
+        .await
 }
 
 fn capture_sources(
@@ -106,10 +127,7 @@ fn capture_sources(
     }
 }
 
-fn load_checkpoint_pair(
-    data_root: &Path,
-    checkpoint: &SavedCheckpoint,
-) -> Result<CheckpointPair> {
+fn load_checkpoint_pair(data_root: &Path, checkpoint: &SavedCheckpoint) -> Result<CheckpointPair> {
     let store = crate::storage::HistoryReader::current(data_root)?;
     let before = store
         .load_checkpoint(&checkpoint.before)?
@@ -159,7 +177,10 @@ mod tests {
         forge_git::test_support::init_repository(workspace.path());
         let data = tempfile::tempdir()?;
         let mut store = crate::storage::SqliteStore::open(data.path())?;
-        store.save_session(&crate::storage::test::session("captured-session", &workspace.path().to_string_lossy()))?;
+        store.save_session(&crate::storage::test::session(
+            "captured-session",
+            &workspace.path().to_string_lossy(),
+        ))?;
         let before_text = b"pub fn saved() { previous(); }\n";
         let after_text = b"pub fn saved() { updated(); }\n";
         let before = record("before", workspace.path(), store.objects.put(before_text)?);
@@ -220,7 +241,11 @@ mod tests {
                 .unwrap_err()
                 .contains("complete captured sources are unavailable")
         );
-        let malformed = capture(data.path(), Some(&checkpoint), "invalid saved patch".to_owned());
+        let malformed = capture(
+            data.path(),
+            Some(&checkpoint),
+            "invalid saved patch".to_owned(),
+        );
         assert_eq!(malformed.text.as_str(), "invalid saved patch");
         assert!(malformed.file.is_empty() && malformed.diagnostic.is_some());
         Ok(())

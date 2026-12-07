@@ -19,15 +19,32 @@ struct Observation {
 
 impl SqliteStore {
     /// Preserve a report under the same attempt that accepted it in memory.
-    pub(in crate::storage) fn save_event_usage_report(&mut self, exchange: &Exchange, mutation: &UsageMutation) -> Result<()> {
+    pub(in crate::storage) fn save_event_usage_report(
+        &mut self,
+        exchange: &Exchange,
+        mutation: &UsageMutation,
+    ) -> Result<()> {
         let owner = addressed_owner(&exchange.session_id, mutation.address())?;
-        ensure!(owner.exchange_id == exchange.id, "usage changed its owning exchange");
+        ensure!(
+            owner.exchange_id == exchange.id,
+            "usage changed its owning exchange"
+        );
         let (_, predecessor, report) = mutation.record();
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = latest(&transaction, owner, report)?.map(|(_, observation)| observation.report);
-        ensure!(current.as_ref() == predecessor || current.as_ref() == Some(report),
-            "usage report changed its durable predecessor");
-        retain(&transaction, owner, report, exchange.metrics.observed_elapsed_ms)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current =
+            latest(&transaction, owner, report)?.map(|(_, observation)| observation.report);
+        ensure!(
+            current.as_ref() == predecessor || current.as_ref() == Some(report),
+            "usage report changed its durable predecessor"
+        );
+        retain(
+            &transaction,
+            owner,
+            report,
+            exchange.metrics.observed_elapsed_ms,
+        )?;
         if exchange.is_finished() {
             super::exchange_summary::refresh_parent(&transaction, owner.exchange_id)?;
         }
@@ -43,10 +60,16 @@ impl SqliteStore {
         self.read_snapshot(|| {
             let owns_exchange: bool = self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2)",
-                params![exchange_id, session_id], |row| row.get(0),
+                params![exchange_id, session_id],
+                |row| row.get(0),
             )?;
             ensure!(owns_exchange, "previous exchange disappeared");
-            Ok(ExchangeMetrics::following(&ledger(&self.connection, session_id, exchange_id, i64::MAX)?))
+            Ok(ExchangeMetrics::following(&ledger(
+                &self.connection,
+                session_id,
+                exchange_id,
+                i64::MAX,
+            )?))
         })
     }
 
@@ -57,7 +80,9 @@ impl SqliteStore {
         report: &TurnUsageReport,
     ) -> Result<SettledUsage> {
         let owner = addressed_owner(session_id, address)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if owner.native_started_at(&transaction)?.is_none()
             || owner.retained_finish(&transaction)?.is_none()
         {
@@ -71,7 +96,8 @@ impl SqliteStore {
             "SELECT count(DISTINCT turn_id) FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'turn_timing'
                AND json_extract(details, '$.native_started_at_ms') IS NOT NULL",
-            params![session_id, owner.exchange_id], |row| row.get(0),
+            params![session_id, owner.exchange_id],
+            |row| row.get(0),
         )?;
         let elapsed_ms = metrics.observed_elapsed_ms;
         retain(&transaction, owner, mutation.record().2, elapsed_ms)?;
@@ -93,12 +119,15 @@ pub(super) fn retain_baseline(connection: &Connection, exchange: &Exchange) -> R
         return Ok(());
     }
     let details = serde_json::to_string(baseline)?;
-    let previous: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+    let previous: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
          AND kind IN ('exchange_accounting_baseline', 'turn_usage', 'turn_collected')
          AND kind = 'exchange_accounting_baseline'",
-        params![exchange.session_id, exchange.id], |row| row.get(0),
-    ).optional()?;
+            params![exchange.session_id, exchange.id],
+            |row| row.get(0),
+        )
+        .optional()?;
     if let Some(previous) = previous {
         ensure!(previous == details, "exchange accounting baseline changed");
         return Ok(());
@@ -106,13 +135,23 @@ pub(super) fn retain_baseline(connection: &Connection, exchange: &Exchange) -> R
     connection.execute(
         "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, 'exchange_accounting_baseline', ?3, ?4)",
-        params![exchange.session_id, exchange.id, exchange.created_at_ms, details],
+        params![
+            exchange.session_id,
+            exchange.id,
+            exchange.created_at_ms,
+            details
+        ],
     )?;
     Ok(())
 }
 
 /// Rebuild the exchange's ordered accounting through an inclusive history boundary.
-pub(super) fn ledger(connection: &Connection, session_id: &str, exchange_id: &str, cutoff: i64) -> Result<ExchangeMetrics> {
+pub(super) fn ledger(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: &str,
+    cutoff: i64,
+) -> Result<ExchangeMetrics> {
     let mut statement = connection.prepare_cached(
         "SELECT kind, turn_id, details FROM session_event
          WHERE exchange_id = ?1 AND session_id = ?2 AND event_id <= ?3
@@ -147,7 +186,9 @@ pub(super) fn ledger(connection: &Connection, session_id: &str, exchange_id: &st
         } else {
             let receipt: CompletedTurn = serde_json::from_str(&details)?;
             let completion = metrics.prepare_usage_completion(&address, receipt.result())?;
-            metrics.project_usage_completion(&completion).context("accounting lost its prepared completion")?;
+            metrics
+                .project_usage_completion(&completion)
+                .context("accounting lost its prepared completion")?;
         }
     }
     Ok(metrics)
@@ -163,7 +204,10 @@ pub(super) fn retain(
     incoming: &TurnUsageReport,
     elapsed_ms: u64,
 ) -> Result<i64> {
-    ensure!(!connection.is_autocommit(), "turn usage requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "turn usage requires a transaction"
+    );
     let report_id = incoming.report_id().as_str();
     let previous = latest(connection, owner, incoming)?;
     let observation = if let Some((event_id, mut observation)) = previous {
@@ -173,7 +217,10 @@ pub(super) fn retain(
         observation.elapsed_ms = observation.elapsed_ms.max(elapsed_ms);
         observation
     } else {
-        Observation { report: incoming.clone(), elapsed_ms }
+        Observation {
+            report: incoming.clone(),
+            elapsed_ms,
+        }
     };
     connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
@@ -185,15 +232,27 @@ pub(super) fn retain(
     ).optional()?.context("usage report has no admitted turn")
 }
 
-fn latest(connection: &Connection, owner: TurnOwner<'_>, report: &TurnUsageReport) -> Result<Option<(i64, Observation)>> {
-    let row: Option<(i64, String)> = connection.query_row(
-        "SELECT event_id, details FROM session_event WHERE turn_id = ?1 AND item_id = ?2
+fn latest(
+    connection: &Connection,
+    owner: TurnOwner<'_>,
+    report: &TurnUsageReport,
+) -> Result<Option<(i64, Observation)>> {
+    let row: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT event_id, details FROM session_event WHERE turn_id = ?1 AND item_id = ?2
              AND session_id = ?3 AND exchange_id = ?4 AND kind = 'turn_usage'
          ORDER BY event_id DESC LIMIT 1",
-        params![owner.turn_id, report.report_id().as_str(), owner.session_id, owner.exchange_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    row.map(|(id, details)| Ok((id, serde_json::from_str(&details)?))).transpose()
+            params![
+                owner.turn_id,
+                report.report_id().as_str(),
+                owner.session_id,
+                owner.exchange_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, details)| Ok((id, serde_json::from_str(&details)?)))
+        .transpose()
 }
 
 /// Read one version of each report for the selected turn through an inclusive cutoff.
@@ -213,7 +272,12 @@ pub(super) fn reports(
              )
          ORDER BY report.item_id",
     )?;
-    let mut rows = statement.query(params![owner.turn_id, owner.session_id, owner.exchange_id, cutoff])?;
+    let mut rows = statement.query(params![
+        owner.turn_id,
+        owner.session_id,
+        owner.exchange_id,
+        cutoff
+    ])?;
     let mut reports = Vec::new();
     while let Some(row) = rows.next()? {
         let observation: Observation = serde_json::from_str(&row.get::<_, String>(0)?)?;
@@ -228,8 +292,8 @@ mod tests {
 
     use crate::exchange::ExchangeState;
 
-    use super::*;
     use super::super::exchange::ExchangeOwner;
+    use super::*;
 
     #[test]
     fn report_merges_complementary_native_evidence_within_its_visibility_cutoff() -> Result<()> {
@@ -241,9 +305,16 @@ mod tests {
              VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1)",
             [],
         )?;
-        ExchangeOwner { session_id: "source", exchange_id: "exchange" }
-            .open(&transaction, 1, ExchangeState::Running)?;
-        let owner = TurnOwner { session_id: "source", exchange_id: "exchange", turn_id: "turn" };
+        ExchangeOwner {
+            session_id: "source",
+            exchange_id: "exchange",
+        }
+        .open(&transaction, 1, ExchangeState::Running)?;
+        let owner = TurnOwner {
+            session_id: "source",
+            exchange_id: "exchange",
+            turn_id: "turn",
+        };
         owner.request(&transaction, 2)?;
         let id = UsageReportId::new("report")?;
         let timing = TurnUsageReport::timing(id.clone(), 3, 4);
@@ -257,7 +328,11 @@ mod tests {
         let mut combined = timing;
         combined.merge(&interval)?;
         assert_eq!(reports(&transaction, owner, i64::MAX)?, [combined]);
-        assert_eq!(ledger(&transaction, owner.session_id, owner.exchange_id, i64::MAX)?.observed_elapsed_ms, 3);
+        assert_eq!(
+            ledger(&transaction, owner.session_id, owner.exchange_id, i64::MAX)?
+                .observed_elapsed_ms,
+            3
+        );
         Ok(())
     }
 }

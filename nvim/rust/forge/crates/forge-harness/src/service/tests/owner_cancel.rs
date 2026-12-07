@@ -475,7 +475,8 @@ impl SlowCollectionFixture {
                 .into_iter()
                 .find(|exchange| {
                     exchange.turn.iter().any(|turn| {
-                        turn.usage().is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
+                        turn.usage()
+                            .is_some_and(|usage| usage.input == Some(ECHO_INPUT_TOKENS))
                     })
                 })
                 .map(|exchange| exchange.id);
@@ -746,56 +747,101 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     fixture.submit("Keep this exchange")?;
     super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
     let control = fixture.control()?;
-    let previous = control.dispatch(&fixture.session, MockResponseCommand::History).await?;
+    let previous = control
+        .dispatch(&fixture.session, MockResponseCommand::History)
+        .await?;
     let hold = if activity == OpeningActivity::ReasoningWithSteer {
-        let armed = control.dispatch(&fixture.session, MockResponseCommand::Hold {
-            mode: None, any_session: false,
-        }).await?;
-        Some(armed["id"].as_str().context("missing opening hold")?.to_owned())
+        let armed = control
+            .dispatch(
+                &fixture.session,
+                MockResponseCommand::Hold {
+                    mode: None,
+                    any_session: false,
+                },
+            )
+            .await?;
+        Some(
+            armed["id"]
+                .as_str()
+                .context("missing opening hold")?
+                .to_owned(),
+        )
     } else {
         None
     };
     let boundary = TestHoldId::new("after-reasoning")?;
-    control.dispatch(&fixture.session, MockResponseCommand::Script {
-        script: TestPromptScript {
-            acceptance: TestInputAcceptance::BeforeResponse,
-            steps: vec![
-                TestPromptStep::Message {
-                    content: if reasoning_only {
-                        TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary)
-                    } else {
-                        TestMessageContent::Commentary
-                    },
-                    text: "Thinking through the request".into(),
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: TestInputAcceptance::BeforeResponse,
+                    steps: vec![
+                        TestPromptStep::Message {
+                            content: if reasoning_only {
+                                TestMessageContent::Reasoning(
+                                    forge_provider_api::ReasoningKind::Summary,
+                                )
+                            } else {
+                                TestMessageContent::Commentary
+                            },
+                            text: "Thinking through the request".into(),
+                        },
+                        TestPromptStep::Barrier {
+                            id: boundary.clone(),
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Completed,
                 },
-                TestPromptStep::Barrier { id: boundary.clone() },
-            ],
-            terminal: TestPromptTerminal::Completed,
-        },
-    }).await?;
-    let revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
-    fixture.controller.input_request(
-        Request { id: 801, method: "session.input.apply".into(), params: json!({
-            "id": "rewound-opening",
-            "control_revision": revision,
-            "action": {"kind": "submit", "message": {
-                "id": "rewound-opening", "text": "Return this draft", "intent": "auto"
-            }}
-        }) },
-        crate::protocol::RuntimeMethod::SessionInputApply,
-        &fixture.sink,
-    ).await?;
+            },
+        )
+        .await?;
+    let revision = fixture
+        .controller
+        .coordinator
+        .submissions
+        .snapshot()?
+        .control_revision;
+    fixture
+        .controller
+        .input_request(
+            Request {
+                id: 801,
+                method: "session.input.apply".into(),
+                params: json!({
+                    "id": "rewound-opening",
+                    "control_revision": revision,
+                    "action": {"kind": "submit", "message": {
+                        "id": "rewound-opening", "text": "Return this draft", "intent": "auto"
+                    }}
+                }),
+            },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &fixture.sink,
+        )
+        .await?;
     let mut drafts = vec![json!({"text": "Return this draft", "attachments": []})];
     if let Some(hold) = hold {
-        control.dispatch(&fixture.session, MockResponseCommand::Wait { id: hold.clone() }).await?;
+        control
+            .dispatch(
+                &fixture.session,
+                MockResponseCommand::Wait { id: hold.clone() },
+            )
+            .await?;
         let file = fixture.root.path().join("opening-steer.txt");
         std::fs::write(&file, "Remember this file")?;
         let text = "Open [File #0]";
-        let mut attachment = crate::attachment::Attachment::import(&fixture.controller.data_root, &file)?
-            .selection(0)?;
+        let mut attachment =
+            crate::attachment::Attachment::import(&fixture.controller.data_root, &file)?
+                .selection(0)?;
         attachment.start = "Open ".len();
         attachment.end += attachment.start;
-        let revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
+        let revision = fixture
+            .controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .control_revision;
         fixture.controller.input_request(
             Request { id: 803, method: "session.input.apply".into(), params: json!({
                 "id": "opening-steer",
@@ -808,23 +854,38 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             &fixture.sink,
         ).await?;
         while !fixture.exchanges()?.iter().any(|exchange| {
-            exchange.awaiting_inputs().any(|input| input.id == "opening-steer")
+            exchange
+                .awaiting_inputs()
+                .any(|input| input.id == "opening-steer")
         }) {
             tokio::task::yield_now().await;
         }
-        control.dispatch(&fixture.session, MockResponseCommand::Release { id: hold }).await?;
+        control
+            .dispatch(&fixture.session, MockResponseCommand::Release { id: hold })
+            .await?;
         drafts.push(json!({"text": text, "attachments": [attachment]}));
     }
-    control.dispatch(&fixture.session, MockResponseCommand::Wait {
-        id: boundary.into(),
-    }).await?;
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Wait {
+                id: boundary.into(),
+            },
+        )
+        .await?;
     let target = loop {
         if let Some(exchange) = fixture.exchanges()?.into_iter().nth(1)
-            && exchange.turn.iter().flat_map(|turn| turn.messages())
-                .any(|message| message.kind() == if reasoning_only {
-                    crate::turn::MessageKind::ReasoningSummary
-                } else {
-                    crate::turn::MessageKind::Assistant
+            && exchange
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
+                .any(|message| {
+                    message.kind()
+                        == if reasoning_only {
+                            crate::turn::MessageKind::ReasoningSummary
+                        } else {
+                            crate::turn::MessageKind::Assistant
+                        }
                 })
         {
             break exchange.id;
@@ -839,11 +900,23 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
     };
     let stop = super::super::cancellation::apply(&fixture.controller, &request, &sink);
     if activity == OpeningActivity::RewindRejected {
-        let held = control.dispatch(&fixture.session, MockResponseCommand::HoldRewind).await?;
-        let id = held["id"].as_str().context("missing native rewind hold")?.to_owned();
+        let held = control
+            .dispatch(&fixture.session, MockResponseCommand::HoldRewind)
+            .await?;
+        let id = held["id"]
+            .as_str()
+            .context("missing native rewind hold")?
+            .to_owned();
         let (stopped, refused) = tokio::join!(stop, async {
-            control.dispatch(&fixture.session, MockResponseCommand::Wait { id: id.clone() }).await?;
-            control.dispatch(&fixture.session, MockResponseCommand::Cancel { id }).await
+            control
+                .dispatch(
+                    &fixture.session,
+                    MockResponseCommand::Wait { id: id.clone() },
+                )
+                .await?;
+            control
+                .dispatch(&fixture.session, MockResponseCommand::Cancel { id })
+                .await
         });
         refused?;
         stopped?;
@@ -857,16 +930,30 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             break value;
         }
     };
-    let exchange = fixture.exchanges()?.into_iter().find(|exchange| exchange.id == target)
+    let exchange = fixture
+        .exchanges()?
+        .into_iter()
+        .find(|exchange| exchange.id == target)
         .context("Stop lost the stopped exchange record")?;
-    if matches!(activity, OpeningActivity::Reasoning | OpeningActivity::ReasoningWithSteer) {
+    if matches!(
+        activity,
+        OpeningActivity::Reasoning | OpeningActivity::ReasoningWithSteer
+    ) {
         assert_eq!(response["result"]["restored_drafts"], json!(drafts));
-        assert_eq!(exchange.disposition(), crate::exchange::HistoryDisposition::RolledBack);
-        let native = control.dispatch(&fixture.session, MockResponseCommand::History).await?;
+        assert_eq!(
+            exchange.disposition(),
+            crate::exchange::HistoryDisposition::RolledBack
+        );
+        let native = control
+            .dispatch(&fixture.session, MockResponseCommand::History)
+            .await?;
         assert_eq!(native["checkpoints"], previous["checkpoints"]);
     } else {
         assert_eq!(exchange.state(), crate::exchange::ExchangeState::Cancelled);
-        assert_eq!(exchange.disposition(), crate::exchange::HistoryDisposition::Current);
+        assert_eq!(
+            exchange.disposition(),
+            crate::exchange::HistoryDisposition::Current
+        );
         assert!(response["result"]["restored_drafts"].is_null());
     }
     fixture.finish().await
@@ -1183,7 +1270,10 @@ async fn a_stop_whose_interrupt_fails_reports_it_and_allows_new_input() -> Resul
             snapshot.suspended,
             "Stop acknowledged with the queue still running"
         );
-        let stop = snapshot.control_operation_id.as_deref().context("Stop control receipt missing")?;
+        let stop = snapshot
+            .control_operation_id
+            .as_deref()
+            .context("Stop control receipt missing")?;
         ensure!(
             snapshot.restored_stop_drafts(stop).any(|message| {
                 message.text == "First prompt"
@@ -1292,7 +1382,10 @@ async fn idle_cancel_restores_a_held_follow_up() -> Result<()> {
     let snapshot = input.snapshot()?;
     assert!(!snapshot.suspended);
     assert!(snapshot.messages.iter().all(InputMessage::is_stop_return));
-    let restored = snapshot.restored_stop_drafts("idle-cancel").next().context("missing held draft")?;
+    let restored = snapshot
+        .restored_stop_drafts("idle-cancel")
+        .next()
+        .context("missing held draft")?;
     assert_eq!(restored.source_prompt(), Some("held"));
     let response = loop {
         let frame = output.recv().await?.context("missing Stop response")?;
@@ -1372,7 +1465,11 @@ impl MockOwnerFixture {
         self.submit_with_attachments(text, Vec::new())
     }
 
-    fn submit_with_attachments(&self, text: &str, attachments: Vec<crate::attachment::AttachmentSelection>) -> Result<()> {
+    fn submit_with_attachments(
+        &self,
+        text: &str,
+        attachments: Vec<crate::attachment::AttachmentSelection>,
+    ) -> Result<()> {
         use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
         self.controller
             .coordinator
@@ -1386,7 +1483,10 @@ impl MockOwnerFixture {
                         id: "prompt".into(),
                         text: text.into(),
                         purpose: crate::input::InputPurpose::User,
-                        attachments: attachments.into_iter().map(|attachment| json!(attachment)).collect(),
+                        attachments: attachments
+                            .into_iter()
+                            .map(|attachment| json!(attachment))
+                            .collect(),
                         config: None,
                         intent: InputIntent::Auto,
                     })),
@@ -1442,14 +1542,14 @@ impl MockOwnerFixture {
             }
             let parked = self.controller.agent_coordinator.active_count() == 1
                 && exchanges.first().is_some_and(|exchange| {
-                        // The stored child wait is the parked state. A finished turn alone
-                        // precedes it, and a command admitted in between meets a turn that is
-                        // completing, not one that waits for its children.
-                        exchange.metrics.waiting_for_agent()
-                            && exchange.turn.last().is_some_and(|turn| {
-                                matches!(turn.state(), crate::turn::TurnState::Finished { .. })
-                            })
-                    });
+                    // The stored child wait is the parked state. A finished turn alone
+                    // precedes it, and a command admitted in between meets a turn that is
+                    // completing, not one that waits for its children.
+                    exchange.metrics.waiting_for_agent()
+                        && exchange.turn.last().is_some_and(|turn| {
+                            matches!(turn.state(), crate::turn::TurnState::Finished { .. })
+                        })
+                });
             if parked {
                 return Ok(());
             }
@@ -1617,34 +1717,67 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
 #[tokio::test]
 async fn idle_write_scope_skips_native_configuration() -> Result<()> {
     let fixture = MockOwnerFixture::start("idle-write-scope").await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     fixture.controller.start_provider(&fixture.sink).await;
     let command = write_scope_command("idle-write-toggle")?;
-    fixture.controller.exchange_owner.execute_identified(command, fixture.sink.clone()).await?;
+    fixture
+        .controller
+        .exchange_owner
+        .execute_identified(command, fixture.sink.clone())
+        .await?;
     assert_eq!(
-        fixture.controller.observer.snapshot()?.session.access.write_access,
+        fixture
+            .controller
+            .observer
+            .snapshot()?
+            .session
+            .access
+            .write_access,
         crate::session::WriteScope::Off,
     );
     for change in ["enable-workspace", "toggle-off-again", "enable-again"] {
-        fixture.controller.exchange_owner.execute_identified(write_scope_command(change)?, fixture.sink.clone()).await?;
+        fixture
+            .controller
+            .exchange_owner
+            .execute_identified(write_scope_command(change)?, fixture.sink.clone())
+            .await?;
     }
     let mut session = fixture.controller.observer.snapshot()?.session;
-    assert_eq!(session.access.write_access, crate::session::WriteScope::Workspace);
+    assert_eq!(
+        session.access.write_access,
+        crate::session::WriteScope::Workspace
+    );
     let identity = session.provider_session_id.clone();
-    for write_access in [crate::session::WriteScope::Full, crate::session::WriteScope::Workspace] {
+    for write_access in [
+        crate::session::WriteScope::Full,
+        crate::session::WriteScope::Workspace,
+    ] {
         session.access.write_access = write_access;
         let mut settings = crate::settings::SettingsStore::open(&fixture.controller.data_root)?;
         let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
         let revision = settings.update(
-            snapshot.revision, crate::settings::SettingScope::Session, &session.workspace, &session.id,
-            &crate::settings::PortableSettings { access: Some(session.access.clone()), ..snapshot.desired },
+            snapshot.revision,
+            crate::settings::SettingScope::Session,
+            &session.workspace,
+            &session.id,
+            &crate::settings::PortableSettings {
+                access: Some(session.access.clone()),
+                ..snapshot.desired
+            },
         )?;
         let command = super::super::native_settings::decode_command(&Request {
             id: 2,
             method: "session.configure".into(),
             params: json!({"settings_revision":revision,"setting_fields":["access"]}),
         })?;
-        fixture.controller.exchange_owner.execute_identified(command, fixture.sink.clone()).await?;
+        fixture
+            .controller
+            .exchange_owner
+            .execute_identified(command, fixture.sink.clone())
+            .await?;
         let committed = fixture.controller.observer.snapshot()?.session;
         assert_eq!(committed.access.write_access, write_access);
         assert_eq!(committed.provider_session_id, identity);
@@ -1660,7 +1793,11 @@ async fn idle_write_scope_skips_native_configuration() -> Result<()> {
         method: "session.configure".into(),
         params: json!({"access":session.access}),
     })?;
-    fixture.controller.exchange_owner.execute_identified(mixed, fixture.sink.clone()).await?;
+    fixture
+        .controller
+        .exchange_owner
+        .execute_identified(mixed, fixture.sink.clone())
+        .await?;
     assert!(fixture.trace()?.contains("settings_reconcile_completed"));
     fixture.finish().await
 }
@@ -1685,7 +1822,10 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
     let (checks, finish_check) = crate::checks::owner::test_support::held_worker(broker.checks());
     let controller = SessionController::with_check_runs(broker, checks).await?;
     let fixture = MockOwnerFixture::attach(root, controller).await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     fixture.hold_running_turn().await?;
 
     let change = tokio::time::timeout(
@@ -1696,20 +1836,34 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
         ),
     )
     .await;
-    let write_access = fixture.controller.observer.snapshot()?.session.access.write_access;
+    let write_access = fixture
+        .controller
+        .observer
+        .snapshot()?
+        .session
+        .access
+        .write_access;
     let replay_accepted = fixture.trace()?.contains("write_scope_replay_accepted");
-    assert!(finish_check.send(()).is_ok(), "the check stopped before collection");
+    assert!(
+        finish_check.send(()).is_ok(),
+        "the check stopped before collection"
+    );
     fixture.finish().await?;
 
     use crate::exchange::command::{CommandOutcome, ConfigurationOutcome, InvocationDisposition};
     assert!(matches!(
-        change.context("the write-scope restart waited for the independent check")??.outcome,
+        change
+            .context("the write-scope restart waited for the independent check")??
+            .outcome,
         CommandOutcome::Configured(ConfigurationOutcome::ExecutionPolicy {
             disposition: InvocationDisposition::COMMITTED,
         })
     ));
     assert_eq!(write_access, crate::session::WriteScope::Off);
-    assert!(replay_accepted, "the provider did not accept the replacement");
+    assert!(
+        replay_accepted,
+        "the provider did not accept the replacement"
+    );
     Ok(())
 }
 
@@ -1717,41 +1871,70 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
 #[tokio::test]
 async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
-    use forge_provider_api::testing::{TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent};
+    use forge_provider_api::testing::{
+        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent,
+    };
 
     let fixture = MockOwnerFixture::start("active-write-scope").await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     let control = fixture.control()?;
     let written = fixture.root.path().join("written.txt");
     let path = written.to_string_lossy().into_owned();
     let tool = forge_provider_api::ItemId::new("in-flight")?;
-    control.dispatch(&fixture.session, MockResponseCommand::Script {
-        script: TestPromptScript {
-            acceptance: Default::default(),
-            steps: vec![
-                TestPromptStep::FileWrite { path: path.clone(), text: "first".into() },
-                TestPromptStep::ToolEvent {
-                    id: tool.clone(),
-                    event: TestToolEvent::Announced { descriptor: forge_provider_api::ToolDescriptor {
-                        name: "fixture_tool".into(), title: "Approved operation".into(),
-                        semantics: Default::default(),
-                        arguments: forge_provider_api::InspectableArguments::new(json!({})),
-                    } },
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![
+                        TestPromptStep::FileWrite {
+                            path: path.clone(),
+                            text: "first".into(),
+                        },
+                        TestPromptStep::ToolEvent {
+                            id: tool.clone(),
+                            event: TestToolEvent::Announced {
+                                descriptor: forge_provider_api::ToolDescriptor {
+                                    name: "fixture_tool".into(),
+                                    title: "Approved operation".into(),
+                                    semantics: Default::default(),
+                                    arguments: forge_provider_api::InspectableArguments::new(
+                                        json!({}),
+                                    ),
+                                },
+                            },
+                        },
+                        TestPromptStep::ToolEvent {
+                            id: tool.clone(),
+                            event: TestToolEvent::ExecutionStarted,
+                        },
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("while-tool-runs")?,
+                        },
+                        TestPromptStep::ToolEvent {
+                            id: tool.clone(),
+                            event: TestToolEvent::Completed {
+                                outcome: forge_provider_api::ToolOutcome::Succeeded,
+                            },
+                        },
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("after-tool")?,
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Completed,
                 },
-                TestPromptStep::ToolEvent { id: tool.clone(), event: TestToolEvent::ExecutionStarted },
-                TestPromptStep::Barrier { id: TestHoldId::new("while-tool-runs")? },
-                TestPromptStep::ToolEvent {
-                    id: tool.clone(),
-                    event: TestToolEvent::Completed { outcome: forge_provider_api::ToolOutcome::Succeeded },
-                },
-                TestPromptStep::Barrier { id: TestHoldId::new("after-tool")? },
-            ],
-            terminal: TestPromptTerminal::Completed,
-        },
-    }).await?;
+            },
+        )
+        .await?;
     let attachment = fixture.root.path().join("input.txt");
     std::fs::write(&attachment, "attached evidence")?;
-    let attachment = crate::attachment::Attachment::import(&fixture.controller.data_root, &attachment)?.selection(1)?;
+    let attachment =
+        crate::attachment::Attachment::import(&fixture.controller.data_root, &attachment)?
+            .selection(1)?;
     let retained = crate::attachment::resolve_selections(
         &fixture.controller.data_root,
         vec![attachment.clone()],
@@ -1763,13 +1946,22 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         retained.prepare(forge_provider_api::input::ImageAttachmentDelivery::RetainedPath)?;
     let original = format!("{} Keep my original request", attachment.label);
     fixture.submit_with_attachments(&original, vec![attachment])?;
-    control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "while-tool-runs".into() }).await?;
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Wait {
+                id: "while-tool-runs".into(),
+            },
+        )
+        .await?;
     // The adapter barrier follows enqueueing. Wait for the owning turn to apply the start.
     let address = loop {
         if let Some(exchange) = fixture.exchanges()?.first()
             && let Some(turn) = exchange.turn.first()
             && exchange.tool_history_records().any(|(turn_id, call, _)| {
-                turn_id == turn.id() && call.id == tool.as_str() && call.started_at_ms.is_some()
+                turn_id == turn.id()
+                    && call.id == tool.as_str()
+                    && call.started_at_ms.is_some()
                     && call.state() == crate::turn::ToolState::Running
             })
         {
@@ -1777,44 +1969,113 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         }
         tokio::task::yield_now().await;
     };
-    let watchdog = fixture.controller.observer.session_events().tool_watchdog(&address.scope)?
+    let watchdog = fixture
+        .controller
+        .observer
+        .session_events()
+        .tool_watchdog(&address.scope)?
         .context("running turn has no tool watchdog")?;
-    control.dispatch(&fixture.session, MockResponseCommand::Script {
-        script: TestPromptScript {
-            acceptance: Default::default(),
-            steps: vec![TestPromptStep::Barrier { id: TestHoldId::new("replacement-admitted")? }],
-            terminal: TestPromptTerminal::Completed,
-        },
-    }).await?;
-    let mut change = Box::pin(fixture.controller.exchange_owner
-        .execute_identified(write_scope_command("active-write-toggle")?, fixture.sink.clone()));
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![TestPromptStep::Barrier {
+                        id: TestHoldId::new("replacement-admitted")?,
+                    }],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    let mut change = Box::pin(fixture.controller.exchange_owner.execute_identified(
+        write_scope_command("active-write-toggle")?,
+        fixture.sink.clone(),
+    ));
     loop {
         if let std::task::Poll::Ready(result) = futures_util::poll!(change.as_mut()) {
             anyhow::bail!("policy finished before the admitted tool settled: {result:?}");
         }
-        if watchdog.permission_call(&address.scope, &forge_provider_api::permissions::PermissionSubject::Unattached)?.is_none() {
+        if watchdog
+            .permission_call(
+                &address.scope,
+                &forge_provider_api::permissions::PermissionSubject::Unattached,
+            )?
+            .is_none()
+        {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Workspace);
-    control.dispatch(&fixture.session, MockResponseCommand::Release { id: "while-tool-runs".into() }).await?;
-    let pending = control.dispatch(&fixture.session, MockResponseCommand::Wait { id: "replacement-admitted".into() })
-        .await.context("the write-scope replacement did not reach the provider")?;
+    assert_eq!(
+        fixture
+            .controller
+            .observer
+            .snapshot()?
+            .session
+            .access
+            .write_access,
+        crate::session::WriteScope::Workspace
+    );
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Release {
+                id: "while-tool-runs".into(),
+            },
+        )
+        .await?;
+    let pending = control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Wait {
+                id: "replacement-admitted".into(),
+            },
+        )
+        .await
+        .context("the write-scope replacement did not reach the provider")?;
     let prompt = pending["prompt"].as_str().context("replacement prompt")?;
-    assert!(prompt.contains(&original) && prompt.contains(&expected_attachment.context), "{prompt}");
-    assert_eq!(std::fs::read_to_string(expected_attachment.path)?, "attached evidence");
+    assert!(
+        prompt.contains(&original) && prompt.contains(&expected_attachment.context),
+        "{prompt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_attachment.path)?,
+        "attached evidence"
+    );
     change.await?;
-    control.dispatch(&fixture.session, MockResponseCommand::Release { id: "replacement-admitted".into() }).await?;
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Release {
+                id: "replacement-admitted".into(),
+            },
+        )
+        .await?;
     super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
     let exchanges = fixture.exchanges()?;
     assert_eq!(exchanges.len(), 1);
     let exchange = &exchanges[0];
     assert_eq!(exchange.prompt, original);
-    assert_eq!(exchange.turn.iter().map(crate::turn::Turn::access_label).collect::<Vec<_>>(), [Some("rxw"), Some("rx")]);
-    assert!(exchange.tool_history_records().any(|(_, tool, _)| tool.state() == crate::turn::ToolState::Completed));
+    assert_eq!(
+        exchange
+            .turn
+            .iter()
+            .map(crate::turn::Turn::access_label)
+            .collect::<Vec<_>>(),
+        [Some("rxw"), Some("rx")]
+    );
+    assert!(
+        exchange
+            .tool_history_records()
+            .any(|(_, tool, _)| tool.state() == crate::turn::ToolState::Completed)
+    );
     assert_eq!(std::fs::read_to_string(written)?, "first");
-    let input = fixture.controller.submission_store.latest_input(&fixture.session, "prompt")?
+    let input = fixture
+        .controller
+        .submission_store
+        .latest_input(&fixture.session, "prompt")?
         .context("original accepted input did not retain its attachment")?;
     assert_eq!(input.attachments().len(), 1);
     let trace = fixture.trace()?;
@@ -1822,8 +2083,12 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
     for line in trace.lines() {
         let event: serde_json::Value = serde_json::from_str(line)?;
         if event["event"] == "exchange.dispatch.confirmed" {
-            bindings.push(event["payload"]["binding_id"].as_str()
-                .context("dispatch confirmation has no native binding")?.to_owned());
+            bindings.push(
+                event["payload"]["binding_id"]
+                    .as_str()
+                    .context("dispatch confirmation has no native binding")?
+                    .to_owned(),
+            );
         }
     }
     let [original_binding, replacement_binding] = bindings.as_slice() else {
@@ -1843,23 +2108,46 @@ async fn write_scope_reports_a_replay_rejected_before_dispatch() -> Result<()> {
     use forge_provider_api::testing::{TestPromptScript, TestPromptTerminal};
 
     let fixture = MockOwnerFixture::start("write-scope-replay-rejected").await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     fixture.hold_running_turn().await?;
-    fixture.control()?.dispatch(&fixture.session, MockResponseCommand::Script {
-        script: TestPromptScript {
-            acceptance: Default::default(),
-            steps: Vec::new(),
-            terminal: TestPromptTerminal::RejectedBeforeDispatch(
-                forge_provider_api::ProviderFailureKind::Rejected,
-            ),
-        },
-    }).await?;
+    fixture
+        .control()?
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: Vec::new(),
+                    terminal: TestPromptTerminal::RejectedBeforeDispatch(
+                        forge_provider_api::ProviderFailureKind::Rejected,
+                    ),
+                },
+            },
+        )
+        .await?;
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        fixture.controller.exchange_owner.execute_identified(write_scope_command("reject-replay")?, fixture.sink.clone()),
-    ).await.with_context(|| fixture.trace().unwrap_or_default())?;
+        fixture
+            .controller
+            .exchange_owner
+            .execute_identified(write_scope_command("reject-replay")?, fixture.sink.clone()),
+    )
+    .await
+    .with_context(|| fixture.trace().unwrap_or_default())?;
     assert!(result?.outcome.configuration_resume_failed());
-    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Off);
+    assert_eq!(
+        fixture
+            .controller
+            .observer
+            .snapshot()?
+            .session
+            .access
+            .write_access,
+        crate::session::WriteScope::Off
+    );
     tokio::time::timeout(
         Duration::from_secs(2),
         super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1),
@@ -1878,10 +2166,14 @@ async fn queued_input_records_write_scope_at_dispatch() -> Result<()> {
     queue.suspend(true, None)?;
     fixture.submit("Queued before the write change")?;
     assert!(queue.snapshot()?.suspended);
-    fixture.controller.exchange_owner.execute_identified(
-        write_scope_command("before-dispatch")?,
-        fixture.sink.clone(),
-    ).await?;
+    fixture
+        .controller
+        .exchange_owner
+        .execute_identified(
+            write_scope_command("before-dispatch")?,
+            fixture.sink.clone(),
+        )
+        .await?;
     assert!(fixture.exchanges()?.is_empty());
     queue.suspend(false, None)?;
     super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
@@ -1911,10 +2203,25 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         )?;
     }
     fixture.hold_running_turn().await?;
-    let result = fixture.controller.exchange_owner
-        .execute_identified(write_scope_command("reject-write-scope")?, fixture.sink.clone()).await;
+    let result = fixture
+        .controller
+        .exchange_owner
+        .execute_identified(
+            write_scope_command("reject-write-scope")?,
+            fixture.sink.clone(),
+        )
+        .await;
     assert!(result.is_err(), "{result:?}");
-    assert_eq!(fixture.controller.observer.snapshot()?.session.access.write_access, crate::session::WriteScope::Workspace);
+    assert_eq!(
+        fixture
+            .controller
+            .observer
+            .snapshot()?
+            .session
+            .access
+            .write_access,
+        crate::session::WriteScope::Workspace
+    );
     assert_eq!(fixture.exchanges()?[0].turn.len(), 1);
     fixture.finish().await
 }
@@ -1939,7 +2246,9 @@ async fn stop_supersedes_write_scope_collection_before_replay() -> Result<()> {
     stop_during_settings_collection(write_scope_command("collect-to-toggle-writes")?).await
 }
 
-async fn stop_during_settings_collection(settings: crate::exchange::command::CommandRequest) -> Result<()> {
+async fn stop_during_settings_collection(
+    settings: crate::exchange::command::CommandRequest,
+) -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
 
     let fixture = MockOwnerFixture::start("stop-settings-collection").await?;
@@ -1978,10 +2287,19 @@ async fn stop_during_settings_collection(settings: crate::exchange::command::Com
     .await?;
     assert!(change.await?.is_err());
     let exchanges = fixture.exchanges()?;
-    assert_eq!(exchanges[0].state(), crate::exchange::ExchangeState::Cancelled);
+    assert_eq!(
+        exchanges[0].state(),
+        crate::exchange::ExchangeState::Cancelled
+    );
     assert_eq!(exchanges[0].turn.len(), 1);
     assert_eq!(
-        fixture.controller.observer.snapshot()?.session.access.write_access,
+        fixture
+            .controller
+            .observer
+            .snapshot()?
+            .session
+            .access
+            .write_access,
         crate::session::WriteScope::Workspace,
     );
     fixture.finish().await
@@ -2247,11 +2565,14 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
     assert!(owner.await.is_err_and(|error| error.is_cancelled()));
 
     let exchanges = fixture.reopen_history()?;
-    let recovered = exchanges.first().context("the exchange was lost on reopen")?;
+    let recovered = exchanges
+        .first()
+        .context("the exchange was lost on reopen")?;
     assert_eq!(recovered.id, pending.id);
     ensure!(
         recovered.state() == crate::exchange::ExchangeState::Cancelled
-            || recovered.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Cancelled),
+            || recovered.finalization_outcome()
+                == Some(crate::exchange::ExchangeOutcome::Cancelled),
         "the exchange the exit was stopping reopened with {:?}. {}",
         recovered.finalization_outcome(),
         exchange_summary(recovered)

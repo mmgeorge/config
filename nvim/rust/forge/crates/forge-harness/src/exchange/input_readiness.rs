@@ -1,7 +1,9 @@
 //! Select queued input from committed question and delivery facts without acquiring transport resources.
 
 use crate::{
-    input::{InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot, SteeringSelection},
+    input::{
+        InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot, SteeringSelection,
+    },
     question::QuestionController,
     task::command::SessionCommand,
 };
@@ -138,9 +140,16 @@ pub(crate) fn select_pending_input(
             SteeringSelection::Ready(index) => ready_input(input.messages.swap_remove(index)),
             SteeringSelection::Uncertain => Ok(PendingInput::Waiting),
             SteeringSelection::Empty if input.suspended => Ok(PendingInput::Waiting),
-            SteeringSelection::Empty if input.messages.iter().any(|message| {
-                !matches!(message.delivery(), InputDelivery::Delivering | InputDelivery::Accepted)
-            }) => Ok(PendingInput::WaitExecution),
+            SteeringSelection::Empty
+                if input.messages.iter().any(|message| {
+                    !matches!(
+                        message.delivery(),
+                        InputDelivery::Delivering | InputDelivery::Accepted
+                    )
+                }) =>
+            {
+                Ok(PendingInput::WaitExecution)
+            }
             SteeringSelection::Empty => Ok(PendingInput::Empty),
         };
     }
@@ -157,10 +166,11 @@ pub(crate) fn select_pending_input(
         .messages
         .into_iter()
         .filter(|message| {
-            !message.requires_explicit_stop_recovery() && !matches!(
-                message.delivery(),
-                InputDelivery::Delivering | InputDelivery::Accepted
-            )
+            !message.requires_explicit_stop_recovery()
+                && !matches!(
+                    message.delivery(),
+                    InputDelivery::Delivering | InputDelivery::Accepted
+                )
         })
         .collect();
     if suspended {
@@ -177,22 +187,31 @@ pub(crate) fn select_pending_input(
     let selected = pending
         .iter()
         .position(|message| {
-            (message.is_direct_prompt() && message.delivery() == InputDelivery::Queued && message.reservation().is_none())
+            (message.is_direct_prompt()
+                && message.delivery() == InputDelivery::Queued
+                && message.reservation().is_none())
                 || matches!(
-                message.purpose,
-                InputPurpose::Clarification { .. }
-                    | InputPurpose::Question { .. }
-                    | InputPurpose::QuestionContinuation { .. }
-                    | InputPurpose::ExplicitQuestionContinuation { .. }
-            )
+                    message.purpose,
+                    InputPurpose::Clarification { .. }
+                        | InputPurpose::Question { .. }
+                        | InputPurpose::QuestionContinuation { .. }
+                        | InputPurpose::ExplicitQuestionContinuation { .. }
+                )
         })
         .or_else(|| {
             pending.iter().position(|message| {
-                matches!(message.purpose, InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. })
-                    && message.delivery() == InputDelivery::Queued && message.reservation().is_none()
+                matches!(
+                    message.purpose,
+                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
+                ) && message.delivery() == InputDelivery::Queued
+                    && message.reservation().is_none()
             })
         })
-        .or_else(|| pending.iter().position(|message| matches!(message.purpose, InputPurpose::User)))
+        .or_else(|| {
+            pending
+                .iter()
+                .position(|message| matches!(message.purpose, InputPurpose::User))
+        })
         .unwrap_or(0);
     let mut message = pending.remove(selected);
     if matches!(message.purpose, InputPurpose::QuestionContinuation { .. })
@@ -359,9 +378,14 @@ mod tests {
             Some("The previous delivery failed".into()),
         )?;
         let steer = InputMessage::queued(draft("steer", InputIntent::Auto));
-        let snapshot = InputSnapshot { messages: vec![failed, steer], ..Default::default() };
+        let snapshot = InputSnapshot {
+            messages: vec![failed, steer],
+            ..Default::default()
+        };
         let selected = select_pending_input(snapshot, &questions, InputQueuePolicy::AllowSteering)?;
-        assert!(matches!(selected, PendingInput::Ready(selected) if selected.message.id == "steer"));
+        assert!(
+            matches!(selected, PendingInput::Ready(selected) if selected.message.id == "steer")
+        );
         Ok(())
     }
 
@@ -541,7 +565,10 @@ mod tests {
             })],
             ..idle.clone()
         };
-        assert_eq!(successor(&task, &user_waiting, open, true)?, Some(TaskSuccessor::Turn));
+        assert_eq!(
+            successor(&task, &user_waiting, open, true)?,
+            Some(TaskSuccessor::Turn)
+        );
         assert_eq!(
             successor(
                 &task,

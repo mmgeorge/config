@@ -11,7 +11,13 @@ pub(in crate::storage::event_store) fn retain(
     child_exchange_id: &str,
     now_ms: i64,
 ) -> Result<()> {
-    preserve(connection, session_id, child_exchange_id, now_ms, Source::ChildCancellation)
+    preserve(
+        connection,
+        session_id,
+        child_exchange_id,
+        now_ms,
+        Source::ChildCancellation,
+    )
 }
 
 /// Carry the original child result when its parent completes before it can receive it.
@@ -21,7 +27,13 @@ pub(in crate::storage::event_store) fn retain_report(
     child_exchange_id: &str,
     now_ms: i64,
 ) -> Result<()> {
-    preserve(connection, session_id, child_exchange_id, now_ms, Source::ChildReport)
+    preserve(
+        connection,
+        session_id,
+        child_exchange_id,
+        now_ms,
+        Source::ChildReport,
+    )
 }
 
 fn preserve(
@@ -32,7 +44,11 @@ fn preserve(
     source: Source,
 ) -> Result<()> {
     let id = delivery_id(child_exchange_id);
-    RecipientDelivery { session_id, delivery_id: &id }.open(
+    RecipientDelivery {
+        session_id,
+        delivery_id: &id,
+    }
+    .open(
         connection,
         now_ms,
         None,
@@ -52,9 +68,16 @@ pub(in crate::storage::event_store) fn is_pending(
     child_exchange_id: &str,
 ) -> Result<bool> {
     let id = delivery_id(child_exchange_id);
-    let latest = RecipientDelivery { session_id, delivery_id: &id }
-        .latest_optional(connection, i64::MAX)?;
-    Ok(latest.map(|event| event.route()).transpose()?.flatten().is_some())
+    let latest = RecipientDelivery {
+        session_id,
+        delivery_id: &id,
+    }
+    .latest_optional(connection, i64::MAX)?;
+    Ok(latest
+        .map(|event| event.route())
+        .transpose()?
+        .flatten()
+        .is_some())
 }
 
 /// Identify a pending cancellation notice when recovering an unfinished child.
@@ -64,9 +87,14 @@ pub(in crate::storage::event_store) fn cancellation_pending(
     child_exchange_id: &str,
 ) -> Result<bool> {
     let id = delivery_id(child_exchange_id);
-    let latest = RecipientDelivery { session_id, delivery_id: &id }
-        .latest_optional(connection, i64::MAX)?;
-    let Some(latest) = latest else { return Ok(false) };
+    let latest = RecipientDelivery {
+        session_id,
+        delivery_id: &id,
+    }
+    .latest_optional(connection, i64::MAX)?;
+    let Some(latest) = latest else {
+        return Ok(false);
+    };
     if Kind::parse(&latest.kind)? != Kind::Opened {
         return Ok(false);
     }
@@ -83,7 +111,10 @@ pub(in crate::storage::event_store) fn settle(
     settlement: Settlement,
 ) -> Result<()> {
     let id = delivery_id(child_exchange_id);
-    let recipient = RecipientDelivery { session_id, delivery_id: &id };
+    let recipient = RecipientDelivery {
+        session_id,
+        delivery_id: &id,
+    };
     if let Some(latest) = recipient.latest_optional(connection, i64::MAX)?
         && Kind::parse(&latest.kind)? == Kind::Opened
     {

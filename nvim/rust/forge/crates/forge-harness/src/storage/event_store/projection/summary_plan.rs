@@ -48,11 +48,17 @@ impl IndexedPlanPatch {
         let snapshot = connection.unchecked_transaction()?;
         let entry = transcript::entry(&snapshot, &self.session_id, self.event_id)?
             .context("Plan patch source is outside the transcript")?;
-        let (_, nodes) = retained_plan_submission(&snapshot, &self.exchange_id, &entry.introduction)?;
+        let (_, nodes) =
+            retained_plan_submission(&snapshot, &self.exchange_id, &entry.introduction)?;
         let patch = match self.kind {
             PatchKind::ProposedChanges => nodes.artifact.diff_text,
-            PatchKind::DocumentOverview => nodes.artifact.declaration
-                .context("Plan patch has no document overview")?.document_diff,
+            PatchKind::DocumentOverview => {
+                nodes
+                    .artifact
+                    .declaration
+                    .context("Plan patch has no document overview")?
+                    .document_diff
+            }
         };
         snapshot.commit()?;
         Ok(patch)
@@ -90,7 +96,10 @@ impl SettledPlanResult {
         let artifact = nodes.artifact;
         let declaration = artifact.declaration.as_ref();
         let address = |kind| IndexedPlanPatch {
-            session_id: session_id.to_owned(), exchange_id: exchange_id.to_owned(), event_id: event.event_id, kind,
+            session_id: session_id.to_owned(),
+            exchange_id: exchange_id.to_owned(),
+            event_id: event.event_id,
+            kind,
         };
         let mut patch = Vec::new();
         if !artifact.diff_text.is_empty() {
@@ -100,20 +109,28 @@ impl SettledPlanResult {
                 (false, false) => "Changed",
             };
             patch.push(PlanPatchHeading {
-                id: artifact.id.clone(), label: label.into(), summary: EditsSummary::from_patch(&artifact.diff_text),
+                id: artifact.id.clone(),
+                label: label.into(),
+                summary: EditsSummary::from_patch(&artifact.diff_text),
                 source: address(PatchKind::ProposedChanges),
             });
         }
-        if let Some(declaration) = declaration.filter(|declaration| !declaration.document_diff.is_empty()) {
+        if let Some(declaration) =
+            declaration.filter(|declaration| !declaration.document_diff.is_empty())
+        {
             patch.push(PlanPatchHeading {
-                id: format!("{}:document", artifact.id), label: "Plan overview".into(),
-                summary: EditsSummary::from_patch(&declaration.document_diff), source: address(PatchKind::DocumentOverview),
+                id: format!("{}:document", artifact.id),
+                label: "Plan overview".into(),
+                summary: EditsSummary::from_patch(&declaration.document_diff),
+                source: address(PatchKind::DocumentOverview),
             });
         }
         Ok(Self {
             event: record,
             artifact_id: Some(artifact.id),
-            revision_request: declaration.filter(|_| artifact.revision_request).map(|value| value.revision),
+            revision_request: declaration
+                .filter(|_| artifact.revision_request)
+                .map(|value| value.revision),
             reason: declaration.and_then(|value| value.reason.clone()),
             patch,
         })
@@ -121,7 +138,13 @@ impl SettledPlanResult {
 
     /// Render a Plan lifecycle row without an attached artifact.
     pub(super) fn event(event: ExchangePlanEvent) -> Self {
-        Self { event, artifact_id: None, revision_request: None, reason: None, patch: Vec::new() }
+        Self {
+            event,
+            artifact_id: None,
+            revision_request: None,
+            reason: None,
+            patch: Vec::new(),
+        }
     }
 
     /// Restore visible Plan headings and attach their exact lazy patch sources.
@@ -133,17 +156,23 @@ impl SettledPlanResult {
     ) -> Result<Vec<ProjectedEntry>> {
         let mut result = Vec::new();
         let renderer = TranscriptRenderer::new(width)?;
-        if let Some((revision, artifact_id)) = self.revision_request.zip(self.artifact_id.as_ref()) {
+        if let Some((revision, artifact_id)) = self.revision_request.zip(self.artifact_id.as_ref())
+        {
             let id = BlockId(format!("{artifact_id}:request"));
             let mut heading = renderer.literal(
-                id.clone(), &format!("▸ Plan revision requested · revision {revision}"), 0,
+                id.clone(),
+                &format!("▸ Plan revision requested · revision {revision}"),
+                0,
             )?;
             heading.metadata.transcript_exchange = Some(exchange_id.into());
             let mut request = ProjectedEntry::retained_block(heading, width, false)?;
             if expanded.is_some_and(|choices| choices.contains(&FoldId(id.0.clone()))) {
                 request.retain_rows(self.render_patches(width, &renderer, exchange_id)?);
             } else if self.reason.is_some() || !self.patch.is_empty() {
-                request.entry.block.push(super::summary::deferred_block(&id, exchange_id));
+                request
+                    .entry
+                    .block
+                    .push(super::summary::deferred_block(&id, exchange_id));
             }
             if request.entry.block.len() > 1 {
                 ProjectedEntry::retained_fold(&mut request.entry.block, 0, NodeKind::Group)?;
@@ -153,8 +182,18 @@ impl SettledPlanResult {
             result.extend(self.render_patches(width, &renderer, exchange_id)?);
         }
         result.push(projection::project(
-            ProjectionSource::RetainedPlanSubmission { exchange_id, resolution: None, artifact: None, event: &self.event },
-            width, 0, false, &Default::default(), &Default::default(), &mut DisplayRegistry::default(),
+            ProjectionSource::RetainedPlanSubmission {
+                exchange_id,
+                resolution: None,
+                artifact: None,
+                event: &self.event,
+            },
+            width,
+            0,
+            false,
+            &Default::default(),
+            &Default::default(),
+            &mut DisplayRegistry::default(),
         )?);
         Ok(result)
     }
@@ -175,13 +214,30 @@ impl SettledPlanResult {
         for patch in &self.patch {
             match &patch.summary {
                 EditsSummary::Compared { files: 0, .. } => {}
-                EditsSummary::Compared { files, additions, deletions } => {
-                    let stats = forge_diff::patch::PatchStats { file_count: *files, additions: *additions, deletions: *deletions };
-                    result.push(ProjectedEntry::retained_plan_patch(width, exchange_id, patch.id.clone(), &patch.label, stats, patch.source.clone())?);
+                EditsSummary::Compared {
+                    files,
+                    additions,
+                    deletions,
+                } => {
+                    let stats = forge_diff::patch::PatchStats {
+                        file_count: *files,
+                        additions: *additions,
+                        deletions: *deletions,
+                    };
+                    result.push(ProjectedEntry::retained_plan_patch(
+                        width,
+                        exchange_id,
+                        patch.id.clone(),
+                        &patch.label,
+                        stats,
+                        patch.source.clone(),
+                    )?);
                 }
                 EditsSummary::Unavailable { reason } => {
                     let heading = renderer.literal(
-                        BlockId(patch.id.clone()), &format!("◇ {}: preview unavailable ({reason})", patch.label), 0,
+                        BlockId(patch.id.clone()),
+                        &format!("◇ {}: preview unavailable ({reason})", patch.label),
+                        0,
                     )?;
                     result.push(ProjectedEntry::retained_block(heading, width, false)?);
                 }
@@ -192,13 +248,21 @@ impl SettledPlanResult {
 }
 
 /// Use the Plan table only for older lifecycle facts without a captured title.
-pub(super) fn fill_plan_title(connection: &Connection, session_id: &str, event: &mut ExchangePlanEvent) -> Result<()> {
+pub(super) fn fill_plan_title(
+    connection: &Connection,
+    session_id: &str,
+    event: &mut ExchangePlanEvent,
+) -> Result<()> {
     if let crate::plan::PlanEventContent::Lifecycle { title, lifecycle } = &mut event.content
         && title.is_empty()
     {
-        if let Some(saved) = connection.prepare_cached(
-            "SELECT title FROM plan WHERE session_id = ?1 AND id = ?2",
-        )?.query_row(params![session_id, lifecycle.plan_id], |row| row.get::<_, String>(0)).optional()? {
+        if let Some(saved) = connection
+            .prepare_cached("SELECT title FROM plan WHERE session_id = ?1 AND id = ?2")?
+            .query_row(params![session_id, lifecycle.plan_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        {
             *title = saved;
         }
     }

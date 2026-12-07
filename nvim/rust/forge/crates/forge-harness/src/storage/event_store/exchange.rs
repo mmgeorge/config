@@ -2,13 +2,17 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{checkpoint, content, delivery::PendingDelivery, exchange_summary, turn::InterruptionCause};
-use crate::exchange::{Exchange, ExchangeOutcome, ExchangePhase, ExchangeState, HistoryDisposition};
+use super::{
+    checkpoint, content, delivery::PendingDelivery, exchange_summary, turn::InterruptionCause,
+};
+use crate::exchange::{
+    Exchange, ExchangeOutcome, ExchangePhase, ExchangeState, HistoryDisposition,
+};
 use crate::session::ApprovalMode;
 
 mod adoption;
-pub(super) mod hydrate;
 pub(in crate::storage) mod host_effect;
+pub(super) mod hydrate;
 pub(super) mod read;
 pub(in crate::storage) mod report;
 pub(super) mod restart_access;
@@ -47,9 +51,15 @@ pub(super) struct Opening {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum OpeningInput {
     UserText,
-    Generated { content: crate::input::UserInputContent },
-    TaskStarted { start: crate::exchange::TaskStart },
-    TaskContinuation { reason: String },
+    Generated {
+        content: crate::input::UserInputContent,
+    },
+    TaskStarted {
+        start: crate::exchange::TaskStart,
+    },
+    TaskContinuation {
+        reason: String,
+    },
 }
 
 /// Initial transcript text retained at admission.
@@ -249,21 +259,33 @@ impl ExchangeOwner<'_> {
     ) -> Result<()> {
         require_transaction(connection)?;
         self.transition(connection, ExchangeState::Complete, ExchangeState::Running)?;
-        self.append(connection, "exchange_started", occurred_at_ms, Some(decision), None)?;
+        self.append(
+            connection,
+            "exchange_started",
+            occurred_at_ms,
+            Some(decision),
+            None,
+        )?;
         Ok(())
     }
 
     /// Seek the explicit continuation that opened the cycle visible through this cutoff.
-    pub(super) fn continuation_start(self, connection: &Connection, cutoff: i64) -> Result<Option<i64>> {
-        Ok(connection.query_row(
-            "SELECT event_id FROM session_event
+    pub(super) fn continuation_start(
+        self,
+        connection: &Connection,
+        cutoff: i64,
+    ) -> Result<Option<i64>> {
+        Ok(connection
+            .query_row(
+                "SELECT event_id FROM session_event
              WHERE exchange_id = ?1 AND session_id = ?2 AND event_id <= ?3
                AND kind IN ('exchange_started', 'exchange_finalizing', 'exchange_closed')
                AND kind = 'exchange_started' AND details IS NOT NULL
              ORDER BY event_id DESC LIMIT 1",
-            params![self.exchange_id, self.session_id, cutoff],
-            |row| row.get(0),
-        ).optional()?)
+                params![self.exchange_id, self.session_id, cutoff],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Record the intended outcome before finalization work in the caller's transaction.
@@ -279,7 +301,11 @@ impl ExchangeOwner<'_> {
         self.record_finalization(
             connection,
             occurred_at_ms,
-            Finalization { outcome, cause: None, finalization_error: None },
+            Finalization {
+                outcome,
+                cause: None,
+                finalization_error: None,
+            },
         )
     }
 
@@ -302,13 +328,23 @@ impl ExchangeOwner<'_> {
     }
 
     /// Return the cause associated with the current finalization outcome.
-    pub(super) fn finalization_cause(self, connection: &Connection) -> Result<Option<InterruptionCause>> {
-        Ok(self.finalization(connection)?.and_then(|(_, finalizing)| finalizing.cause))
+    pub(super) fn finalization_cause(
+        self,
+        connection: &Connection,
+    ) -> Result<Option<InterruptionCause>> {
+        Ok(self
+            .finalization(connection)?
+            .and_then(|(_, finalizing)| finalizing.cause))
     }
 
     /// Return the outcome recorded before finalization resumes under a replacement owner.
-    pub(super) fn finalization_outcome(self, connection: &Connection) -> Result<Option<ExchangeOutcome>> {
-        Ok(self.finalization(connection)?.map(|(_, finalizing)| finalizing.outcome))
+    pub(super) fn finalization_outcome(
+        self,
+        connection: &Connection,
+    ) -> Result<Option<ExchangeOutcome>> {
+        Ok(self
+            .finalization(connection)?
+            .map(|(_, finalizing)| finalizing.outcome))
     }
 
     fn record_finalization(
@@ -324,11 +360,17 @@ impl ExchangeOwner<'_> {
                 self.transition(connection, state, ExchangeState::Finalizing)?;
             }
             ExchangeState::Finalizing => {
-                let (event_id, previous) = self.finalization(connection)?
+                let (event_id, previous) = self
+                    .finalization(connection)?
                     .context("finalizing exchange has no durable intention")?;
                 if previous.outcome == next.outcome {
-                    ensure!(next.cause.is_none() || previous.cause == next.cause, "interruption cause changed");
-                    if next.finalization_error.as_ref()
+                    ensure!(
+                        next.cause.is_none() || previous.cause == next.cause,
+                        "interruption cause changed"
+                    );
+                    if next
+                        .finalization_error
+                        .as_ref()
                         .is_none_or(|error| previous.finalization_error.as_ref() == Some(error))
                     {
                         return Ok(event_id);
@@ -360,14 +402,17 @@ impl ExchangeOwner<'_> {
     }
 
     fn finalization(self, connection: &Connection) -> Result<Option<(i64, Finalization)>> {
-        let row: Option<(i64, String)> = connection.query_row(
-            "SELECT event_id, details FROM session_event
+        let row: Option<(i64, String)> = connection
+            .query_row(
+                "SELECT event_id, details FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_finalizing'
              ORDER BY event_id DESC LIMIT 1",
-            params![self.session_id, self.exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        row.map(|(id, details)| Ok((id, serde_json::from_str(&details)?))).transpose()
+                params![self.session_id, self.exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, details)| Ok((id, serde_json::from_str(&details)?)))
+            .transpose()
     }
 
     /// Close an unfinished exchange and persist the pending work in the same transaction.
@@ -388,7 +433,11 @@ impl ExchangeOwner<'_> {
         self.close_with_finalization(
             connection,
             occurred_at_ms,
-            Finalization { outcome, cause, finalization_error: None },
+            Finalization {
+                outcome,
+                cause,
+                finalization_error: None,
+            },
             pending,
             None,
         )
@@ -402,7 +451,14 @@ impl ExchangeOwner<'_> {
         pending: PendingWork,
         live: Option<&Exchange>,
     ) -> Result<i64> {
-        self.commit_close(connection, occurred_at_ms, finalization, pending, None, live)
+        self.commit_close(
+            connection,
+            occurred_at_ms,
+            finalization,
+            pending,
+            None,
+            live,
+        )
     }
 
     /// Close the host row for a just-admitted, independent manual child assignment.
@@ -461,7 +517,11 @@ impl ExchangeOwner<'_> {
         live: Option<&Exchange>,
     ) -> Result<i64> {
         require_transaction(connection)?;
-        let Finalization { outcome, cause, finalization_error } = finalization;
+        let Finalization {
+            outcome,
+            cause,
+            finalization_error,
+        } = finalization;
         ensure!(
             cause.is_none() || outcome == ExchangeOutcome::Interrupted,
             "exchange interruption cause requires an interrupted outcome"
@@ -482,8 +542,11 @@ impl ExchangeOwner<'_> {
                 "completed exchange outcome cannot change"
             );
             ensure!(
-                finalization_error.as_ref()
-                    .is_none_or(|error| close.details.finalization_error.as_ref() == Some(error)),
+                finalization_error.as_ref().is_none_or(|error| close
+                    .details
+                    .finalization_error
+                    .as_ref()
+                    == Some(error)),
                 "completed exchange failure reason cannot change"
             );
             return Ok(close.event_id);
@@ -536,18 +599,22 @@ impl ExchangeOwner<'_> {
         cutoff: i64,
         opening: &Opening,
     ) -> Result<ExchangePhase> {
-        let latest = connection.query_row(
-            "SELECT kind, occurred_at_ms, details FROM session_event
+        let latest = connection
+            .query_row(
+                "SELECT kind, occurred_at_ms, details FROM session_event
              WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
                AND kind IN ('exchange_started', 'exchange_finalizing', 'exchange_closed')
              ORDER BY event_id DESC LIMIT 1",
-            params![self.session_id, self.exchange_id, cutoff],
-            |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            )),
-        ).optional()?;
+                params![self.session_id, self.exchange_id, cutoff],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
         let Some((kind, timestamp, details)) = latest else {
             return match opening.state {
                 ExchangeState::Queued => Ok(ExchangePhase::Queued),
@@ -559,13 +626,17 @@ impl ExchangeOwner<'_> {
             "exchange_started" => Ok(ExchangePhase::Running),
             "exchange_finalizing" => {
                 let finalization: Finalization = serde_json::from_str(
-                    details.as_deref().context("finalizing exchange has no outcome")?,
+                    details
+                        .as_deref()
+                        .context("finalizing exchange has no outcome")?,
                 )?;
                 Ok(ExchangePhase::Finalizing(finalization.outcome))
             }
             "exchange_closed" => {
                 let close: ExchangeClose = serde_json::from_str(
-                    details.as_deref().context("closed exchange has no outcome")?,
+                    details
+                        .as_deref()
+                        .context("closed exchange has no outcome")?,
                 )?;
                 let mut phase = ExchangePhase::Running;
                 phase.complete(close.outcome, timestamp);
@@ -724,12 +795,14 @@ impl ExchangeOwner<'_> {
 
 /// Allocate the next session-local exchange address from the latest opening.
 pub(super) fn next_opening_ordinal(connection: &Connection, session_id: &str) -> Result<u64> {
-    let previous: Option<i64> = connection.query_row(
-        "SELECT json_extract(details, '$.ordinal') FROM session_event
+    let previous: Option<i64> = connection
+        .query_row(
+            "SELECT json_extract(details, '$.ordinal') FROM session_event
          WHERE session_id = ?1 AND kind = 'exchange_opened' ORDER BY event_id DESC LIMIT 1",
-        [session_id],
-        |row| row.get(0),
-    ).optional()?;
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     u64::try_from(previous.unwrap_or(0))?
         .checked_add(1)
         .context("exchange ordinal exhausted")
@@ -790,7 +863,10 @@ fn state_key(state: ExchangeState) -> &'static str {
     }
 }
 
-pub(super) fn read_state(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<ExchangeState> {
+pub(super) fn read_state(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<ExchangeState> {
     let state: String = row.get(column)?;
     match state.as_str() {
         "queued" => Ok(ExchangeState::Queued),
@@ -928,13 +1004,15 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'rejected summary'); END;
              SAVEPOINT summary_write;",
         )?;
-        let error = owner.close(
-            &transaction,
-            11,
-            ExchangeOutcome::Interrupted,
-            Some(InterruptionCause::OwnerLost),
-            PendingWork::default(),
-        ).unwrap_err();
+        let error = owner
+            .close(
+                &transaction,
+                11,
+                ExchangeOutcome::Interrupted,
+                Some(InterruptionCause::OwnerLost),
+                PendingWork::default(),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("rejected summary"));
         transaction.execute_batch(
             "ROLLBACK TO summary_write;
@@ -943,7 +1021,9 @@ mod tests {
         )?;
         assert_eq!(owner.state(&transaction)?, ExchangeState::Finalizing);
         assert_eq!(
-            latest_local_close(&transaction, "source")?.map(|close| close.exchange_id).as_deref(),
+            latest_local_close(&transaction, "source")?
+                .map(|close| close.exchange_id)
+                .as_deref(),
             Some("earlier"),
         );
         assert!(exchange_summary::read_one(&transaction, "source", "exchange")?.is_none());

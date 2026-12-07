@@ -8,16 +8,18 @@ mod continuation;
 mod current;
 pub mod database;
 mod event_store;
-pub use event_store::checkpoint::IndexedCheckpointDiff;
-pub(crate) use event_store::checkpoint::EditsSummary;
 pub use event_store::IndexedFileChanges;
-pub(crate) use event_store::{DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, IndexedPlanPatch};
-pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
-pub(crate) use event_store::TerminalExchangeDecision;
 pub(crate) use event_store::InheritedForkCheckpoint;
+pub(crate) use event_store::TerminalExchangeDecision;
+pub(crate) use event_store::checkpoint::EditsSummary;
+pub use event_store::checkpoint::IndexedCheckpointDiff;
+pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
 pub(crate) use event_store::question as event_questions;
-mod history_checkpoint;
+pub(crate) use event_store::{
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, IndexedPlanPatch,
+};
 mod history_checklist;
+mod history_checkpoint;
 pub(crate) use history_checklist::CommittedChecklist;
 mod history_compaction;
 pub(crate) use history_compaction::RetainedCompaction;
@@ -32,8 +34,8 @@ mod history_turn_metadata;
 mod history_turn_start;
 pub(crate) use history_turn_metadata::SettledTurnMetadata;
 mod history_usage;
-pub(crate) use history_usage::SettledUsage;
 pub(crate) use history_message::decode as decode_exchange_history;
+pub(crate) use history_usage::SettledUsage;
 pub(crate) mod inspection;
 pub(crate) mod layout;
 pub(crate) mod lifecycle;
@@ -42,7 +44,8 @@ pub(crate) mod model_pin;
 pub mod objects;
 mod observed_agent;
 pub(crate) use observed_agent::{
-    ObservedAgentCommit, ObservedAgentContent, ObservedHostHistoryEdit, ObservedUserMessage, ObservedUserSource,
+    ObservedAgentCommit, ObservedAgentContent, ObservedHostHistoryEdit, ObservedUserMessage,
+    ObservedUserSource,
 };
 mod ownership;
 pub(crate) mod preferences;
@@ -59,8 +62,8 @@ mod task;
 mod terminal;
 pub(crate) use state::{bootstrap_lock, exclusive_file_lock};
 pub(crate) use task::{
-    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAmendmentHistory, PlanArtifactGuard, PlanSubmissionHistory,
-    TaskEffects,
+    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAmendmentHistory,
+    PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition};
 mod tool_output;
@@ -101,11 +104,15 @@ pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
             "object reclamation marker is not a plain file"
         ),
     }
-    event_store::reclaim_idle_objects(root, || Ok(()), || match fs::remove_file(&pending) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("remove completed object reclamation marker"),
-    })
+    event_store::reclaim_idle_objects(
+        root,
+        || Ok(()),
+        || match fs::remove_file(&pending) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("remove completed object reclamation marker"),
+        },
+    )
 }
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
@@ -183,7 +190,9 @@ pub struct SqliteStore {
     admission: std::sync::Arc<admission::AdmissionRegistry>,
     current_exchange: std::cell::RefCell<Option<current::CurrentExchangeCache>>,
     session_lock: std::collections::HashMap<String, std::sync::Arc<SessionRuntimeOwner>>,
-    late_tool_output: std::cell::RefCell<std::collections::HashMap<crate::turn::ToolAddress, tool_output::SettledToolStream>>,
+    late_tool_output: std::cell::RefCell<
+        std::collections::HashMap<crate::turn::ToolAddress, tool_output::SettledToolStream>,
+    >,
     data_root: std::path::PathBuf,
     pub objects: objects::ObjectStore,
 }
@@ -206,7 +215,8 @@ impl SqliteStore {
     /// Holds an operating-system lock for the lifetime of one session owner.
     pub(crate) fn lock_session(&mut self, session_id: &str, client_id: &str) -> Result<()> {
         if let Some(owner) = self.prepare_session_owner(session_id, client_id)? {
-            self.session_lock.insert(session_id.to_owned(), std::sync::Arc::new(owner));
+            self.session_lock
+                .insert(session_id.to_owned(), std::sync::Arc::new(owner));
         }
         Ok(())
     }
@@ -217,11 +227,17 @@ impl SqliteStore {
         client_id: &str,
     ) -> Result<Option<SessionRuntimeOwner>> {
         if let Some(owner) = self.session_lock.get(session_id) {
-            anyhow::ensure!(owner.client_id == client_id, "Harness session lease ownership changed");
+            anyhow::ensure!(
+                owner.client_id == client_id,
+                "Harness session lease ownership changed"
+            );
             return Ok(None);
         }
         let lock = self.acquire_runtime_lock(session_id)?;
-        Ok(Some(SessionRuntimeOwner { client_id: client_id.to_owned(), _lock: lock }))
+        Ok(Some(SessionRuntimeOwner {
+            client_id: client_id.to_owned(),
+            _lock: lock,
+        }))
     }
 
     fn session_owner(
@@ -322,10 +338,7 @@ impl SqliteStore {
         Self::from_history(data_root, connection)
     }
 
-    fn from_history(
-        data_root: &Path,
-        connection: database::HistoryConnection,
-    ) -> Result<Self> {
+    fn from_history(data_root: &Path, connection: database::HistoryConnection) -> Result<Self> {
         let history_version = connection.version();
         Ok(Self {
             connection: writer::OrderedConnection::new(connection),
@@ -423,7 +436,8 @@ impl SqliteStore {
         )?;
         transaction.commit()?;
         if let Some(owner) = owner {
-            self.session_lock.insert(session_id.to_owned(), std::sync::Arc::new(owner));
+            self.session_lock
+                .insert(session_id.to_owned(), std::sync::Arc::new(owner));
         }
         Ok(session)
     }
@@ -436,7 +450,10 @@ impl SqliteStore {
         let Some(owner) = self.session_lock.get(session_id) else {
             return Ok(());
         };
-        anyhow::ensure!(owner.client_id == client_id, "Harness session lease ownership changed");
+        anyhow::ensure!(
+            owner.client_id == client_id,
+            "Harness session lease ownership changed"
+        );
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -547,7 +564,10 @@ impl SqliteStore {
                     encode(&crate::plan::ExchangeAnchor::capture(interaction))?,
                 ],
             )?;
-            anyhow::ensure!(written == 1, "revision request no longer awaits an exchange");
+            anyhow::ensure!(
+                written == 1,
+                "revision request no longer awaits an exchange"
+            );
         }
         transaction.commit().context("commit exchange write")
     }
@@ -595,7 +615,10 @@ impl SqliteStore {
                 |row| row.get(0),
             )?
         };
-        anyhow::ensure!(committed, "native completion has no committed exchange owner");
+        anyhow::ensure!(
+            committed,
+            "native completion has no committed exchange owner"
+        );
         Ok(())
     }
 
@@ -624,7 +647,11 @@ impl SqliteStore {
         &self,
         selections: Vec<crate::attachment::AttachmentSelection>,
     ) -> Result<Vec<crate::attachment::InputAttachment>> {
-        crate::attachment::resolve_selections_in(&self.data_root, self.connection.version(), selections)
+        crate::attachment::resolve_selections_in(
+            &self.data_root,
+            self.connection.version(),
+            selections,
+        )
     }
 
     /// Get the state version that owns attachment metadata and retained objects.
@@ -638,7 +665,9 @@ impl SqliteStore {
             return self.event_parked_steering_predecessor_matches(exchange);
         }
         Self::matches_parked_steering_predecessor(
-            self.connection(), exchange, exchange.source_node_count(),
+            self.connection(),
+            exchange,
+            exchange.source_node_count(),
         )
     }
 
@@ -647,10 +676,13 @@ impl SqliteStore {
         exchange: &Exchange,
         source_start: usize,
     ) -> Result<bool> {
-        let predecessor = source_start.checked_sub(1)
-            .and_then(|position| exchange.source_node(position)).map(crate::exchange::ExchangeNode::id);
+        let predecessor = source_start
+            .checked_sub(1)
+            .and_then(|position| exchange.source_node(position))
+            .map(crate::exchange::ExchangeNode::id);
         let previous_turn = exchange.turn.last().map(crate::turn::Turn::id);
-        let clock = tool_output::encode_clock_with_cancellation(exchange, exchange.cancellation_requested)?;
+        let clock =
+            tool_output::encode_clock_with_cancellation(exchange, exchange.cancellation_requested)?;
         Ok(connection.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM exchange_record AS exchange
@@ -680,7 +712,10 @@ impl SqliteStore {
         use crate::exchange::ExchangeNode;
         use std::collections::HashMap;
 
-        anyhow::ensure!(exchange.is_parked(), "steering transfer lost its parked exchange");
+        anyhow::ensure!(
+            exchange.is_parked(),
+            "steering transfer lost its parked exchange"
+        );
         if self.uses_event_history() {
             return self.transfer_event_exchange_inputs(exchange, transfer);
         }
@@ -688,21 +723,36 @@ impl SqliteStore {
             return Err(failure.into());
         }
         let source_end = exchange.source_node_count();
-        anyhow::ensure!(transfer.source_start <= source_end, "invalid steering source boundary");
-        let mut predecessor = transfer.source_start.checked_sub(1)
-            .and_then(|position| exchange.source_node(position)).map(ExchangeNode::id);
+        anyhow::ensure!(
+            transfer.source_start <= source_end,
+            "invalid steering source boundary"
+        );
+        let mut predecessor = transfer
+            .source_start
+            .checked_sub(1)
+            .and_then(|position| exchange.source_node(position))
+            .map(ExchangeNode::id);
         let selected = serde_json::to_string(transfer.removed)?;
         let revision = i64::try_from(transfer.revision)?;
         let control_revision = i64::try_from(transfer.control_revision)?;
-        let next_revision = revision.checked_add(1).context("stored input revision exhausted")?;
-        let next_control = control_revision.checked_add(1).context("stored input control revision exhausted")?;
+        let next_revision = revision
+            .checked_add(1)
+            .context("stored input revision exhausted")?;
+        let next_control = control_revision
+            .checked_add(1)
+            .context("stored input control revision exhausted")?;
         let transaction = self
             .connection_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let parked = Self::matches_parked_steering_predecessor(
-            &transaction, exchange, transfer.source_start,
+            &transaction,
+            exchange,
+            transfer.source_start,
         )?;
-        anyhow::ensure!(parked, "steering transfer disagrees with the durable exchange predecessor");
+        anyhow::ensure!(
+            parked,
+            "steering transfer disagrees with the durable exchange predecessor"
+        );
 
         let changed = transaction.execute(
             "WITH selected AS MATERIALIZED (
@@ -736,11 +786,19 @@ impl SqliteStore {
             ],
         )?;
         anyhow::ensure!(changed == 1, "steering queue changed before transfer");
-        let mut retained: HashMap<_, _> = transfer.removed.iter()
-            .map(|(_, message)| (message.id.as_str(), message.text.as_str())).collect();
-        anyhow::ensure!(retained.len() == transfer.removed.len(), "duplicate steering transfer identity");
+        let mut retained: HashMap<_, _> = transfer
+            .removed
+            .iter()
+            .map(|(_, message)| (message.id.as_str(), message.text.as_str()))
+            .collect();
+        anyhow::ensure!(
+            retained.len() == transfer.removed.len(),
+            "duplicate steering transfer identity"
+        );
         for position in transfer.source_start..source_end {
-            let Some(node @ ExchangeNode::ExchangeInput { prompt }) = exchange.source_node(position) else {
+            let Some(node @ ExchangeNode::ExchangeInput { prompt }) =
+                exchange.source_node(position)
+            else {
                 anyhow::bail!("steering transfer staged unrelated source content");
             };
             anyhow::ensure!(
@@ -758,7 +816,10 @@ impl SqliteStore {
                 params![exchange.id, id, text],
                 |row| row.get(0),
             )?;
-            anyhow::ensure!(exists, "selected steering has no matching durable exchange row");
+            anyhow::ensure!(
+                exists,
+                "selected steering has no matching durable exchange row"
+            );
         }
         transaction.commit()?;
         Ok(())
@@ -797,11 +858,13 @@ impl SqliteStore {
         parent: &Exchange,
         delegation: &crate::agent::Delegation,
     ) -> Result<()> {
-        let existing: Option<(String, String)> = connection.query_row(
-            "SELECT session_id, agent_id FROM exchange_record WHERE id=?1",
-            [&delegation.child_exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
+        let existing: Option<(String, String)> = connection
+            .query_row(
+                "SELECT session_id, agent_id FROM exchange_record WHERE id=?1",
+                [&delegation.child_exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         if let Some((session_id, agent_id)) = existing {
             anyhow::ensure!(
                 session_id == parent.session_id && agent_id == delegation.child_agent_id,
@@ -820,7 +883,8 @@ impl SqliteStore {
             [&delegation.child_agent_id],
             |row| row.get(0),
         )?;
-        let mut child = Exchange::delegated(&parent.session_id, delegation, u64::try_from(ordinal)?);
+        let mut child =
+            Exchange::delegated(&parent.session_id, delegation, u64::try_from(ordinal)?);
         child.approval_mode = parent.approval_mode;
         connection.execute(
             "INSERT INTO exchange_record(id, session_id, agent_id, ordinal, payload) VALUES(?1,?2,?3,?4,?5)",
@@ -960,7 +1024,10 @@ impl SqliteStore {
             return Err(failure.into());
         }
         if uses_event_history {
-            anyhow::ensure!(settlement.is_none(), "managed checkpoint settlement requires the parent exchange event route");
+            anyhow::ensure!(
+                settlement.is_none(),
+                "managed checkpoint settlement requires the parent exchange event route"
+            );
             return self.event_close_managed_tasks(agent, outcomes);
         }
         let transaction = self
@@ -968,8 +1035,16 @@ impl SqliteStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (index, (task, exchange)) in outcomes.iter().enumerate() {
             if let Some((settlement, file_changes)) = settlement.filter(|_| index == 0) {
-                history_checkpoint::write_managed_exchange_settlement(&transaction, exchange, settlement)?;
-                history_host_effect::write_completion_file_changes(&transaction, exchange, file_changes)?;
+                history_checkpoint::write_managed_exchange_settlement(
+                    &transaction,
+                    exchange,
+                    settlement,
+                )?;
+                history_host_effect::write_completion_file_changes(
+                    &transaction,
+                    exchange,
+                    file_changes,
+                )?;
             } else {
                 Self::write_exchange(&transaction, exchange)?;
             }
@@ -980,7 +1055,11 @@ impl SqliteStore {
         }
         let written = transaction.execute(
             "UPDATE agent_run_record SET payload=?1 WHERE id=?2 AND session_id=?3",
-            params![agent_message::encode_header(agent)?, agent.id, agent.session_id],
+            params![
+                agent_message::encode_header(agent)?,
+                agent.id,
+                agent.session_id
+            ],
         )?;
         anyhow::ensure!(written == 1, "child completion has no admitted identity");
         transaction.commit()?;
@@ -1043,11 +1122,14 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.event_find_agent_task_operation(session_id, operation_id);
         }
-        let payload: Option<String> = self.connection.query_row(
-            "SELECT payload FROM agent_task_record WHERE session_id=?1 AND operation_id=?2",
-            params![session_id, operation_id],
-            |row| row.get(0),
-        ).optional()?;
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM agent_task_record WHERE session_id=?1 AND operation_id=?2",
+                params![session_id, operation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         payload.as_deref().map(decode).transpose()
     }
 
@@ -1090,17 +1172,29 @@ impl SqliteStore {
         address: &crate::provider::TurnAddress,
     ) -> Result<bool> {
         if self.uses_event_history() {
-            return Ok(self.event_settled_turn_owner(session_id, address)?.is_some());
+            return Ok(self
+                .event_settled_turn_owner(session_id, address)?
+                .is_some());
         }
-        Ok(self.connection.query_row(
-            "SELECT settled FROM exchange_turn_address
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT settled FROM exchange_turn_address
              WHERE session_id=?1 AND native_thread=?2 AND native_turn=?3 AND invocation_exchange=?4
                AND agent_id=?5 AND invocation_thread=?6 AND invocation_turn=?7",
-            params![session_id, address.thread_id.as_str(), address.turn_id.as_str(),
-                address.scope.exchange_id.as_str(), address.scope.owner().agent_id().as_str(),
-                address.scope.thread_id.as_str(), address.scope.turn_id.as_str()],
-            |row| row.get(0),
-        ).optional()?.unwrap_or(false))
+                params![
+                    session_id,
+                    address.thread_id.as_str(),
+                    address.turn_id.as_str(),
+                    address.scope.exchange_id.as_str(),
+                    address.scope.owner().agent_id().as_str(),
+                    address.scope.thread_id.as_str(),
+                    address.scope.turn_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Load the owner of a provider turn without hydrating unrelated exchange bodies.
@@ -1119,9 +1213,15 @@ impl SqliteStore {
                  WHERE owner.session_id=?1 AND owner.native_thread=?2 AND owner.native_turn=?3
                    AND owner.invocation_exchange=?4 AND owner.agent_id=?5
                    AND owner.invocation_thread=?6 AND owner.invocation_turn=?7",
-                params![session_id, address.thread_id.as_str(), address.turn_id.as_str(),
-                    address.scope.exchange_id.as_str(), address.scope.owner().agent_id().as_str(),
-                    address.scope.thread_id.as_str(), address.scope.turn_id.as_str()],
+                params![
+                    session_id,
+                    address.thread_id.as_str(),
+                    address.turn_id.as_str(),
+                    address.scope.exchange_id.as_str(),
+                    address.scope.owner().agent_id().as_str(),
+                    address.scope.thread_id.as_str(),
+                    address.scope.turn_id.as_str()
+                ],
             )?
             .pop())
     }
@@ -1365,11 +1465,16 @@ impl SqliteStore {
             return self.save_event_session_compaction(event, compaction);
         }
         if self.uses_event_history()
-            && matches!(event.detail, crate::timeline::SessionEventKind::TaskStarted { .. }
-                | crate::timeline::SessionEventKind::TaskFinished { .. }
-                | crate::timeline::SessionEventKind::TaskAdvancement { .. })
+            && matches!(
+                event.detail,
+                crate::timeline::SessionEventKind::TaskStarted { .. }
+                    | crate::timeline::SessionEventKind::TaskFinished { .. }
+                    | crate::timeline::SessionEventKind::TaskAdvancement { .. }
+            )
         {
-            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::event_task_timeline(&transaction, event)?;
             transaction.commit()?;
             return Ok(());
@@ -1447,8 +1552,10 @@ impl SqliteStore {
     pub(crate) fn latest_session_compaction_start(&self, session_id: &str) -> Result<Option<i64>> {
         let owner = crate::provider::ThreadOwner::root(session_id);
         if self.uses_event_history() {
-            return Ok(self.connection.query_row(
-                "WITH latest AS (
+            return Ok(self
+                .connection
+                .query_row(
+                    "WITH latest AS (
                      SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id IS NULL
                        AND json_extract(details, '$.thread_id') = ?2
                        AND kind IN ('compaction_started', 'compaction_finished')
@@ -1459,9 +1566,11 @@ impl SqliteStore {
                  FROM session_event WHERE session_id = ?1 AND item_id = (SELECT item_id FROM latest)
                    AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated')
                  ORDER BY event_id DESC LIMIT 1",
-                params![session_id, owner.thread_id().as_str()],
-                |row| row.get::<_, Option<i64>>(0),
-            ).optional()?.flatten());
+                    params![session_id, owner.thread_id().as_str()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten());
         }
         Ok(self.connection.query_row(
             "SELECT coalesce(json_extract(payload,'$.compaction.started_at_ms'),json_extract(payload,'$.created_at_ms'))
@@ -1482,16 +1591,21 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.event_latest_interaction_elicitation(session_id);
         }
-        let question: Option<(String, String)> = self.connection.query_row(
-            "SELECT id,json_extract(payload,'$.elicitation') FROM exchange_record
+        let question: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT id,json_extract(payload,'$.elicitation') FROM exchange_record
              WHERE session_id=?1 AND agent_id=?2
                AND json_extract(payload,'$.awaiting_input')=1
                AND json_type(payload,'$.elicitation')='object'
              ORDER BY ordinal DESC LIMIT 1",
-            params![session_id, HarnessSession::primary_agent_id(session_id)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        question.map(|(id, payload)| Ok((id, decode(&payload)?))).transpose()
+                params![session_id, HarnessSession::primary_agent_id(session_id)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        question
+            .map(|(id, payload)| Ok((id, decode(&payload)?)))
+            .transpose()
     }
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
@@ -1578,7 +1692,11 @@ impl SqliteStore {
         )?;
         transaction.execute(
             "INSERT INTO agent_run_record(id, session_id, payload) VALUES(?1, ?2, ?3)",
-            params![primary.id, primary.session_id, agent_message::encode_header(&primary)?],
+            params![
+                primary.id,
+                primary.session_id,
+                agent_message::encode_header(&primary)?
+            ],
         )?;
         for (ordinal, entry) in payload.iter().enumerate() {
             transaction.execute(
@@ -1606,8 +1724,14 @@ impl SqliteStore {
     /// Write one accepted-plan execution record.
     pub fn save_plan_execution(&mut self, execution: &PlanExecutionRecord) -> Result<()> {
         if self.uses_event_history() {
-            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::event_plan_execution_write(&transaction, execution, crate::provider::retry::now_ms())?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::event_plan_execution_write(
+                &transaction,
+                execution,
+                crate::provider::retry::now_ms(),
+            )?;
             transaction.commit()?;
             return self.publish_admission(&execution.session_id);
         }
@@ -1773,7 +1897,11 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if uses_event_history {
             let id = event_store::checkpoint::capture_initial(
-                &transaction, &self.objects, exchange, checkpoint, check_owner,
+                &transaction,
+                &self.objects,
+                exchange,
+                checkpoint,
+                check_owner,
             )?;
             transaction.commit()?;
             return Ok(id);
@@ -1797,7 +1925,10 @@ impl SqliteStore {
                 check_owner,
             ],
         )?;
-        anyhow::ensure!(updated == 1, "initial checkpoint lost its exchange predecessor");
+        anyhow::ensure!(
+            updated == 1,
+            "initial checkpoint lost its exchange predecessor"
+        );
         Self::write_owned_checkpoint(&transaction, checkpoint)?;
         transaction.commit()?;
         Ok(checkpoint.id.clone())
@@ -1904,7 +2035,11 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.read_snapshot(|| {
                 event_store::checkpoint::load_for_exchange(
-                    &self.connection, &self.objects, exchange, role, id,
+                    &self.connection,
+                    &self.objects,
+                    exchange,
+                    role,
+                    id,
                 )
             });
         }
@@ -2245,11 +2380,19 @@ pub(crate) mod test {
         scope: &crate::provider::InvocationScope,
         now: i64,
     ) -> Result<()> {
-        anyhow::ensure!(store.uses_event_history(), "fixture requires indexed history");
+        anyhow::ensure!(
+            store.uses_event_history(),
+            "fixture requires indexed history"
+        );
         store.connection.execute(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
              VALUES (?1, ?2, ?3, 'turn_requested', ?4)",
-            params![scope.owner().session_id().as_str(), scope.exchange_id.as_str(), scope.turn_id.as_str(), now],
+            params![
+                scope.owner().session_id().as_str(),
+                scope.exchange_id.as_str(),
+                scope.turn_id.as_str(),
+                now
+            ],
         )?;
         Ok(())
     }
@@ -2264,16 +2407,19 @@ pub(crate) mod test {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         seed_event_turn_request(store, &address.scope, now)?;
-        let start = exchange.observe_provider_evidence(
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(now)),
-            },
-            now,
-            Vec::new(),
-        )?.turn_start.context("checkpoint turn did not begin")?;
+        let start = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(now)),
+                },
+                now,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("checkpoint turn did not begin")?;
         assert!(store.save_native_turn_start(exchange, &start)?);
         Ok(())
     }
@@ -2293,7 +2439,8 @@ pub(crate) mod test {
                     "UPDATE session SET settings='invalid-old-shape' WHERE id='incompatible'",
                     [],
                 )?;
-                old.connection.pragma_update(None, "user_version", version)?;
+                old.connection
+                    .pragma_update(None, "user_version", version)?;
                 drop(old);
 
                 for rejected in [
@@ -2341,7 +2488,9 @@ pub(crate) mod test {
         assert_eq!(reopened.list_session(None)?.len(), 1);
         if !indexed {
             let retained: i64 = reopened.connection.query_row(
-                "SELECT COUNT(*) FROM session_record", [], |row| row.get(0),
+                "SELECT COUNT(*) FROM session_record",
+                [],
+                |row| row.get(0),
             )?;
             assert_eq!(retained, 3);
         }
@@ -2472,9 +2621,10 @@ pub(crate) mod test {
             let crate::provider::HarnessEvent::Native { scope, event, .. } = &message else {
                 unreachable!("fixture message is native");
             };
-            let observed = exchange.observe_provider_evidence(
-                scope, event, 31, Vec::new(),
-            )?.message.context("opening message was not accepted")?;
+            let observed = exchange
+                .observe_provider_evidence(scope, event, 31, Vec::new())?
+                .message
+                .context("opening message was not accepted")?;
             assert!(store.save_addressed_item_admission(&exchange, Some(&observed), None)?);
         } else {
             store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
@@ -2500,33 +2650,46 @@ pub(crate) mod test {
         } else {
             checkpoint.id.clone()
         };
-        execute_fixture_sql(&store, if indexed {
-            "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON session_event
+        execute_fixture_sql(
+            &store,
+            if indexed {
+                "CREATE TEMP TRIGGER freeze_history BEFORE UPDATE ON session_event
              BEGIN SELECT RAISE(ABORT,'initial checkpoint rewrote retained history'); END;
              CREATE TEMP TRIGGER reject_initial_checkpoint BEFORE INSERT ON session_event
              WHEN NEW.kind='checkpoint_captured'
              BEGIN SELECT RAISE(ABORT,'initial checkpoint rejected'); END;"
-        } else {
-            "CREATE TEMP TRIGGER freeze_turn BEFORE UPDATE ON exchange_turn_header
+            } else {
+                "CREATE TEMP TRIGGER freeze_turn BEFORE UPDATE ON exchange_turn_header
              BEGIN SELECT RAISE(ABORT,'initial checkpoint touched a turn'); END;
              CREATE TEMP TRIGGER freeze_message BEFORE UPDATE ON exchange_message
              BEGIN SELECT RAISE(ABORT,'initial checkpoint touched a message'); END;
              CREATE TEMP TRIGGER reject_initial_checkpoint BEFORE INSERT ON checkpoint_record
              BEGIN SELECT RAISE(ABORT,'initial checkpoint rejected'); END;"
-        })?;
+            },
+        )?;
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "check-owner")
             .expect_err("checkpoint insert must fail");
         assert!(format!("{error:#}").contains("initial checkpoint rejected"));
         assert!(store.load_checkpoint(&checkpoint_id)?.is_none());
-        let loaded = store.load_exchange(&exchange.id)?.context("missing exchange")?;
+        let loaded = store
+            .load_exchange(&exchange.id)?
+            .context("missing exchange")?;
         assert!(loaded.checkpoint_before.is_none());
         assert!(loaded.check_owner.is_none());
 
         execute_fixture_sql(&store, "DROP TRIGGER reject_initial_checkpoint;")?;
-        assert_eq!(store.save_initial_checkpoint(&checkpoint, &exchange, "check-owner")?, checkpoint_id);
-        let loaded = store.load_exchange(&exchange.id)?.context("missing exchange")?;
-        assert_eq!(loaded.checkpoint_before.as_deref(), Some(checkpoint_id.as_str()));
+        assert_eq!(
+            store.save_initial_checkpoint(&checkpoint, &exchange, "check-owner")?,
+            checkpoint_id
+        );
+        let loaded = store
+            .load_exchange(&exchange.id)?
+            .context("missing exchange")?;
+        assert_eq!(
+            loaded.checkpoint_before.as_deref(),
+            Some(checkpoint_id.as_str())
+        );
         assert_eq!(loaded.check_owner.as_deref(), Some("check-owner"));
         assert_eq!(loaded.turn[0].messages()[0].text(), "durable text");
         assert!(store.load_checkpoint(&checkpoint_id)?.is_some());
@@ -2541,7 +2704,11 @@ pub(crate) mod test {
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "stale-owner")
             .expect_err("stale baseline must fail");
-        let expected = if indexed { "already captured another Initial checkpoint" } else { "lost its exchange predecessor" };
+        let expected = if indexed {
+            "already captured another Initial checkpoint"
+        } else {
+            "lost its exchange predecessor"
+        };
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert!(store.load_checkpoint(&stale_id)?.is_none());
         Ok(())
@@ -2708,16 +2875,24 @@ pub(crate) mod test {
         let error = store.interrupt_detached_execution("session").unwrap_err();
         assert!(format!("{error:#}").contains("mock recovery commit failure"));
         assert_eq!(turn_finished_count(store)?, 0);
-        let retained = store.load_exchange(&active.id)?.context("active exchange was lost")?;
+        let retained = store
+            .load_exchange(&active.id)?
+            .context("active exchange was lost")?;
         assert_eq!(retained.state(), ExchangeState::Running);
         assert_eq!(retained.elapsed(90_000), 60);
 
-        store.connection.execute_batch("DROP TRIGGER fail_recovery")?;
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_recovery")?;
         store.interrupt_detached_execution("session")?;
-        let interrupted = store.load_exchange(&active.id)?.context("recovery lost its exchange")?;
+        let interrupted = store
+            .load_exchange(&active.id)?
+            .context("recovery lost its exchange")?;
         assert_eq!(interrupted.state(), ExchangeState::Finalizing);
         assert_eq!(interrupted.elapsed(90_000), 60);
-        let parked = store.load_exchange(&waiting.id)?.context("recovery lost the parked exchange")?;
+        let parked = store
+            .load_exchange(&waiting.id)?
+            .context("recovery lost the parked exchange")?;
         assert_eq!(parked.state(), ExchangeState::Running);
         assert!(parked.awaiting_input());
         assert_eq!(parked.elapsed(90_000), 20);
@@ -2725,7 +2900,10 @@ pub(crate) mod test {
 
         let snapshot = serde_json::to_value(store.list_exchange("session")?)?;
         store.interrupt_detached_execution("session")?;
-        assert_eq!(serde_json::to_value(store.list_exchange("session")?)?, snapshot);
+        assert_eq!(
+            serde_json::to_value(store.list_exchange("session")?)?,
+            snapshot
+        );
         assert_eq!(turn_finished_count(store)?, 1);
         Ok(())
     }
@@ -2902,26 +3080,41 @@ pub(crate) mod test {
             excluded: Default::default(),
             created_at_ms: 24,
         };
-        let baseline_id = store.save_initial_checkpoint(&baseline, &exchange, "checkpoint-recovery")?;
+        let baseline_id =
+            store.save_initial_checkpoint(&baseline, &exchange, "checkpoint-recovery")?;
         let address = crate::turn::test_support::address(&exchange, "turn");
         seed_checkpoint_turn_start(store, &mut exchange, &address, 30)?;
         store.recover_event_work("session", 90_000)?;
-        let recovered = store.load_exchange("baselined")?.context("missing recovered exchange")?;
+        let recovered = store
+            .load_exchange("baselined")?
+            .context("missing recovered exchange")?;
         assert_eq!(recovered.state(), ExchangeState::Finalizing);
-        assert_eq!(recovered.finalization_outcome(), Some(ExchangeOutcome::Interrupted));
+        assert_eq!(
+            recovered.finalization_outcome(),
+            Some(ExchangeOutcome::Interrupted)
+        );
         assert_eq!(recovered.completed_at_ms(), None);
         assert_eq!(recovered.execution_started_at_ms(), None);
         assert_eq!(recovered.elapsed(90_000), 20);
-        assert_eq!(recovered.checkpoint_before.as_deref(), Some(baseline_id.as_str()));
+        assert_eq!(
+            recovered.checkpoint_before.as_deref(),
+            Some(baseline_id.as_str())
+        );
         assert!(recovered.checkpoint_after.is_none());
         assert_eq!(
             recovered.turn[0].state(),
-            TurnState::Finished { outcome: TurnOutcome::Interrupted }
+            TurnState::Finished {
+                outcome: TurnOutcome::Interrupted
+            }
         );
         let snapshot = serde_json::to_value(recovered)?;
         store.recover_event_work("session", 180_000)?;
         assert_eq!(
-            serde_json::to_value(store.load_exchange("baselined")?.context("lost recovered exchange")?)?,
+            serde_json::to_value(
+                store
+                    .load_exchange("baselined")?
+                    .context("lost recovered exchange")?
+            )?,
             snapshot,
         );
         Ok(())

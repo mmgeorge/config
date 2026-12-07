@@ -21,16 +21,24 @@ impl SqliteStore {
         snapshot: &ChecklistSnapshot,
     ) -> Result<()> {
         let turn = turn::addressed_owner(&exchange.session_id, address)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             turn.exchange_id == exchange.id
                 && turn.native_started_at(&transaction)?.is_some()
                 && exchange.turn_by_address(address).is_some(),
             "checklist has no original turn"
         );
-        ensure!(turn.retained_finish(&transaction)?.is_none(), "completed turn rejects checklist updates");
+        ensure!(
+            turn.retained_finish(&transaction)?.is_none(),
+            "completed turn rejects checklist updates"
+        );
         let owner = exchange_owner(turn);
-        let previous_revision = exchange.checklist.as_ref().map(|snapshot| snapshot.revision);
+        let previous_revision = exchange
+            .checklist
+            .as_ref()
+            .map(|snapshot| snapshot.revision);
         let previous = visible(&transaction, owner, i64::MAX)?;
         ensure!(
             previous.as_ref().map(|snapshot| snapshot.revision) == previous_revision,
@@ -39,7 +47,10 @@ impl SqliteStore {
         let now_ms = crate::provider::retry::now_ms();
         record(&transaction, turn, now_ms, snapshot)?;
         runtime::advance_observed_elapsed(
-            &transaction, owner, exchange.metrics.observed_elapsed_ms, now_ms,
+            &transaction,
+            owner,
+            exchange.metrics.observed_elapsed_ms,
+            now_ms,
         )?;
         transaction.commit()?;
         Ok(())
@@ -56,15 +67,22 @@ impl SqliteStore {
         let Ok(turn) = turn::addressed_owner(session_id, address) else {
             return Ok(None);
         };
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if turn.native_started_at(&transaction)?.is_none() {
             return Ok(None);
         }
-        ensure!(turn.retained_finish(&transaction)?.is_none(), "completed turn rejects checklist updates");
+        ensure!(
+            turn.retained_finish(&transaction)?.is_none(),
+            "completed turn rejects checklist updates"
+        );
         let owner = exchange_owner(turn);
         let previous = visible(&transaction, owner, i64::MAX)?;
         let previous_revision = previous.as_ref().map(|snapshot| snapshot.revision);
-        let mut tracker = previous.map(ChecklistTracker::from_snapshot).unwrap_or_default();
+        let mut tracker = previous
+            .map(ChecklistTracker::from_snapshot)
+            .unwrap_or_default();
         let snapshot = tracker.replace(update).clone();
         let clock = runtime::clock_observation(&transaction, owner, i64::MAX)?
             .context("checklist owner has no clock")?;
@@ -89,20 +107,26 @@ pub(super) fn visible(
     owner: ExchangeOwner<'_>,
     cutoff: i64,
 ) -> Result<Option<ChecklistSnapshot>> {
-    let details: Option<String> = connection.prepare_cached(
-        "SELECT details FROM session_event
+    let details: Option<String> = connection
+        .prepare_cached(
+            "SELECT details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
            AND kind IN ('checklist_revised', 'tool_checklist_attributed')
          ORDER BY event_id DESC LIMIT 1",
-    )?.query_row(
-        params![owner.session_id, owner.exchange_id, cutoff],
-        |row| row.get(0),
-    ).optional()?;
+        )?
+        .query_row(
+            params![owner.session_id, owner.exchange_id, cutoff],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(details.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 fn exchange_owner(turn: TurnOwner<'_>) -> ExchangeOwner<'_> {
-    ExchangeOwner { session_id: turn.session_id, exchange_id: turn.exchange_id }
+    ExchangeOwner {
+        session_id: turn.session_id,
+        exchange_id: turn.exchange_id,
+    }
 }
 
 fn record(

@@ -21,7 +21,11 @@ impl HostFileChange {
     /// Identify the same callback heading in live and saved transcripts.
     pub(crate) fn heading_id(&self) -> anyhow::Result<String> {
         let call = serde_json::to_vec(&(&self.scope, &self.call_id))?;
-        Ok(format!("{}:host-file-changes:{}", self.scope.exchange_id, crate::plan::digest(&call)))
+        Ok(format!(
+            "{}:host-file-changes:{}",
+            self.scope.exchange_id,
+            crate::plan::digest(&call)
+        ))
     }
 
     /// Acknowledge durable physical-change storage without depending on a surviving caller.
@@ -104,7 +108,10 @@ mod tests {
             .is_err()
         );
         let archived = slot.collected_file_changes();
-        assert!(std::ptr::eq(archived[0].changes.files(), operations.files()));
+        assert!(std::ptr::eq(
+            archived[0].changes.files(),
+            operations.files()
+        ));
         archived[0].recorded()?;
         archived[0].recorded()?;
         assert!(

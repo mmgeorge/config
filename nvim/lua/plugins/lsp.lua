@@ -54,6 +54,26 @@ return {
   -- Setup servers via lspconfig --
   {
     "neovim/nvim-lspconfig",
+    init = function()
+      -- Skip build artifacts and installed dependencies before LSP watchers inspect file events.
+      local watchfiles = require("vim.lsp._watchfiles")
+      local exclusions = watchfiles._poll_exclude_pattern
+      local patterns = {
+        "**/target",
+        "**/target/**",
+        "**/*.[bB][iI][nN]",
+        "**/node_modules",
+        "**/node_modules/**",
+      }
+      if type(exclusions) == "table" then
+        vim.list_extend(exclusions, patterns)
+      elseif type(exclusions) == "userdata" then
+        for _, pattern in ipairs(patterns) do
+          exclusions = exclusions + vim.glob.to_lpeg(pattern)
+        end
+        watchfiles._poll_exclude_pattern = exclusions
+      end
+    end,
     dependencies = {
       'saghen/blink.cmp',
       'yioneko/nvim-vtsls',

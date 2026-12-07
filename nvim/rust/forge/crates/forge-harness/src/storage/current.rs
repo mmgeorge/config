@@ -37,7 +37,10 @@ pub(crate) struct ExchangeFrontier {
 
 impl SqliteStore {
     /// Read the latest root exchange and its turn boundary without opening its content.
-    pub(crate) fn latest_exchange_frontier(&self, session_id: &str) -> Result<Option<ExchangeFrontier>> {
+    pub(crate) fn latest_exchange_frontier(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ExchangeFrontier>> {
         if self.uses_event_history() {
             return self.event_exchange_frontier(session_id);
         }
@@ -56,16 +59,21 @@ impl SqliteStore {
                 row.get::<_, Option<String>>(3)?,
             )),
         ).optional()?;
-        record.map(|(id, state, turn_count, last_turn)| {
-            let turn_count = usize::try_from(turn_count)?;
-            anyhow::ensure!(last_turn.is_some() == (turn_count != 0), "latest exchange lost its turn owner");
-            Ok(ExchangeFrontier {
-                id,
-                state: serde_json::from_value(serde_json::Value::String(state))?,
-                turn_count,
-                last_turn: last_turn.as_deref().map(decode).transpose()?,
+        record
+            .map(|(id, state, turn_count, last_turn)| {
+                let turn_count = usize::try_from(turn_count)?;
+                anyhow::ensure!(
+                    last_turn.is_some() == (turn_count != 0),
+                    "latest exchange lost its turn owner"
+                );
+                Ok(ExchangeFrontier {
+                    id,
+                    state: serde_json::from_value(serde_json::Value::String(state))?,
+                    turn_count,
+                    last_turn: last_turn.as_deref().map(decode).transpose()?,
+                })
             })
-        }).transpose()
+            .transpose()
     }
 
     fn event_exchange_frontier(&self, session_id: &str) -> Result<Option<ExchangeFrontier>> {
@@ -96,27 +104,31 @@ impl SqliteStore {
                 row.get::<_, Option<String>>(3)?,
             )),
         ).optional()?;
-        record.map(|(id, state, turn_count, last_turn)| {
-            let last_turn = last_turn.map(|turn_id| {
-                let turn_id = forge_provider_api::TurnId::new(turn_id)?;
-                let thread_id = crate::provider::ThreadOwner::root(session_id).thread_id();
-                Ok::<_, anyhow::Error>(crate::provider::TurnAddress {
-                    scope: forge_provider_api::InvocationScope {
-                        thread_id: thread_id.clone(),
-                        exchange_id: id.as_str().into(),
-                        turn_id: turn_id.clone(),
-                    },
-                    thread_id,
-                    turn_id,
+        record
+            .map(|(id, state, turn_count, last_turn)| {
+                let last_turn = last_turn
+                    .map(|turn_id| {
+                        let turn_id = forge_provider_api::TurnId::new(turn_id)?;
+                        let thread_id = crate::provider::ThreadOwner::root(session_id).thread_id();
+                        Ok::<_, anyhow::Error>(crate::provider::TurnAddress {
+                            scope: forge_provider_api::InvocationScope {
+                                thread_id: thread_id.clone(),
+                                exchange_id: id.as_str().into(),
+                                turn_id: turn_id.clone(),
+                            },
+                            thread_id,
+                            turn_id,
+                        })
+                    })
+                    .transpose()?;
+                Ok(ExchangeFrontier {
+                    id,
+                    state: serde_json::from_value(serde_json::Value::String(state))?,
+                    turn_count: usize::try_from(turn_count)?,
+                    last_turn,
                 })
-            }).transpose()?;
-            Ok(ExchangeFrontier {
-                id,
-                state: serde_json::from_value(serde_json::Value::String(state))?,
-                turn_count: usize::try_from(turn_count)?,
-                last_turn,
             })
-        }).transpose()
+            .transpose()
     }
 
     /// Reuses current admission state until this connection or another writer changes storage.
@@ -246,10 +258,13 @@ impl SqliteStore {
              FROM exchange_record WHERE id=?1 AND session_id=?2",
             params![exchange_id, session_id],
         )?;
-        Ok(matches!(authority, Some((
-            ExchangeState::Running | ExchangeState::Finalizing | ExchangeState::Complete,
-            HistoryDisposition::Current,
-        ))))
+        Ok(matches!(
+            authority,
+            Some((
+                ExchangeState::Running | ExchangeState::Finalizing | ExchangeState::Complete,
+                HistoryDisposition::Current,
+            ))
+        ))
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
@@ -285,7 +300,9 @@ impl SqliteStore {
         let read = || {
             if self.uses_event_history() {
                 return match self.exchange_id_in_state(session_id, state)? {
-                    Some(id) if state == crate::exchange::ExchangeState::Finalizing => self.load_event_exchange_metadata(&id),
+                    Some(id) if state == crate::exchange::ExchangeState::Finalizing => {
+                        self.load_event_exchange_metadata(&id)
+                    }
                     Some(id) => self.load_event_exchange(&id),
                     None => Ok(None),
                 };
@@ -317,19 +334,28 @@ impl SqliteStore {
                 |row| row.get(0),
             ).optional()?);
         }
-        Ok(self.connection.query_row(
-            "SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2
              AND json_extract(payload,'$.state')=?3 ORDER BY ordinal LIMIT 1",
-            params![session_id, HarnessSession::primary_agent_id(session_id), serde_json::to_value(state)?.as_str()],
-            |row| row.get(0),
-        ).optional()?)
+                params![
+                    session_id,
+                    HarnessSession::primary_agent_id(session_id),
+                    serde_json::to_value(state)?.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
         if self.uses_event_history() {
-            return self.read_snapshot(|| match self.event_latest_interaction_elicitation(session_id)? {
-                Some((id, _)) => self.load_exchange(&id),
-                None => Ok(None),
+            return self.read_snapshot(|| {
+                match self.event_latest_interaction_elicitation(session_id)? {
+                    Some((id, _)) => self.load_exchange(&id),
+                    None => Ok(None),
+                }
             });
         }
         let state = self.current_exchange_state(session_id)?;

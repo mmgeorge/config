@@ -1,7 +1,10 @@
 use super::test::{completed_interaction, git_repository, planning_question_broker};
 use super::*;
 use crate::exchange::{ExchangeOutcome, ExchangePhase};
-use forge_buffer::{identity::{DocumentId, ViewId}, width::WidthProfile};
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    width::WidthProfile,
+};
 
 async fn initial(broker: &mut HarnessBroker) -> crate::checkpoint::CheckpointRecord {
     let checkpoint = broker
@@ -28,46 +31,90 @@ fn running(broker: &HarnessBroker, before: &str) -> Exchange {
 }
 
 fn complete_indexed_turn(broker: &mut HarnessBroker, exchange: &mut Exchange) -> Result<()> {
-    let address = exchange.turn.last().context("fixture turn did not start")?.provider().clone();
+    let address = exchange
+        .turn
+        .last()
+        .context("fixture turn did not start")?
+        .provider()
+        .clone();
     let native = forge_provider_api::TurnResult::new(
         crate::turn::TurnOutcome::Completed {
             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
         },
-        80, None, Vec::new(), Vec::new(), None,
+        80,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
     )?;
     let terminal = crate::provider::test_support::completed_turn(address.scope.clone(), native)?;
-    let observation = crate::provider::test_support::native_event(address.scope, ProviderEvent::Turn {
-        thread_id: address.thread_id,
-        turn_id: address.turn_id,
-        event: forge_provider_api::TurnEvent::Completed(terminal),
-    });
-    assert!(matches!(broker.commit_terminal_evidence(exchange, &observation)?, Some(AddressedTerminal::Committed(_))));
+    let observation = crate::provider::test_support::native_event(
+        address.scope,
+        ProviderEvent::Turn {
+            thread_id: address.thread_id,
+            turn_id: address.turn_id,
+            event: forge_provider_api::TurnEvent::Completed(terminal),
+        },
+    );
+    assert!(matches!(
+        broker.commit_terminal_evidence(exchange, &observation)?,
+        Some(AddressedTerminal::Committed(_))
+    ));
     Ok(())
 }
 
-pub(super) async fn retained_checkpoint_diff(broker: &HarnessBroker, store: &SqliteStore, exchange: &Exchange) -> String {
-    let load = |role| store.load_exchange_checkpoint(exchange, role).unwrap().expect("missing retained checkpoint");
+pub(super) async fn retained_checkpoint_diff(
+    broker: &HarnessBroker,
+    store: &SqliteStore,
+    exchange: &Exchange,
+) -> String {
+    let load = |role| {
+        store
+            .load_exchange_checkpoint(exchange, role)
+            .unwrap()
+            .expect("missing retained checkpoint")
+    };
     let before = load(crate::storage::ExchangeCheckpointRole::Initial);
     let after = load(crate::storage::ExchangeCheckpointRole::Closing);
-    crate::checkpoint::checkpoint_diff(&store.objects, &broker.repositories.reads, &broker.diff, &before, &after)
-        .await.unwrap()
+    crate::checkpoint::checkpoint_diff(
+        &store.objects,
+        &broker.repositories.reads,
+        &broker.diff,
+        &before,
+        &after,
+    )
+    .await
+    .unwrap()
 }
 
 fn reopen_indexed_transcript(
     store: &SqliteStore,
     exchange: &Exchange,
-) -> (crate::buffer::session::SessionPresentation, forge_buffer::patch::BufferSnapshot) {
-    let mut presentation = crate::buffer::session::SessionPresentation::new(exchange.session_id.clone());
+) -> (
+    crate::buffer::session::SessionPresentation,
+    forge_buffer::patch::BufferSnapshot,
+) {
+    let mut presentation =
+        crate::buffer::session::SessionPresentation::new(exchange.session_id.clone());
     presentation.initialize(Vec::new()).unwrap();
-    let opened = presentation.open_with_history(
-        store, DocumentId("checkpoint-edits".into()), ViewId("checkpoint-edits-view".into()),
-        WidthProfile::default(),
-    ).unwrap();
+    let opened = presentation
+        .open_with_history(
+            store,
+            DocumentId("checkpoint-edits".into()),
+            ViewId("checkpoint-edits-view".into()),
+            WidthProfile::default(),
+        )
+        .unwrap();
     (presentation, opened.transcript)
 }
 
 fn snapshot_rows(snapshot: &forge_buffer::patch::BufferSnapshot) -> String {
-    snapshot.block.iter().flat_map(|block| block.text.wire_rows()).collect::<Vec<_>>().join("\n")
+    snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[tokio::test]
@@ -107,13 +154,19 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     let store = SqliteStore::read_only(data.path()).unwrap();
     let restored = store.load_exchange(&exchange.id).unwrap().unwrap();
     if indexed {
-        assert_eq!(retained_checkpoint_diff(&broker, &store, &restored).await, saved);
+        assert_eq!(
+            retained_checkpoint_diff(&broker, &store, &restored).await,
+            saved
+        );
         let (presentation, snapshot) = reopen_indexed_transcript(&store, &restored);
         let rendered = snapshot_rows(&snapshot);
         assert!(rendered.contains("Edits 3 files"), "{rendered}");
         assert!(!rendered.contains("command.txt"), "{rendered}");
 
-        let node = snapshot.block.iter().filter_map(|block| block.metadata.node.as_ref())
+        let node = snapshot
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == forge_buffer::node::NodeKind::Changes)
             .expect("saved Edits is addressable for expansion");
         let presentation = Arc::new(std::sync::Mutex::new(presentation));
@@ -123,13 +176,30 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
             "action": "set_expansion", "expanded": true, "rows": 64, "width": WidthProfile::default(),
         })).unwrap();
         crate::buffer::session::diff_view::update(
-            Arc::clone(&presentation), &request, data.path().to_owned(), broker.diff.clone(),
-            forge_diff::syntax::SyntaxEngine::new(broker.diff.analysis_pool()), broker.repositories.clone(),
-        ).await.unwrap().expect("the existing diff worker admitted saved Edits");
-        let expanded = presentation.lock().unwrap().snapshot(&snapshot.document).unwrap();
+            Arc::clone(&presentation),
+            &request,
+            data.path().to_owned(),
+            broker.diff.clone(),
+            forge_diff::syntax::SyntaxEngine::new(broker.diff.analysis_pool()),
+            broker.repositories.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("the existing diff worker admitted saved Edits");
+        let expanded = presentation
+            .lock()
+            .unwrap()
+            .snapshot(&snapshot.document)
+            .unwrap();
         let rendered = snapshot_rows(&expanded);
-        assert!(rendered.contains("command.txt") && rendered.contains("external.txt"), "{rendered}");
-        assert!(!rendered.contains("later unrelated workspace"), "{rendered}");
+        assert!(
+            rendered.contains("command.txt") && rendered.contains("external.txt"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("later unrelated workspace"),
+            "{rendered}"
+        );
         return;
     }
     let projected = crate::buffer::projection::project(

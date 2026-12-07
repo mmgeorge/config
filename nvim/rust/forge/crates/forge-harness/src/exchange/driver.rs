@@ -439,9 +439,13 @@ impl ExchangeDriver {
             }
         }
         match super::task_input::retire_queue_copies(services) {
-            Ok(Some(update)) => publish_input_observation(update, None, services, trace, session_id, step),
+            Ok(Some(update)) => {
+                publish_input_observation(update, None, services, trace, session_id, step)
+            }
             Ok(None) => {}
-            Err(error) => self.startup_fail(services, "Retire old task queue copies", &error.into()),
+            Err(error) => {
+                self.startup_fail(services, "Retire old task queue copies", &error.into())
+            }
         }
         loop {
             if !continuing_event_phase {
@@ -752,27 +756,29 @@ impl ExchangeDriver {
             .parent_input
             .capture()
             .is_some_and(|parent| parent.is_open());
-        let checks_running = checks_pending || ready.checks_running || view.parked_for_check_results;
+        let checks_running =
+            checks_pending || ready.checks_running || view.parked_for_check_results;
         let policy = if checks_running || services.execution.available_permits() == 0 && steerable {
             InputQueuePolicy::AllowSteering
         } else {
             InputQueuePolicy::Ordered
         };
-        let at_task_boundary = matches!(policy, InputQueuePolicy::Ordered) && view.selection.is_none();
-        let reply_scope = if steerable && services.execution.available_permits() == 0
+        let at_task_boundary =
+            matches!(policy, InputQueuePolicy::Ordered) && view.selection.is_none();
+        let reply_scope = if steerable
+            && services.execution.available_permits() == 0
             && matches!(steering_admission, SteeringAdmission::Open)
-            && services.observer.native_steer_supported().map_err(InputOfferError::Queue)?
+            && services
+                .observer
+                .native_steer_supported()
+                .map_err(InputOfferError::Queue)?
         {
             view.steering_scope.as_ref()
         } else {
             None
         };
         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
-        let queued = match select_pending_input(
-            snapshot.clone(),
-            &services.questions,
-            policy,
-        )? {
+        let queued = match select_pending_input(snapshot.clone(), &services.questions, policy)? {
             PendingInput::Ready(selection) => {
                 let (message, command) = selection.into_parts();
                 if command.is_some() {
@@ -788,13 +794,15 @@ impl ExchangeDriver {
             PendingInput::WaitExecution => return Ok(CandidateAdmission::WaitExecution),
         };
         let after_steers = queued.as_ref().is_none_or(|message| {
-            matches!(message.purpose, crate::input::InputPurpose::User) && !message.is_direct_prompt()
+            matches!(message.purpose, crate::input::InputPurpose::User)
+                && !message.is_direct_prompt()
         });
         let reply_turn_available = !checks_running && services.execution.available_permits() > 0;
         let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
             let reply = super::question_input::pending_reply(services, reply_scope, |id| {
                 self.steering.keys().any(|input| input.as_str() == id)
-            }).map_err(InputOfferError::Queue)?;
+            })
+            .map_err(InputOfferError::Queue)?;
             if reply.is_none() && reply_turn_available {
                 super::question_input::pending_clarification(services)
                     .map_err(InputOfferError::Queue)?
@@ -808,7 +816,10 @@ impl ExchangeDriver {
             reply
         } else if at_task_boundary
             && after_steers
-            && !snapshot.messages.iter().any(|input| input.delivery() == crate::input::InputDelivery::Unknown)
+            && !snapshot
+                .messages
+                .iter()
+                .any(|input| input.delivery() == crate::input::InputDelivery::Unknown)
         {
             let continuation = super::question_input::pending_continuation(services, &snapshot)
                 .map_err(InputOfferError::Queue)?;
@@ -825,7 +836,8 @@ impl ExchangeDriver {
             return Ok(CandidateAdmission::Waiting);
         };
         if !super::question_input::delivery_is_current(services, message, direct.is_some())
-            .map_err(InputOfferError::Queue)? {
+            .map_err(InputOfferError::Queue)?
+        {
             return Ok(CandidateAdmission::Waiting);
         }
         let input = super::command::InputRevision {
@@ -848,7 +860,9 @@ impl ExchangeDriver {
                 if matches!(message.purpose, crate::input::InputPurpose::User)
                     && !(view.parked_for_check_results
                         && message.steering_kind() == Some(crate::input::SteeringInputKind::User))
-                    && broker.exchange_waits_for_check_results().map_err(InputOfferError::Queue)?
+                    && broker
+                        .exchange_waits_for_check_results()
+                        .map_err(InputOfferError::Queue)?
                 {
                     return Ok(CandidateAdmission::Waiting);
                 }
@@ -1071,7 +1085,8 @@ fn steering_input_eligible(
     outbox_reply: bool,
 ) -> Result<bool, InputOfferError> {
     use crate::input::{InputDelivery, InputPurpose};
-    if message.steering_kind().is_none() || message.delivery() != InputDelivery::Queued
+    if message.steering_kind().is_none()
+        || message.delivery() != InputDelivery::Queued
         || message.reservation().is_some()
         || crate::task::command::SessionCommand::queued_input(message)
             .map_err(InputOfferError::Queue)?
@@ -1194,35 +1209,41 @@ fn publish_task_snapshot(
 
 /// Publish the committed session snapshot with any timeline presentation patch it implies.
 fn publish_session_snapshot(services: &OwnerServices, session: &str) -> Result<()> {
-    let retained = services.presentation.lock()
+    let retained = services
+        .presentation
+        .lock()
         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
         .live_root_exchange_ids();
-    let events = services.observer.owned_snapshot(&retained, |store, snapshot| {
-        let mut events = vec![forge_protocol::message::SessionEvent {
-            session_id: session.into(),
-            event: "session_changed".into(),
-            payload: serde_json::json!({"snapshot":&snapshot}),
-        }];
-        let patch = services.presentation.lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .reconcile_with_status_thoughts(
-                store,
-                snapshot.timeline,
-                services
-                    .observer
-                    .status_thoughts
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                snapshot.retired_task_notices,
-            )?;
-        if !patch.is_empty() {
-            events.push(forge_protocol::message::SessionEvent {
+    let events = services
+        .observer
+        .owned_snapshot(&retained, |store, snapshot| {
+            let mut events = vec![forge_protocol::message::SessionEvent {
                 session_id: session.into(),
-                event: "document_changed".into(),
-                payload: patch.notification(),
-            });
-        }
-        Ok(events)
-    })?;
+                event: "session_changed".into(),
+                payload: serde_json::json!({"snapshot":&snapshot}),
+            }];
+            let patch = services
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .reconcile_with_status_thoughts(
+                    store,
+                    snapshot.timeline,
+                    services
+                        .observer
+                        .status_thoughts
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    snapshot.retired_task_notices,
+                )?;
+            if !patch.is_empty() {
+                events.push(forge_protocol::message::SessionEvent {
+                    session_id: session.into(),
+                    event: "document_changed".into(),
+                    payload: patch.notification(),
+                });
+            }
+            Ok(events)
+        })?;
     services.publications.publish_batch(events)?;
     Ok(())
 }

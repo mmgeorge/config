@@ -66,8 +66,8 @@ pub(in crate::storage::event_store) fn verify_tail(
             anyhow::bail!("cannot resolve the {kind} source tail {}", other.id());
         }
     };
-    let durable = durable
-        .with_context(|| format!("has no durable source tail for {}", live.id()))?;
+    let durable =
+        durable.with_context(|| format!("has no durable source tail for {}", live.id()))?;
     ensure!(
         kinds.contains(&durable.kind.as_str()) && durable.item_id == expected,
         "durable source tail is {} {}, expected {}",
@@ -76,14 +76,20 @@ pub(in crate::storage::event_store) fn verify_tail(
         live.id()
     );
     if let ExchangeNode::TurnContent { turn_id, .. } = live {
-        ensure!(turn_presentation_id(connection, owner, &durable)? == *turn_id,
-            "durable source tail belongs to a different turn than {}", live.id());
+        ensure!(
+            turn_presentation_id(connection, owner, &durable)? == *turn_id,
+            "durable source tail belongs to a different turn than {}",
+            live.id()
+        );
     }
     Ok(())
 }
 
 /// Resolve the durable predecessor to the identity used by the live source list.
-pub(in crate::storage::event_store) fn tail_node_id(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<Option<String>> {
+pub(in crate::storage::event_store) fn tail_node_id(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+) -> Result<Option<String>> {
     let Some(tail) = tail(connection, owner)? else {
         return Ok(None);
     };
@@ -93,20 +99,34 @@ pub(in crate::storage::event_store) fn tail_node_id(connection: &Connection, own
             format!("{turn_id}:content:{}", tail.item_id)
         }
         "delegation" => {
-            let opening: super::super::delegation::Opening<'_> =
-                serde_json::from_str(tail.details.as_deref().context("delegation tail has no details")?)?;
-            crate::agent::Delegation::reference_id(owner.exchange_id, opening.child_session_id, opening.operation_id)
+            let opening: super::super::delegation::Opening<'_> = serde_json::from_str(
+                tail.details
+                    .as_deref()
+                    .context("delegation tail has no details")?,
+            )?;
+            crate::agent::Delegation::reference_id(
+                owner.exchange_id,
+                opening.child_session_id,
+                opening.operation_id,
+            )
         }
         _ => tail.item_id,
     };
     Ok(Some(id))
 }
 
-fn turn_presentation_id(connection: &Connection, owner: ExchangeOwner<'_>, tail: &Tail) -> Result<String> {
+fn turn_presentation_id(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    tail: &Tail,
+) -> Result<String> {
     let turn = super::super::turn::TurnOwner {
         session_id: owner.session_id,
         exchange_id: owner.exchange_id,
-        turn_id: tail.turn_id.as_deref().context("native source tail has no turn")?,
+        turn_id: tail
+            .turn_id
+            .as_deref()
+            .context("native source tail has no turn")?,
     };
     super::super::turn::presentation_id(connection, turn)
 }

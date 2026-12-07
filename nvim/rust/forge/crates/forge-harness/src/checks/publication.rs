@@ -24,7 +24,9 @@ impl CheckPublication {
     /// whose terminal record was saved into an execution error.
     #[cfg(test)]
     pub(super) fn new(path: PathBuf, run: Arc<CheckRun>) -> Self {
-        Self::with_writer(path.clone(), run, move |run, _| super::supervisor::write_record(&path, run))
+        Self::with_writer(path.clone(), run, move |run, _| {
+            super::supervisor::write_record(&path, run)
+        })
     }
 
     /// Start the progress worker with the supervisor's selected history writer.

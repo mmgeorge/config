@@ -57,7 +57,10 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if indexed {
-            let request = IndexedRequest { intent, task_id: task.map(|task| task.as_str().to_owned()) };
+            let request = IndexedRequest {
+                intent,
+                task_id: task.map(|task| task.as_str().to_owned()),
+            };
             if let Some(previous) = indexed_request(&tx, session, id)? {
                 ensure!(
                     previous.intent == request.intent && previous.task_id == request.task_id,
@@ -66,7 +69,10 @@ impl SqliteStore {
             } else {
                 append_indexed(&tx, session, id, "task_terminal_requested", &request)?;
                 if let Some(event) = event {
-                    ensure!(event.session_id == session, "terminal event belongs to another session");
+                    ensure!(
+                        event.session_id == session,
+                        "terminal event belongs to another session"
+                    );
                     Self::event_task_timeline(&tx, &event)?;
                 }
             }
@@ -197,8 +203,15 @@ impl SqliteStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if indexed {
             if indexed_disposition(&tx, session, id)? == Some(TerminalDisposition::Pending) {
-                append_indexed(&tx, session, id, "task_terminal_disposition",
-                    &TerminalDisposition::Rejected { reason: reason.into() })?;
+                append_indexed(
+                    &tx,
+                    session,
+                    id,
+                    "task_terminal_disposition",
+                    &TerminalDisposition::Rejected {
+                        reason: reason.into(),
+                    },
+                )?;
                 Self::refresh_event_terminal_notice(&tx, session, id)?;
             }
             tx.commit()?;
@@ -244,10 +257,18 @@ pub(super) fn commit_indexed(
     session: &str,
     receipt: TerminalCommit,
 ) -> Result<()> {
-    let next = TerminalDisposition::Committed { result: receipt.result };
+    let next = TerminalDisposition::Committed {
+        result: receipt.result,
+    };
     match indexed_disposition(transaction, session, &receipt.id)? {
         Some(TerminalDisposition::Pending) => {
-            append_indexed(transaction, session, &receipt.id, "task_terminal_disposition", &next)?;
+            append_indexed(
+                transaction,
+                session,
+                &receipt.id,
+                "task_terminal_disposition",
+                &next,
+            )?;
             SqliteStore::refresh_event_terminal_notice(transaction, session, &receipt.id)
         }
         Some(previous) if previous == next => Ok(()),
@@ -255,11 +276,19 @@ pub(super) fn commit_indexed(
     }
 }
 
-fn indexed_request(connection: &rusqlite::Connection, session: &str, id: &str) -> Result<Option<IndexedRequest>> {
+fn indexed_request(
+    connection: &rusqlite::Connection,
+    session: &str,
+    id: &str,
+) -> Result<Option<IndexedRequest>> {
     indexed_read(connection, session, id, "task_terminal_requested")
 }
 
-fn indexed_disposition(connection: &rusqlite::Connection, session: &str, id: &str) -> Result<Option<TerminalDisposition>> {
+fn indexed_disposition(
+    connection: &rusqlite::Connection,
+    session: &str,
+    id: &str,
+) -> Result<Option<TerminalDisposition>> {
     if let Some(result) = indexed_read(connection, session, id, "task_terminal_disposition")? {
         return Ok(Some(result));
     }
@@ -267,23 +296,39 @@ fn indexed_disposition(connection: &rusqlite::Connection, session: &str, id: &st
 }
 
 fn indexed_read<T: serde::de::DeserializeOwned>(
-    connection: &rusqlite::Connection, session: &str, id: &str, kind: &str,
+    connection: &rusqlite::Connection,
+    session: &str,
+    id: &str,
+    kind: &str,
 ) -> Result<Option<T>> {
-    let details: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
+    let details: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
          ORDER BY event_id DESC LIMIT 1",
-        params![session, id, kind], |row| row.get(0),
-    ).optional()?;
+            params![session, id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(details.as_deref().map(crate::codec::from_str).transpose()?)
 }
 
 fn append_indexed(
-    connection: &rusqlite::Connection, session: &str, id: &str, kind: &str, evidence: &impl Serialize,
+    connection: &rusqlite::Connection,
+    session: &str,
+    id: &str,
+    kind: &str,
+    evidence: &impl Serialize,
 ) -> Result<()> {
     connection.execute(
         "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session, id, kind, crate::provider::retry::now_ms(), crate::codec::to_string(evidence)?],
+        params![
+            session,
+            id,
+            kind,
+            crate::provider::retry::now_ms(),
+            crate::codec::to_string(evidence)?
+        ],
     )?;
     Ok(())
 }

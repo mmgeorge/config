@@ -1,11 +1,43 @@
 local M = {}
+local footer_namespace = vim.api.nvim_create_namespace("forge.commit_draft.footer")
+local section_heading = {
+  staged = "# Changes to be committed:",
+  unstaged = "# Changes not staged for commit:",
+}
+
+---@param files ForgeStatusFileRecord[]
+---@return string[]
+local function status_footer(files)
+  local sections = { staged = {}, unstaged = {} }
+  for _, file in ipairs(files) do
+    local section = sections[file.untracked and "unstaged" or file.section]
+    if section then
+      local change = file.untracked and "untracked" or (file.change == "added" and "new file" or file.change)
+      local path = file.path
+      if (change == "renamed" or change == "copied") and type(file.origin) == "string" then
+        path = file.origin .. " -> " .. path
+      end
+      section[#section + 1] = ("#\t%-12s%s"):format(change .. ":", path)
+    end
+  end
+  local footer = {}
+  for _, name in ipairs({ "staged", "unstaged" }) do
+    if #sections[name] > 0 then
+      if #footer > 0 then footer[#footer + 1] = "#" end
+      footer[#footer + 1] = section_heading[name]
+      vim.list_extend(footer, sections[name])
+    end
+  end
+  return footer
+end
 
 ---Open an editor-local draft without acquiring a Git write reservation.
 ---@param win integer
 ---@param workspace string
 ---@param merge? {subject?: string, message_path?: string}
+---@param files ForgeStatusFileRecord[]
 ---@param submit fun(message: string)
-function M.open(win, workspace, merge, submit)
+function M.open(win, workspace, merge, files, submit)
   local previous, bar = vim.api.nvim_win_get_buf(win), vim.wo[win].winbar
   local lines = { "" }
   if merge and merge.message_path then
@@ -15,9 +47,16 @@ function M.open(win, workspace, merge, submit)
       lines = vim.fn.readfile(merge.message_path)
     elseif code ~= "ENOENT" then error(failure) end
   end
+  local footer = status_footer(files)
+  if #footer > 0 and merge then lines[#lines + 1] = "" end
+  local message_end = #lines
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(buf, "forge://commit/" .. buf .. "/COMMIT_EDITMSG")
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.list_extend(lines, footer))
+  local footer_mark
+  if #footer > 0 then
+    footer_mark = vim.api.nvim_buf_set_extmark(buf, footer_namespace, message_end, 0, { right_gravity = true })
+  end
   vim.b[buf].forge_commit_buffer = true
   vim.b[buf].ai_commit_generated = not merge
   vim.bo[buf].bufhidden = "wipe"
@@ -29,7 +68,13 @@ function M.open(win, workspace, merge, submit)
     finished = true
     require("forge.text").invalidate(buf)
     ai.cancel_buffer_generation(buf)
-    local message = send and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    local message
+    if send then
+      local last = footer_mark and vim.api.nvim_buf_get_extmark_by_id(buf, footer_namespace, footer_mark, {})[1] or -1
+      local draft = vim.api.nvim_buf_get_lines(buf, 0, last, false)
+      if footer_mark and draft[#draft] == "" then draft[#draft] = nil end
+      message = table.concat(draft, "\n")
+    end
     if vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(previous) then
       vim.wo[win].winbar = bar
       vim.api.nvim_win_set_buf(win, previous)

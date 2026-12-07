@@ -174,7 +174,8 @@ pub(crate) fn accepted_execution_fixture(
         DeclarationDesign, PlanFileStore, PlanLifecycleKind, PlanLifecycleRecord, PlanState,
     };
     let files = PlanFileStore::new(root, root)?;
-    let mut document = crate::plan::test_fixture("accepted-plan", "Implement the accepted revision");
+    let mut document =
+        crate::plan::test_fixture("accepted-plan", "Implement the accepted revision");
     let mut design = DeclarationDesign::open(root)?;
     design.document.objective = "Implement the accepted revision".into();
     design.document.background = "The user approved the implementation.".into();

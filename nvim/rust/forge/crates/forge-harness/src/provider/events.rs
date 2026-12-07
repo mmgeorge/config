@@ -113,7 +113,9 @@ impl HostSender {
         };
         match unsent {
             Some(Ok(observation)) => Err(ObservationDeliveryError::Closed(Box::new(observation))),
-            Some(Err(_)) => Err(ObservationDeliveryError::Rejected(EventDeliveryError::Closed)),
+            Some(Err(_)) => Err(ObservationDeliveryError::Rejected(
+                EventDeliveryError::Closed,
+            )),
             None => Ok(()),
         }
     }
@@ -259,7 +261,10 @@ impl HarnessEventSink {
         }
     }
 
-    fn validate_observation(&self, observation: &OwnerObservation) -> Result<(), EventDeliveryError> {
+    fn validate_observation(
+        &self,
+        observation: &OwnerObservation,
+    ) -> Result<(), EventDeliveryError> {
         let same_scope = match observation {
             OwnerObservation::Event(event) => event.scope() == &self.scope,
             OwnerObservation::HostFileChange { scope, .. }

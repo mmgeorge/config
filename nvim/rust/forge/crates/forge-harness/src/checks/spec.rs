@@ -209,9 +209,11 @@ impl Serialize for CheckConfig {
             .iter()
             .map(|definition| (definition.id.as_str(), definition))
             .collect();
-        serializer.collect_map(definitions.into_iter().map(|(id, definition)| {
-            (id, CheckRef::from(definition))
-        }))
+        serializer.collect_map(
+            definitions
+                .into_iter()
+                .map(|(id, definition)| (id, CheckRef::from(definition))),
+        )
     }
 }
 

@@ -41,7 +41,10 @@ impl<'exchange> QuestionHistory<'exchange> {
         Self::scoped(section, &section.nodes().collect::<Vec<_>>())
     }
 
-    pub fn scoped(section: ConversationSection<'exchange>, nodes: &[&'exchange ExchangeNode]) -> Self {
+    pub fn scoped(
+        section: ConversationSection<'exchange>,
+        nodes: &[&'exchange ExchangeNode],
+    ) -> Self {
         let mut history = Self {
             group: HashMap::new(),
             nested: HashSet::new(),
@@ -187,7 +190,9 @@ impl<'exchange> QuestionHistory<'exchange> {
                 }
                 continue;
             }
-            let content = nodes[position + 1..].iter().copied()
+            let content = nodes[position + 1..]
+                .iter()
+                .copied()
                 .take_while(|node| {
                     matches!(
                         node,
@@ -275,8 +280,9 @@ impl<'exchange> QuestionHistory<'exchange> {
             if group.answered()
                 && let Some((previous_position, previous)) = grouped.last_mut()
                 && previous.answered()
-                && nodes[*previous_position + 1..position].iter()
-                    .all(|node| history.nested.contains(node.id()) || !section.exchange.displays_node(node))
+                && nodes[*previous_position + 1..position].iter().all(|node| {
+                    history.nested.contains(node.id()) || !section.exchange.displays_node(node)
+                })
             {
                 history.nested.insert(group.id);
                 previous.branch.append(&mut group.branch);
@@ -463,7 +469,8 @@ mod tests {
                         options: Vec::new(),
                         allow_freeform: true,
                     }],
-                }.into(),
+                }
+                .into(),
                 answer: Some("Selected".into()),
             });
         }

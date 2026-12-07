@@ -67,9 +67,7 @@ pub(super) fn validate_command(name: &str, command: &[String]) -> Result<(), Ada
 }
 
 /// Identify an adapter-owned test item without exposing ID syntax to Harness.
-#[derive(
-    Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd,
-)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]
 pub struct TestItemId(String);
 

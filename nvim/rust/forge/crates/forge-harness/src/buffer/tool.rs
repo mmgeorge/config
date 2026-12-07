@@ -62,8 +62,15 @@ struct StoredOutput {
 
 #[derive(Clone, PartialEq, Eq)]
 enum StoredAddress {
-    Legacy { exchange: String, turn: String, tool: String },
-    Indexed { session_id: String, opening_event_id: i64 },
+    Legacy {
+        exchange: String,
+        turn: String,
+        tool: String,
+    },
+    Indexed {
+        session_id: String,
+        opening_event_id: i64,
+    },
 }
 
 /// Owns the writable parsed text and row index for one output reader.
@@ -166,23 +173,26 @@ impl ToolOutputView {
         turn: &str,
         tool: &str,
     ) -> Self {
-        Self::stored_address(call_id, root, StoredAddress::Legacy {
-            exchange: exchange.into(),
-            turn: turn.into(),
-            tool: tool.into(),
-        })
+        Self::stored_address(
+            call_id,
+            root,
+            StoredAddress::Legacy {
+                exchange: exchange.into(),
+                turn: turn.into(),
+                tool: tool.into(),
+            },
+        )
     }
 
     /// Create an output view that resolves the tool's current stream on demand.
-    pub(crate) fn indexed(
-        root: &Path,
-        session_id: &str,
-        opening_event_id: i64,
-    ) -> Self {
+    pub(crate) fn indexed(root: &Path, session_id: &str, opening_event_id: i64) -> Self {
         Self::stored_address(
             super::identity::DisplayId::indexed(opening_event_id),
             root,
-            StoredAddress::Indexed { session_id: session_id.into(), opening_event_id },
+            StoredAddress::Indexed {
+                session_id: session_id.into(),
+                opening_event_id,
+            },
         )
     }
 
@@ -286,24 +296,39 @@ impl ToolOutputView {
             }
             let mut selected_stream = None;
             let (bytes, total) = match &source.address {
-                StoredAddress::Legacy { exchange, turn, tool } => {
+                StoredAddress::Legacy {
+                    exchange,
+                    turn,
+                    tool,
+                } => {
                     let store = crate::storage::HistoryReader::current(&source.root)?;
                     store.tool_output_bytes(exchange, turn, tool, source.loaded, wanted)?
                 }
-                StoredAddress::Indexed { session_id, opening_event_id } => {
+                StoredAddress::Indexed {
+                    session_id,
+                    opening_event_id,
+                } => {
                     if let Some(total) = source.total {
                         let wanted = wanted.min(total.saturating_sub(source.loaded));
                         if wanted == 0 {
                             return Ok(());
                         }
-                        let stream_id = source.indexed_stream_id.as_deref()
+                        let stream_id = source
+                            .indexed_stream_id
+                            .as_deref()
                             .context("indexed output extent has no stream")?;
                         crate::storage::SqliteStore::indexed_tool_stream(
-                            &source.root, stream_id, source.loaded, wanted,
+                            &source.root,
+                            stream_id,
+                            source.loaded,
+                            wanted,
                         )?
                     } else {
                         let page = crate::storage::SqliteStore::indexed_tool_output(
-                            &source.root, session_id, *opening_event_id, wanted,
+                            &source.root,
+                            session_id,
+                            *opening_event_id,
+                            wanted,
                         )?;
                         selected_stream = page.stream_id;
                         (page.bytes, page.total)

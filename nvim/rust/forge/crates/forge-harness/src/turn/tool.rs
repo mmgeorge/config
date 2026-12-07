@@ -277,8 +277,13 @@ pub(crate) enum ToolMetadataChange {
         title: String,
         shell: Option<String>,
     },
-    Title { title: String, descriptor: Arc<ToolDescriptor> },
-    InputAppended { bytes: usize },
+    Title {
+        title: String,
+        descriptor: Arc<ToolDescriptor>,
+    },
+    InputAppended {
+        bytes: usize,
+    },
     InputReplaced(String),
     Arguments(Arc<ToolDescriptor>),
     Changes(ProviderChangeSet),
@@ -286,8 +291,14 @@ pub(crate) enum ToolMetadataChange {
 
 impl ToolMetadataChange {
     /// Capture only the fields touched by accepted descriptor, title, input or file evidence.
-    pub(crate) fn prepare(tool: &ToolCall, execution: &ToolExecution, event: &ItemEvent) -> Option<Self> {
-        let ItemEvent::Tool { event } = event else { return None };
+    pub(crate) fn prepare(
+        tool: &ToolCall,
+        execution: &ToolExecution,
+        event: &ItemEvent,
+    ) -> Option<Self> {
+        let ItemEvent::Tool { event } = event else {
+            return None;
+        };
         Some(match event {
             ToolItemEvent::DescriptorUpdated(_) => Self::descriptor(tool, execution),
             ToolItemEvent::TitleChanged(_) => Self::Title {
@@ -295,12 +306,20 @@ impl ToolMetadataChange {
                 descriptor: Arc::clone(&execution.descriptor),
             },
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(_))) => {
-                Self::InputAppended { bytes: execution.input.len() }
+                Self::InputAppended {
+                    bytes: execution.input.len(),
+                }
             }
-            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace(_))) => Self::InputReplaced(execution.input.clone()),
-            ToolItemEvent::Input(ToolInputUpdate::Arguments(_)) => Self::Arguments(Arc::clone(&execution.descriptor)),
+            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace(_))) => {
+                Self::InputReplaced(execution.input.clone())
+            }
+            ToolItemEvent::Input(ToolInputUpdate::Arguments(_)) => {
+                Self::Arguments(Arc::clone(&execution.descriptor))
+            }
             ToolItemEvent::Changes(_) => Self::Changes(tool.change.clone()),
-            ToolItemEvent::ExecutionStarted | ToolItemEvent::Backgrounded | ToolItemEvent::Output(_) => return None,
+            ToolItemEvent::ExecutionStarted
+            | ToolItemEvent::Backgrounded
+            | ToolItemEvent::Output(_) => return None,
         })
     }
 
@@ -315,10 +334,18 @@ impl ToolMetadataChange {
     /// Check the original metadata fields without inspecting other tool events.
     pub(crate) fn matches(&self, tool: &ToolCall, execution: &ToolExecution) -> bool {
         match self {
-            Self::Descriptor { descriptor, title, shell } => {
-                execution.descriptor == *descriptor && tool.title == *title && tool.command_shell == *shell
+            Self::Descriptor {
+                descriptor,
+                title,
+                shell,
+            } => {
+                execution.descriptor == *descriptor
+                    && tool.title == *title
+                    && tool.command_shell == *shell
             }
-            Self::Title { title, descriptor } => tool.title == *title && execution.descriptor.title == descriptor.title,
+            Self::Title { title, descriptor } => {
+                tool.title == *title && execution.descriptor.title == descriptor.title
+            }
             Self::InputAppended { bytes } => execution.input.len() == *bytes,
             Self::InputReplaced(input) => execution.input == *input,
             Self::Arguments(descriptor) => execution.descriptor.arguments == descriptor.arguments,
@@ -328,7 +355,10 @@ impl ToolMetadataChange {
 
     /// Classify evidence which updates native arguments without changing transcript rows.
     pub(crate) fn is_input_only(&self) -> bool {
-        matches!(self, Self::InputAppended { .. } | Self::InputReplaced(_) | Self::Arguments(_))
+        matches!(
+            self,
+            Self::InputAppended { .. } | Self::InputReplaced(_) | Self::Arguments(_)
+        )
     }
 }
 
@@ -525,8 +555,14 @@ impl ToolTransitionPredecessor {
             && execution.lifetime == self.lifetime
             && execution.outcome == self.outcome
             && execution.final_snapshot.is_some() == self.has_final_snapshot
-            && self.metadata.as_ref().is_none_or(|metadata| metadata.matches(tool, execution))
-            && self.completion_changes.as_ref().is_none_or(|changes| tool.change == *changes)
+            && self
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.matches(tool, execution))
+            && self
+                .completion_changes
+                .as_ref()
+                .is_none_or(|changes| tool.change == *changes)
     }
 }
 
@@ -567,7 +603,11 @@ pub(crate) struct ToolTurnFinish {
 }
 
 impl ToolTurnFinish {
-    pub(crate) fn is_required(tool: &ToolCall, execution: &ToolExecution, outcome: super::TurnOutcome) -> bool {
+    pub(crate) fn is_required(
+        tool: &ToolCall,
+        execution: &ToolExecution,
+        outcome: super::TurnOutcome,
+    ) -> bool {
         tool.state == ToolState::Running
             && (!matches!(outcome, super::TurnOutcome::Completed { .. })
                 || execution.lifetime != ToolExecutionLifetime::Background)
@@ -585,7 +625,10 @@ impl ToolTurnFinish {
         let outcome = turn_tool_outcome(execution.lifetime, outcome)?;
         let (completed_at_ms, completed_active_ms) = settlement_time(tool, now);
         Some(Self {
-            call: super::ToolAddress { turn: execution.address.clone(), item_id: execution.item_id.clone() },
+            call: super::ToolAddress {
+                turn: execution.address.clone(),
+                item_id: execution.item_id.clone(),
+            },
             previous_background: execution.is_running_background(tool),
             started_at_ms: tool.started_at_ms,
             started_active_ms: tool.started_active_ms,
@@ -687,7 +730,9 @@ impl ToolStore {
         item: &ItemId,
         event: &ItemEvent,
     ) -> Option<ChecklistToolEventUndo> {
-        let ItemEvent::Tool { event } = event else { return None };
+        let ItemEvent::Tool { event } = event else {
+            return None;
+        };
         let tool = self.get_item(item)?;
         let previous = match event {
             ToolItemEvent::Output(_) => ChecklistToolEventFields::Output(tool.output.clone()),
@@ -695,7 +740,9 @@ impl ToolStore {
                 wall_ms: tool.started_at_ms,
                 active_ms: tool.started_active_ms,
             },
-            ToolItemEvent::Backgrounded => ChecklistToolEventFields::Lifetime(self.execution[item].lifetime),
+            ToolItemEvent::Backgrounded => {
+                ChecklistToolEventFields::Lifetime(self.execution[item].lifetime)
+            }
             ToolItemEvent::DescriptorUpdated(_)
             | ToolItemEvent::TitleChanged(_)
             | ToolItemEvent::Input(_)
@@ -714,7 +761,10 @@ impl ToolStore {
                 tool.started_active_ms = active_ms;
             }
             ChecklistToolEventFields::Lifetime(lifetime) => {
-                self.execution.get_mut(item).expect("staged checklist execution").lifetime = lifetime;
+                self.execution
+                    .get_mut(item)
+                    .expect("staged checklist execution")
+                    .lifetime = lifetime;
             }
         }
     }
@@ -728,10 +778,17 @@ impl ToolStore {
 
     /// Copy the committed metadata fields into the retained tool with the same predecessor.
     pub(crate) fn project_metadata(
-        &mut self, item: &ItemId, change: &ToolMetadataChange, source: &ToolCall, evidence: &ToolExecution,
+        &mut self,
+        item: &ItemId,
+        change: &ToolMetadataChange,
+        source: &ToolCall,
+        evidence: &ToolExecution,
     ) {
         let tool = self.item.get_mut(item).expect("indexed tool projection");
-        let execution = self.execution.get_mut(item).expect("indexed tool execution");
+        let execution = self
+            .execution
+            .get_mut(item)
+            .expect("indexed tool execution");
         match change {
             ToolMetadataChange::Descriptor { .. } => {
                 tool.title.clone_from(&source.title);
@@ -748,7 +805,9 @@ impl ToolStore {
                         .clone_from(&evidence.descriptor.title);
                 }
             }
-            ToolMetadataChange::InputAppended { bytes } => execution.input.push_str(&evidence.input[*bytes..]),
+            ToolMetadataChange::InputAppended { bytes } => {
+                execution.input.push_str(&evidence.input[*bytes..])
+            }
             ToolMetadataChange::InputReplaced(_) => execution.input.clone_from(&evidence.input),
             ToolMetadataChange::Arguments(descriptor) => {
                 if Arc::ptr_eq(&execution.descriptor, descriptor) {
@@ -767,9 +826,16 @@ impl ToolStore {
     /// Restore the prior fields after an addressed metadata write was rejected.
     pub(crate) fn restore_metadata(&mut self, item: &ItemId, change: &ToolMetadataChange) {
         let tool = self.item.get_mut(item).expect("indexed tool projection");
-        let execution = self.execution.get_mut(item).expect("indexed tool execution");
+        let execution = self
+            .execution
+            .get_mut(item)
+            .expect("indexed tool execution");
         match change {
-            ToolMetadataChange::Descriptor { descriptor, title, shell } => {
+            ToolMetadataChange::Descriptor {
+                descriptor,
+                title,
+                shell,
+            } => {
                 tool.title.clone_from(title);
                 tool.command_shell.clone_from(shell);
                 execution.descriptor.clone_from(descriptor);
@@ -780,7 +846,9 @@ impl ToolStore {
             }
             ToolMetadataChange::InputAppended { bytes } => execution.input.truncate(*bytes),
             ToolMetadataChange::InputReplaced(input) => execution.input.clone_from(input),
-            ToolMetadataChange::Arguments(descriptor) => execution.descriptor.clone_from(descriptor),
+            ToolMetadataChange::Arguments(descriptor) => {
+                execution.descriptor.clone_from(descriptor)
+            }
             ToolMetadataChange::Changes(changes) => tool.change.clone_from(changes),
         }
     }
@@ -933,7 +1001,10 @@ impl ToolStore {
         tool.completed_active_ms = undo.completed_active_ms;
         tool.status = undo.status;
         tool.failed = undo.failed;
-        self.execution.get_mut(id).expect("staged tool execution").outcome = undo.outcome;
+        self.execution
+            .get_mut(id)
+            .expect("staged tool execution")
+            .outcome = undo.outcome;
     }
     /// Interrupt proven background work when exclusive recovery finds no native runtime owner.
     pub(crate) fn interrupt_detached_background(
@@ -1057,8 +1128,16 @@ impl ToolStore {
     }
 
     /// Install authoritative output on one retained tool without altering lifecycle evidence.
-    pub(crate) fn replace_projected_output(&mut self, item: &ItemId, output: &super::ToolOutputText) {
-        self.item.get_mut(item).expect("projected tool").output.clone_from(output);
+    pub(crate) fn replace_projected_output(
+        &mut self,
+        item: &ItemId,
+        output: &super::ToolOutputText,
+    ) {
+        self.item
+            .get_mut(item)
+            .expect("projected tool")
+            .output
+            .clone_from(output);
     }
 
     /// Install an already committed record while retaining its existing output when appropriate.
@@ -1146,7 +1225,9 @@ impl ToolExecution {
         now: ToolInstant,
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(
-            self.address == call.turn && self.item_id == call.item_id && tool.id == call.item_id.as_str(),
+            self.address == call.turn
+                && self.item_id == call.item_id
+                && tool.id == call.item_id.as_str(),
             "stored background tool disagrees with its address"
         );
         let completing = matches!(event, ItemEvent::Completed(_));
@@ -1155,7 +1236,8 @@ impl ToolExecution {
             self.lifetime == ToolExecutionLifetime::Background
                 && self.kind == ToolKind::CommandExecution
                 && tool.started_at_ms.is_some()
-                && (tool.state == ToolState::Running || (completing && self.final_snapshot.is_some()))
+                && (tool.state == ToolState::Running
+                    || (completing && self.final_snapshot.is_some()))
                 && (metadata || completing),
             "completed turn rejects tool events"
         );
@@ -1247,7 +1329,11 @@ impl ToolExecution {
             }
             return Ok(false);
         }
-        if self.outcome.as_ref().is_some_and(|outcome| *outcome != completion.outcome) {
+        if self
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| *outcome != completion.outcome)
+        {
             return Err(protocol());
         }
         if let Some(descriptor) = &completion.descriptor {
@@ -1331,9 +1417,14 @@ fn settle(
     retain_outcome(tool, execution, outcome);
 }
 
-fn turn_tool_outcome(lifetime: ToolExecutionLifetime, outcome: super::TurnOutcome) -> Option<ToolOutcome> {
+fn turn_tool_outcome(
+    lifetime: ToolExecutionLifetime,
+    outcome: super::TurnOutcome,
+) -> Option<ToolOutcome> {
     match outcome {
-        super::TurnOutcome::Completed { .. } if lifetime == ToolExecutionLifetime::Background => None,
+        super::TurnOutcome::Completed { .. } if lifetime == ToolExecutionLifetime::Background => {
+            None
+        }
         super::TurnOutcome::Failed { error, .. } => Some(ToolOutcome::Failed {
             diagnostic: crate::provider::ToolDiagnostic {
                 kind: error.kind(),
@@ -1354,7 +1445,10 @@ fn settlement_time(tool: &ToolCall, now: ToolInstant) -> (Option<i64>, Option<u6
         return (tool.completed_at_ms, tool.completed_active_ms);
     }
     let wall = now.wall_ms.max(tool.started_at_ms.unwrap_or(now.wall_ms));
-    let active = tool.started_active_ms.zip(now.active_ms).map(|(start, end)| end.max(start));
+    let active = tool
+        .started_active_ms
+        .zip(now.active_ms)
+        .map(|(start, end)| end.max(start));
     (Some(wall), active)
 }
 

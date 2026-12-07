@@ -95,7 +95,10 @@ fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
     if connection.uses_event_history() {
         connection.execute_batch("DROP TABLE artifact_reference")?;
         drop(connection);
-        for result in [SqliteStore::open(root.path()), SqliteStore::read_only(root.path())] {
+        for result in [
+            SqliteStore::open(root.path()),
+            SqliteStore::read_only(root.path()),
+        ] {
             let error = result.err().expect("incomplete current schema must fail");
             let message = format!("{error:#}");
             assert!(
@@ -211,8 +214,13 @@ fn newer_databases_are_preserved_and_obsolete_history_is_deleted() -> Result<()>
     store.save_session(&session("session", "workspace"))?;
     if store.uses_event_history() {
         let version = super::state::VERSION + 1;
-        store.connection.pragma_update(None, "user_version", version)?;
-        for result in [SqliteStore::open(root.path()), SqliteStore::read_only(root.path())] {
+        store
+            .connection
+            .pragma_update(None, "user_version", version)?;
+        for result in [
+            SqliteStore::open(root.path()),
+            SqliteStore::read_only(root.path()),
+        ] {
             let error = result.err().expect("newer schema must fail");
             let message = format!("{error:#}");
             assert!(
@@ -221,7 +229,9 @@ fn newer_databases_are_preserved_and_obsolete_history_is_deleted() -> Result<()>
             );
         }
         assert_eq!(
-            store.connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            store
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
             version
         );
         assert!(store.load_session("session")?.is_some());

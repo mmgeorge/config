@@ -96,6 +96,14 @@ pub enum LineStats {
     Exact { added: u64, deleted: u64 },
 }
 
+/// Identify the canonical worktree content used to count a header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorktreeLineCount {
+    pub statistics: LineStats,
+    /// A null object identifies a missing worktree file.
+    pub blob: gix::ObjectId,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentClassification {
     Unknown,

@@ -283,7 +283,9 @@ mod tests {
         }));
         goal.control_context = Some(context);
         assert_eq!(
-            goal.standing_sections().task.and_then(|task| task.pending(None)),
+            goal.standing_sections()
+                .task
+                .and_then(|task| task.pending(None)),
             Some(Task::Goal(GoalTask {
                 objective: "Ship the feature.".into()
             }))

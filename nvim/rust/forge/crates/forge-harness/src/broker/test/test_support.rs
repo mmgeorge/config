@@ -313,21 +313,33 @@ pub(crate) async fn save_host_interrupted_exchange(
         broker.store.save_event_exchange_opening(&exchange).unwrap();
         let check_owner = format!("{id}:check");
         exchange.checkpoint_before = Some(
-            broker.store.save_initial_checkpoint(&baseline, &exchange, &check_owner).unwrap(),
+            broker
+                .store
+                .save_initial_checkpoint(&baseline, &exchange, &check_owner)
+                .unwrap(),
         );
         exchange.check_owner = Some(check_owner);
         crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 50).unwrap();
-        let start = exchange.observe_provider_evidence(
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id,
-                turn_id: address.turn_id,
-                event: TurnEvent::Started(TurnStarted::new(60)),
-            },
-            60,
-            Vec::new(),
-        ).unwrap().turn_start.unwrap();
-        assert!(broker.store.save_native_turn_start(&exchange, &start).unwrap());
+        let start = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id,
+                    turn_id: address.turn_id,
+                    event: TurnEvent::Started(TurnStarted::new(60)),
+                },
+                60,
+                Vec::new(),
+            )
+            .unwrap()
+            .turn_start
+            .unwrap();
+        assert!(
+            broker
+                .store
+                .save_native_turn_start(&exchange, &start)
+                .unwrap()
+        );
     } else {
         broker.store.save_checkpoint(&baseline).unwrap();
         exchange.checkpoint_before = Some(baseline.id);
@@ -447,8 +459,13 @@ impl HarnessBroker {
         }
         let agent_id = owner.agent_id().as_str();
         let task_id = scope.exchange_id.as_str();
-        let mut task = self.agent_coordinator.task(task_id).context("fixture task was not admitted")?;
-        if task.completed_at_ms.is_some() || self.child_exchange_runtime_by_agent.contains_key(agent_id) {
+        let mut task = self
+            .agent_coordinator
+            .task(task_id)
+            .context("fixture task was not admitted")?;
+        if task.completed_at_ms.is_some()
+            || self.child_exchange_runtime_by_agent.contains_key(agent_id)
+        {
             return Ok(());
         }
         anyhow::ensure!(
@@ -456,8 +473,15 @@ impl HarnessBroker {
             "fixture turn belongs to another assignment",
         );
         let mut agent = self.agent_coordinator.resolve(agent_id)?;
-        let provider = agent.selection.as_ref().context("fixture child has no provider")?.provider.clone();
-        let child = self.store.acquire_session_lease(agent_id, &self.client_id)?;
+        let provider = agent
+            .selection
+            .as_ref()
+            .context("fixture child has no provider")?
+            .provider
+            .clone();
+        let child = self
+            .store
+            .acquire_session_lease(agent_id, &self.client_id)?;
         let mut input = forge_provider_api::forge::AgentTask {
             task_id: task.id.clone(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
@@ -465,8 +489,14 @@ impl HarnessBroker {
             messages: Vec::new(),
         };
         let mut attached = Vec::new();
-        for message in agent.inbox.iter_mut().filter(|message| message.delivery == crate::agent::MessageDelivery::Queued) {
-            input.messages.push(super::super::parent_message(Arc::clone(&message.message)));
+        for message in agent
+            .inbox
+            .iter_mut()
+            .filter(|message| message.delivery == crate::agent::MessageDelivery::Queued)
+        {
+            input
+                .messages
+                .push(super::super::parent_message(Arc::clone(&message.message)));
             message.delivery = crate::agent::MessageDelivery::Attached;
             message.task_id = Some(task.id.clone());
             attached.push(message.id.clone());
@@ -482,24 +512,43 @@ impl HarnessBroker {
         request.effort = child.effort;
         request.context_window = child.context_window;
         request.service_tier = child.service_tier;
-        request.provider_session_id = child.provider_session_id.map(TryInto::try_into).transpose()?;
+        request.provider_session_id = child
+            .provider_session_id
+            .map(TryInto::try_into)
+            .transpose()?;
         let submission = self.submission_store.prepare(&request, provider)?;
         let attempt_id = submission.record()?.attempt_id;
         let now = self.clock.now_ms();
 
         agent.updated_at_ms = now;
-        self.store.start_agent_inbox_task(&agent, task_id, &attached)?;
+        self.store
+            .start_agent_inbox_task(&agent, task_id, &attached)?;
         crate::storage::SqliteStore::persist_provider_turn_request(
-            &self.data_root, scope.clone(), submission, attempt_id, now,
-        ).await?;
-        let mut exchange = self.store.load_exchange(task_id)?.context("fixture child exchange was not started")?;
+            &self.data_root,
+            scope.clone(),
+            submission,
+            attempt_id,
+            now,
+        )
+        .await?;
+        let mut exchange = self
+            .store
+            .load_exchange(task_id)?
+            .context("fixture child exchange was not started")?;
         exchange.resume(now)?;
-        let checklist = exchange.checklist.as_ref().cloned()
-            .map(crate::exchange::ChecklistTracker::from_snapshot).unwrap_or_default();
-        self.child_exchange_runtime_by_agent.insert(agent.id.clone(), super::super::ChildExchangeRuntime {
-            exchange,
-            checklist,
-        });
+        let checklist = exchange
+            .checklist
+            .as_ref()
+            .cloned()
+            .map(crate::exchange::ChecklistTracker::from_snapshot)
+            .unwrap_or_default();
+        self.child_exchange_runtime_by_agent.insert(
+            agent.id.clone(),
+            super::super::ChildExchangeRuntime {
+                exchange,
+                checklist,
+            },
+        );
         task.state = crate::exchange::ExchangeState::Running;
         self.agent_registry.insert(agent.clone());
         self.agent_coordinator.retain(agent, task)?;
@@ -514,8 +563,8 @@ impl HarnessBroker {
         batch: impl Into<crate::provider::test_support::FixtureBatch>,
         event: &mut Vec<SessionEvent>,
     ) -> Result<()> {
-        use crate::provider::test_support::FixtureBatch;
         use crate::provider::session_execution::OwnerObservation;
+        use crate::provider::test_support::FixtureBatch;
         let scope = child_address(self, &owner, task_id).scope;
         let updates = match batch.into() {
             FixtureBatch::Event(event) => {
@@ -536,7 +585,9 @@ impl HarnessBroker {
         };
         for update in updates {
             if let OwnerObservation::Event(crate::provider::HarnessEvent::Native {
-                scope: event_scope, event, ..
+                scope: event_scope,
+                event,
+                ..
             }) = &update
                 && event_scope.invocation() == Some(&scope)
                 && matches!(event.as_ref(), ProviderEvent::Turn {

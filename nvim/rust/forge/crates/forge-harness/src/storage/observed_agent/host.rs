@@ -199,7 +199,9 @@ pub(super) fn admits_file(
     owner: &TurnOwner,
     effect: &HostFileChange,
 ) -> Result<bool> {
-    let Some(item) = &effect.native_item_id else { return Ok(true); };
+    let Some(item) = &effect.native_item_id else {
+        return Ok(true);
+    };
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM observed_item_record WHERE exchange_id=?1 AND kind='tool' AND item_id=?2)",
         params![owner.id, item.as_str()], |row| row.get(0),
@@ -212,7 +214,8 @@ pub(super) fn file(
     owner: &TurnOwner,
     effect: &HostFileChange,
 ) -> Result<ObservedAgentContent> {
-    let (prior_count, position, previous): (usize, Option<usize>, Option<String>) = connection.query_row(
+    let (prior_count, position, previous): (usize, Option<usize>, Option<String>) = connection
+        .query_row(
         "SELECT json_array_length(exchange.payload,'$.host_file_changes'),record.key,record.value
          FROM observed_exchange_record AS exchange
          LEFT JOIN json_each(exchange.payload,'$.host_file_changes') AS record
@@ -221,13 +224,29 @@ pub(super) fn file(
            AND record.value ->> '$.scope.exchange_id'=?4
            AND record.value ->> '$.scope.turn_id'=?5
          WHERE exchange.id=?1 AND json_type(exchange.payload,'$.host_file_changes')='array'",
-        params![owner.id, effect.call_id.as_str(), effect.scope.thread_id.as_str(),
-            effect.scope.exchange_id.as_str(), effect.scope.turn_id.as_str()],
-        |row| Ok((read_count(row, 0)?, row.get::<_, Option<i64>>(1)?.map(|position|
-            usize::try_from(position).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, position))).transpose()?, row.get(2)?)),
+        params![
+            owner.id,
+            effect.call_id.as_str(),
+            effect.scope.thread_id.as_str(),
+            effect.scope.exchange_id.as_str(),
+            effect.scope.turn_id.as_str()
+        ],
+        |row| {
+            Ok((
+                read_count(row, 0)?,
+                row.get::<_, Option<i64>>(1)?
+                    .map(|position| {
+                        usize::try_from(position)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, position))
+                    })
+                    .transpose()?,
+                row.get(2)?,
+            ))
+        },
     )?;
     let path = if let Some(position) = position {
-        let retained: HostFileChange = decode(previous.as_deref().context("missing observed callback")?)?;
+        let retained: HostFileChange =
+            decode(previous.as_deref().context("missing observed callback")?)?;
         let mut record = vec![retained];
         if Exchange::stage_host_file_record(&mut record, effect)?.is_none() {
             return Ok(ObservedAgentContent::Heading);
@@ -240,7 +259,13 @@ pub(super) fn file(
         "UPDATE observed_exchange_record SET payload=json_set(payload,?3,json(?4))
          WHERE id=?1 AND json_array_length(payload,'$.host_file_changes')=?2
            AND json_extract(payload,?3) IS ?5",
-        params![owner.id, i64::try_from(prior_count)?, path, encode(effect)?, previous],
+        params![
+            owner.id,
+            i64::try_from(prior_count)?,
+            path,
+            encode(effect)?,
+            previous
+        ],
     )?;
     ensure!(
         changed == 1,

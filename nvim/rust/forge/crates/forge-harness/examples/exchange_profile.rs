@@ -71,11 +71,16 @@ fn main() -> Result<()> {
     store.save_exchange(&exchange)?;
     measure("save_exchange", || store.save_exchange(&exchange))?;
     let mut timeline = TimelineStream::new(exchange.session_id.clone());
-    let mut replacement = (0..SAMPLE_COUNT).map(|index| {
-        let mut incoming = store.load_exchange(&exchange.id)?.context("fixture exchange is missing")?;
-        incoming.prompt = format!("{} · sample {index}", incoming.prompt);
-        Ok(incoming)
-    }).collect::<Result<Vec<_>>>()?.into_iter();
+    let mut replacement = (0..SAMPLE_COUNT)
+        .map(|index| {
+            let mut incoming = store
+                .load_exchange(&exchange.id)?
+                .context("fixture exchange is missing")?;
+            incoming.prompt = format!("{} · sample {index}", incoming.prompt);
+            Ok(incoming)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter();
     timeline.update_live(Some(exchange), SessionPhase::Idle, false)?;
     measure("replace_timeline", || {
         Ok(black_box(timeline.update_live(

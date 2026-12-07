@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Provider, ProviderRequest};
 use super::contract::SubmissionInvocation;
+use super::{Provider, ProviderRequest};
 use crate::trace::TraceStore;
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
 
@@ -320,20 +320,25 @@ impl SubmissionStore {
             clippy::disallowed_methods,
             reason = "maintenance reads the existing journal under an exclusive version lease"
         )]
-        let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
             version == SUBMISSION_FORMAT_VERSION,
             "incompatible provider submission schema {version}; expected {SUBMISSION_FORMAT_VERSION}"
         );
-        let mut statement = connection.prepare("SELECT id, runtime, provider, payload FROM submission")?;
+        let mut statement =
+            connection.prepare("SELECT id, runtime, provider, payload FROM submission")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let payload: String = row.get(3)?;
             let record: SubmissionRecord = serde_json::from_str(&payload)
                 .with_context(|| format!("decode retained submission {id}"))?;
-            ensure!(record.id == id, "retained submission identity differs from its row");
+            ensure!(
+                record.id == id,
+                "retained submission identity differs from its row"
+            );
             visit(record)?;
         }
         Ok(())
@@ -474,7 +479,8 @@ impl SubmissionStore {
             *submission
                 .record
                 .lock()
-                .map_err(|_| anyhow::anyhow!("submission state lock poisoned"))? = Arc::clone(&record);
+                .map_err(|_| anyhow::anyhow!("submission state lock poisoned"))? =
+                Arc::clone(&record);
         }
         Ok(record)
     }
@@ -700,7 +706,9 @@ impl SubmissionStore {
         session_id: &str,
         input_message_id: &str,
     ) -> Result<Option<super::ProviderInput>> {
-        Ok(self.latest_input_record(session_id, input_message_id)?.map(|record| record.request.input))
+        Ok(self
+            .latest_input_record(session_id, input_message_id)?
+            .map(|record| record.request.input))
     }
 
     pub(crate) fn latest_input_record(
@@ -735,15 +743,22 @@ impl SubmissionStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("submission journal lock poisoned"))?;
-        let payload: Option<String> = connection.query_row(
-            "SELECT payload FROM submission WHERE runtime = ?1
+        let payload: Option<String> = connection
+            .query_row(
+                "SELECT payload FROM submission WHERE runtime = ?1
              AND json_extract(payload, '$.input_message_id') = ?2 ORDER BY rowid DESC LIMIT 1",
-            params![owner.runtime_key(), input_id],
-            |row| row.get(0),
-        ).optional()?;
-        let Some(payload) = payload else { return Ok(None) };
+                params![owner.runtime_key(), input_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
         let record: SubmissionRecord = serde_json::from_str(&payload)?;
-        if record.is_user_input() && record.task_receipt.is_none() && record.restores_draft_after_stop() {
+        if record.is_user_input()
+            && record.task_receipt.is_none()
+            && record.restores_draft_after_stop()
+        {
             return Ok(Some(forge_provider_api::SubmissionId::try_from(record.id)?));
         }
         Ok(None)
@@ -2001,9 +2016,9 @@ impl Submission {
                 }
             }
         }
-        let pending = self
-            .store
-            .pending(request, provider.descriptor().kind.clone(), Some(&self.id))?;
+        let pending =
+            self.store
+                .pending(request, provider.descriptor().kind.clone(), Some(&self.id))?;
         let (included, recovered): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .filter(|pending| pending.id != self.id && pending.input_message_id.is_none())
@@ -2261,7 +2276,9 @@ mod tests {
         let id = InputId::new("original-prompt")?;
         let earlier = store.prepare(&request, fixture_provider_id())?;
         let first = store.prepare_input_request(
-            &request, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+            &request,
+            fixture_provider_id(),
+            SubmissionOrigin::QueuedInput(id.clone()),
         )?;
         first.update(|record| {
             record.included = vec![earlier.id().to_owned()];
@@ -2270,23 +2287,35 @@ mod tests {
         first.sending(Some(token("first-native-turn")))?;
         let original = first.record()?;
         let record = first.apply_prompt_retry(
-            SubmissionReconciliation { snapshot: original.clone(), evidence: SubmissionEvidence::Unknown },
+            SubmissionReconciliation {
+                snapshot: original.clone(),
+                evidence: SubmissionEvidence::Unknown,
+            },
             &id,
         )?;
         assert!(record.allows_explicit_retry());
         let second = store.prepare_input_request(
-            &request, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+            &request,
+            fixture_provider_id(),
+            SubmissionOrigin::QueuedInput(id.clone()),
         )?;
         let replacement = second.record()?;
         assert_ne!(original.id, replacement.id);
         assert_ne!(original.attempt_id, replacement.attempt_id);
         assert_eq!(replacement.input_message_id.as_deref(), Some(id.as_str()));
-        assert!(store.pending(&request, fixture_provider_id(), Some(second.id()))?.is_empty());
+        assert!(
+            store
+                .pending(&request, fixture_provider_id(), Some(second.id()))?
+                .is_empty()
+        );
         second.sending(Some(token("second-native-turn")))?;
         second.accepted(Some(token("second-acceptance")))?;
         assert_eq!(earlier.record()?.delivery, SubmissionState::Prepared);
         first.accepted(Some(token("late-first-acceptance")))?;
-        assert!(matches!(earlier.record()?.delivery, SubmissionState::Accepted { .. }));
+        assert!(matches!(
+            earlier.record()?.delivery,
+            SubmissionState::Accepted { .. }
+        ));
         drop(earlier);
         drop(first);
         drop(second);
@@ -2299,7 +2328,10 @@ mod tests {
         ] {
             assert_eq!(
                 store.submission(&id)?.record()?.delivery,
-                SubmissionState::Accepted { target: Some(token(target)), receipt: Some(token(receipt)) },
+                SubmissionState::Accepted {
+                    target: Some(token(target)),
+                    receipt: Some(token(receipt))
+                },
             );
         }
         Ok(())
@@ -2308,14 +2340,19 @@ mod tests {
     #[test]
     fn explicit_retry_prefers_confirmed_acceptance_and_rejects_generated_input() -> Result<()> {
         use crate::exchange::command::InputId;
-        use forge_provider_api::{SubmissionEvidence, forge::{AgentResult, TurnInput}};
+        use forge_provider_api::{
+            SubmissionEvidence,
+            forge::{AgentResult, TurnInput},
+        };
 
         let root = tempfile::tempdir()?;
         let store = SubmissionStore::open(root.path(), Arc::new(TraceStore::open(root.path())?))?;
         let id = InputId::new("user-prompt")?;
         let user = request("confirm original");
         let prompt = store.prepare_input_request(
-            &user, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+            &user,
+            fixture_provider_id(),
+            SubmissionOrigin::QueuedInput(id.clone()),
         )?;
         prompt.sending(Some(token("user-target")))?;
         let record = prompt.apply_prompt_retry(
@@ -2330,7 +2367,9 @@ mod tests {
         )?;
         assert!(matches!(record.delivery, SubmissionState::Accepted { .. }));
         let same = store.prepare_input_request(
-            &user, fixture_provider_id(), SubmissionOrigin::QueuedInput(id),
+            &user,
+            fixture_provider_id(),
+            SubmissionOrigin::QueuedInput(id),
         )?;
         assert_eq!(same.id(), prompt.id());
 
@@ -2347,15 +2386,25 @@ mod tests {
             .expect("one child result supplies a continuation"),
         );
         let child = store.prepare_input_request(
-            &generated, fixture_provider_id(), SubmissionOrigin::QueuedInput(id.clone()),
+            &generated,
+            fixture_provider_id(),
+            SubmissionOrigin::QueuedInput(id.clone()),
         )?;
         child.sending(Some(token("child-target")))?;
         let record = child.apply_prompt_retry(
-            SubmissionReconciliation { snapshot: child.record()?, evidence: SubmissionEvidence::Unknown },
+            SubmissionReconciliation {
+                snapshot: child.record()?,
+                evidence: SubmissionEvidence::Unknown,
+            },
             &id,
         )?;
         assert!(!record.allows_explicit_retry());
-        assert_eq!(store.pending(&generated, fixture_provider_id(), None)?.len(), 1);
+        assert_eq!(
+            store
+                .pending(&generated, fixture_provider_id(), None)?
+                .len(),
+            1
+        );
         Ok(())
     }
 
@@ -2544,8 +2593,14 @@ mod tests {
         dispatch.model = "selected-model".into();
         receipt.seal_request(dispatch.submission_invocation())?;
         let sealed = receipt.record()?;
-        assert!(std::ptr::eq(sealed.request.input.turn(), admitted.input.turn()));
-        assert!(Arc::ptr_eq(&sealed.request.recovered_input, &admitted.recovered_input));
+        assert!(std::ptr::eq(
+            sealed.request.input.turn(),
+            admitted.input.turn()
+        ));
+        assert!(Arc::ptr_eq(
+            &sealed.request.recovered_input,
+            &admitted.recovered_input
+        ));
         assert_eq!(sealed.request.model, "selected-model");
         drop(receipt);
         drop(store);
@@ -2574,20 +2629,29 @@ mod tests {
         let trace = Arc::new(TraceStore::open(directory.path())?);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
         let (native, control) = receipt_provider();
-        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(native, directory.clone())?;
+        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(
+            native,
+            directory.clone(),
+        )?;
         let earlier = request("earlier instruction\nwith exact whitespace\n");
         let later = request("new instruction replaces earlier scope");
         let owner = earlier.owner()?;
         if crate::storage::database::EVENT_HISTORY_ACTIVE {
             let mut history = SqliteStore::open(directory.path())?;
-            history.save_session(&test::session(&earlier.harness_session_id, &earlier.workspace))?;
+            history.save_session(&test::session(
+                &earlier.harness_session_id,
+                &earlier.workspace,
+            ))?;
             for (id, invocation) in [("earlier", &earlier), ("later", &later)] {
                 let mut exchange = test::running_exchange(id);
-                exchange.session_id.clone_from(&invocation.harness_session_id);
+                exchange
+                    .session_id
+                    .clone_from(&invocation.harness_session_id);
                 exchange.agent_id = owner.agent_id().as_str().to_owned();
                 exchange.ordinal = history.next_exchange_ordinal(&exchange.session_id)?;
                 exchange.prompt = invocation.input.text();
-                exchange.opening = crate::exchange::ExchangeOpening::user_text(exchange.prompt.clone());
+                exchange.opening =
+                    crate::exchange::ExchangeOpening::user_text(exchange.prompt.clone());
                 history.save_event_exchange_opening(&exchange)?;
             }
         }
@@ -2606,16 +2670,18 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(!control.fail_before_send.load(Ordering::SeqCst), "mock preparation never ran");
+        assert!(
+            !control.fail_before_send.load(Ordering::SeqCst),
+            "mock preparation never ran"
+        );
         assert_eq!(control.send_count.load(Ordering::SeqCst), 0);
         let pending = store.pending(&earlier, fixture_provider_id(), None)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].delivery, SubmissionState::Prepared);
         drop(store);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
-        let (later_sink, _later_observations) = crate::provider::events::channel(
-            super::super::InvocationScope::new(owner, "later"),
-        );
+        let (later_sink, _later_observations) =
+            crate::provider::events::channel(super::super::InvocationScope::new(owner, "later"));
         crate::provider::test_support::retry_prompt(
             &provider,
             later,
@@ -2764,7 +2830,10 @@ mod tests {
         let trace = Arc::new(TraceStore::open(directory.path())?);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
         let (native, control) = receipt_provider();
-        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(native, directory.clone())?;
+        let provider = crate::provider::test_support::ProviderTestSession::from_native_in(
+            native,
+            directory.clone(),
+        )?;
         let first = request("first");
         let owner = first.owner()?;
         if crate::storage::database::EVENT_HISTORY_ACTIVE {
@@ -2783,7 +2852,14 @@ mod tests {
         let retry = async |exchange: &str, request: ProviderRequest| {
             let scope = super::super::InvocationScope::new(owner.clone(), exchange);
             let (sink, _observations) = crate::provider::events::channel(scope);
-            crate::provider::test_support::retry_prompt(&provider, request, Some(sink), &trace, &store).await
+            crate::provider::test_support::retry_prompt(
+                &provider,
+                request,
+                Some(sink),
+                &trace,
+                &store,
+            )
+            .await
         };
         control.lose_ack.store(true, Ordering::SeqCst);
         assert!(retry("first", first).await.is_err());

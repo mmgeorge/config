@@ -8,8 +8,8 @@ use crate::{
     task::Task,
 };
 
-use super::{NativeForkOutcome, Purpose, SessionRow, SessionSettings, observation};
 use super::super::{configuration, fork, session};
+use super::{NativeForkOutcome, Purpose, SessionRow, SessionSettings, observation};
 
 /// Carry a provider translation for an older inherited fork boundary.
 pub(crate) struct InheritedForkCheckpoint<'checkpoint> {
@@ -20,9 +20,15 @@ pub(crate) struct InheritedForkCheckpoint<'checkpoint> {
 
 impl SqliteStore {
     /// Load the event-store runtime view in one read snapshot.
-    pub(in crate::storage) fn event_session_load(&self, id: &str) -> Result<Option<HarnessSession>> {
+    pub(in crate::storage) fn event_session_load(
+        &self,
+        id: &str,
+    ) -> Result<Option<HarnessSession>> {
         self.read_snapshot(|| {
-            let owner = self.session_lock.get(id).map(|owner| owner.client_id.clone());
+            let owner = self
+                .session_lock
+                .get(id)
+                .map(|owner| owner.client_id.clone());
             load(&self.connection, id, owner)
         })
     }
@@ -38,7 +44,10 @@ impl SqliteStore {
                 .into_iter()
                 .filter(|row| !matches!(&row.purpose, Purpose::ManagedChild { .. }))
                 .map(|row| {
-                    let owner = self.session_lock.get(&row.id).map(|owner| owner.client_id.clone());
+                    let owner = self
+                        .session_lock
+                        .get(&row.id)
+                        .map(|owner| owner.client_id.clone());
                     project(&self.connection, row, owner)
                 })
                 .collect()
@@ -57,22 +66,35 @@ impl SqliteStore {
                 "SELECT session_id, count(*) FROM plan
                  WHERE state NOT IN ('cancelled', 'rejected') GROUP BY session_id",
             )?;
-            let counts = counts.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            let counts = counts
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<std::collections::HashMap<String, i64>>>()?;
             let mut sessions = session::list(&self.connection, workspace.as_deref())?;
-            sessions.retain(|row| matches!(
-                &row.purpose,
-                Purpose::Conversation | Purpose::Aside { background: None, .. }
-            ));
+            sessions.retain(|row| {
+                matches!(
+                    &row.purpose,
+                    Purpose::Conversation
+                        | Purpose::Aside {
+                            background: None,
+                            ..
+                        }
+                )
+            });
             sessions.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms));
-            sessions.into_iter().map(|row| {
-                let owner = self.session_lock.get(&row.id).map(|owner| owner.client_id.clone());
-                Ok(ListedSession {
-                    artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
-                    pinned: pins.contains(&row.id),
-                    session: project(&self.connection, row, owner)?,
+            sessions
+                .into_iter()
+                .map(|row| {
+                    let owner = self
+                        .session_lock
+                        .get(&row.id)
+                        .map(|owner| owner.client_id.clone());
+                    Ok(ListedSession {
+                        artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
+                        pinned: pins.contains(&row.id),
+                        session: project(&self.connection, row, owner)?,
+                    })
                 })
-            }).collect()
+                .collect()
         })
     }
 
@@ -87,20 +109,28 @@ impl SqliteStore {
 
     /// Load the active task without decoding unrelated session metadata.
     pub(in crate::storage) fn event_session_task_load(&self, id: &str) -> Result<Option<Task>> {
-        let payload: Option<String> = self.connection.query_row(
-            "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-            [id],
-            |row| row.get(0),
-        ).optional()?.context("task session is unavailable")?;
-        payload.map(|value| serde_json::from_str(&value).context("decode session task")).transpose()
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("task session is unavailable")?;
+        payload
+            .map(|value| serde_json::from_str(&value).context("decode session task"))
+            .transpose()
     }
 
     /// List tombstones for restart cleanup in stable identity order.
     pub(in crate::storage) fn event_session_tombstones(&self) -> Result<Vec<String>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM session WHERE deleted = 1 ORDER BY id",
-        )?;
-        Ok(statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM session WHERE deleted = 1 ORDER BY id")?;
+        Ok(statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Acquire the runtime lock before opening its committed metadata and observations.
@@ -110,16 +140,22 @@ impl SqliteStore {
         client_id: &str,
     ) -> Result<HarnessSession> {
         let owner = self.prepare_session_owner(id, client_id)?;
-        let session = self.read_snapshot(|| load(&self.connection, id, Some(client_id.to_owned())))?
+        let session = self
+            .read_snapshot(|| load(&self.connection, id, Some(client_id.to_owned())))?
             .with_context(|| format!("session {id} is unavailable"))?;
         if let Some(owner) = owner {
-            self.session_lock.insert(id.to_owned(), std::sync::Arc::new(owner));
+            self.session_lock
+                .insert(id.to_owned(), std::sync::Arc::new(owner));
         }
         Ok(session)
     }
 
     /// Release the same owner that holds the runtime lock.
-    pub(in crate::storage) fn event_session_release(&mut self, id: &str, client_id: &str) -> Result<()> {
+    pub(in crate::storage) fn event_session_release(
+        &mut self,
+        id: &str,
+        client_id: &str,
+    ) -> Result<()> {
         if self.session_lock.contains_key(id) {
             self.session_owner(id, client_id)?;
             self.session_lock.remove(id);
@@ -136,7 +172,9 @@ impl SqliteStore {
         let _admission = (!owner_holds_lock)
             .then(|| self.acquire_runtime_lock(&view.id))
             .transpose()?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if owner_holds_lock && let Some(row) = session::get(&transaction, &view.id)? {
             save_owned(&transaction, &row, view)?;
         } else {
@@ -153,7 +191,9 @@ impl SqliteStore {
         client_id: &str,
     ) -> Result<()> {
         self.session_owner(&view.id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = session::get(&transaction, &view.id)?.context("session is unavailable")?;
         save_owned(&transaction, &row, view)?;
         transaction.commit()?;
@@ -170,7 +210,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<HarnessSession> {
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = session::get(&transaction, id)?.context("session is unavailable")?;
         ensure!(
             expected_name.is_none_or(|expected| expected == row.name),
@@ -193,7 +235,9 @@ impl SqliteStore {
         can_change: impl FnOnce(&str) -> bool,
     ) -> Result<HarnessSession> {
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = session::get(&transaction, id)?.context("session is unavailable")?;
         if can_change(&row.name) {
             session::rename(&transaction, id, name, row.updated_at_ms)?;
@@ -213,7 +257,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(task) = task {
             validate_task(&transaction, id, task)?;
         }
@@ -229,7 +275,10 @@ impl SqliteStore {
         now_ms: i64,
         cleanup: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        ensure!(!self.session_lock.contains_key(id), "cannot delete an owned session");
+        ensure!(
+            !self.session_lock.contains_key(id),
+            "cannot delete an owned session"
+        );
         let _lock = self.acquire_runtime_lock(id)?;
         session::mark_deleted(&self.connection, id, now_ms)?;
         let has_descendant: bool = self.connection.query_row(
@@ -252,7 +301,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         observation::set_checkpoint(&transaction, id, checkpoint, now_ms)?;
         transaction.commit()?;
         Ok(())
@@ -267,7 +318,9 @@ impl SqliteStore {
         preference: Option<HarnessPreference>,
     ) -> Result<()> {
         self.session_owner(&view.id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         configuration::commit_effect(&transaction, view, intent, preference)?;
         observation::retain(&transaction, view)?;
         transaction.commit()?;
@@ -302,12 +355,17 @@ impl SqliteStore {
     }
 
     /// Read only the names needed to choose a name for a new fork.
-    pub(crate) fn event_fork_names(&self, workspace: &str) -> Result<std::collections::HashSet<String>> {
+    pub(crate) fn event_fork_names(
+        &self,
+        workspace: &str,
+    ) -> Result<std::collections::HashSet<String>> {
         let workspace = canonical_workspace(workspace);
-        let mut statement = self.connection.prepare_cached(
-            "SELECT name FROM session WHERE workspace_path = ?1 AND deleted = 0",
-        )?;
-        Ok(statement.query_map([workspace], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT name FROM session WHERE workspace_path = ?1 AND deleted = 0")?;
+        Ok(statement
+            .query_map([workspace], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Find a checkpoint whose membership the selected native binding must establish.
@@ -320,9 +378,14 @@ impl SqliteStore {
         if !self.uses_event_history() {
             return Ok(None);
         }
-        self.read_snapshot(|| fork::inherited_candidate(
-            &self.connection, source_id, exchange_id, configured_provider,
-        ))
+        self.read_snapshot(|| {
+            fork::inherited_candidate(
+                &self.connection,
+                source_id,
+                exchange_id,
+                configured_provider,
+            )
+        })
     }
 
     /// Admit a child from the current committed source boundary.
@@ -337,8 +400,13 @@ impl SqliteStore {
         reserve_live_head: impl FnOnce() -> Result<()>,
         inherited: Option<InheritedForkCheckpoint<'_>>,
     ) -> Result<HarnessSession> {
-        ensure!(self.uses_event_history(), "event fork requires event history");
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            self.uses_event_history(),
+            "event fork requires event history"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let has_managed_work: bool = transaction.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM exchange AS parent
@@ -380,9 +448,14 @@ impl SqliteStore {
         client_id: &str,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        ensure!(self.uses_event_history(), "event fork requires event history");
+        ensure!(
+            self.uses_event_history(),
+            "event fork requires event history"
+        );
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = fork::advance_waiting(&transaction, id, now_ms)?;
         let view = project(&transaction, row, Some(client_id.to_owned()))?;
         transaction.commit()?;
@@ -398,9 +471,14 @@ impl SqliteStore {
         outcome: Result<&str, String>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        ensure!(self.uses_event_history(), "event fork requires event history");
+        ensure!(
+            self.uses_event_history(),
+            "event fork requires event history"
+        );
         self.session_owner(id, client_id)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome = match outcome {
             Ok(provider_thread_id) => NativeForkOutcome::Ready { provider_thread_id },
             Err(message) => NativeForkOutcome::Failed { message },
@@ -432,7 +510,11 @@ pub(in crate::storage) fn list_unowned(connection: &Connection) -> Result<Vec<Ha
         .collect()
 }
 
-fn project(connection: &Connection, row: SessionRow, owner: Option<String>) -> Result<HarnessSession> {
+fn project(
+    connection: &Connection,
+    row: SessionRow,
+    owner: Option<String>,
+) -> Result<HarnessSession> {
     if let Some(task) = &row.task {
         validate_task(connection, &row.id, task)?;
     }
@@ -451,8 +533,12 @@ fn validate_task(connection: &Connection, id: &str, task: &Task) -> Result<()> {
         }
     };
     ensure!(task_session == id, "active task belongs to another session");
-    let plan = super::super::plan::get(connection, plan_id)?.context("active task plan is missing")?;
-    ensure!(plan.session_id == id, "active task plan belongs to another session");
+    let plan =
+        super::super::plan::get(connection, plan_id)?.context("active task plan is missing")?;
+    ensure!(
+        plan.session_id == id,
+        "active task plan belongs to another session"
+    );
     Ok(())
 }
 

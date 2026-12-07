@@ -8,8 +8,8 @@ use crate::{
     tools::lsp::HostFileChange,
 };
 
-use super::ExchangeOwner;
 use super::super::{checkpoint::EditsSummary, content, exchange_summary, lineage};
+use super::ExchangeOwner;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -52,13 +52,15 @@ pub(in crate::storage::event_store) fn display(
          WHERE json_type(event.details, '$.display') = 'object'
          ORDER BY callbacks.opening",
     )?;
-    let rows = statement.query_map(params![owner.exchange_id, owner.session_id, cutoff], |row| {
-        Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?))
-    })?;
+    let rows = statement.query_map(
+        params![owner.exchange_id, owner.session_id, cutoff],
+        |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+    )?;
     rows.map(|row| {
         let (event_id, display, native_event_id) = row?;
         Ok((event_id, serde_json::from_str(&display)?, native_event_id))
-    }).collect()
+    })
+    .collect()
 }
 
 /// Load the immutable operations from the original callback of a visible local exchange.
@@ -67,8 +69,10 @@ pub(in crate::storage::event_store) fn load_patch(
     owner: ExchangeOwner<'_>,
     event_id: i64,
 ) -> Result<String> {
-    ensure!(!lineage::exchange_retracted(connection, owner.exchange_id, i64::MAX)?,
-        "host file changes are outside the visible transcript");
+    ensure!(
+        !lineage::exchange_retracted(connection, owner.exchange_id, i64::MAX)?,
+        "host file changes are outside the visible transcript"
+    );
     let stream_id: String = connection.query_row(
         "SELECT event.stream_id FROM session_event AS event JOIN session AS active ON active.id = event.session_id
          WHERE event.event_id = ?1 AND event.session_id = ?2 AND event.exchange_id = ?3
@@ -87,16 +91,26 @@ pub(in crate::storage) fn record(
     edit: HostFileChangeEdit,
     occurred_at_ms: i64,
 ) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "host file effect requires a transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "host file effect requires a transaction"
+    );
     let position = edit.position();
-    let change = exchange.host_file_changes.get(position).context("missing staged host file change")?;
-    let owner = ExchangeOwner { session_id: &exchange.session_id, exchange_id: &exchange.id };
+    let change = exchange
+        .host_file_changes
+        .get(position)
+        .context("missing staged host file change")?;
+    let owner = ExchangeOwner {
+        session_id: &exchange.session_id,
+        exchange_id: &exchange.id,
+    };
     let thread = ThreadOwner::root(owner.session_id);
     ensure!(
         thread == change.scope.owner()
             && thread.agent_id().as_str() == exchange.agent_id
             && change.scope.exchange_id.as_str() == owner.exchange_id
-            && owner.disposition(connection, i64::MAX)? == crate::exchange::HistoryDisposition::Current
+            && owner.disposition(connection, i64::MAX)?
+                == crate::exchange::HistoryDisposition::Current
             && !lineage::exchange_retracted(connection, owner.exchange_id, i64::MAX)?,
         "host file effect crosses root exchange ownership"
     );
@@ -104,36 +118,50 @@ pub(in crate::storage) fn record(
     let requested: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id=?1 AND exchange_id=?2
           AND turn_id=?3 AND kind='turn_requested')",
-        params![owner.session_id, owner.exchange_id, turn_id], |row| row.get(0),
+        params![owner.session_id, owner.exchange_id, turn_id],
+        |row| row.get(0),
     )?;
-    ensure!(requested, "host file effect has no original admitted invocation");
+    ensure!(
+        requested,
+        "host file effect has no original admitted invocation"
+    );
     if let Some(item) = &change.native_item_id {
         let admitted: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id=?1 AND exchange_id=?2
               AND turn_id=?3 AND kind='tool_opened' AND json_extract(details,'$.native_item_id')=?4
               AND kind IN ('message_opened','commentary_opened','tool_opened'))",
-            params![owner.session_id, owner.exchange_id, turn_id, item.as_str()], |row| row.get(0),
+            params![owner.session_id, owner.exchange_id, turn_id, item.as_str()],
+            |row| row.get(0),
         )?;
         ensure!(admitted, "host file effect has no original native item");
     }
     let previous = current_record(connection, owner, change)?;
-    let last_position: Option<i64> = connection.prepare_cached(
-        "SELECT json_extract(details,'$.position') FROM session_event
+    let last_position: Option<i64> = connection
+        .prepare_cached(
+            "SELECT json_extract(details,'$.position') FROM session_event
          WHERE exchange_id=?1 AND session_id=?2 AND kind='host_file_recorded'
            AND kind IN ('host_file_recorded', 'host_file_correlated')
          ORDER BY event_id DESC LIMIT 1",
-    )?.query_row(params![owner.exchange_id, owner.session_id], |row| row.get(0)).optional()?;
+        )?
+        .query_row(params![owner.exchange_id, owner.session_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
     let last_position = last_position.map(usize::try_from).transpose()?;
     let (kind, display, stream_id) = match edit {
         HostFileChangeEdit::Append { .. } => {
-            ensure!(previous.is_none() && last_position == position.checked_sub(1),
-                "durable host file effect predecessor changed");
+            ensure!(
+                previous.is_none() && last_position == position.checked_sub(1),
+                "durable host file effect predecessor changed"
+            );
             if let Some(previous_position) = position.checked_sub(1) {
                 let expected = &exchange.host_file_changes[previous_position];
                 let retained = current_record(connection, owner, expected)?;
-                let (retained, stream_id) = retained.context("durable host file effect predecessor is missing")?;
+                let (retained, stream_id) =
+                    retained.context("durable host file effect predecessor is missing")?;
                 ensure!(
-                    retained.position == previous_position && &retained.change(connection, &stream_id)? == expected,
+                    retained.position == previous_position
+                        && &retained.change(connection, &stream_id)? == expected,
                     "durable host file effect predecessor changed"
                 );
             }
@@ -151,13 +179,21 @@ pub(in crate::storage) fn record(
             ("host_file_recorded", display, stream_id)
         }
         HostFileChangeEdit::Correlate { .. } => {
-            let (previous, stream_id) = previous.context("host file correlation lost its original callback")?;
-            ensure!(last_position == exchange.host_file_changes.len().checked_sub(1)
-                && previous.position == position && previous.native_item_id.is_none()
-                && change.native_item_id.is_some(), "durable host file effect predecessor changed");
+            let (previous, stream_id) =
+                previous.context("host file correlation lost its original callback")?;
+            ensure!(
+                last_position == exchange.host_file_changes.len().checked_sub(1)
+                    && previous.position == position
+                    && previous.native_item_id.is_none()
+                    && change.native_item_id.is_some(),
+                "durable host file effect predecessor changed"
+            );
             let mut retained = previous.change(connection, &stream_id)?;
             retained.native_item_id.clone_from(&change.native_item_id);
-            ensure!(&retained == change, "durable host file effect predecessor changed");
+            ensure!(
+                &retained == change,
+                "durable host file effect predecessor changed"
+            );
             ("host_file_correlated", previous.display, stream_id)
         }
     };
@@ -177,14 +213,19 @@ pub(in crate::storage) fn record(
     exchange_summary::refresh_closed(connection, owner)
 }
 
-fn current_record(connection: &Connection, owner: ExchangeOwner<'_>, change: &HostFileChange) -> Result<Option<(Record, String)>> {
+fn current_record(
+    connection: &Connection,
+    owner: ExchangeOwner<'_>,
+    change: &HostFileChange,
+) -> Result<Option<(Record, String)>> {
     let row: Option<(String, String)> = connection.prepare_cached(
         "SELECT details, stream_id FROM session_event WHERE exchange_id=?1 AND session_id=?2 AND turn_id=?3
            AND item_id=?4 AND kind IN ('host_file_recorded', 'host_file_correlated')
          ORDER BY event_id DESC LIMIT 1",
     )?.query_row(params![owner.exchange_id, owner.session_id, change.scope.turn_id.as_str(), change.call_id.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    row.map(|(details, stream_id)| Ok((serde_json::from_str(&details)?, stream_id))).transpose()
+    row.map(|(details, stream_id)| Ok((serde_json::from_str(&details)?, stream_id)))
+        .transpose()
 }
 
 /// Restore the last revision of each root callback visible through the exchange cutoff.
@@ -205,8 +246,13 @@ pub(super) fn restore(connection: &Connection, exchange: &mut Exchange, cutoff: 
     for row in rows {
         let (details, stream_id) = row?;
         let record: Record = serde_json::from_str(&details)?;
-        ensure!(record.position == exchange.host_file_changes.len(), "host file effect history has lost a position");
-        exchange.host_file_changes.push(record.change(connection, &stream_id)?);
+        ensure!(
+            record.position == exchange.host_file_changes.len(),
+            "host file effect history has lost a position"
+        );
+        exchange
+            .host_file_changes
+            .push(record.change(connection, &stream_id)?);
     }
     Ok(())
 }
@@ -223,7 +269,10 @@ impl Record {
     }
 }
 
-fn load_changes(connection: &Connection, stream_id: &str) -> Result<forge_provider_api::ProviderChangeSet> {
+fn load_changes(
+    connection: &Connection,
+    stream_id: &str,
+) -> Result<forge_provider_api::ProviderChangeSet> {
     let content = content::read_bytes(connection, stream_id, 0, usize::MAX)?;
     Ok(crate::codec::from_slice(&content.content)?)
 }

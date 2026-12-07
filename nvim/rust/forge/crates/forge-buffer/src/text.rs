@@ -117,8 +117,14 @@ impl BufferText {
 
     /// Extend the final row with the first tail row, then append the other rows.
     pub fn append_to_last_row(&self, tail: Self) -> Result<Self, ContractError> {
-        let base = self.root.as_ref().ok_or(ContractError("append has no base row"))?;
-        let suffix = tail.root.as_ref().ok_or(ContractError("append has no tail row"))?;
+        let base = self
+            .root
+            .as_ref()
+            .ok_or(ContractError("append has no base row"))?;
+        let suffix = tail
+            .root
+            .as_ref()
+            .ok_or(ContractError("append has no tail row"))?;
         let (previous, offset) = base.leaf(base.rows - 1);
         let (first, first_offset) = suffix.leaf(0);
         let (RowPart::Page { storage, range }, 0) = (&first.part, first_offset) else {
@@ -134,15 +140,20 @@ impl BufferText {
                 RowNode::page(Arc::clone(storage), row..row + 1)
             }
             RowPart::Fragmented { parts, .. } => Arc::clone(parts),
-            RowPart::Slice { storage, row, bytes } => {
-                RowNode::slice(Arc::clone(storage), *row, bytes.clone())
-            }
+            RowPart::Slice {
+                storage,
+                row,
+                bytes,
+            } => RowNode::slice(Arc::clone(storage), *row, bytes.clone()),
             RowPart::Branch { .. } => unreachable!("leaf is not a branch"),
         };
-        base.bytes.checked_add(suffix.bytes - 1)
+        base.bytes
+            .checked_add(suffix.bytes - 1)
             .ok_or(ContractError("text byte count overflow"))?;
         let extension = RowNode::page(Arc::clone(storage), range.start..range.start + 1);
-        parts.bytes.checked_add(extension.bytes)
+        parts
+            .bytes
+            .checked_add(extension.bytes)
             .ok_or(ContractError("row fragment byte count overflow"))?;
         let changed = RowNode::fragmented(RowNode::join(parts, extension));
         let root = if suffix.rows == 1 {
@@ -150,7 +161,13 @@ impl BufferText {
         } else {
             RowNode::join(changed, RowNode::patch_rows(suffix, 1..suffix.rows)?)
         };
-        let mut result = self.replace_tail(base.rows - 1, Self { root: Some(root), append: None })?;
+        let mut result = self.replace_tail(
+            base.rows - 1,
+            Self {
+                root: Some(root),
+                append: None,
+            },
+        )?;
         result.append = Some(Arc::new(TailAppend {
             base: Arc::downgrade(base),
             text: tail,
@@ -200,7 +217,11 @@ impl BufferText {
             _ => (Some(leaf.row(offset)), None),
         };
         let mut cursor = Cursor::at(fragmented, 0, false);
-        Some(packed.into_iter().chain(std::iter::from_fn(move || cursor.next_row())))
+        Some(
+            packed
+                .into_iter()
+                .chain(std::iter::from_fn(move || cursor.next_row())),
+        )
     }
 
     /// Return the logical row length without joining its fragments.
@@ -245,7 +266,9 @@ impl BufferText {
         let (fragment, offset) = parts.fragment_position(column);
         let mut cursor = Cursor::at(Some(parts), fragment, false);
         let first = cursor.next_row()?.get(offset..)?;
-        let Some(second) = cursor.next_row() else { return Some(Cow::Borrowed(first)) };
+        let Some(second) = cursor.next_row() else {
+            return Some(Cow::Borrowed(first));
+        };
         let mut suffix = String::with_capacity(leaf.bytes - 1 - column);
         suffix.push_str(first);
         suffix.push_str(second);
@@ -256,8 +279,15 @@ impl BufferText {
     }
 
     /// Replace the end of the last row while sharing its unchanged UTF-8 prefix.
-    pub fn replace_last_row_suffix(&self, column: usize, suffix: &str) -> Result<Self, ContractError> {
-        let row = self.row_count().checked_sub(1).ok_or(ContractError("replacement has no base row"))?;
+    pub fn replace_last_row_suffix(
+        &self,
+        column: usize,
+        suffix: &str,
+    ) -> Result<Self, ContractError> {
+        let row = self
+            .row_count()
+            .checked_sub(1)
+            .ok_or(ContractError("replacement has no base row"))?;
         let root = self.root.as_ref().expect("nonempty text");
         let (leaf, offset) = root.leaf(row);
         let tail = Self::from_rows([suffix])?;
@@ -265,14 +295,22 @@ impl BufferText {
             return self.append_to_last_row(tail);
         }
         if self.row_boundary(row, column) != Some(true) {
-            return Err(ContractError("replacement starts outside the row or splits UTF-8"));
+            return Err(ContractError(
+                "replacement starts outside the row or splits UTF-8",
+            ));
         }
         if column == 0 {
             return self.replace_tail(row, tail);
         }
         let prefix = match &leaf.part {
-            RowPart::Page { storage, range } => RowNode::slice(Arc::clone(storage), range.start + offset, 0..column),
-            RowPart::Slice { storage, row, bytes } => RowNode::slice(Arc::clone(storage), *row, bytes.start..bytes.start + column),
+            RowPart::Page { storage, range } => {
+                RowNode::slice(Arc::clone(storage), range.start + offset, 0..column)
+            }
+            RowPart::Slice {
+                storage,
+                row,
+                bytes,
+            } => RowNode::slice(Arc::clone(storage), *row, bytes.start..bytes.start + column),
             RowPart::Fragmented { parts, .. } => RowNode::fragment_prefix(parts, column),
             RowPart::Branch { .. } => unreachable!("leaf is not a branch"),
         };
@@ -280,10 +318,19 @@ impl BufferText {
             prefix
         } else {
             let tail = tail.root.expect("replacement row");
-            prefix.bytes.checked_add(tail.bytes).ok_or(ContractError("row fragment byte count overflow"))?;
+            prefix
+                .bytes
+                .checked_add(tail.bytes)
+                .ok_or(ContractError("row fragment byte count overflow"))?;
             RowNode::join(prefix, tail)
         };
-        self.replace_tail(row, Self { root: Some(RowNode::fragmented(parts)), append: None })
+        self.replace_tail(
+            row,
+            Self {
+                root: Some(RowNode::fragmented(parts)),
+                append: None,
+            },
+        )
     }
 
     /// Validate a UTF-8 boundary without materializing a fragmented row.
@@ -365,7 +412,8 @@ impl BufferText {
             } else if first.node.height == 1 && second.node.height == 1 {
                 if first.node.row_byte_count(first.offset(reverse))
                     != second.node.row_byte_count(second.offset(reverse))
-                    || first.node.row(first.offset(reverse)) != second.node.row(second.offset(reverse))
+                    || first.node.row(first.offset(reverse))
+                        != second.node.row(second.offset(reverse))
                 {
                     break;
                 }
@@ -375,8 +423,7 @@ impl BufferText {
                 continue;
             } else {
                 if matches!(first.node.part, RowPart::Branch { .. })
-                    && (second.node.height == 1
-                        || first.remaining() >= second.remaining())
+                    && (second.node.height == 1 || first.remaining() >= second.remaining())
                 {
                     left.expand();
                 } else {
@@ -410,7 +457,9 @@ impl TextStorage {
             if part.contains(['\n', '\0']) {
                 return Err(ContractError("generated row contains a newline or NUL"));
             }
-            bytes.checked_add(part.len()).ok_or(ContractError("text byte count overflow"))
+            bytes
+                .checked_add(part.len())
+                .ok_or(ContractError("text byte count overflow"))
         })?;
         self.text.reserve(bytes);
         self.row_offset.push(self.text.len());
@@ -452,7 +501,11 @@ impl RowNode {
                 + storage.text.capacity()
                 + storage.row_offset.capacity() * std::mem::size_of::<usize>(),
             whole_pages: true,
-            part: RowPart::Slice { storage, row, bytes },
+            part: RowPart::Slice {
+                storage,
+                row,
+                bytes,
+            },
             height: 1,
         })
     }
@@ -489,7 +542,11 @@ impl RowNode {
     fn row(&self, offset: usize) -> &str {
         match &self.part {
             RowPart::Page { storage, range } => storage.row(range.start + offset),
-            RowPart::Slice { storage, row, bytes } => &storage.row(*row)[bytes.clone()],
+            RowPart::Slice {
+                storage,
+                row,
+                bytes,
+            } => &storage.row(*row)[bytes.clone()],
             RowPart::Fragmented { parts, joined } => joined.get_or_init(|| {
                 let mut text = String::with_capacity(self.bytes - 1);
                 let mut cursor = Cursor::at(Some(parts), 0, false);
@@ -544,16 +601,27 @@ impl RowNode {
             return Arc::clone(root);
         }
         match &root.part {
-            RowPart::Page { storage, range } => Self::slice(Arc::clone(storage), range.start, 0..bytes),
-            RowPart::Slice { storage, row, bytes: previous } => Self::slice(
-                Arc::clone(storage), *row, previous.start..previous.start + bytes,
+            RowPart::Page { storage, range } => {
+                Self::slice(Arc::clone(storage), range.start, 0..bytes)
+            }
+            RowPart::Slice {
+                storage,
+                row,
+                bytes: previous,
+            } => Self::slice(
+                Arc::clone(storage),
+                *row,
+                previous.start..previous.start + bytes,
             ),
             RowPart::Branch { earlier, later } => {
                 let earlier_bytes = earlier.bytes - earlier.rows;
                 if bytes <= earlier_bytes {
                     Self::fragment_prefix(earlier, bytes)
                 } else {
-                    Self::join(Arc::clone(earlier), Self::fragment_prefix(later, bytes - earlier_bytes))
+                    Self::join(
+                        Arc::clone(earlier),
+                        Self::fragment_prefix(later, bytes - earlier_bytes),
+                    )
                 }
             }
             RowPart::Fragmented { .. } => unreachable!("row fragments contain packed text"),
@@ -592,7 +660,9 @@ impl RowNode {
                 Arc::clone(storage),
                 range.start..range.start + count,
             )),
-            RowPart::Fragmented { .. } | RowPart::Slice { .. } => unreachable!("one row has no partial prefix"),
+            RowPart::Fragmented { .. } | RowPart::Slice { .. } => {
+                unreachable!("one row has no partial prefix")
+            }
             RowPart::Branch { earlier, .. } if count <= earlier.rows => {
                 Self::prefix(earlier, count)
             }
@@ -610,10 +680,15 @@ impl RowNode {
         match &root.part {
             RowPart::Page { storage, range } => {
                 let selection = range.start + rows.start..range.start + rows.end;
-                Ok(BufferText::from_rows(selection.map(|row| storage.row(row)))?
-                    .root.expect("patch page is nonempty"))
+                Ok(
+                    BufferText::from_rows(selection.map(|row| storage.row(row)))?
+                        .root
+                        .expect("patch page is nonempty"),
+                )
             }
-            RowPart::Fragmented { .. } | RowPart::Slice { .. } => unreachable!("row is a complete page"),
+            RowPart::Fragmented { .. } | RowPart::Slice { .. } => {
+                unreachable!("row is a complete page")
+            }
             RowPart::Branch { earlier, later } if rows.start >= earlier.rows => {
                 Self::patch_rows(later, rows.start - earlier.rows..rows.end - earlier.rows)
             }
@@ -847,22 +922,32 @@ mod tests {
             assert_balanced(parts);
         }
         assert_eq!(first.wire_rows(), ["preceding", "α"]);
-        assert_eq!(latest.wire_rows(), ["preceding", &format!("α{}", "🦀".repeat(100))]);
+        assert_eq!(
+            latest.wire_rows(),
+            ["preceding", &format!("α{}", "🦀".repeat(100))]
+        );
         Ok(())
     }
 
     #[test]
-    fn wrapped_unicode_preview_seals_without_joining_the_growing_row() -> Result<(), ContractError> {
+    fn wrapped_unicode_preview_seals_without_joining_the_growing_row() -> Result<(), ContractError>
+    {
         use crate::width::WidthProfile;
 
-        let profile = WidthProfile { columns: 12, ..WidthProfile::default() };
+        let profile = WidthProfile {
+            columns: 12,
+            ..WidthProfile::default()
+        };
         let mut source = "界".repeat(64);
         let mut text = BufferText::from_rows([&source])?;
         for delta in ["👩", "\u{200d}", "💻", "❤", "\u{fe0f}", "界"] {
             text = text.append_to_last_row(BufferText::from_rows([delta])?)?;
             source.push_str(delta);
             let preview = profile.wrapped_row_preview(&text, 0, 0, 3)?;
-            assert_eq!((preview.end, preview.rows), profile.wrapped_prefix(&source, 3, 0)?);
+            assert_eq!(
+                (preview.end, preview.rows),
+                profile.wrapped_prefix(&source, 3, 0)?
+            );
             assert!(preview.more && preview.stable);
             let (row, _) = text.root.as_ref().unwrap().leaf(0);
             let RowPart::Fragmented { joined, .. } = &row.part else {
@@ -874,12 +959,16 @@ mod tests {
     }
 
     #[test]
-    fn patch_rows_copy_partial_pages_without_retaining_unrelated_text() -> Result<(), ContractError> {
+    fn patch_rows_copy_partial_pages_without_retaining_unrelated_text() -> Result<(), ContractError>
+    {
         let original = BufferText::from_rows(["kept", &"discarded".repeat(100)])?;
         let text = original.replace_tail(1, BufferText::from_rows(["tail"])?)?;
         let patch = text.patch_rows(0..2)?;
         assert_eq!(patch.wire_rows(), ["kept", "tail"]);
-        assert!(!std::ptr::eq(patch.row(0).unwrap(), original.row(0).unwrap()));
+        assert!(!std::ptr::eq(
+            patch.row(0).unwrap(),
+            original.row(0).unwrap()
+        ));
         assert!(std::ptr::eq(patch.row(1).unwrap(), text.row(1).unwrap()));
         Ok(())
     }

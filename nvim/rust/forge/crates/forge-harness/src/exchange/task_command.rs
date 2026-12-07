@@ -127,9 +127,11 @@ impl TaskCommandRun {
         } else {
             Some(crate::timeline::TimelineOwner::session(session))
         };
-        let new_notice = store.uses_event_history()
-            && store.terminal_disposition(session, &id)?.is_none();
-        let exchange = owner.as_ref().and_then(|owner| owner.exchange_id())
+        let new_notice =
+            store.uses_event_history() && store.terminal_disposition(session, &id)?.is_none();
+        let exchange = owner
+            .as_ref()
+            .and_then(|owner| owner.exchange_id())
             .map(str::to_owned);
         let event = if let Some(owner) = owner.as_ref() {
             let message = if waiting_for_turn {
@@ -173,9 +175,13 @@ impl TaskCommandRun {
         use crate::storage::TerminalDisposition;
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
         let session_id = services.observer.session_id();
-        let request_id = format!("plan_acceptance:{}", self.command.record.request.id.as_str());
+        let request_id = format!(
+            "plan_acceptance:{}",
+            self.command.record.request.id.as_str()
+        );
         let owner = if store.uses_event_history()
-            && store.terminal_disposition(session_id, &request_id)? == Some(TerminalDisposition::Pending)
+            && store.terminal_disposition(session_id, &request_id)?
+                == Some(TerminalDisposition::Pending)
         {
             store.task_terminal_notice_owner(session_id, &request_id)?
         } else {
@@ -183,7 +189,10 @@ impl TaskCommandRun {
         };
         store.reject_terminal_request(session_id, &request_id, reason)?;
         drop(store);
-        let exchange = owner.as_ref().and_then(|owner| owner.exchange_id()).map(str::to_owned);
+        let exchange = owner
+            .as_ref()
+            .and_then(|owner| owner.exchange_id())
+            .map(str::to_owned);
         services.publish_settled_task_notices(exchange.into_iter().collect());
         Ok(())
     }
@@ -262,11 +271,12 @@ impl TaskCommandRun {
                 task: Some(task), ..
             }) => task,
             Some(TaskCommandCheckpoint::WorkflowInputPending { task: None, input }) => {
-                services.questions.retire_explicit_continuation(input.as_str())?;
+                services
+                    .questions
+                    .retire_explicit_continuation(input.as_str())?;
                 return Ok(false);
             }
-            Some(TaskCommandCheckpoint::Control { .. })
-            | None => return Ok(false),
+            Some(TaskCommandCheckpoint::Control { .. }) | None => return Ok(false),
         };
         let Some(current) = services.tasks.current()? else {
             return Ok(false);
@@ -790,13 +800,17 @@ impl TaskCommandRun {
                         }
                         if let Some(receipt) = &change.effects.terminal_commit
                             && store.uses_event_history()
-                            && store.terminal_disposition(services.observer.session_id(), &receipt.id)
+                            && store
+                                .terminal_disposition(services.observer.session_id(), &receipt.id)
                                 .map_err(OperationFailure::Domain)?
                                 == Some(crate::storage::TerminalDisposition::Pending)
                         {
-                            acceptance_owner = store.task_terminal_notice_owner(
-                                services.observer.session_id(), &receipt.id,
-                            ).map_err(OperationFailure::Domain)?;
+                            acceptance_owner = store
+                                .task_terminal_notice_owner(
+                                    services.observer.session_id(),
+                                    &receipt.id,
+                                )
+                                .map_err(OperationFailure::Domain)?;
                         }
                         services
                             .tasks
@@ -1134,11 +1148,14 @@ impl TaskCommandRun {
                         return Err(OperationFailure::StorageUncommitted);
                     }
                     None => {
-                        let receipt = store.terminal_disposition(
-                            services.observer.session_id(),
-                            &format!("plan_acceptance:{}", original.as_str()),
-                        ).map_err(OperationFailure::Domain)?;
-                        let Some(crate::storage::TerminalDisposition::Committed { result }) = receipt
+                        let receipt = store
+                            .terminal_disposition(
+                                services.observer.session_id(),
+                                &format!("plan_acceptance:{}", original.as_str()),
+                            )
+                            .map_err(OperationFailure::Domain)?;
+                        let Some(crate::storage::TerminalDisposition::Committed { result }) =
+                            receipt
                         else {
                             return Err(rejected(TaskCommandFailure::Changed));
                         };
@@ -1214,7 +1231,8 @@ impl TaskCommandRun {
                     change,
                     question_set,
                 } => {
-                    self.outcome_owner = broker.owner_task_outcome_notice()
+                    self.outcome_owner = broker
+                        .owner_task_outcome_notice()
                         .map_err(OperationFailure::Domain)?;
                     self.stage =
                         TaskStage::Commit(TaskCommit::Execution(Box::new(PreparedExecution {
@@ -1595,7 +1613,8 @@ impl TaskCommandRun {
         broker: &mut crate::broker::HarnessBroker,
         services: &OwnerServices,
     ) -> Result<TaskCommandProgress, OperationFailure> {
-        self.outcome_owner = broker.owner_task_outcome_notice()
+        self.outcome_owner = broker
+            .owner_task_outcome_notice()
             .map_err(OperationFailure::Domain)?;
         // Revoke delivery before collection releases waiting model tools.
         let lost = broker

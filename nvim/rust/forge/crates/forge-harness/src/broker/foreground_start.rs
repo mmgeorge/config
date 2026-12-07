@@ -14,7 +14,9 @@ impl HarnessBroker {
             self.pending_host_settlement.is_none(),
             "prior host settlement is still pending"
         );
-        let staged = staged_interaction.as_ref().context("staged interaction is missing")?;
+        let staged = staged_interaction
+            .as_ref()
+            .context("staged interaction is missing")?;
         let mode = staged.mode;
         let historical_check = matches!(
             staged.input.turn().kind(),

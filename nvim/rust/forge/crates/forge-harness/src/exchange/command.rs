@@ -586,7 +586,10 @@ impl CommandRequest {
             return Err(CommandDecodeError::HostOnlyInput);
         };
         if input.authored.is_some()
-            && !matches!(&target, InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. })
+            && !matches!(
+                &target,
+                InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. }
+            )
         {
             return Err(CommandDecodeError::AuthoredDraftTarget);
         }
@@ -1017,7 +1020,8 @@ pub(crate) enum CommandOutcome {
 }
 
 impl CommandOutcome {
-    pub(crate) const CONFIGURATION_RESUME_FAILURE_CODE: &'static str = "configuration_resume_failed";
+    pub(crate) const CONFIGURATION_RESUME_FAILURE_CODE: &'static str =
+        "configuration_resume_failed";
     pub(crate) const CONFIGURATION_RESUME_FAILURE: &'static str =
         "The write scope changed, but the interrupted turn did not resume.";
 
@@ -1026,8 +1030,12 @@ impl CommandOutcome {
         matches!(
             self,
             Self::Configured(
-                ConfigurationOutcome::Settings { disposition: InvocationDisposition::RESUME_FAILED, .. }
-                | ConfigurationOutcome::ExecutionPolicy { disposition: InvocationDisposition::RESUME_FAILED }
+                ConfigurationOutcome::Settings {
+                    disposition: InvocationDisposition::RESUME_FAILED,
+                    ..
+                } | ConfigurationOutcome::ExecutionPolicy {
+                    disposition: InvocationDisposition::RESUME_FAILED
+                }
             )
         )
     }

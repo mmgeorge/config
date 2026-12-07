@@ -45,7 +45,10 @@ impl ConversationRewind {
         self.run_on_binding(None).await
     }
 
-    async fn run_on_binding(&mut self, stopped: Option<&forge_provider_api::BindingId>) -> Result<()> {
+    async fn run_on_binding(
+        &mut self,
+        stopped: Option<&forge_provider_api::BindingId>,
+    ) -> Result<()> {
         anyhow::ensure!(
             foreground_failure::same_retraction_task(
                 self.goal_controller.current()?.as_ref(),
@@ -55,11 +58,17 @@ impl ConversationRewind {
         );
         if let Some(native) = &self.native {
             let result = if let Some(binding) = stopped {
-                self.provider.rewind_live_thread(
-                    native.request.owner()?, binding.clone(), native.after.clone(),
-                ).await
+                self.provider
+                    .rewind_live_thread(
+                        native.request.owner()?,
+                        binding.clone(),
+                        native.after.clone(),
+                    )
+                    .await
             } else {
-                self.provider.thread_rewind(native.request.clone(), native.after.clone()).await
+                self.provider
+                    .thread_rewind(native.request.clone(), native.after.clone())
+                    .await
             };
             result.context("provider conversation rewind failed")?;
         }
@@ -179,11 +188,19 @@ impl HarnessBroker {
         operation: &str,
     ) -> Result<Vec<SessionEvent>> {
         let mut events = self.commit_conversation_rewind_with_task(stopped.conversation, false)?;
-        let inputs = stopped.inputs.iter().map(String::as_str).collect::<Vec<_>>();
+        let inputs = stopped
+            .inputs
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let [opening, ..] = inputs.as_slice() else {
             anyhow::bail!("early Stop rewind lost its opening input");
         };
-        if let Some(update) = self.observer.input.return_rewound_opening(operation, opening, &inputs)? {
+        if let Some(update) = self
+            .observer
+            .input
+            .return_rewound_opening(operation, opening, &inputs)?
+        {
             events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         }
         Ok(events)
@@ -200,12 +217,17 @@ impl HarnessBroker {
         };
         if !self.capability.native_conversation_rewind
             || exchange.state() != ExchangeState::Cancelled
-            || !matches!(exchange.opening, crate::exchange::ExchangeOpening::User { .. })
+            || !matches!(
+                exchange.opening,
+                crate::exchange::ExchangeOpening::User { .. }
+            )
             || &opening.provider().scope != scope
             || exchange.tools().next().is_some()
             || opening.messages().iter().any(|message| {
-                matches!(message.kind(), crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown)
-                    && !message.text.is_empty()
+                matches!(
+                    message.kind(),
+                    crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown
+                ) && !message.text.is_empty()
             })
         {
             return Ok(None);
@@ -223,15 +245,28 @@ impl HarnessBroker {
             return Ok(None);
         }
         let mut inputs = vec![opening_id.clone()];
-        inputs.extend(exchange.input_nodes().filter(|input| {
-            input.id != *opening_id && input.consumption.is_consumed()
-                && input.submission_id.is_some()
-                && matches!(&input.intent, crate::exchange::InputIntent::User {
-                    content: crate::input::UserInputContent::UserText { .. },
+        inputs.extend(
+            exchange
+                .input_nodes()
+                .filter(|input| {
+                    input.id != *opening_id
+                        && input.consumption.is_consumed()
+                        && input.submission_id.is_some()
+                        && matches!(
+                            &input.intent,
+                            crate::exchange::InputIntent::User {
+                                content: crate::input::UserInputContent::UserText { .. },
+                            }
+                        )
                 })
-        }).map(|input| input.id.clone()));
+                .map(|input| input.id.clone()),
+        );
         inputs.extend(unread.iter().map(|id| (*id).to_owned()));
-        Ok(Some(StoppedOpeningRewind { conversation, binding, inputs }))
+        Ok(Some(StoppedOpeningRewind {
+            conversation,
+            binding,
+            inputs,
+        }))
     }
 
     fn commit_conversation_rewind_with_task(
@@ -274,7 +309,10 @@ impl HarnessBroker {
         } else {
             self.task_controller.with_task_snapshot(|task| {
                 anyhow::ensure!(
-                    foreground_failure::same_retraction_task(task.as_ref(), rewind.expected_task.as_ref()),
+                    foreground_failure::same_retraction_task(
+                        task.as_ref(),
+                        rewind.expected_task.as_ref()
+                    ),
                     "task changed during early Stop rewind"
                 );
                 self.store.record_rollback(&session, &rewind.exchanges)
@@ -320,9 +358,12 @@ mod tests {
     fn rewind_uses_the_latest_session_compaction_that_may_have_replaced_history() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let mut broker = crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker =
+            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
         let session_id = broker.session.id.clone();
-        let thread_id = crate::provider::ThreadOwner::root(&session_id).thread_id().to_string();
+        let thread_id = crate::provider::ThreadOwner::root(&session_id)
+            .thread_id()
+            .to_string();
         let event = |id: &str, created_at_ms, started_at_ms, state| SessionEventRecord {
             id: id.to_owned(),
             session_id: session_id.clone(),
@@ -341,14 +382,42 @@ mod tests {
             },
         };
 
-        broker.store.save_session_event(&event("completed", 20, Some(10), CompactionState::Running))?;
-        broker.store.save_session_event(&event("completed", 20, Some(10), CompactionState::Completed))?;
-        broker.store.save_session_event(&event("uncertain", 30, None, CompactionState::Unconfirmed))?;
-        broker.store.save_session_event(&event("running", 40, Some(40), CompactionState::Running))?;
-        assert_eq!(broker.rewind_provider()?.newest_session_compaction_ms, Some(30));
+        broker.store.save_session_event(&event(
+            "completed",
+            20,
+            Some(10),
+            CompactionState::Running,
+        ))?;
+        broker.store.save_session_event(&event(
+            "completed",
+            20,
+            Some(10),
+            CompactionState::Completed,
+        ))?;
+        broker.store.save_session_event(&event(
+            "uncertain",
+            30,
+            None,
+            CompactionState::Unconfirmed,
+        ))?;
+        broker.store.save_session_event(&event(
+            "running",
+            40,
+            Some(40),
+            CompactionState::Running,
+        ))?;
+        assert_eq!(
+            broker.rewind_provider()?.newest_session_compaction_ms,
+            Some(30)
+        );
 
-        broker.store.save_session_event(&event("uncertain", 30, None, CompactionState::Failed))?;
-        assert_eq!(broker.rewind_provider()?.newest_session_compaction_ms, Some(10));
+        broker
+            .store
+            .save_session_event(&event("uncertain", 30, None, CompactionState::Failed))?;
+        assert_eq!(
+            broker.rewind_provider()?.newest_session_compaction_ms,
+            Some(10)
+        );
         Ok(())
     }
 }

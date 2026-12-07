@@ -594,9 +594,14 @@ impl CheckRun {
             if let Some(evidence) = &command.evidence {
                 visit(&evidence.checkpoint)?;
             }
-            if let Some(preparation) = command.context.as_ref().and_then(|context| context.preparation.as_ref()) {
+            if let Some(preparation) = command
+                .context
+                .as_ref()
+                .and_then(|context| context.preparation.as_ref())
+            {
                 match preparation {
-                    PreparationSnapshot::Started { before } | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
+                    PreparationSnapshot::Started { before }
+                    | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
                     PreparationSnapshot::Captured { before, after } => {
                         visit(before)?;
                         visit(after)?;

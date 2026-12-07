@@ -29,8 +29,13 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<RetainedRead> {
         let turn = addressed_owner(session_id, address)?;
-        let owner = ExchangeOwner { session_id, exchange_id: turn.exchange_id };
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner = ExchangeOwner {
+            session_id,
+            exchange_id: turn.exchange_id,
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if turn.native_started_at(&transaction)?.is_none() {
             return Ok(RetainedRead::Unchanged);
         }
@@ -42,11 +47,17 @@ impl SqliteStore {
         let instruction = matches!(&evidence, ReadEvidence::Instruction(_));
         let candidates = match evidence {
             ReadEvidence::Instruction(read) => {
-                ensure!(turn.collection(&transaction)?.is_none(), "completed turn rejects instruction reads");
+                ensure!(
+                    turn.collection(&transaction)?.is_none(),
+                    "completed turn rejects instruction reads"
+                );
                 vec![ExchangeNode::instruction_read(&turn_id, read.clone())]
             }
-            ReadEvidence::Skills(reads) => reads.iter().cloned()
-                .map(|read| ExchangeNode::skill_read(&turn_id, read)).collect(),
+            ReadEvidence::Skills(reads) => reads
+                .iter()
+                .cloned()
+                .map(|read| ExchangeNode::skill_read(&turn_id, read))
+                .collect(),
         };
         let predecessor = source::tail_node_id(&transaction, owner)?;
         let mut rows = Vec::new();
@@ -139,9 +150,16 @@ impl SqliteStore {
     }
 }
 
-fn append(connection: &Connection, turn: TurnOwner<'_>, node: &ExchangeNode, now_ms: i64) -> Result<()> {
+fn append(
+    connection: &Connection,
+    turn: TurnOwner<'_>,
+    node: &ExchangeNode,
+    now_ms: i64,
+) -> Result<()> {
     let (kind, details) = match node {
-        ExchangeNode::InstructionRead { read, .. } => ("instruction_read", crate::codec::to_string(read)?),
+        ExchangeNode::InstructionRead { read, .. } => {
+            ("instruction_read", crate::codec::to_string(read)?)
+        }
         ExchangeNode::SkillRead { read, .. } => ("skill_read", crate::codec::to_string(read)?),
         _ => anyhow::bail!("read append contains another source kind"),
     };

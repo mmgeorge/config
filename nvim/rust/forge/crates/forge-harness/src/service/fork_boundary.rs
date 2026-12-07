@@ -1,8 +1,8 @@
 //! Hand a committed event-store fork cutoff to the provider owner.
 
 use super::{
-    MessageSender, ProviderForkGate, ProviderForkState, SessionController, SessionControllerRegistry,
-    complete_fork_gate, run_provider_fork,
+    MessageSender, ProviderForkGate, ProviderForkState, SessionController,
+    SessionControllerRegistry, complete_fork_gate, run_provider_fork,
 };
 use anyhow::{Context, Result, ensure};
 use forge_protocol::message::SessionEvent;
@@ -38,9 +38,17 @@ pub(super) fn waiting(
     let root = std::path::Path::new(&registry.initialize.data_root);
     let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
     let advance = Arc::new(move |_: &str, source: &str, turn: &str| {
-        child.broker.blocking_lock().advance_event_fork(source, turn)
+        child
+            .broker
+            .blocking_lock()
+            .advance_event_fork(source, turn)
     });
-    Ok(WaitingFork { source_session, turn, writer, advance })
+    Ok(WaitingFork {
+        source_session,
+        turn,
+        writer,
+        advance,
+    })
 }
 
 /// Restart a pinned wait for a reopened child, sharing one running gate across callers.
@@ -51,21 +59,43 @@ pub(super) async fn resume_waiting(
 ) -> Result<Option<Arc<ProviderForkGate>>> {
     let child_id = child.observer.session_id();
     let mut tasks = registry.fork_task.lock().await;
-    if let Some(gate) = registry.provider_fork_by_id.read().await.get(child_id).cloned() {
+    if let Some(gate) = registry
+        .provider_fork_by_id
+        .read()
+        .await
+        .get(child_id)
+        .cloned()
+    {
         return Ok(Some(gate));
     }
     let broker = child.broker.lock().await;
     if !broker.uses_event_forks() {
         return Ok(None);
     }
-    let ProviderForkState::WaitingForTurn { source_session_id, turn_id } = broker.provider_fork_state() else {
+    let ProviderForkState::WaitingForTurn {
+        source_session_id,
+        turn_id,
+    } = broker.provider_fork_state()
+    else {
         return Ok(None);
     };
     drop(broker);
     let waiting = waiting(registry, Arc::clone(child), source_session_id, turn_id)?;
     let gate = ProviderForkGate::new();
-    registry.provider_fork_by_id.write().await.insert(child_id.to_owned(), Arc::clone(&gate));
-    spawn_waiting(registry, &mut tasks, Arc::clone(child), Arc::clone(&gate), waiting, None, sink.clone());
+    registry
+        .provider_fork_by_id
+        .write()
+        .await
+        .insert(child_id.to_owned(), Arc::clone(&gate));
+    spawn_waiting(
+        registry,
+        &mut tasks,
+        Arc::clone(child),
+        Arc::clone(&gate),
+        waiting,
+        None,
+        sink.clone(),
+    );
     Ok(Some(gate))
 }
 
@@ -90,28 +120,48 @@ pub(super) fn spawn_waiting(
         let host_running = !*shutdown.borrow();
         if host_running
             && announcement.is_none()
-            && !registry.controller_by_id.read().await.contains_key(&waiting.source_session)
+            && !registry
+                .controller_by_id
+                .read()
+                .await
+                .contains_key(&waiting.source_session)
         {
             // A previous host may have left the selected turn executing. Reopening the source
             // applies detached-owner recovery. A source leased elsewhere can still settle there.
             if let Err(error) = registry.resolve(&waiting.source_session).await {
-                child.trace.record(&child_id, "service.fork.source_reopen_failed",
-                    json!({"error": format!("{error:#}")}));
+                child.trace.record(
+                    &child_id,
+                    "service.fork.source_reopen_failed",
+                    json!({"error": format!("{error:#}")}),
+                );
             }
         }
-        let boundary = wait_for_boundary(&child_id, &waiting.source_session, &waiting.turn,
-            waiting.writer.commits(), shutdown, waiting.advance).await;
+        let boundary = wait_for_boundary(
+            &child_id,
+            &waiting.source_session,
+            &waiting.turn,
+            waiting.writer.commits(),
+            shutdown,
+            waiting.advance,
+        )
+        .await;
         drop(waiting.writer);
         if let Some(announcement) = announcement {
             let _ = announcement.await;
         }
         let request = match boundary {
-            Ok(state) => install(&child, &sink, &waiting.source_session, &waiting.turn, state).await,
+            Ok(state) => {
+                install(&child, &sink, &waiting.source_session, &waiting.turn, state).await
+            }
             Err(error) => Err(error),
         };
         match request {
-            Ok(request) => run_provider_fork(registry, child, gate, request, None, Ok(None), sink).await,
-            Err(error) => complete_fork_gate(&registry, &child_id, &gate, Err(format!("{error:#}"))).await,
+            Ok(request) => {
+                run_provider_fork(registry, child, gate, request, None, Ok(None), sink).await
+            }
+            Err(error) => {
+                complete_fork_gate(&registry, &child_id, &gate, Err(format!("{error:#}"))).await
+            }
         }
     });
 }
@@ -125,7 +175,10 @@ async fn wait_for_boundary(
     advance: Arc<Advance>,
 ) -> Result<ProviderForkState> {
     loop {
-        ensure!(!*shutdown.borrow_and_update(), "host closed while awaiting source turn {turn}");
+        ensure!(
+            !*shutdown.borrow_and_update(),
+            "host closed while awaiting source turn {turn}"
+        );
         // Mark the observed revision before querying. A commit during or after the query keeps
         // changed() ready even when it lands before this task starts waiting.
         commits.borrow_and_update();
@@ -135,14 +188,21 @@ async fn wait_for_boundary(
             let (child, source, turn) = identity;
             advance(&child, &source, &turn)
         })
-            .await.context("fork boundary worker failed")??;
+        .await
+        .context("fork boundary worker failed")??;
         match &state {
-            ProviderForkState::WaitingForTurn { source_session_id, turn_id }
-                if source_session_id == source && turn_id == turn => {}
-            ProviderForkState::Preparing { source_session_id, .. }
-                if source_session_id == source => return Ok(state),
-            ProviderForkState::BoundaryUnavailable { source_session_id, turn_id, .. }
-                if source_session_id == source && turn_id == turn => return Ok(state),
+            ProviderForkState::WaitingForTurn {
+                source_session_id,
+                turn_id,
+            } if source_session_id == source && turn_id == turn => {}
+            ProviderForkState::Preparing {
+                source_session_id, ..
+            } if source_session_id == source => return Ok(state),
+            ProviderForkState::BoundaryUnavailable {
+                source_session_id,
+                turn_id,
+                ..
+            } if source_session_id == source && turn_id == turn => return Ok(state),
             _ => anyhow::bail!("durable fork state changed while awaiting source turn {turn}"),
         }
         tokio::select! {
@@ -174,8 +234,11 @@ async fn install(
         let request = broker.install_committed_fork_boundary(source, turn, state)?;
         let changes = broker.provider_fork_status_events();
         let mut events = changes.unwrap_or_else(|error| {
-            child.trace.record(child.observer.session_id(), "service.fork.status_failed",
-                json!({"error": format!("{error:#}")}));
+            child.trace.record(
+                child.observer.session_id(),
+                "service.fork.status_failed",
+                json!({"error": format!("{error:#}")}),
+            );
             Vec::new()
         });
         if failure.is_some() {
@@ -189,12 +252,17 @@ async fn install(
     };
     for event in events {
         if let Err(error) = sink.send_event(event).await {
-            child.trace.record(child.observer.session_id(), "service.fork.status_failed",
-                json!({"error": format!("{error:#}")}));
+            child.trace.record(
+                child.observer.session_id(),
+                "service.fork.status_failed",
+                json!({"error": format!("{error:#}")}),
+            );
             break;
         }
     }
-    request.with_context(|| failure.unwrap_or_else(|| "fork boundary produced no provider request".into()))
+    request.with_context(|| {
+        failure.unwrap_or_else(|| "fork boundary produced no provider request".into())
+    })
 }
 
 #[cfg(test)]
@@ -230,7 +298,8 @@ mod tests {
                 })
             })
         };
-        let state = wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
+        let state =
+            wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
         assert!(matches!(state, ProviderForkState::Preparing { point, .. }
             if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
@@ -241,14 +310,24 @@ mod tests {
     async fn reopened_fork_observes_a_finish_before_any_new_notification() -> Result<()> {
         let (_committed, commits) = watch::channel(0);
         let (_stop, shutdown) = watch::channel(false);
-        let state = wait_for_boundary("child", "source", "selected", commits, shutdown, Arc::new(|_, _, _| {
-            Ok(ProviderForkState::BoundaryUnavailable {
-                source_session_id: "source".into(),
-                turn_id: "selected".into(),
-                message: "missing checkpoint".into(),
-            })
-        })).await?;
-        assert!(matches!(state, ProviderForkState::BoundaryUnavailable { turn_id, .. } if turn_id == "selected"));
+        let state = wait_for_boundary(
+            "child",
+            "source",
+            "selected",
+            commits,
+            shutdown,
+            Arc::new(|_, _, _| {
+                Ok(ProviderForkState::BoundaryUnavailable {
+                    source_session_id: "source".into(),
+                    turn_id: "selected".into(),
+                    message: "missing checkpoint".into(),
+                })
+            }),
+        )
+        .await?;
+        assert!(
+            matches!(state, ProviderForkState::BoundaryUnavailable { turn_id, .. } if turn_id == "selected")
+        );
         Ok(())
     }
 
@@ -256,13 +335,26 @@ mod tests {
     async fn a_replaced_pin_never_enters_native_preparation() {
         let (_committed, commits) = watch::channel(0);
         let (_stop, shutdown) = watch::channel(false);
-        let result = wait_for_boundary("child", "source", "selected", commits, shutdown, Arc::new(|_, _, _| {
-            Ok(ProviderForkState::WaitingForTurn {
-                source_session_id: "source".into(),
-                turn_id: "other-turn".into(),
-            })
-        })).await;
-        assert!(result.unwrap_err().to_string().contains("awaiting source turn selected"));
+        let result = wait_for_boundary(
+            "child",
+            "source",
+            "selected",
+            commits,
+            shutdown,
+            Arc::new(|_, _, _| {
+                Ok(ProviderForkState::WaitingForTurn {
+                    source_session_id: "source".into(),
+                    turn_id: "other-turn".into(),
+                })
+            }),
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("awaiting source turn selected")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -288,7 +380,8 @@ mod tests {
                 })
             })
         };
-        let state = wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
+        let state =
+            wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
         assert!(matches!(state, ProviderForkState::Preparing { .. }));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         Ok(())

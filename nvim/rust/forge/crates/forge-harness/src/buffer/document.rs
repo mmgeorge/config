@@ -124,7 +124,10 @@ impl EntryOrderChange {
 
 enum TrackingChange {
     Block(BlockId),
-    AppendBlock { owner: String, block: BlockId },
+    AppendBlock {
+        owner: String,
+        block: BlockId,
+    },
     AppendFoldChild(FoldChildAppend),
     ActivateActivity(ActivityActivation),
     PromoteActivityMessage(ActivityPromotion),
@@ -272,10 +275,22 @@ impl TranscriptDocument {
     }
 
     /// Resolve the retained checklist's extent in this document's current fold state.
-    pub(super) fn checklist_extent(&self, owner: &str, heading: &BlockId) -> Option<(usize, BlockId)> {
+    pub(super) fn checklist_extent(
+        &self,
+        owner: &str,
+        heading: &BlockId,
+    ) -> Option<(usize, BlockId)> {
         let root = self.document.block(heading)?;
-        let node = root.metadata.node.as_ref().filter(|node| node.parent.is_none())?;
-        let last = root.metadata.fold.iter().find(|fold| fold.id == node.id)
+        let node = root
+            .metadata
+            .node
+            .as_ref()
+            .filter(|node| node.parent.is_none())?;
+        let last = root
+            .metadata
+            .fold
+            .iter()
+            .find(|fold| fold.id == node.id)
             .map_or(heading, |fold| &fold.end.block);
         if self.block_owner(heading) != Some(owner) || self.block_owner(last) != Some(owner) {
             return None;
@@ -327,42 +342,60 @@ impl TranscriptDocument {
                 owner: owner.clone(),
                 block: block.id.clone(),
             },
-            TranscriptChange::AppendFoldChild { owner, parent, block, .. } => {
-                TrackingChange::AppendFoldChild(FoldChildAppend {
-                    owner: owner.clone(),
-                    parent: parent.clone(),
-                    block: block.iter().map(|block| block.id.clone()).collect(),
-                })
-            }
-            TranscriptChange::ActivateActivity { owner, anchor, block } => {
-                TrackingChange::ActivateActivity(ActivityActivation {
-                    owner: owner.clone(),
-                    anchor: anchor.clone(),
-                    block: block.iter().map(|block| block.id.clone()).collect(),
-                })
-            }
-            TranscriptChange::PromoteActivityMessage { owner, heading, response } => {
-                TrackingChange::PromoteActivityMessage(ActivityPromotion {
-                    owner: owner.clone(),
-                    heading: heading.id.clone(),
-                    response: response.id.clone(),
-                })
-            }
-            TranscriptChange::ReplaceFoldLeaf { owner, anchor, parent, block } => {
-                TrackingChange::ReplaceFoldLeaf(FoldLeafReplacement {
-                    owner: owner.clone(),
-                    anchor: anchor.clone(),
-                    parent: parent.clone(),
-                    block: block.iter().map(|block| block.id.clone()).collect(),
-                })
-            }
-            TranscriptChange::Checklist { owner, heading, removed, block } => {
+            TranscriptChange::AppendFoldChild {
+                owner,
+                parent,
+                block,
+                ..
+            } => TrackingChange::AppendFoldChild(FoldChildAppend {
+                owner: owner.clone(),
+                parent: parent.clone(),
+                block: block.iter().map(|block| block.id.clone()).collect(),
+            }),
+            TranscriptChange::ActivateActivity {
+                owner,
+                anchor,
+                block,
+            } => TrackingChange::ActivateActivity(ActivityActivation {
+                owner: owner.clone(),
+                anchor: anchor.clone(),
+                block: block.iter().map(|block| block.id.clone()).collect(),
+            }),
+            TranscriptChange::PromoteActivityMessage {
+                owner,
+                heading,
+                response,
+            } => TrackingChange::PromoteActivityMessage(ActivityPromotion {
+                owner: owner.clone(),
+                heading: heading.id.clone(),
+                response: response.id.clone(),
+            }),
+            TranscriptChange::ReplaceFoldLeaf {
+                owner,
+                anchor,
+                parent,
+                block,
+            } => TrackingChange::ReplaceFoldLeaf(FoldLeafReplacement {
+                owner: owner.clone(),
+                anchor: anchor.clone(),
+                parent: parent.clone(),
+                block: block.iter().map(|block| block.id.clone()).collect(),
+            }),
+            TranscriptChange::Checklist {
+                owner,
+                heading,
+                removed,
+                block,
+            } => {
                 let range = self.checklist_range(owner, heading, *removed)?;
                 TrackingChange::Checklist(ChecklistChange {
                     owner: owner.clone(),
                     heading: heading.clone(),
-                    removed: self.document.blocks(self.document.revision(), range)?
-                        .map(|block| block.id.clone()).collect(),
+                    removed: self
+                        .document
+                        .blocks(self.document.revision(), range)?
+                        .map(|block| block.id.clone())
+                        .collect(),
                     block: block.iter().map(|block| block.id.clone()).collect(),
                 })
             }
@@ -425,7 +458,8 @@ impl TranscriptDocument {
                 self.activated_activity.push(change);
             }
             TrackingChange::PromoteActivityMessage(change) => {
-                self.block_owner.insert(change.response.clone(), change.owner.clone());
+                self.block_owner
+                    .insert(change.response.clone(), change.owner.clone());
                 self.promoted_activity.push(change);
             }
             TrackingChange::ReplaceFoldLeaf(change) => {
@@ -541,18 +575,34 @@ impl TranscriptDocument {
         &mut self,
         edits: Vec<DiffSubtreeEdit>,
     ) -> Result<Vec<DiffSubtreeChange>> {
-        ensure!(self.synchronized, "transcript requires a new canonical snapshot");
+        ensure!(
+            self.synchronized,
+            "transcript requires a new canonical snapshot"
+        );
         // Certify each body against its retained heading and entry before preparing metadata.
         let mut owners = BTreeMap::<usize, Vec<(Range<usize>, DiffSubtreeEdit)>>::new();
         for edit in edits {
-            let owner = self.block_owner(&edit.heading).and_then(|id| self.entry_position(id))
+            let owner = self
+                .block_owner(&edit.heading)
+                .and_then(|id| self.entry_position(id))
                 .context("timeline diff entry is missing")?;
-            let start = self.document.block_index(&edit.heading).context("timeline diff heading is missing")?;
-            let end = self.document.block_index(&edit.previous_end).context("timeline diff boundary disappeared")?;
+            let start = self
+                .document
+                .block_index(&edit.heading)
+                .context("timeline diff heading is missing")?;
+            let end = self
+                .document
+                .block_index(&edit.previous_end)
+                .context("timeline diff boundary disappeared")?;
             let entry = self.entry_range(owner)?;
-            ensure!(entry.contains(&start) && entry.contains(&end) && end >= start,
-                "timeline diff boundary exceeds its entry");
-            owners.entry(owner).or_default().push((start + 1..end + 1, edit));
+            ensure!(
+                entry.contains(&start) && entry.contains(&end) && end >= start,
+                "timeline diff boundary exceeds its entry"
+            );
+            owners
+                .entry(owner)
+                .or_default()
+                .push((start + 1..end + 1, edit));
         }
 
         let mut document_edits = Vec::new();
@@ -561,7 +611,9 @@ impl TranscriptDocument {
         for (owner, mut bodies) in owners {
             bodies.sort_unstable_by_key(|(range, _)| range.start);
             ensure!(
-                bodies.windows(2).all(|pair| pair[0].0.end < pair[1].0.start),
+                bodies
+                    .windows(2)
+                    .all(|pair| pair[0].0.end < pair[1].0.start),
                 "timeline diff bodies overlap",
             );
             let entry = &self.entry[owner];
@@ -569,16 +621,25 @@ impl TranscriptDocument {
             let mut endpoints = HashMap::new();
             let mut headings = HashMap::new();
             for (range, edit) in &bodies {
-                let boundary = edit.block.last().context("timeline diff replacement has no boundary")?.id.clone();
+                let boundary = edit
+                    .block
+                    .last()
+                    .context("timeline diff replacement has no boundary")?
+                    .id
+                    .clone();
                 headings.insert(edit.heading.clone(), boundary.clone());
                 let mut removed = Vec::with_capacity(range.len());
                 let mut retired_sections = Vec::new();
-                for block in self.document.blocks(self.document.revision(), range.clone())? {
+                for block in self
+                    .document
+                    .blocks(self.document.revision(), range.clone())?
+                {
                     removed.push(block.id.clone());
                     if let Some(node) = &block.metadata.node {
                         retired_sections.push(node.id.0.clone());
                     }
-                    retired_sections.extend(block.metadata.fold.iter().map(|fold| fold.id.0.clone()));
+                    retired_sections
+                        .extend(block.metadata.fold.iter().map(|fold| fold.id.0.clone()));
                     endpoints.insert(block.id.clone(), boundary.clone());
                 }
                 block_count = block_count - range.len() + edit.block.len();
@@ -595,13 +656,21 @@ impl TranscriptDocument {
             // Borrow the gaps between bodies and copy only blocks whose fold endpoints move.
             let entry_range = self.entry_range(owner)?;
             let mut cursor = entry_range.start;
-            for (index, gap_end) in bodies.iter().map(|(range, _)| range.start)
+            for (index, gap_end) in bodies
+                .iter()
+                .map(|(range, _)| range.start)
                 .chain(std::iter::once(entry_range.end))
                 .enumerate()
             {
-                for (offset, block) in self.document.blocks(self.document.revision(), cursor..gap_end)?.enumerate() {
+                for (offset, block) in self
+                    .document
+                    .blocks(self.document.revision(), cursor..gap_end)?
+                    .enumerate()
+                {
                     let boundary = |fold: &forge_buffer::block::FoldRange| {
-                        headings.get(&block.id).filter(|_| fold.id.0 == block.id.0)
+                        headings
+                            .get(&block.id)
+                            .filter(|_| fold.id.0 == block.id.0)
                             .or_else(|| endpoints.get(&fold.end.block))
                             .filter(|boundary| {
                                 *boundary != &fold.end.block
@@ -609,7 +678,12 @@ impl TranscriptDocument {
                                     || fold.end.position.column != 0
                             })
                     };
-                    if !block.metadata.fold.iter().any(|fold| boundary(fold).is_some()) {
+                    if !block
+                        .metadata
+                        .fold
+                        .iter()
+                        .any(|fold| boundary(fold).is_some())
+                    {
                         continue;
                     }
                     let mut replacement = block.clone();
@@ -622,13 +696,19 @@ impl TranscriptDocument {
                         }
                     }
                     let position = cursor + offset;
-                    document_edits.push(SequenceEdit { range: position..position + 1, block: vec![replacement] });
+                    document_edits.push(SequenceEdit {
+                        range: position..position + 1,
+                        block: vec![replacement],
+                    });
                 }
                 if let Some((body, _)) = bodies.get(index) {
                     cursor = body.end;
                 }
             }
-            document_edits.extend(bodies.into_iter().map(|(range, edit)| SequenceEdit { range, block: edit.block }));
+            document_edits.extend(bodies.into_iter().map(|(range, edit)| SequenceEdit {
+                range,
+                block: edit.block,
+            }));
         }
 
         // Commit all source ranges before advancing the owner and node indexes.
@@ -660,25 +740,37 @@ impl TranscriptDocument {
     ) -> Result<Option<BufferPatch>> {
         ensure!(self.synchronized, "transcript document is out of sync");
         let index = match before {
-            Some(id) => self.entry_position(id).context("unknown transcript entry anchor")?,
+            Some(id) => self
+                .entry_position(id)
+                .context("unknown transcript entry anchor")?,
             None => self.entry.len(),
         };
         let offset = match self.entry.get(index) {
-            Some(entry) => self.document.block_index(&entry.first)
+            Some(entry) => self
+                .document
+                .block_index(&entry.first)
                 .context("transcript entry lost its first block")?,
             None => self.document.block_count(),
         };
         let (position, blocks) = prepare_entries(entries)?;
         ensure!(
-            position.iter().all(|entry| !self.entry_index.contains_key(&entry.id)),
+            position
+                .iter()
+                .all(|entry| !self.entry_index.contains_key(&entry.id)),
             "duplicate transcript entry identity"
         );
         ensure!(
-            blocks.iter().all(|block| !self.block_owner.contains_key(&block.id)),
+            blocks
+                .iter()
+                .all(|block| !self.block_owner.contains_key(&block.id)),
             "duplicate transcript block identity"
         );
-        let owners = position.iter().flat_map(|entry| std::iter::repeat_n(entry.id.as_str(), entry.blocks));
-        let ownership: Vec<_> = blocks.iter().zip(owners)
+        let owners = position
+            .iter()
+            .flat_map(|entry| std::iter::repeat_n(entry.id.as_str(), entry.blocks));
+        let ownership: Vec<_> = blocks
+            .iter()
+            .zip(owners)
             .map(|(block, owner)| (block.id.clone(), owner.to_owned()))
             .collect();
         let patch = self.document.edit(offset..offset, blocks)?;
@@ -822,10 +914,17 @@ impl TranscriptDocument {
     fn apply_change(&mut self, change: TranscriptChange) -> Result<Option<BufferPatch>> {
         let tracking = self.prepare_tracking(&change)?;
         let patch: Result<Option<BufferPatch>> = match change {
-            TranscriptChange::AppendFoldChild { owner, anchor, parent, block } => {
-                self.append_fold_child(&owner, &anchor, &parent, block)
-            }
-            TranscriptChange::ActivateActivity { owner, anchor, block } => {
+            TranscriptChange::AppendFoldChild {
+                owner,
+                anchor,
+                parent,
+                block,
+            } => self.append_fold_child(&owner, &anchor, &parent, block),
+            TranscriptChange::ActivateActivity {
+                owner,
+                anchor,
+                block,
+            } => {
                 ensure!(
                     self.is_entry_tail(&owner, &anchor)
                         && block.first().is_some_and(|block| block.id == anchor),
@@ -838,26 +937,40 @@ impl TranscriptDocument {
                 self.entry[index].blocks += added;
                 Ok(patch)
             }
-            TranscriptChange::PromoteActivityMessage { owner, heading, response } => {
-                self.promote_activity_message(&owner, *heading, *response)
-            }
-            TranscriptChange::ReplaceFoldLeaf { owner, anchor, parent, block } => {
-                self.replace_fold_leaf(&owner, &anchor, &parent, block)
-            }
-            TranscriptChange::Checklist { owner, heading, removed, block } => {
+            TranscriptChange::PromoteActivityMessage {
+                owner,
+                heading,
+                response,
+            } => self.promote_activity_message(&owner, *heading, *response),
+            TranscriptChange::ReplaceFoldLeaf {
+                owner,
+                anchor,
+                parent,
+                block,
+            } => self.replace_fold_leaf(&owner, &anchor, &parent, block),
+            TranscriptChange::Checklist {
+                owner,
+                heading,
+                removed,
+                block,
+            } => {
                 ensure!(
                     block.first().is_none_or(|block| block.id == heading),
                     "provider checklist changed its heading identity"
                 );
                 let range = self.checklist_range(&owner, &heading, removed)?;
-                let index = self.entry_position(&owner).expect("checked checklist owner");
+                let index = self
+                    .entry_position(&owner)
+                    .expect("checked checklist owner");
                 let added = block.len();
                 let patch = self.document.edit(range, block)?;
                 self.entry[index].blocks = self.entry[index].blocks - removed + added;
                 Ok(patch)
             }
             TranscriptChange::AppendBlock { owner, block } => {
-                let index = self.entry_position(&owner).context("append owner is missing")?;
+                let index = self
+                    .entry_position(&owner)
+                    .context("append owner is missing")?;
                 let end = self.entry_range(index)?.end;
                 let patch = self.document.splice(end..end, vec![*block])?;
                 self.entry[index].blocks += 1;
@@ -1003,39 +1116,73 @@ impl TranscriptDocument {
         if self.block_owner(id) != Some(owner) {
             return Ok(None);
         }
-        let Some(mut heading) = self.document.block(id).cloned() else { return Ok(None) };
-        let Some(node) = &mut heading.metadata.node else { return Ok(None) };
+        let Some(mut heading) = self.document.block(id).cloned() else {
+            return Ok(None);
+        };
+        let Some(node) = &mut heading.metadata.node else {
+            return Ok(None);
+        };
         if node.more {
             return Ok(None);
         }
         let (last, remains) = if let Some(child) = self.document.block(response) {
             if !self.is_entry_tail(owner, response)
-                || child.metadata.node.as_ref().and_then(|child| child.parent.as_ref()) != Some(&node.id)
+                || child
+                    .metadata
+                    .node
+                    .as_ref()
+                    .and_then(|child| child.parent.as_ref())
+                    != Some(&node.id)
             {
                 return Ok(None);
             }
-            let Some(fold) = heading.metadata.fold.iter_mut().find(|fold| fold.id == node.id) else {
+            let Some(fold) = heading
+                .metadata
+                .fold
+                .iter_mut()
+                .find(|fold| fold.id == node.id)
+            else {
                 return Ok(None);
             };
             if &fold.end.block != response
-                || fold.end.position != (TextPosition { row: child.text.row_count(), column: 0 })
+                || fold.end.position
+                    != (TextPosition {
+                        row: child.text.row_count(),
+                        column: 0,
+                    })
             {
                 return Ok(None);
             }
-            let Some(previous) = self.document.block_index(response).and_then(|index| index.checked_sub(1)) else {
+            let Some(previous) = self
+                .document
+                .block_index(response)
+                .and_then(|index| index.checked_sub(1))
+            else {
                 return Ok(None);
             };
-            let mut blocks = self.document.blocks(self.document.revision(), previous..previous + 1)?;
-            let Some(previous) = blocks.next() else { return Ok(None) };
+            let mut blocks = self
+                .document
+                .blocks(self.document.revision(), previous..previous + 1)?;
+            let Some(previous) = blocks.next() else {
+                return Ok(None);
+            };
             let remains = &previous.id != id;
             node.loaded_rows = node.loaded_rows.saturating_sub(child.text.row_count());
             node.loaded_bytes = node.loaded_bytes.saturating_sub(child.text.byte_count());
-            (Some(BlockAnchor {
-                block: previous.id.clone(),
-                position: TextPosition { row: previous.text.row_count(), column: 0 },
-            }), remains)
+            (
+                Some(BlockAnchor {
+                    block: previous.id.clone(),
+                    position: TextPosition {
+                        row: previous.text.row_count(),
+                        column: 0,
+                    },
+                }),
+                remains,
+            )
         } else {
-            let Some(remains) = source_remains else { return Ok(None) };
+            let Some(remains) = source_remains else {
+                return Ok(None);
+            };
             if !self.is_entry_tail(owner, id)
                 || heading.metadata.section.iter().any(|section| section.open)
             {
@@ -1052,17 +1199,34 @@ impl TranscriptDocument {
         if remains {
             let node_id = &node.id;
             if let Some(last) = last
-                && let Some(fold) = heading.metadata.fold.iter_mut().find(|fold| &fold.id == node_id)
+                && let Some(fold) = heading
+                    .metadata
+                    .fold
+                    .iter_mut()
+                    .find(|fold| &fold.id == node_id)
             {
                 fold.end = last;
             }
-            if let Some(section) = heading.metadata.section.iter_mut().find(|section| &section.id == node_id) {
+            if let Some(section) = heading
+                .metadata
+                .section
+                .iter_mut()
+                .find(|section| &section.id == node_id)
+            {
                 section.revision = self.document.revision().0 + 1;
             }
         } else {
             heading.metadata.fold.retain(|fold| fold.id != node.id);
-            heading.metadata.section.retain(|section| section.id != node.id);
-            if let Some(marker) = heading.metadata.layout.as_mut().and_then(|layout| layout.marker.as_mut()) {
+            heading
+                .metadata
+                .section
+                .retain(|section| section.id != node.id);
+            if let Some(marker) = heading
+                .metadata
+                .layout
+                .as_mut()
+                .and_then(|layout| layout.marker.as_mut())
+            {
                 marker.text = "●".into();
             }
             super::transcript::TranscriptRenderer::resolve_marker(&mut heading)?;
@@ -1078,10 +1242,18 @@ impl TranscriptDocument {
     ) -> Result<Option<BufferPatch>> {
         use forge_buffer::sequence::SequenceEdit;
 
-        let owner_index = self.entry_position(owner).context("promoted message owner is missing")?;
+        let owner_index = self
+            .entry_position(owner)
+            .context("promoted message owner is missing")?;
         let range = self.entry_range(owner_index)?;
-        let heading_index = self.document.block_index(&heading.id).context("promoted activity heading is missing")?;
-        ensure!(range.contains(&heading_index), "promoted message has a foreign activity heading");
+        let heading_index = self
+            .document
+            .block_index(&heading.id)
+            .context("promoted activity heading is missing")?;
+        ensure!(
+            range.contains(&heading_index),
+            "promoted message has a foreign activity heading"
+        );
         let old = self.document.block_index(&response.id);
         ensure!(
             old.is_none_or(|index| index + 1 == range.end && index > heading_index),
@@ -1089,22 +1261,43 @@ impl TranscriptDocument {
         );
         let replacement = old.unwrap_or(range.end)..range.end;
         let patch = self.document.edit_many(vec![
-            SequenceEdit { range: heading_index..heading_index + 1, block: vec![heading] },
-            SequenceEdit { range: replacement, block: vec![response] },
+            SequenceEdit {
+                range: heading_index..heading_index + 1,
+                block: vec![heading],
+            },
+            SequenceEdit {
+                range: replacement,
+                block: vec![response],
+            },
         ])?;
         self.entry[owner_index].blocks += usize::from(old.is_none());
         Ok(patch)
     }
 
-    fn checklist_range(&self, owner: &str, heading: &BlockId, count: usize) -> Result<Range<usize>> {
-        let index = self.entry_position(owner).context("provider checklist owner is missing")?;
+    fn checklist_range(
+        &self,
+        owner: &str,
+        heading: &BlockId,
+        count: usize,
+    ) -> Result<Range<usize>> {
+        let index = self
+            .entry_position(owner)
+            .context("provider checklist owner is missing")?;
         let entry = self.entry_range(index)?;
         if count == 0 {
             return Ok(entry.end..entry.end);
         }
-        let start = self.document.block_index(heading).context("provider checklist heading is missing")?;
-        let end = start.checked_add(count).context("provider checklist range overflow")?;
-        ensure!(start > entry.start && end <= entry.end, "provider checklist exceeds its section");
+        let start = self
+            .document
+            .block_index(heading)
+            .context("provider checklist heading is missing")?;
+        let end = start
+            .checked_add(count)
+            .context("provider checklist range overflow")?;
+        ensure!(
+            start > entry.start && end <= entry.end,
+            "provider checklist exceeds its section"
+        );
         Ok(start..end)
     }
 
@@ -1119,41 +1312,86 @@ impl TranscriptDocument {
         use forge_buffer::block::{BlockAnchor, TextPosition};
         use forge_buffer::sequence::SequenceEdit;
 
-        let entry_index = self.entry_position(owner).context("fold child owner is missing")?;
+        let entry_index = self
+            .entry_position(owner)
+            .context("fold child owner is missing")?;
         let entry = self.entry_range(entry_index)?;
-        let anchor_index = self.document.block_index(anchor).context("fold child anchor is missing")?;
-        ensure!(entry.contains(&anchor_index), "fold child anchor differs from its owner");
+        let anchor_index = self
+            .document
+            .block_index(anchor)
+            .context("fold child anchor is missing")?;
+        ensure!(
+            entry.contains(&anchor_index),
+            "fold child anchor differs from its owner"
+        );
         let prior_end = TextPosition {
-            row: self.document.block(anchor).context("fold child anchor is missing")?.text.row_count(),
+            row: self
+                .document
+                .block(anchor)
+                .context("fold child anchor is missing")?
+                .text
+                .row_count(),
             column: 0,
         };
         let last = block.last().context("fold child append has no blocks")?;
         let new_end = BlockAnchor {
             block: last.id.clone(),
-            position: TextPosition { row: last.text.row_count(), column: 0 },
+            position: TextPosition {
+                row: last.text.row_count(),
+                column: 0,
+            },
         };
         let rows: usize = block.iter().map(|block| block.text.row_count()).sum();
         let bytes: usize = block.iter().map(|block| block.text.byte_count()).sum();
         let count = block.len();
         let mut edits = Vec::with_capacity(parent.len() + 1);
         for id in parent {
-            let index = self.document.block_index(id).context("fold child parent is missing")?;
-            ensure!(entry.contains(&index) && index <= anchor_index, "fold child parent differs from its owner");
-            let mut parent = self.document.block(id).context("fold child parent is missing")?.clone();
-            let node = parent.metadata.node.as_mut().context("fold child parent has no node")?;
-            let fold = parent.metadata.fold.iter_mut().find(|fold| fold.id == node.id)
+            let index = self
+                .document
+                .block_index(id)
+                .context("fold child parent is missing")?;
+            ensure!(
+                entry.contains(&index) && index <= anchor_index,
+                "fold child parent differs from its owner"
+            );
+            let mut parent = self
+                .document
+                .block(id)
+                .context("fold child parent is missing")?
+                .clone();
+            let node = parent
+                .metadata
+                .node
+                .as_mut()
+                .context("fold child parent has no node")?;
+            let fold = parent
+                .metadata
+                .fold
+                .iter_mut()
+                .find(|fold| fold.id == node.id)
                 .context("fold child parent has no fold")?;
             if &fold.end.block == anchor && fold.end.position == prior_end {
                 fold.end = new_end.clone();
             }
-            if let Some(section) = parent.metadata.section.iter_mut().find(|section| section.id == node.id) {
+            if let Some(section) = parent
+                .metadata
+                .section
+                .iter_mut()
+                .find(|section| section.id == node.id)
+            {
                 node.loaded_rows += rows;
                 node.loaded_bytes += bytes;
                 section.revision = self.document.revision().0 + 1;
             }
-            edits.push(SequenceEdit { range: index..index + 1, block: vec![parent] });
+            edits.push(SequenceEdit {
+                range: index..index + 1,
+                block: vec![parent],
+            });
         }
-        edits.push(SequenceEdit { range: anchor_index + 1..anchor_index + 1, block });
+        edits.push(SequenceEdit {
+            range: anchor_index + 1..anchor_index + 1,
+            block,
+        });
         let patch = self.document.edit_many(edits)?;
         self.entry[entry_index].blocks += count;
         Ok(patch)
@@ -1169,40 +1407,88 @@ impl TranscriptDocument {
         use forge_buffer::block::{BlockAnchor, TextPosition};
         use forge_buffer::sequence::SequenceEdit;
 
-        let owner = self.entry_position(owner).context("fold leaf owner is missing")?;
+        let owner = self
+            .entry_position(owner)
+            .context("fold leaf owner is missing")?;
         let entry = self.entry_range(owner)?;
-        let position = self.document.block_index(anchor).context("fold leaf anchor is missing")?;
-        ensure!(entry.contains(&position) && block.first().is_some_and(|first| first.id == *anchor),
-            "fold leaf anchor differs from its owner");
-        let previous = self.document.block(anchor).context("fold leaf anchor is missing")?;
-        let prior_end = TextPosition { row: previous.text.row_count(), column: 0 };
+        let position = self
+            .document
+            .block_index(anchor)
+            .context("fold leaf anchor is missing")?;
+        ensure!(
+            entry.contains(&position) && block.first().is_some_and(|first| first.id == *anchor),
+            "fold leaf anchor differs from its owner"
+        );
+        let previous = self
+            .document
+            .block(anchor)
+            .context("fold leaf anchor is missing")?;
+        let prior_end = TextPosition {
+            row: previous.text.row_count(),
+            column: 0,
+        };
         let last = block.last().context("fold leaf has no replacement")?;
         let end = BlockAnchor {
             block: last.id.clone(),
-            position: TextPosition { row: last.text.row_count(), column: 0 },
+            position: TextPosition {
+                row: last.text.row_count(),
+                column: 0,
+            },
         };
         let count = block.len();
         let rows: usize = block.iter().map(|block| block.text.row_count()).sum();
         let bytes: usize = block.iter().map(|block| block.text.byte_count()).sum();
         let mut edits = Vec::with_capacity(parent.len() + 1);
         for id in parent {
-            let index = self.document.block_index(id).context("fold leaf ancestor is missing")?;
-            ensure!(entry.contains(&index) && index < position, "fold leaf ancestor differs from its owner");
-            let mut ancestor = self.document.block(id).context("fold leaf ancestor is missing")?.clone();
-            let node = ancestor.metadata.node.as_mut().context("fold leaf ancestor has no node")?;
-            if let Some(fold) = ancestor.metadata.fold.iter_mut().find(|fold| fold.id == node.id)
-                && fold.end.block == *anchor && fold.end.position == prior_end
+            let index = self
+                .document
+                .block_index(id)
+                .context("fold leaf ancestor is missing")?;
+            ensure!(
+                entry.contains(&index) && index < position,
+                "fold leaf ancestor differs from its owner"
+            );
+            let mut ancestor = self
+                .document
+                .block(id)
+                .context("fold leaf ancestor is missing")?
+                .clone();
+            let node = ancestor
+                .metadata
+                .node
+                .as_mut()
+                .context("fold leaf ancestor has no node")?;
+            if let Some(fold) = ancestor
+                .metadata
+                .fold
+                .iter_mut()
+                .find(|fold| fold.id == node.id)
+                && fold.end.block == *anchor
+                && fold.end.position == prior_end
             {
                 fold.end = end.clone();
             }
-            if let Some(section) = ancestor.metadata.section.iter_mut().find(|section| section.id == node.id) {
-                node.loaded_rows = node.loaded_rows.saturating_sub(previous.text.row_count()) + rows;
-                node.loaded_bytes = node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes;
+            if let Some(section) = ancestor
+                .metadata
+                .section
+                .iter_mut()
+                .find(|section| section.id == node.id)
+            {
+                node.loaded_rows =
+                    node.loaded_rows.saturating_sub(previous.text.row_count()) + rows;
+                node.loaded_bytes =
+                    node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes;
                 section.revision = self.document.revision().0 + 1;
             }
-            edits.push(SequenceEdit { range: index..index + 1, block: vec![ancestor] });
+            edits.push(SequenceEdit {
+                range: index..index + 1,
+                block: vec![ancestor],
+            });
         }
-        edits.push(SequenceEdit { range: position..position + 1, block });
+        edits.push(SequenceEdit {
+            range: position..position + 1,
+            block,
+        });
         let patch = self.document.edit_many(edits)?;
         self.entry[owner].blocks += count - 1;
         Ok(patch)

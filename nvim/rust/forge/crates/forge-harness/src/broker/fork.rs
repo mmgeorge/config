@@ -479,8 +479,13 @@ impl HarnessBroker {
     ) -> Result<(ForkPreparation, Option<crate::command::ExecutionPermit>)> {
         let started = Instant::now();
         let (target, source_execution, mapped_checkpoint) = selection;
-        let source_id = params.get("session_id").and_then(Value::as_str).unwrap_or(default_source);
-        let source = store.load_session(source_id)?.context("source session not found")?;
+        let source_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or(default_source);
+        let source = store
+            .load_session(source_id)?
+            .context("source session not found")?;
         anyhow::ensure!(
             source.native_fork || (source.id == default_source && capability.native_fork),
             "native fork is unavailable for this provider session"
@@ -489,14 +494,22 @@ impl HarnessBroker {
             source.provider == configured_provider,
             "source session uses a different configured provider"
         );
-        let exchange = params.get("retained_exchange_id").map(|selected| {
-            selected.as_str().filter(|id| !id.is_empty())
-                .context("retained_exchange_id must be a nonempty string")
-        }).transpose()?;
+        let exchange = params
+            .get("retained_exchange_id")
+            .map(|selected| {
+                selected
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("retained_exchange_id must be a nonempty string")
+            })
+            .transpose()?;
         let (purpose, target_id) = match target {
             ForkTarget::Conversation => (SessionPurpose::Conversation, Uuid::new_v4()),
             ForkTarget::PlanReviewAnswer(id) => {
-                anyhow::ensure!(store.load_session(&id.to_string())?.is_none(), "review answer session already exists");
+                anyhow::ensure!(
+                    store.load_session(&id.to_string())?.is_none(),
+                    "review answer session already exists"
+                );
                 (SessionPurpose::PlanReviewAnswer, id)
             }
         };
@@ -506,7 +519,9 @@ impl HarnessBroker {
         child.primary_agent_id = HarnessSession::primary_agent_id(&child.id);
         child.purpose = purpose;
         child.aside = match purpose {
-            SessionPurpose::Conversation if params.get("aside").and_then(Value::as_bool) == Some(true) => {
+            SessionPurpose::Conversation
+                if params.get("aside").and_then(Value::as_bool) == Some(true) =>
+            {
                 Some(crate::session::AsideOrigin {
                     session_id: source.id.clone(),
                     session_name: source.name.clone(),
@@ -527,29 +542,56 @@ impl HarnessBroker {
         child.lease_owner = None;
 
         let mut idle_reservation = None;
-        let child = store.event_session_fork(&source.id, &child, exchange, || {
-            let execution = source_execution.context("the inherited native fork head requires an idle source reservation")?;
-            idle_reservation = Some(execution.try_acquire()
-                .map_err(|_| anyhow::anyhow!("the inherited native fork head requires an idle source reservation"))?);
-            Ok(())
-        }, mapped_checkpoint)?;
+        let child = store.event_session_fork(
+            &source.id,
+            &child,
+            exchange,
+            || {
+                let execution = source_execution.context(
+                    "the inherited native fork head requires an idle source reservation",
+                )?;
+                idle_reservation = Some(execution.try_acquire().map_err(|_| {
+                    anyhow::anyhow!(
+                        "the inherited native fork head requires an idle source reservation"
+                    )
+                })?);
+                Ok(())
+            },
+            mapped_checkpoint,
+        )?;
         let provider_request = match &child.provider_fork_state {
-            ProviderForkState::Preparing { source_session_id, point } => {
-                Some(provider_fork_request(source_session_id, &child, point, point.checkpoint_id.clone())?)
-            }
+            ProviderForkState::Preparing {
+                source_session_id,
+                point,
+            } => Some(provider_fork_request(
+                source_session_id,
+                &child,
+                point,
+                point.checkpoint_id.clone(),
+            )?),
             _ => None,
         };
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        Ok((ForkPreparation {
-            child,
-            provider_request,
-            timing: vec![ProviderTimingRecord { phase: "broker.persist_child".into(), duration_ms: elapsed }],
-            total_duration_ms: elapsed,
-        }, idle_reservation))
+        Ok((
+            ForkPreparation {
+                child,
+                provider_request,
+                timing: vec![ProviderTimingRecord {
+                    phase: "broker.persist_child".into(),
+                    duration_ms: elapsed,
+                }],
+                total_duration_ms: elapsed,
+            },
+            idle_reservation,
+        ))
     }
 
     /// Pin a committed finish for the exact turn this controller awaits.
-    pub(crate) fn advance_event_fork(&mut self, source: &str, turn: &str) -> Result<ProviderForkState> {
+    pub(crate) fn advance_event_fork(
+        &mut self,
+        source: &str,
+        turn: &str,
+    ) -> Result<ProviderForkState> {
         anyhow::ensure!(
             matches!(&self.session.provider_fork_state, ProviderForkState::WaitingForTurn {
                 source_session_id, turn_id,
@@ -557,7 +599,9 @@ impl HarnessBroker {
             "child no longer awaits source turn {turn}",
         );
         let committed = self.store.event_session_advance_fork(
-            &self.session.id, &self.client_id, self.clock.now_ms(),
+            &self.session.id,
+            &self.client_id,
+            self.clock.now_ms(),
         )?;
         Ok(committed.provider_fork_state)
     }
@@ -585,17 +629,26 @@ impl HarnessBroker {
             "child session no longer awaits source turn {turn}"
         );
         let request = match &state {
-            ProviderForkState::Preparing { source_session_id, point }
-                if source_session_id == source_session =>
-            {
-                let checkpoint = point.checkpoint_id.clone().context("settled fork has no checkpoint")?;
-                Some(provider_fork_request(source_session, &self.session, point, Some(checkpoint))?)
+            ProviderForkState::Preparing {
+                source_session_id,
+                point,
+            } if source_session_id == source_session => {
+                let checkpoint = point
+                    .checkpoint_id
+                    .clone()
+                    .context("settled fork has no checkpoint")?;
+                Some(provider_fork_request(
+                    source_session,
+                    &self.session,
+                    point,
+                    Some(checkpoint),
+                )?)
             }
-            ProviderForkState::BoundaryUnavailable { source_session_id, turn_id, .. }
-                if source_session_id == source_session && turn_id == turn =>
-            {
-                None
-            }
+            ProviderForkState::BoundaryUnavailable {
+                source_session_id,
+                turn_id,
+                ..
+            } if source_session_id == source_session && turn_id == turn => None,
             _ => anyhow::bail!("durable fork boundary disagrees with source turn {turn}"),
         };
         self.session.provider_fork_state = state;
@@ -637,7 +690,10 @@ impl HarnessBroker {
         )?;
         if self.uses_event_forks() {
             // The durable failed point already retains the authority for this attempt.
-            self.session.provider_fork_state = ProviderForkState::Preparing { source_session_id, point };
+            self.session.provider_fork_state = ProviderForkState::Preparing {
+                source_session_id,
+                point,
+            };
             return Ok(Some(request));
         }
         let failed = std::mem::replace(
@@ -700,20 +756,33 @@ impl HarnessBroker {
             anyhow::bail!("session does not have a pending provider fork")
         };
         if self.uses_event_forks() {
-            let timing = result.as_ref().ok().map(|result| result.timing.clone()).unwrap_or_default();
+            let timing = result
+                .as_ref()
+                .ok()
+                .map(|result| result.timing.clone())
+                .unwrap_or_default();
             let outcome = match &result {
                 Ok(result) => Ok(result.provider_session_id.as_str()),
                 Err(message) => Err(message.clone()),
             };
             let committed = self.store.event_session_settle_fork(
-                &self.session.id, &self.client_id, &point, outcome, self.clock.now_ms(),
+                &self.session.id,
+                &self.client_id,
+                &point,
+                outcome,
+                self.clock.now_ms(),
             )?;
             self.session.provider_session_id = committed.provider_session_id;
             self.session.provider_fork_state = committed.provider_fork_state;
             self.session.updated_at_ms = committed.updated_at_ms;
             return Ok(SessionEvent {
                 session_id: self.session.id.clone(),
-                event: if result.is_ok() { "session_fork_ready" } else { "session_fork_failed" }.into(),
+                event: if result.is_ok() {
+                    "session_fork_ready"
+                } else {
+                    "session_fork_failed"
+                }
+                .into(),
                 payload: json!({ "snapshot": self.snapshot()?, "timing": timing }),
             });
         }

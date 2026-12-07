@@ -4,7 +4,8 @@ mod tests;
 use super::logs::{LogFilter, LogSnapshot};
 use super::page::InspectionPage;
 use crate::exchange::{
-    ConversationSection, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition, InputIntent,
+    ConversationSection, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
+    InputIntent,
 };
 use crate::permissions::{
     directory::DirectoryPolicy,
@@ -180,7 +181,11 @@ impl HarnessInspectionScope {
         Ok(policy.evaluate(&self.policy, &mut request)?.decision == PermissionDecision::Allow)
     }
 
-    pub(crate) async fn invoke(self: &Arc<Self>, name: &str, arguments: Arc<Value>) -> Result<String> {
+    pub(crate) async fn invoke(
+        self: &Arc<Self>,
+        name: &str,
+        arguments: Arc<Value>,
+    ) -> Result<String> {
         self.check(name)?;
         let scope = self.clone();
         let task_name = name.to_owned();
@@ -604,22 +609,30 @@ fn conversation<'source>(
 ) -> (impl Iterator<Item = ConversationMessage<'source>>, bool) {
     let exchange = section.exchange;
     let opening = match (&exchange.opening, section.is_first()) {
-        (ExchangeOpening::TaskStarted { start }, true) => {
-            ConversationMessage::Harness { text: Cow::Owned(start.heading()) }
-        }
-        (ExchangeOpening::TaskContinuation { reason }, true) => {
-            ConversationMessage::Harness { text: Cow::Borrowed(reason.as_str()) }
-        }
-        _ => ConversationMessage::User { text: section.prompt(), intent: None },
+        (ExchangeOpening::TaskStarted { start }, true) => ConversationMessage::Harness {
+            text: Cow::Owned(start.heading()),
+        },
+        (ExchangeOpening::TaskContinuation { reason }, true) => ConversationMessage::Harness {
+            text: Cow::Borrowed(reason.as_str()),
+        },
+        _ => ConversationMessage::User {
+            text: section.prompt(),
+            intent: None,
+        },
     };
     let response = section.response();
     let messages = section.nodes().filter_map(move |node| {
         if let ExchangeNode::ExchangeInput { prompt } = node {
-            Some(ConversationMessage::User { text: &prompt.text, intent: Some(&prompt.intent) })
+            Some(ConversationMessage::User {
+                text: &prompt.text,
+                intent: Some(&prompt.intent),
+            })
         } else if let Some((answer, message)) = response
             && answer.id() == node.id()
         {
-            Some(ConversationMessage::Assistant { text: message.text() })
+            Some(ConversationMessage::Assistant {
+                text: message.text(),
+            })
         } else {
             None
         }

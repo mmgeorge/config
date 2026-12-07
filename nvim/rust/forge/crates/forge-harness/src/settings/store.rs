@@ -373,7 +373,10 @@ impl SettingsApplication {
             self.desired_revision == revision,
             "configuration revision was superseded"
         );
-        let generation = self.generation.checked_add(1).context("configuration generation exhausted")?;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .context("configuration generation exhausted")?;
         self.applied_revision = Some(revision);
         self.generation = generation;
         self.effective = Some(effective);
@@ -445,7 +448,9 @@ impl SettingsStore {
     }
 
     /// Initialize the settings connection for its validated history schema.
-    pub(crate) fn with_layer_view(connection: crate::storage::database::HistoryConnection) -> Result<Self> {
+    pub(crate) fn with_layer_view(
+        connection: crate::storage::database::HistoryConnection,
+    ) -> Result<Self> {
         if connection.uses_event_history() {
             connection.execute_batch(
                 "CREATE TEMP VIEW setting_layer AS SELECT * FROM preferences.persistent_setting_layer;
@@ -610,16 +615,17 @@ impl SettingsStore {
         } else {
             "SELECT payload FROM setting_layer WHERE scope='session' AND identity=?2"
         };
-        let (revision, global, workspace, session, provider) = self.connection.prepare_cached(&format!(
-            "SELECT revision,
+        let (revision, global, workspace, session, provider) = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT revision,
                 (SELECT payload FROM setting_layer WHERE scope='global' AND identity=''),
                 (SELECT payload FROM setting_layer WHERE scope='workspace' AND identity=?1),
                 ({session_layer}),
                 (SELECT payload FROM setting_layer WHERE scope='provider' AND identity=?3)
              FROM setting_revision WHERE id=1"
-        ))?.query_row(
-            params![workspace, session, provider],
-            |row| {
+            ))?
+            .query_row(params![workspace, session, provider], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<String>>(1)?,
@@ -627,8 +633,7 @@ impl SettingsStore {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                 ))
-            },
-        )?;
+            })?;
         let mut desired = PortableSettings::default();
         for payload in [global, workspace].into_iter().flatten() {
             if let Some(settings) = SettingsRecord::decode(&payload)? {
@@ -781,7 +786,9 @@ impl SettingsStore {
     }
 
     fn configuration_session_writer(&self) -> Option<SessionLayerWriter> {
-        self.connection.uses_event_history().then_some(event_settings::patch_overrides)
+        self.connection
+            .uses_event_history()
+            .then_some(event_settings::patch_overrides)
     }
 
     /// Replay the persistent effect with the supplied history schema's session layer writer.
@@ -793,7 +800,8 @@ impl SettingsStore {
         intent: &crate::storage::configuration::ConfigurationIntent,
         session_layer: Option<SessionLayerWriter>,
     ) -> Result<()> {
-        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let recorded: Option<String> = transaction
             .query_row(
                 "SELECT session_id FROM setting_operation WHERE id=?1",
@@ -913,14 +921,20 @@ impl SettingsStore {
     ) -> Result<()> {
         let (table, scope, identity) = match target.scope {
             SettingScope::Global => ("preferences.persistent_setting_layer", "global", ""),
-            SettingScope::Workspace => ("preferences.persistent_setting_layer", "workspace", target.workspace),
+            SettingScope::Workspace => (
+                "preferences.persistent_setting_layer",
+                "workspace",
+                target.workspace,
+            ),
             SettingScope::Session => ("main.session_setting_layer", "session", target.session),
         };
-        let payload = transaction.query_row(
-            &format!("SELECT payload FROM {table} WHERE scope=?1 AND identity=?2"),
-            params![scope, identity],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
+        let payload = transaction
+            .query_row(
+                &format!("SELECT payload FROM {table} WHERE scope=?1 AND identity=?2"),
+                params![scope, identity],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
         let mut setting = payload
             .map(|payload| SettingsRecord::<PortableSettings>::decode(&payload))
             .transpose()?
@@ -929,8 +943,10 @@ impl SettingsStore {
         setting.inherit(patch.clone());
         setting.validate_layer()?;
         transaction.execute(
-            &format!("INSERT INTO {table} VALUES (?1,?2,?3)
-                      ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload"),
+            &format!(
+                "INSERT INTO {table} VALUES (?1,?2,?3)
+                      ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload"
+            ),
             params![scope, identity, SettingsRecord::encode(&setting)?],
         )?;
         Ok(())
@@ -1342,7 +1358,9 @@ impl SettingsStore {
 
     fn portable_layer(&self, scope: &str, identity: &str) -> Result<PortableSettings> {
         if scope == "session" && self.connection.uses_event_history() {
-            return Ok(event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default());
+            return Ok(
+                event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default(),
+            );
         }
         Ok(self
             .layer(scope, identity)?
@@ -1379,7 +1397,13 @@ impl SettingsStore {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         if self.connection.uses_event_history() {
-            event_settings::begin_application(&transaction, session, operation, revision, SystemClock.now_ms())?;
+            event_settings::begin_application(
+                &transaction,
+                session,
+                operation,
+                revision,
+                SystemClock.now_ms(),
+            )?;
         } else {
             let mut application = self.application(session)?;
             application.begin(operation, revision);
@@ -1402,7 +1426,14 @@ impl SettingsStore {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         if self.connection.uses_event_history() {
-            event_settings::confirm_application(&transaction, session, operation, revision, effective, SystemClock.now_ms())?;
+            event_settings::confirm_application(
+                &transaction,
+                session,
+                operation,
+                revision,
+                effective,
+                SystemClock.now_ms(),
+            )?;
         } else {
             let mut application = self.application(session)?;
             application.confirm(operation, revision, effective)?;

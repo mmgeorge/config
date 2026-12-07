@@ -97,9 +97,15 @@ pub(super) fn snapshot(connection: &Connection, session_id: &str) -> Result<Ques
 }
 
 /// Read the continuation gate and runtime facts without opening old resolved questions.
-pub(super) fn continuation_state(connection: &Connection, session_id: &str) -> Result<(bool, QuestionState)> {
+pub(super) fn continuation_state(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<(bool, QuestionState)> {
     if event_questions::enabled(connection)? {
-        let read = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
+        let read = connection
+            .is_autocommit()
+            .then(|| connection.unchecked_transaction())
+            .transpose()?;
         let connection = read.as_deref().unwrap_or(connection);
         return Ok((
             event_questions::required_pending(connection, session_id)?,
@@ -117,8 +123,16 @@ pub(super) fn exchange_questions(
     exchange_id: &str,
 ) -> Result<Vec<QuestionRecord>> {
     if event_questions::enabled(connection)? {
-        let read = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
-        return event_questions::records(read.as_deref().unwrap_or(connection), session_id, Some(exchange_id), i64::MAX);
+        let read = connection
+            .is_autocommit()
+            .then(|| connection.unchecked_transaction())
+            .transpose()?;
+        return event_questions::records(
+            read.as_deref().unwrap_or(connection),
+            session_id,
+            Some(exchange_id),
+            i64::MAX,
+        );
     }
     query_questions(connection, EXCHANGE_QUESTIONS, [session_id, exchange_id])
 }
@@ -158,7 +172,9 @@ pub(super) fn replay(
     Ok(QuestionSnapshot {
         revision,
         questions: query_questions(
-            connection, HISTORICAL_QUESTIONS, params![session_id, encode_revision(revision)?],
+            connection,
+            HISTORICAL_QUESTIONS,
+            params![session_id, encode_revision(revision)?],
         )?,
     })
 }
@@ -177,9 +193,10 @@ pub(super) fn created_questions(
         "SELECT question_id FROM session_question_record
          WHERE session_id=?1 AND created_revision=?2 AND exchange_id=?3 ORDER BY ordinal",
     )?;
-    let rows = statement.query_map(params![session_id, encode_revision(revision)?, exchange_id], |row| {
-        row.get::<_, String>(0)
-    })?;
+    let rows = statement.query_map(
+        params![session_id, encode_revision(revision)?, exchange_id],
+        |row| row.get::<_, String>(0),
+    )?;
     rows.map(|row| QuestionId::try_from(row?)).collect()
 }
 
@@ -208,7 +225,12 @@ pub(super) fn save(
     state: &QuestionState,
 ) -> Result<()> {
     if event_questions::enabled(transaction)? {
-        return event::save(transaction, session_id, state, crate::provider::retry::now_ms());
+        return event::save(
+            transaction,
+            session_id,
+            state,
+            crate::provider::retry::now_ms(),
+        );
     }
     let revision = encode_revision(state.snapshot.revision)?;
     transaction.execute(
@@ -232,16 +254,28 @@ pub(super) fn save(
         let question = &state.snapshot.questions[position];
         let id = question.id.as_str();
         let updated = update_question.execute(params![
-            session_id, id, question.exchange_id, i64::try_from(position)?, revision,
+            session_id,
+            id,
+            question.exchange_id,
+            i64::try_from(position)?,
+            revision,
         ])?;
         ensure!(updated == 1, "question identity or creation order changed");
-        write_revision.execute(params![session_id, id, revision, serde_json::to_string(question)?])?;
+        write_revision.execute(params![
+            session_id,
+            id,
+            revision,
+            serde_json::to_string(question)?
+        ])?;
     }
     Ok(())
 }
 
 pub(super) fn save_event_at(
-    connection: &Connection, session_id: &str, state: &QuestionState, now_ms: i64,
+    connection: &Connection,
+    session_id: &str,
+    state: &QuestionState,
+    now_ms: i64,
 ) -> Result<()> {
     event::save(connection, session_id, state, now_ms)
 }

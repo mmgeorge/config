@@ -574,7 +574,9 @@ pub(crate) fn lock_check_config(workspace: &Path) -> anyhow::Result<File> {
     let workspace = canonical_workspace(workspace)?;
     let identity = workspace
         .to_str()
-        .ok_or(RepositoryAccessError::Unavailable("repository identity is not valid UTF-8"))?;
+        .ok_or(RepositoryAccessError::Unavailable(
+            "repository identity is not valid UTF-8",
+        ))?;
     let directory = reservation_directory()?;
     std::fs::create_dir_all(&directory)?;
     let key = crate::plan::digest(identity.as_bytes());

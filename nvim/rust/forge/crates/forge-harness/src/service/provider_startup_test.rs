@@ -26,7 +26,12 @@ struct StartupProvider {
     starting: AtomicBool,
     sinks: Mutex<HashMap<BindingId, ProviderEventSink>>,
     provisional: bool,
-    pending_open: StandardMutex<Option<(forge_provider_api::ThreadId, forge_provider_api::OperationId)>>,
+    pending_open: StandardMutex<
+        Option<(
+            forge_provider_api::ThreadId,
+            forge_provider_api::OperationId,
+        )>,
+    >,
     collected_open: AtomicUsize,
 }
 
@@ -63,7 +68,10 @@ impl Provider for StartupProvider {
             let mut pending = self.pending_open.lock().unwrap();
             let identity = (request.thread_id.clone(), context.id().clone());
             if let Some(original) = &*pending {
-                assert_eq!(original, &identity, "retirement must observe the original open");
+                assert_eq!(
+                    original, &identity,
+                    "retirement must observe the original open"
+                );
                 return Err(provisional_open_cancellation());
             }
             context.check_admission(ProviderOperation::ThreadOpen)?;
@@ -246,12 +254,15 @@ fn startup_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> P
 }
 
 fn provisional_open_cancellation() -> ProviderError {
-    ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Cancelled)
-        .at_phase(
-            forge_provider_api::ProviderPhase::Collection,
-            forge_provider_api::FailureDisposition::Invalidated,
-        )
-        .into()
+    ProviderFailure::new(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::Cancelled,
+    )
+    .at_phase(
+        forge_provider_api::ProviderPhase::Collection,
+        forge_provider_api::FailureDisposition::Invalidated,
+    )
+    .into()
 }
 
 /// Publish a fixture provider into the controller and its broker before startup runs.
@@ -315,7 +326,9 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
     let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
     parameters["session_id"] = json!(&session);
-    let opened = service.open_session(1, serde_json::from_value(parameters)?).await?;
+    let opened = service
+        .open_session(1, serde_json::from_value(parameters)?)
+        .await?;
     assert!(opened.error().is_none(), "{:?}", opened.error());
     let registry = service.registry().await?;
     let controller = registry.resolve(&session).await?;
@@ -327,7 +340,13 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     service.start_provider_session(&session, &sink).await?;
     provider.entered.notified().await;
     assert!(provider.starting.load(Ordering::Acquire));
-    assert_eq!(provider.request.lock().unwrap()[0].history.resume_id().map(|id| id.as_str()), Some("retained-native-thread"));
+    assert_eq!(
+        provider.request.lock().unwrap()[0]
+            .history
+            .resume_id()
+            .map(|id| id.as_str()),
+        Some("retained-native-thread")
+    );
 
     service.shutdown(Duration::from_secs(2)).await?;
     assert_eq!(provider.collected_open.load(Ordering::Acquire), 1);
@@ -336,8 +355,14 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     assert!(service.registry().await.is_err());
     let mut store = SqliteStore::open(&data_root)?;
     let reopened = store.acquire_session_lease(&session, "after-shutdown")?;
-    assert_eq!(reopened.provider_session_id.as_deref(), Some("retained-native-thread"));
-    assert_eq!(reopened.provider_checkpoint_id.as_deref(), Some("retained-native-checkpoint"));
+    assert_eq!(
+        reopened.provider_session_id.as_deref(),
+        Some("retained-native-thread")
+    );
+    assert_eq!(
+        reopened.provider_checkpoint_id.as_deref(),
+        Some("retained-native-checkpoint")
+    );
     Ok(())
 }
 
@@ -397,7 +422,9 @@ async fn provider_startup_retains_saved_history_case(
         assert!(!controller.provider_ready().await);
         assert_eq!(provider.calls.load(Ordering::Acquire), 1);
         let reader = SqliteStore::read_only(&controller.data_root)?;
-        let persisted = reader.load_session(&session.id)?.context("missing session")?;
+        let persisted = reader
+            .load_session(&session.id)?
+            .context("missing session")?;
         let expected = (checkpoint.is_some() || has_exchange).then_some("missing-provider-thread");
         assert_eq!(persisted.provider_session_id.as_deref(), expected);
         assert_eq!(
@@ -412,7 +439,9 @@ async fn provider_startup_retains_saved_history_case(
         );
         assert_eq!(persisted.name, "Renamed before the first exchange");
         if has_exchange {
-            let original = reader.load_exchange("failed-exchange")?.context("missing saved exchange")?;
+            let original = reader
+                .load_exchange("failed-exchange")?
+                .context("missing saved exchange")?;
             assert_eq!(original.state(), ExchangeState::Failed);
             assert_eq!(original.prompt, "Keep this request");
         }

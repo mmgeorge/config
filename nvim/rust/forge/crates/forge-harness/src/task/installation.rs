@@ -23,7 +23,10 @@ pub(crate) struct TaskInstallation {
 
 impl TaskInstallation {
     /// Create an installation only for a live model entry or a plan awaiting user decisions.
-    pub(crate) fn new(task: Task, effects: TaskEffects<'static>) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn new(
+        task: Task,
+        effects: TaskEffects<'static>,
+    ) -> Result<Self, TaskCommandFailure> {
         if task.status().terminal() {
             return Err(TaskCommandFailure::PreparationUnavailable);
         }

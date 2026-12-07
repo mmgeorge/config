@@ -231,8 +231,12 @@ impl CompiledPermissionDocument {
                     }) {
                         (PermissionDecision::Deny, None)
                     } else {
-                        let (decision, pattern) =
-                            self.best_rule(&self.workspace, CATEGORY_BASH, command, Some(invocation));
+                        let (decision, pattern) = self.best_rule(
+                            &self.workspace,
+                            CATEGORY_BASH,
+                            command,
+                            Some(invocation),
+                        );
                         (
                             if decision != PermissionDecision::Deny
                                 && (invocation.structural
@@ -252,7 +256,8 @@ impl CompiledPermissionDocument {
                         shell: Some(invocation.shell),
                     }),
                     decision,
-                    matched_pattern: matched_pattern.map(|pattern| format!("{CATEGORY_BASH}:{pattern}")),
+                    matched_pattern: matched_pattern
+                        .map(|pattern| format!("{CATEGORY_BASH}:{pattern}")),
                     command: (decision == PermissionDecision::Ask).then(|| PendingCommand {
                         target: PermissionTarget::Command {
                             command: invocation.source.clone(),
@@ -310,14 +315,16 @@ impl CompiledPermissionDocument {
             };
             let (decision, matched_pattern) = if let Some((category, value)) = rule {
                 let (decision, pattern) = self.best_rule(workspace, category, value, None);
-                let decision = if matches!(target, PermissionTarget::HostTool { .. })
-                    && pattern.is_none()
-                {
-                    PermissionDecision::Allow
-                } else {
-                    decision
-                };
-                (decision, pattern.map(|pattern| format!("{category}:{pattern}")))
+                let decision =
+                    if matches!(target, PermissionTarget::HostTool { .. }) && pattern.is_none() {
+                        PermissionDecision::Allow
+                    } else {
+                        decision
+                    };
+                (
+                    decision,
+                    pattern.map(|pattern| format!("{category}:{pattern}")),
+                )
             } else {
                 let decision = if matches!(target, PermissionTarget::Unknown) {
                     PermissionDecision::Deny

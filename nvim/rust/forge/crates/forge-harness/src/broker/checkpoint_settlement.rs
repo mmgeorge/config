@@ -129,10 +129,22 @@ impl CheckpointFields {
     fn swap_into(&mut self, exchange: &mut Exchange) {
         std::mem::swap(&mut self.before, &mut exchange.checkpoint_before);
         std::mem::swap(&mut self.after, &mut exchange.checkpoint_after);
-        std::mem::swap(&mut self.attributed_diff, &mut exchange.attributed_diff_text);
-        std::mem::swap(&mut self.checkpoint_diff, &mut exchange.checkpoint_diff_text);
-        std::mem::swap(&mut self.attributed_matches_checkpoint, &mut exchange.attributed_matches_checkpoint);
-        std::mem::swap(&mut self.finalization_error, &mut exchange.finalization_error);
+        std::mem::swap(
+            &mut self.attributed_diff,
+            &mut exchange.attributed_diff_text,
+        );
+        std::mem::swap(
+            &mut self.checkpoint_diff,
+            &mut exchange.checkpoint_diff_text,
+        );
+        std::mem::swap(
+            &mut self.attributed_matches_checkpoint,
+            &mut exchange.attributed_matches_checkpoint,
+        );
+        std::mem::swap(
+            &mut self.finalization_error,
+            &mut exchange.finalization_error,
+        );
     }
 }
 
@@ -198,9 +210,14 @@ impl HarnessBroker {
             None => CaptureOwner::BeforeSubmission,
         };
         let before = if interaction.checkpoint_before.is_some() {
-            Some(self.store
-                .load_exchange_checkpoint(interaction, crate::storage::ExchangeCheckpointRole::Initial)?
-                .context("interaction before checkpoint is missing")?)
+            Some(
+                self.store
+                    .load_exchange_checkpoint(
+                        interaction,
+                        crate::storage::ExchangeCheckpointRole::Initial,
+                    )?
+                    .context("interaction before checkpoint is missing")?,
+            )
         } else {
             None
         };
@@ -290,9 +307,15 @@ impl HarnessBroker {
         };
         let checkpoint_id = captured.checkpoint.id.clone();
         let mut fields = CheckpointFields {
-            before: Some(captured.expected_before.unwrap_or_else(|| checkpoint_id.clone())),
+            before: Some(
+                captured
+                    .expected_before
+                    .unwrap_or_else(|| checkpoint_id.clone()),
+            ),
             after: Some(checkpoint_id.clone()),
-            attributed_matches_checkpoint: captured.attributed_diff_text.as_deref()
+            attributed_matches_checkpoint: captured
+                .attributed_diff_text
+                .as_deref()
                 .is_some_and(|diff| diff == captured.checkpoint_diff_text),
             attributed_diff: captured.attributed_diff_text,
             checkpoint_diff: Some(captured.checkpoint_diff_text),
@@ -304,12 +327,15 @@ impl HarnessBroker {
         fields.swap_into(interaction);
         let committed = interaction.commit_finish(outcome, now, |settled, receipt| {
             if task_close {
-                decision = self.store.save_foreground_task_close(settled, Some(crate::storage::ForegroundCloseCheckpoint {
-                    checkpoint: &captured.checkpoint,
-                    previous_before: fields.before.as_deref(),
-                    previous_after: fields.after.as_deref(),
-                    settlement: receipt,
-                }))?;
+                decision = self.store.save_foreground_task_close(
+                    settled,
+                    Some(crate::storage::ForegroundCloseCheckpoint {
+                        checkpoint: &captured.checkpoint,
+                        previous_before: fields.before.as_deref(),
+                        previous_after: fields.after.as_deref(),
+                        settlement: receipt,
+                    }),
+                )?;
                 Ok(())
             } else if self.store.uses_event_history() {
                 self.store.save_event_final_checkpoint(
@@ -327,7 +353,8 @@ impl HarnessBroker {
                     &receipt,
                 )
             } else {
-                self.store.save_checkpoint_exchange(&captured.checkpoint, settled)
+                self.store
+                    .save_checkpoint_exchange(&captured.checkpoint, settled)
             }
         });
         if committed.is_err() {
@@ -344,7 +371,10 @@ impl HarnessBroker {
     }
 
     pub(super) fn task_owns_exchange_progress(&self, exchange: &Exchange) -> Result<bool> {
-        Ok(self.task_controller.current()?.is_some_and(|task| task.owns_exchange_progress(&exchange.id)))
+        Ok(self
+            .task_controller
+            .current()?
+            .is_some_and(|task| task.owns_exchange_progress(&exchange.id)))
     }
 
     /// Close the root exchange and commit its task decision without a closing checkpoint.
@@ -369,17 +399,24 @@ impl HarnessBroker {
         self.publish_task_close(decision, events)
     }
 
-    pub(super) fn publish_task_close(&self, decision: Option<crate::task::TaskKind>, events: &mut Vec<SessionEvent>) -> Result<()> {
+    pub(super) fn publish_task_close(
+        &self,
+        decision: Option<crate::task::TaskKind>,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<()> {
         match decision {
             Some(crate::task::TaskKind::Plan) => {
                 if let Some(task) = self.task_controller.current()?
                     && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
                     && plan.artifact.state == PlanState::Failed
                 {
-                    events.push(self.event("plan_generation_failed", json!({
-                        "plan":plan.artifact,
-                        "reason":"planning stopped without submitting the canonical plan",
-                    }))?);
+                    events.push(self.event(
+                        "plan_generation_failed",
+                        json!({
+                            "plan":plan.artifact,
+                            "reason":"planning stopped without submitting the canonical plan",
+                        }),
+                    )?);
                 }
             }
             Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {

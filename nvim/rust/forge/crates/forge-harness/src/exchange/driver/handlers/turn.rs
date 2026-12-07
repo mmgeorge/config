@@ -355,7 +355,9 @@ impl ExchangeDriver {
                 }
                 if let (Some(drafts), Some(runtime)) = (&stop_drafts, &mut runtime) {
                     let recovered = broker.lock().await.return_stopped_steers(
-                        &mut runtime.transaction, drafts, stop == Some(StopCollection::Interrupted),
+                        &mut runtime.transaction,
+                        drafts,
+                        stop == Some(StopCollection::Interrupted),
                     );
                     match recovered {
                         Ok((events, rewind)) => {
@@ -365,19 +367,29 @@ impl ExchangeDriver {
                             if let Some(mut rewind) = rewind {
                                 match rewind.run().await {
                                     Ok(()) => {
-                                        let updates = broker.lock().await.commit_stopped_opening_rewind(
-                                            rewind, drafts.operation(),
-                                        );
-                                        match updates.and_then(|events| Ok(services.publications.publish_batch(events)?)) {
+                                        let updates =
+                                            broker.lock().await.commit_stopped_opening_rewind(
+                                                rewind,
+                                                drafts.operation(),
+                                            );
+                                        match updates.and_then(|events| {
+                                            Ok(services.publications.publish_batch(events)?)
+                                        }) {
                                             Ok(()) => {}
-                                            Err(error) => tracing::error!(session_id, %error, "could not commit early Stop rewind"),
+                                            Err(error) => {
+                                                tracing::error!(session_id, %error, "could not commit early Stop rewind")
+                                            }
                                         }
                                     }
-                                    Err(error) => tracing::debug!(session_id, %error, "early Stop kept the cancelled exchange"),
+                                    Err(error) => {
+                                        tracing::debug!(session_id, %error, "early Stop kept the cancelled exchange")
+                                    }
                                 }
                             }
                         }
-                        Err(error) => tracing::error!(session_id, %error, "could not return stopped steers"),
+                        Err(error) => {
+                            tracing::error!(session_id, %error, "could not return stopped steers")
+                        }
                     }
                 }
                 let error = match cleanup {
@@ -403,7 +415,9 @@ impl ExchangeDriver {
                     }
                     FailedWork::Turn(_) | FailedWork::Unknown => Ok(None),
                 };
-                if stop_drafts.is_some() && let FailedWork::Turn(runtime) = &failed {
+                if stop_drafts.is_some()
+                    && let FailedWork::Turn(runtime) = &failed
+                {
                     let held = (|| -> anyhow::Result<_> {
                         if let Some(receipt) = runtime.transaction.unconfirmed_opening_send()?
                             && let Some(update) = services.input.hold_stopped_opening(&receipt)?

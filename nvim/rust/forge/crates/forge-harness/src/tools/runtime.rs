@@ -1044,7 +1044,12 @@ mod test {
         let workspace = context.workspace_root.clone().unwrap();
         let plan = crate::plan::PlanFileStore::new(root.path(), &workspace)
             .unwrap()
-            .prepare_entry("session", "Initial".into(), context.plan_document.clone(), 1)
+            .prepare_entry(
+                "session",
+                "Initial".into(),
+                context.plan_document.clone(),
+                1,
+            )
             .unwrap();
         store.save_plan(&plan.record).unwrap();
         let previous = controller.current().unwrap().unwrap();

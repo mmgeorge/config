@@ -318,7 +318,13 @@ impl SavedDiffProjection {
 
     /// Return immutable source input only until its native analysis has been installed.
     pub fn pending_source(&self, key: &str) -> Option<SourcePair> {
-        match self.file.iter().find(|file| file.key == key)?.content.as_ref() {
+        match self
+            .file
+            .iter()
+            .find(|file| file.key == key)?
+            .content
+            .as_ref()
+        {
             SavedFileContent::Source {
                 source,
                 projection: None,
@@ -401,8 +407,7 @@ impl SavedDiffProjection {
             .iter_mut()
             .find(|file| file.key == key)
             .ok_or(ContractError("saved source file disappeared"))?;
-        let SavedFileContent::Source { source, .. } = file.content.as_ref()
-        else {
+        let SavedFileContent::Source { source, .. } = file.content.as_ref() else {
             return Err(ContractError("saved file has no complete sources"));
         };
         let compared = projection.analysis().source();
@@ -589,7 +594,8 @@ impl SavedDiffProjection {
                 self.demand(&target.file, limits)
             }
         } else {
-            let file = self.file
+            let file = self
+                .file
                 .iter_mut()
                 .find(|file| file.key == target.file)
                 .ok_or(ContractError("saved source file disappeared"))?;

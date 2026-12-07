@@ -52,7 +52,8 @@ pub(super) mod legacy_fixture {
 
     /// Open the original history schema for a test of its record and timing writes.
     pub(in crate::storage) fn open(root: &Path) -> anyhow::Result<SqliteStore> {
-        let connection = HistoryConnection::open_attaching(root, LEGACY_SCHEMA, preferences::attach)?;
+        let connection =
+            HistoryConnection::open_attaching(root, LEGACY_SCHEMA, preferences::attach)?;
         SqliteStore::from_history(root, connection)
     }
 
@@ -85,8 +86,8 @@ impl HistoryConnection {
         let lease = super::state::StateLease::open_version(root, schema.version)
             .map_err(DatabaseError::Initialization)?;
         let directory = super::state::version_directory(root, schema.version);
-        let _bootstrap = super::bootstrap_lock(&directory, "harness")
-            .map_err(DatabaseError::Initialization)?;
+        let _bootstrap =
+            super::bootstrap_lock(&directory, "harness").map_err(DatabaseError::Initialization)?;
         let mut connection = connection_open(&directory, OpenFlags::default())?;
         (schema.initialize)(&mut connection).map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
@@ -103,7 +104,10 @@ impl HistoryConnection {
     }
 
     /// Open the selected schema without admitting database writes.
-    pub(super) fn read_only_schema(root: &Path, schema: HistorySchema) -> Result<Self, DatabaseError> {
+    pub(super) fn read_only_schema(
+        root: &Path,
+        schema: HistorySchema,
+    ) -> Result<Self, DatabaseError> {
         let lease = super::state::StateLease::open_version(root, schema.version)
             .map_err(DatabaseError::Initialization)?;
         let directory = super::state::version_directory(root, schema.version);
@@ -138,7 +142,10 @@ fn initialize_legacy(connection: &mut Connection) -> anyhow::Result<()> {
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
             [], |row| row.get(0),
         )?;
-        anyhow::ensure!(!populated, "unversioned schema in {path}; clear this state version with ForgeHistoryClear");
+        anyhow::ensure!(
+            !populated,
+            "unversioned schema in {path}; clear this state version with ForgeHistoryClear"
+        );
         super::schema::initialize(connection)?;
         return Ok(());
     }

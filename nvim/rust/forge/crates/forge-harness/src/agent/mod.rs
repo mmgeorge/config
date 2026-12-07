@@ -36,8 +36,8 @@ pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
 pub(crate) use observed::{
-    ObservedAgentError, ObservedAgentHead, ObservedAgentHistory, ObservedHostEvent, ObservedNativeEvent,
-    ObservedPendingFileEdit, ObservedThreadEvent, apply_observed_host,
+    ObservedAgentError, ObservedAgentHead, ObservedAgentHistory, ObservedHostEvent,
+    ObservedNativeEvent, ObservedPendingFileEdit, ObservedThreadEvent, apply_observed_host,
 };
 pub use provider::AgentProviderFactory;
 pub use registry::AgentRegistry;

@@ -692,13 +692,20 @@ async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()>
     let scenario = async {
         scene.exchange(10, "An ordinary prompt", 1).await?;
         let result = scene
-            .request(20, "session.question.continue", json!({"operation_id":"untargeted"}))
+            .request(
+                20,
+                "session.question.continue",
+                json!({"operation_id":"untargeted"}),
+            )
             .await;
         let message = match result {
             Ok(response) => response["error"].to_string(),
             Err(error) => format!("{error:#}"),
         };
-        assert!(message.contains("Continue requires a question target or a plan awaiting review"), "{message}");
+        assert!(
+            message.contains("Continue requires a question target or a plan awaiting review"),
+            "{message}"
+        );
         assert_eq!(scene.exchanges()?.len(), 1);
         Ok(())
     }

@@ -230,7 +230,11 @@ impl RepositoryToolScope {
         Ok(paths)
     }
 
-    pub(crate) async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
+    pub(crate) async fn invoke(
+        &self,
+        name: &str,
+        arguments: impl std::borrow::Borrow<Value>,
+    ) -> Result<String> {
         self.check()?;
         ensure!(
             matches!(

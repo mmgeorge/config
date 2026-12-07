@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::exchange::{CompactionPredecessor, Exchange, ExchangeNode, TerminalCompactionPolicy, TerminalTurn};
+use crate::exchange::{
+    CompactionPredecessor, Exchange, ExchangeNode, TerminalCompactionPolicy, TerminalTurn,
+};
 use crate::provider::{Compaction, ScopeOwner, TurnAddress};
 use crate::session::HarnessSession;
 use crate::timeline::SessionEventRecord;
@@ -36,7 +38,10 @@ impl SqliteStore {
         now_ms: i64,
         address: Option<&TurnAddress>,
     ) -> Result<RetainedCompaction> {
-        ensure!(exchange.session_id == session_id, "compaction belongs to another session");
+        ensure!(
+            exchange.session_id == session_id,
+            "compaction belongs to another session"
+        );
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
@@ -44,8 +49,12 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.retain_indexed_active_compaction(exchange, compaction, now_ms, address);
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let tail = exchange.source_node_count().checked_sub(1)
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tail = exchange
+            .source_node_count()
+            .checked_sub(1)
             .and_then(|position| exchange.source_node(position))
             .map(ExchangeNode::id);
         let matches: bool = transaction.query_row(
@@ -60,14 +69,22 @@ impl SqliteStore {
                 super::encode(&exchange.state())?, tail],
             |row| row.get(0),
         )?;
-        ensure!(matches, "active compaction changed its durable exchange predecessor");
-        let (node, predecessor) = retain(&transaction, session_id, &exchange.id, compaction, now_ms)?;
+        ensure!(
+            matches,
+            "active compaction changed its durable exchange predecessor"
+        );
+        let (node, predecessor) =
+            retain(&transaction, session_id, &exchange.id, compaction, now_ms)?;
         ensure!(
             exchange.retained_compaction_predecessor_matches(&node, &predecessor),
             "active compaction changed its live source predecessor"
         );
         transaction.commit()?;
-        Ok(RetainedCompaction { exchange_id: exchange.id.clone(), node, predecessor })
+        Ok(RetainedCompaction {
+            exchange_id: exchange.id.clone(),
+            node,
+            predecessor,
+        })
     }
 
     /// Load the first admitted session compaction matching the provider operation.
@@ -94,9 +111,11 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.event_newest_session_compaction(session_id);
         }
-        Ok(crate::exchange::rollback::RewindProvider::newest_session_compaction(
-            &self.list_session_event(session_id)?,
-        ))
+        Ok(
+            crate::exchange::rollback::RewindProvider::newest_session_compaction(
+                &self.list_session_event(session_id)?,
+            ),
+        )
     }
 
     /// Append late compaction evidence under its admitted provider turn.
@@ -112,28 +131,43 @@ impl SqliteStore {
             return Err(failure.into());
         }
         if self.uses_event_history() {
-            return self.admit_indexed_late_exchange_compaction(session_id, address, compaction, now_ms);
+            return self
+                .admit_indexed_late_exchange_compaction(session_id, address, compaction, now_ms);
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exchange: Option<String> = transaction.query_row(
-            "SELECT owner.exchange_id FROM exchange_turn_address AS owner
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exchange: Option<String> = transaction
+            .query_row(
+                "SELECT owner.exchange_id FROM exchange_turn_address AS owner
              JOIN exchange_record AS exchange ON exchange.id=owner.exchange_id
              WHERE exchange.session_id=?1 AND owner.session_id=?1
                AND owner.native_thread=?2 AND owner.native_turn=?3
                AND owner.invocation_exchange=?4 AND owner.agent_id=?5
                AND owner.invocation_thread=?6 AND owner.invocation_turn=?7
                AND exchange.agent_id=owner.agent_id",
-            params![session_id, address.thread_id.as_str(), address.turn_id.as_str(),
-                address.scope.exchange_id.as_str(), address.scope.owner().agent_id().as_str(),
-                address.scope.thread_id.as_str(), address.scope.turn_id.as_str()],
-            |row| row.get(0),
-        ).optional()?;
+                params![
+                    session_id,
+                    address.thread_id.as_str(),
+                    address.turn_id.as_str(),
+                    address.scope.exchange_id.as_str(),
+                    address.scope.owner().agent_id().as_str(),
+                    address.scope.thread_id.as_str(),
+                    address.scope.turn_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
         let Some(exchange) = exchange else {
             return Ok(None);
         };
         let (node, predecessor) = retain(&transaction, session_id, &exchange, compaction, now_ms)?;
         transaction.commit()?;
-        Ok(Some(RetainedCompaction { exchange_id: exchange, node, predecessor }))
+        Ok(Some(RetainedCompaction {
+            exchange_id: exchange,
+            node,
+            predecessor,
+        }))
     }
 
     /// Identify the status root with the same precedence as session observation.
@@ -159,7 +193,8 @@ impl SqliteStore {
             params![session_id, HarnessSession::primary_agent_id(session_id)],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         ).optional()?;
-        root.map(|(id, state)| Ok((id, super::decode(&state)?))).transpose()
+        root.map(|(id, state)| Ok((id, super::decode(&state)?)))
+            .transpose()
     }
 
     fn event_compaction_status_root(
@@ -184,7 +219,13 @@ impl SqliteStore {
             [session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        row.map(|(id, state)| Ok((id, serde_json::from_value(serde_json::Value::String(state))?))).transpose()
+        row.map(|(id, state)| {
+            Ok((
+                id,
+                serde_json::from_value(serde_json::Value::String(state))?,
+            ))
+        })
+        .transpose()
     }
 
     /// Resolve the original compaction owner from the source-node index.
@@ -231,15 +272,25 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<Option<RetainedCompaction>> {
         if !self.uses_event_history() {
-            return self.update_exchange_compaction(session_id, exchange_id, compaction, |retained| {
-                retained.observe(compaction.clone(), now_ms);
-            });
+            return self.update_exchange_compaction(
+                session_id,
+                exchange_id,
+                compaction,
+                |retained| {
+                    retained.observe(compaction.clone(), now_ms);
+                },
+            );
         }
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
         }
-        self.observe_indexed_retained_exchange_compaction(session_id, exchange_id, compaction, now_ms)
+        self.observe_indexed_retained_exchange_compaction(
+            session_id,
+            exchange_id,
+            compaction,
+            now_ms,
+        )
     }
 
     /// Edit an admitted compaction and return the committed node at its original position.
@@ -254,13 +305,20 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some((id, previous)) = read(&transaction, session_id, exchange_id, compaction)? else {
             return Ok(None);
         };
-        let (node, predecessor) = write(&transaction, exchange_id, id, previous, compaction, change)?;
+        let (node, predecessor) =
+            write(&transaction, exchange_id, id, previous, compaction, change)?;
         transaction.commit()?;
-        Ok(Some(RetainedCompaction { exchange_id: exchange_id.to_owned(), node, predecessor }))
+        Ok(Some(RetainedCompaction {
+            exchange_id: exchange_id.to_owned(),
+            node,
+            predecessor,
+        }))
     }
 }
 
@@ -287,8 +345,14 @@ pub(super) fn settle_terminal_compactions(
     exchange: &str,
     terminal: &TerminalTurn,
 ) -> Result<()> {
-    if matches!(terminal.compaction_policy, TerminalCompactionPolicy::Preserve) {
-        ensure!(terminal.compactions.is_empty(), "preserved compaction has a terminal edit");
+    if matches!(
+        terminal.compaction_policy,
+        TerminalCompactionPolicy::Preserve
+    ) {
+        ensure!(
+            terminal.compactions.is_empty(),
+            "preserved compaction has a terminal edit"
+        );
         return Ok(());
     }
     let thread = terminal.turn.address.thread_id.as_str();
@@ -316,16 +380,25 @@ pub(super) fn settle_terminal_compactions(
          WHERE exchange_id=?1 AND node_id=?2",
     )?;
     for compaction in &terminal.compactions {
-        let payload: String = current.query_row(
-            params![exchange, compaction.node_id, thread], |row| row.get(0),
-        ).context("terminal compaction lost its durable source node")?;
+        let payload: String = current
+            .query_row(params![exchange, compaction.node_id, thread], |row| {
+                row.get(0)
+            })
+            .context("terminal compaction lost its durable source node")?;
         let previous = decode_row(&compaction.node_id, &payload, &compaction.previous)?;
         ensure!(
             previous.as_ref() == &compaction.previous,
             "terminal compaction changed its durable predecessor"
         );
-        let updated = update.execute(params![exchange, compaction.node_id, compaction.completed_at_ms])?;
-        ensure!(updated == 1, "terminal compaction lost its durable source node");
+        let updated = update.execute(params![
+            exchange,
+            compaction.node_id,
+            compaction.completed_at_ms
+        ])?;
+        ensure!(
+            updated == 1,
+            "terminal compaction lost its durable source node"
+        );
     }
     advance_source_revision(connection, exchange)
 }
@@ -346,7 +419,10 @@ fn write(
         "compaction update changed its original identity",
     );
     let changed = current != retained;
-    let row = ExchangeNode::Compaction { id, compaction: current };
+    let row = ExchangeNode::Compaction {
+        id,
+        compaction: current,
+    };
     if changed {
         connection.execute(
             "UPDATE exchange_source_node SET payload=?3 WHERE exchange_id=?1 AND node_id=?2",
@@ -372,23 +448,31 @@ fn read(
     exchange_id: &str,
     compaction: &Compaction,
 ) -> Result<Option<(String, String)>> {
-    Ok(connection.query_row(
-        "SELECT source.node_id,source.payload FROM exchange_source_node AS source
+    Ok(connection
+        .query_row(
+            "SELECT source.node_id,source.payload FROM exchange_source_node AS source
          JOIN exchange_record ON exchange_record.id=source.exchange_id
          WHERE exchange_record.session_id=?1 AND source.exchange_id=?2
            AND source.kind='compaction' AND source.related_id=?3 AND source.related_thread=?4",
-        params![session_id, exchange_id, compaction.id, compaction.thread_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?)
+            params![session_id, exchange_id, compaction.id, compaction.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 fn decode_row(id: &str, payload: &str, expected: &Compaction) -> Result<Box<Compaction>> {
     let node: ExchangeNode = super::decode(payload).context("decode stored compaction")?;
-    let ExchangeNode::Compaction { id: stored_id, compaction } = node else {
+    let ExchangeNode::Compaction {
+        id: stored_id,
+        compaction,
+    } = node
+    else {
         anyhow::bail!("stored compaction has a different source kind");
     };
     ensure!(
-        stored_id == id && compaction.id == expected.id && compaction.thread_id == expected.thread_id,
+        stored_id == id
+            && compaction.id == expected.id
+            && compaction.thread_id == expected.thread_id,
         "stored compaction disagrees with its indexed identity",
     );
     Ok(compaction)
@@ -405,9 +489,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open_event_history(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let (mut original, address) = indexed_compaction_turn(&mut store, "session", "original", 1, 40)?;
+        let (mut original, address) =
+            indexed_compaction_turn(&mut store, "session", "original", 1, 40)?;
         close_indexed_compaction_turn(
-            &mut store, &mut original, &address, TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
+            &mut store,
+            &mut original,
+            &address,
+            TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
         )?;
         let (current, _) = indexed_compaction_turn(&mut store, "session", "current", 2, 50)?;
 
@@ -420,26 +508,47 @@ mod tests {
             completed_at_ms: None,
             result: Default::default(),
         };
-        let first = store.admit_late_exchange_compaction(&original.session_id, &address, &progress, 52)?
+        let first = store
+            .admit_late_exchange_compaction(&original.session_id, &address, &progress, 52)?
             .context("the admitted original invocation owns late compaction")?;
         assert_eq!(first.exchange_id, original.id);
-        assert!(matches!(first.predecessor, CompactionPredecessor::Tail(None)));
-        let replay = store.admit_late_exchange_compaction(&original.session_id, &address, &progress, 53)?
+        assert!(matches!(
+            first.predecessor,
+            CompactionPredecessor::Tail(None)
+        ));
+        let replay = store
+            .admit_late_exchange_compaction(&original.session_id, &address, &progress, 53)?
             .context("late replay lost its original operation")?;
         assert_eq!(replay.node.id(), first.node.id());
-        assert!(matches!(replay.predecessor, CompactionPredecessor::Existing(_)));
+        assert!(matches!(
+            replay.predecessor,
+            CompactionPredecessor::Existing(_)
+        ));
 
         let mut unknown = address.clone();
         unknown.scope.turn_id = forge_provider_api::TurnId::new("unknown-invocation")?;
         unknown.turn_id.clone_from(&unknown.scope.turn_id);
-        assert!(store.admit_late_exchange_compaction(&original.session_id, &unknown, &progress, 54)?.is_none());
-        let reopened = store.load_exchange(&original.id)?.context("missing late compaction owner")?;
+        assert!(
+            store
+                .admit_late_exchange_compaction(&original.session_id, &unknown, &progress, 54)?
+                .is_none()
+        );
+        let reopened = store
+            .load_exchange(&original.id)?
+            .context("missing late compaction owner")?;
         assert_eq!(reopened.state(), original.state());
         assert_eq!(reopened.completed_at_ms(), original.completed_at_ms());
         assert_eq!(reopened.turn.len(), 1);
         assert!(reopened.turn_by_address(&address).is_some());
         assert_eq!(reopened.compactions().count(), 1);
-        assert!(store.load_exchange(&current.id)?.context("missing current exchange")?.compactions().next().is_none());
+        assert!(
+            store
+                .load_exchange(&current.id)?
+                .context("missing current exchange")?
+                .compactions()
+                .next()
+                .is_none()
+        );
         let owner: String = store.connection().query_row(
             "SELECT turn_id FROM session_event WHERE exchange_id = ?1 AND kind = 'compaction_started'",
             [&original.id], |row| row.get(0),
@@ -453,7 +562,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open_event_history(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let (mut original, address) = indexed_compaction_turn(&mut store, "session", "compaction-owner", 1, 40)?;
+        let (mut original, address) =
+            indexed_compaction_turn(&mut store, "session", "compaction-owner", 1, 40)?;
         let progress = Compaction {
             id: "native-compact".into(),
             thread_id: address.thread_id.as_str().into(),
@@ -463,41 +573,91 @@ mod tests {
             completed_at_ms: None,
             result: Default::default(),
         };
-        let admitted = store.retain_active_exchange_compaction(&original.session_id, &original, &progress, 42, Some(&address))?;
-        assert_eq!(original.project_retained_compaction_edit(&admitted.node, &admitted.predecessor)?, Some((0, true)));
-        close_indexed_compaction_turn(
-            &mut store, &mut original, &address, TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
+        let admitted = store.retain_active_exchange_compaction(
+            &original.session_id,
+            &original,
+            &progress,
+            42,
+            Some(&address),
         )?;
-        assert_eq!(original.compactions().next().context("missing settled compaction")?.state, CompactionState::Unconfirmed);
+        assert_eq!(
+            original.project_retained_compaction_edit(&admitted.node, &admitted.predecessor)?,
+            Some((0, true))
+        );
+        close_indexed_compaction_turn(
+            &mut store,
+            &mut original,
+            &address,
+            TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
+        )?;
+        assert_eq!(
+            original
+                .compactions()
+                .next()
+                .context("missing settled compaction")?
+                .state,
+            CompactionState::Unconfirmed
+        );
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_closed_compaction_reopen BEFORE UPDATE ON exchange
              BEGIN SELECT RAISE(ABORT,'late compaction rewrote its closed exchange'); END;",
         )?;
 
-        let mut completed = Compaction { state: CompactionState::Completed, started_at_ms: None, ..progress };
+        let mut completed = Compaction {
+            state: CompactionState::Completed,
+            started_at_ms: None,
+            ..progress
+        };
         completed.result.summary_content = Some("Late confirmed summary".into());
         for at in [55, 56] {
-            let edit = store.observe_retained_exchange_compaction(&original.session_id, &original.id, &completed, at)?
+            let edit = store
+                .observe_retained_exchange_compaction(
+                    &original.session_id,
+                    &original.id,
+                    &completed,
+                    at,
+                )?
                 .context("missing durable original compaction")?;
             assert_eq!(edit.exchange_id, original.id);
             assert_eq!(edit.node.id(), admitted.node.id());
-            assert!(matches!(edit.predecessor, CompactionPredecessor::Existing(_)));
-            assert_eq!(original.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((0, at == 55)));
+            assert!(matches!(
+                edit.predecessor,
+                CompactionPredecessor::Existing(_)
+            ));
+            assert_eq!(
+                original.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+                Some((0, at == 55))
+            );
         }
-        let restored = store.load_exchange(&original.id)?.context("missing closed exchange")?;
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("missing closed exchange")?;
         assert_eq!(restored.state(), original.state());
         assert_eq!(restored.completed_at_ms(), original.completed_at_ms());
         assert_eq!(restored.compactions().count(), 1);
-        let retained = restored.compactions().next().context("missing completed compaction")?;
+        let retained = restored
+            .compactions()
+            .next()
+            .context("missing completed compaction")?;
         assert_eq!(retained.state, CompactionState::Completed);
         assert_eq!(retained.started_at_ms, Some(42));
         assert_eq!(retained.completed_at_ms, Some(55));
-        assert_eq!(retained.result.summary_content.as_deref(), Some("Late confirmed summary"));
-        let revisions: Vec<String> = store.connection().prepare(
-            "SELECT turn_id FROM session_event WHERE exchange_id = ?1
+        assert_eq!(
+            retained.result.summary_content.as_deref(),
+            Some("Late confirmed summary")
+        );
+        let revisions: Vec<String> = store
+            .connection()
+            .prepare(
+                "SELECT turn_id FROM session_event WHERE exchange_id = ?1
              AND kind IN ('compaction_started', 'compaction_updated') ORDER BY event_id",
-        )?.query_map([&original.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        assert_eq!(revisions, vec![address.scope.turn_id.as_str().to_owned(); 3]);
+            )?
+            .query_map([&original.id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            revisions,
+            vec![address.scope.turn_id.as_str().to_owned(); 3]
+        );
         Ok(())
     }
 
@@ -517,11 +677,19 @@ mod tests {
         store.save_event_exchange_opening(&exchange)?;
         let address = crate::turn::test_support::address(&exchange, "turn");
         super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-        let started = exchange.observe_provider_evidence(&address.scope.clone().into(), &ProviderEvent::Turn {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            event: TurnEvent::Started(TurnStarted::new(at)),
-        }, at, Vec::new())?.turn_start.context("missing native start")?;
+        let started = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(at)),
+                },
+                at,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("missing native start")?;
         assert!(store.save_native_turn_start(&exchange, &started)?);
         Ok((exchange, address))
     }
@@ -533,13 +701,19 @@ mod tests {
         policy: TerminalCompactionPolicy,
     ) -> Result<()> {
         let result = forge_provider_api::TurnResult::new(
-            crate::turn::TurnOutcome::Completed { stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal },
-            47, None, vec![], vec![], None,
+            crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+            47,
+            None,
+            vec![],
+            vec![],
+            None,
         )?;
         let receipt = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
-        let terminal = exchange.prepare_terminal_turn_with_compactions(
-            address, &receipt, 47, policy,
-        )?.context("missing terminal evidence")?;
+        let terminal = exchange
+            .prepare_terminal_turn_with_compactions(address, &receipt, 47, policy)?
+            .context("missing terminal evidence")?;
         store.save_terminal_turn(exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
         exchange.finish(crate::exchange::ExchangeOutcome::Complete, 48)?;
@@ -556,44 +730,80 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open_event_history(root.path())?;
         let mut exchange = super::super::test::running_exchange("active-compaction");
-        store.save_session(&super::super::test::session(&exchange.session_id, "D:/work"))?;
+        store.save_session(&super::super::test::session(
+            &exchange.session_id,
+            "D:/work",
+        ))?;
         store.save_event_exchange_opening(&exchange)?;
-        let start = |store: &mut SqliteStore, exchange: &mut Exchange, address: &TurnAddress, at| -> Result<()> {
+        let start = |store: &mut SqliteStore,
+                     exchange: &mut Exchange,
+                     address: &TurnAddress,
+                     at|
+         -> Result<()> {
             super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-            let started = exchange.observe_provider_evidence(&address.scope.clone().into(), &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(at)),
-            }, at, Vec::new())?.turn_start.context("missing native start")?;
+            let started = exchange
+                .observe_provider_evidence(
+                    &address.scope.clone().into(),
+                    &ProviderEvent::Turn {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        event: TurnEvent::Started(TurnStarted::new(at)),
+                    },
+                    at,
+                    Vec::new(),
+                )?
+                .turn_start
+                .context("missing native start")?;
             assert!(store.save_native_turn_start(exchange, &started)?);
             Ok(())
         };
         let older = crate::turn::test_support::address(&exchange, "older");
         start(&mut store, &mut exchange, &older, 35)?;
         let older_result = forge_provider_api::TurnResult::new(
-            crate::turn::TurnOutcome::Completed { stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal },
-            37, None, vec![], vec![], None,
+            crate::turn::TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            },
+            37,
+            None,
+            vec![],
+            vec![],
+            None,
         )?;
-        let receipt = crate::provider::test_support::completed_turn(older.scope.clone(), older_result)?;
-        let terminal = exchange.prepare_terminal_turn(&older, &receipt, 37)?.context("missing terminal evidence")?;
+        let receipt =
+            crate::provider::test_support::completed_turn(older.scope.clone(), older_result)?;
+        let terminal = exchange
+            .prepare_terminal_turn(&older, &receipt, 37)?
+            .context("missing terminal evidence")?;
         store.save_terminal_turn(&exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
 
         let address = crate::turn::test_support::address(&exchange, "turn");
         start(&mut store, &mut exchange, &address, 40)?;
         let scope = address.scope.clone().into();
-        let commentary = exchange.observe_provider_evidence(&scope, &ProviderEvent::Item {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            item_id: ItemId::new("commentary")?,
-            event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: "Preparing work".to_owned().into(),
-                classification: MessageClassification::Known(AgentMessageRole::Commentary),
-            })),
-        }, 41, Vec::new())?.message.context("missing commentary source")?;
+        let commentary = exchange
+            .observe_provider_evidence(
+                &scope,
+                &ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    item_id: ItemId::new("commentary")?,
+                    event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                        text: "Preparing work".to_owned().into(),
+                        classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                    })),
+                },
+                41,
+                Vec::new(),
+            )?
+            .message
+            .context("missing commentary source")?;
         assert!(store.save_addressed_item_admission(&exchange, Some(&commentary), None)?);
         let prior_count = exchange.source_node_count();
-        let predecessor = exchange.source_node(prior_count - 1).context("missing live source tail")?.id().to_owned();
+        let predecessor = exchange
+            .source_node(prior_count - 1)
+            .context("missing live source tail")?
+            .id()
+            .to_owned();
         let session = exchange.session_id.clone();
 
         // Native compaction retains new observations without rewriting unrelated source facts.
@@ -612,51 +822,106 @@ mod tests {
             completed_at_ms: None,
             result: Default::default(),
         };
-        let edit = store.retain_active_exchange_compaction(&session, &exchange, &running, 42, Some(&older))?;
-        assert!(matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &predecessor));
-        assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((prior_count, true)));
+        let edit = store.retain_active_exchange_compaction(
+            &session,
+            &exchange,
+            &running,
+            42,
+            Some(&older),
+        )?;
+        assert!(
+            matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &predecessor)
+        );
+        assert_eq!(
+            exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+            Some((prior_count, true))
+        );
         let node_id = edit.node.id().to_owned();
 
-        let mut completed = Compaction { state: CompactionState::Completed, started_at_ms: None, ..running };
+        let mut completed = Compaction {
+            state: CompactionState::Completed,
+            started_at_ms: None,
+            ..running
+        };
         completed.result.summary_content = Some("Summary retained with completion".into());
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER refuse_compaction_completion BEFORE INSERT ON session_event
              WHEN NEW.kind = 'compaction_updated' BEGIN SELECT RAISE(ABORT,'compaction completion rejected'); END;",
         )?;
-        let error = store.retain_active_exchange_compaction(&session, &exchange, &completed, 54, Some(&address))
+        let error = store
+            .retain_active_exchange_compaction(&session, &exchange, &completed, 54, Some(&address))
             .expect_err("rejected completion must not publish summary bytes");
         assert!(format!("{error:#}").contains("compaction completion rejected"));
         let written_summary: bool = store.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM content_chunk WHERE stream_id LIKE 'compaction:%')",
-            [], |row| row.get(0),
+            [],
+            |row| row.get(0),
         )?;
         assert!(!written_summary);
-        store.connection().execute_batch("DROP TRIGGER refuse_compaction_completion")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_compaction_completion")?;
         for (at, changed) in [(55, true), (56, false)] {
-            let edit = store.retain_active_exchange_compaction(&session, &exchange, &completed, at, Some(&address))?;
-            assert!(matches!(&edit.predecessor, CompactionPredecessor::Existing(_)));
+            let edit = store.retain_active_exchange_compaction(
+                &session,
+                &exchange,
+                &completed,
+                at,
+                Some(&address),
+            )?;
+            assert!(matches!(
+                &edit.predecessor,
+                CompactionPredecessor::Existing(_)
+            ));
             assert_eq!(edit.node.id(), node_id);
-            assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((prior_count, changed)));
+            assert_eq!(
+                exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+                Some((prior_count, changed))
+            );
         }
         let mut events = store.connection().prepare(
             "SELECT kind, item_id, turn_id FROM session_event WHERE exchange_id = ?1
              AND kind IN ('compaction_started', 'compaction_finished', 'compaction_updated') ORDER BY event_id",
         )?;
-        let events = events.query_map([&exchange.id], |row| Ok((
-            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let events = events
+            .query_map([&exchange.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].0, "compaction_started");
         assert_eq!(events[1].0, "compaction_updated");
         assert_eq!(events[0].1, events[1].1);
-        assert!(events.iter().all(|(_, _, turn)| turn == older.scope.turn_id.as_str()));
-        let reopened = store.load_exchange(&exchange.id)?.context("missing compaction owner")?;
-        let retained = reopened.compactions().next().context("missing retained compaction")?;
+        assert!(
+            events
+                .iter()
+                .all(|(_, _, turn)| turn == older.scope.turn_id.as_str())
+        );
+        let reopened = store
+            .load_exchange(&exchange.id)?
+            .context("missing compaction owner")?;
+        let retained = reopened
+            .compactions()
+            .next()
+            .context("missing retained compaction")?;
         assert_eq!(retained.state, CompactionState::Completed);
         assert_eq!(retained.started_at_ms, Some(42));
         assert_eq!(retained.completed_at_ms, Some(55));
-        assert_eq!(retained.result.summary_content.as_deref(), Some("Summary retained with completion"));
-        assert_eq!(reopened.source_node(prior_count).context("missing reopened compaction node")?.id(), node_id);
+        assert_eq!(
+            retained.result.summary_content.as_deref(),
+            Some("Summary retained with completion")
+        );
+        assert_eq!(
+            reopened
+                .source_node(prior_count)
+                .context("missing reopened compaction node")?
+                .id(),
+            node_id
+        );
         Ok(())
     }
 
@@ -685,22 +950,51 @@ mod tests {
             completed_at_ms: None,
             result: Default::default(),
         };
-        let previous = Compaction { id: "prior".into(), ..compaction.clone() };
+        let previous = Compaction {
+            id: "prior".into(),
+            ..compaction.clone()
+        };
         exchange.observe_compaction(previous, 45);
         parent.observe_compaction(compaction.clone(), 44);
         store.save_exchange(&parent)?;
         store.save_exchange(&exchange)?;
 
-        let mut wrong_agent = store.load_exchange(&exchange.id)?.context("durable child")?;
+        let mut wrong_agent = store
+            .load_exchange(&exchange.id)?
+            .context("durable child")?;
         wrong_agent.agent_id.clone_from(&parent.agent_id);
-        assert!(store.retain_active_exchange_compaction(
-            &parent.session_id, &wrong_agent, &compaction, 46, None,
-        ).is_err());
-        let mut wrong_tail = store.load_exchange(&exchange.id)?.context("durable child")?;
-        wrong_tail.observe_compaction(Compaction { id: "unstored".into(), ..compaction.clone() }, 46);
-        assert!(store.retain_active_exchange_compaction(
-            &parent.session_id, &wrong_tail, &compaction, 46, None,
-        ).is_err());
+        assert!(
+            store
+                .retain_active_exchange_compaction(
+                    &parent.session_id,
+                    &wrong_agent,
+                    &compaction,
+                    46,
+                    None,
+                )
+                .is_err()
+        );
+        let mut wrong_tail = store
+            .load_exchange(&exchange.id)?
+            .context("durable child")?;
+        wrong_tail.observe_compaction(
+            Compaction {
+                id: "unstored".into(),
+                ..compaction.clone()
+            },
+            46,
+        );
+        assert!(
+            store
+                .retain_active_exchange_compaction(
+                    &parent.session_id,
+                    &wrong_tail,
+                    &compaction,
+                    46,
+                    None,
+                )
+                .is_err()
+        );
 
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER refuse_active_compaction_header BEFORE UPDATE ON exchange_record
@@ -708,24 +1002,63 @@ mod tests {
              CREATE TEMP TRIGGER refuse_active_compaction_tail BEFORE UPDATE ON exchange_source_order
              BEGIN SELECT RAISE(ABORT,'compaction tail failure'); END;",
         )?;
-        let error = store.retain_active_exchange_compaction(&parent.session_id, &exchange, &compaction, 46, None)
+        let error = store
+            .retain_active_exchange_compaction(&parent.session_id, &exchange, &compaction, 46, None)
             .expect_err("tail failure aborts admission");
         assert!(format!("{error:#}").contains("compaction tail failure"));
-        assert!(store.load_exchange_compaction(&parent.session_id, &exchange.id, &compaction)?.is_none());
+        assert!(
+            store
+                .load_exchange_compaction(&parent.session_id, &exchange.id, &compaction)?
+                .is_none()
+        );
         assert_eq!(exchange.source_node_count(), 1);
 
-        store.connection().execute_batch("DROP TRIGGER refuse_active_compaction_tail")?;
-        let edit = store.retain_active_exchange_compaction(&parent.session_id, &exchange, &compaction, 46, None)?;
-        assert!(matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id))
-            if id == exchange.source_node(0).unwrap().id()));
-        assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((1, true)));
-        let completed = Compaction { state: CompactionState::Completed, ..compaction.clone() };
-        let edit = store.retain_active_exchange_compaction(&parent.session_id, &exchange, &completed, 48, None)?;
-        assert!(matches!(&edit.predecessor, CompactionPredecessor::Existing(_)));
-        assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((1, true)));
-        let restored = store.load_exchange(&exchange.id)?.context("active compaction exchange")?;
-        assert_eq!(crate::codec::to_value(restored)?, crate::codec::to_value(exchange)?);
-        let retained = store.load_exchange_compaction(&parent.session_id, &parent.id, &compaction)?
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_active_compaction_tail")?;
+        let edit = store.retain_active_exchange_compaction(
+            &parent.session_id,
+            &exchange,
+            &compaction,
+            46,
+            None,
+        )?;
+        assert!(
+            matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id))
+            if id == exchange.source_node(0).unwrap().id())
+        );
+        assert_eq!(
+            exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+            Some((1, true))
+        );
+        let completed = Compaction {
+            state: CompactionState::Completed,
+            ..compaction.clone()
+        };
+        let edit = store.retain_active_exchange_compaction(
+            &parent.session_id,
+            &exchange,
+            &completed,
+            48,
+            None,
+        )?;
+        assert!(matches!(
+            &edit.predecessor,
+            CompactionPredecessor::Existing(_)
+        ));
+        assert_eq!(
+            exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+            Some((1, true))
+        );
+        let restored = store
+            .load_exchange(&exchange.id)?
+            .context("active compaction exchange")?;
+        assert_eq!(
+            crate::codec::to_value(restored)?,
+            crate::codec::to_value(exchange)?
+        );
+        let retained = store
+            .load_exchange_compaction(&parent.session_id, &parent.id, &compaction)?
             .context("parent's colliding compaction")?;
         assert_eq!(retained.state, CompactionState::Running);
         Ok(())
@@ -739,7 +1072,10 @@ mod tests {
             return indexed_late_compaction_rolls_back_failed_source_admission(&mut store);
         }
         let mut original = super::super::test::running_exchange("original");
-        store.save_session(&super::super::test::session(&original.session_id, "D:/work"))?;
+        store.save_session(&super::super::test::session(
+            &original.session_id,
+            "D:/work",
+        ))?;
         store.save_agent_run(&crate::agent::Agent::primary(&original.session_id, 0))?;
         let address = crate::turn::test_support::address(&original, "turn");
         original.start_turn(address.clone(), 40)?;
@@ -769,41 +1105,62 @@ mod tests {
 
         let mut wrong_native_turn = address.clone();
         wrong_native_turn.turn_id = forge_provider_api::TurnId::new("unrecognized")?;
-        assert!(store.admit_late_exchange_compaction(
-            &original.session_id, &wrong_native_turn, &late, 50,
-        )?.is_none());
+        assert!(
+            store
+                .admit_late_exchange_compaction(
+                    &original.session_id,
+                    &wrong_native_turn,
+                    &late,
+                    50,
+                )?
+                .is_none()
+        );
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_late_compaction_header_rewrite BEFORE UPDATE ON exchange_record
                BEGIN SELECT RAISE(ABORT,'late compaction must update only its source order'); END;
              CREATE TEMP TRIGGER forbid_late_compaction_source_advance BEFORE UPDATE ON exchange_source_order
                BEGIN SELECT RAISE(ABORT,'source order cannot advance'); END;",
         )?;
-        let error = store.admit_late_exchange_compaction(&original.session_id, &address, &late, 50)
+        let error = store
+            .admit_late_exchange_compaction(&original.session_id, &address, &late, 50)
             .expect_err("the failed source advance must abort admission");
         assert!(format!("{error:#}").contains("source order cannot advance"));
-        let restored = store.load_exchange(&original.id)?.context("original exchange")?;
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("original exchange")?;
         assert_eq!(restored.node_list.len(), 1);
         assert_eq!(restored.node_list[0].id(), original.node_list[0].id());
-        store.connection().execute_batch("DROP TRIGGER forbid_late_compaction_source_advance")?;
-        let first = store.admit_late_exchange_compaction(&original.session_id, &address, &late, 50)?
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER forbid_late_compaction_source_advance")?;
+        let first = store
+            .admit_late_exchange_compaction(&original.session_id, &address, &late, 50)?
             .context("first late compaction")?;
         assert_eq!(first.exchange_id, original.id);
-        assert!(matches!(&first.predecessor, CompactionPredecessor::Tail(Some(id))
-            if id == original.node_list[0].id()));
-        let repeat = store.admit_late_exchange_compaction(&original.session_id, &address, &late, 50)?
+        assert!(
+            matches!(&first.predecessor, CompactionPredecessor::Tail(Some(id))
+            if id == original.node_list[0].id())
+        );
+        let repeat = store
+            .admit_late_exchange_compaction(&original.session_id, &address, &late, 50)?
             .context("replayed late compaction")?;
         let ExchangeNode::Compaction { compaction, .. } = first.node else {
             unreachable!("late compaction admission must return a compaction node");
         };
-        assert!(matches!(repeat.predecessor, CompactionPredecessor::Existing(previous)
-            if previous == compaction));
-        let restored = store.load_exchange(&original.id)?.context("addressed exchange")?;
+        assert!(
+            matches!(repeat.predecessor, CompactionPredecessor::Existing(previous)
+            if previous == compaction)
+        );
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("addressed exchange")?;
         assert_eq!(restored.node_list.len(), 2);
         assert_eq!(restored.node_list[0].id(), original.node_list[0].id());
         let retained = restored.compactions().last().context("late compaction")?;
         assert_eq!(retained.id, late.id);
         assert_eq!(retained.completed_at_ms, Some(50));
-        let competing = store.load_exchange_compaction(&competing.session_id, &competing.id, &late)?
+        let competing = store
+            .load_exchange_compaction(&competing.session_id, &competing.id, &late)?
             .context("competing compaction")?;
         assert_eq!(competing.completed_at_ms, Some(49));
         Ok(())
@@ -824,7 +1181,11 @@ mod tests {
             completed_at_ms: None,
             result: Default::default(),
         };
-        for (id, thread) in [("different-thread", "other-thread"), ("first", "thread"), ("later", "thread")] {
+        for (id, thread) in [
+            ("different-thread", "other-thread"),
+            ("first", "thread"),
+            ("later", "thread"),
+        ] {
             let mut compaction = compaction.clone();
             compaction.thread_id = thread.into();
             let saved = store.save_session_event(&SessionEventRecord {
@@ -832,19 +1193,27 @@ mod tests {
                 session_id: session_id.into(),
                 owner: crate::timeline::TimelineOwner::session(session_id),
                 created_at_ms: 40,
-                detail: crate::timeline::SessionEventKind::Compaction { compaction: Box::new(compaction) },
+                detail: crate::timeline::SessionEventKind::Compaction {
+                    compaction: Box::new(compaction),
+                },
             });
             if store.uses_event_history() && id == "later" {
-                let error = saved.expect_err("a competing row cannot replace the first operation owner");
+                let error =
+                    saved.expect_err("a competing row cannot replace the first operation owner");
                 assert!(format!("{error:#}").contains("compaction changed its original owner"));
             } else {
                 saved?;
             }
         }
-        let found = store.load_session_compaction(session_id, "thread", &compaction.id)?
+        let found = store
+            .load_session_compaction(session_id, "thread", &compaction.id)?
             .context("first matching session compaction")?;
         assert_eq!(found.id, "first");
-        assert!(store.load_session_compaction("other-session", "thread", &compaction.id)?.is_none());
+        assert!(
+            store
+                .load_session_compaction("other-session", "thread", &compaction.id)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -883,11 +1252,21 @@ mod tests {
         store.save_exchange(&exchange)?;
         store.save_exchange(&foreign)?;
         assert_eq!(
-            store.exchange_compaction_owner(&exchange.session_id, &progress.thread_id, &progress.id, Some(&foreign.id))?,
+            store.exchange_compaction_owner(
+                &exchange.session_id,
+                &progress.thread_id,
+                &progress.id,
+                Some(&foreign.id)
+            )?,
             Some(exchange.id.clone()),
         );
         assert_eq!(
-            store.exchange_compaction_owner(&foreign.session_id, &progress.thread_id, &progress.id, None)?,
+            store.exchange_compaction_owner(
+                &foreign.session_id,
+                &progress.thread_id,
+                &progress.id,
+                None
+            )?,
             Some(foreign.id.clone()),
         );
         let mut later = super::super::test::running_exchange("later");
@@ -895,15 +1274,24 @@ mod tests {
         later.observe_compaction(progress.clone(), 42);
         store.save_exchange(&later)?;
         assert_eq!(
-            store.exchange_compaction_owner(&exchange.session_id, &progress.thread_id, &progress.id, Some(&later.id))?,
+            store.exchange_compaction_owner(
+                &exchange.session_id,
+                &progress.thread_id,
+                &progress.id,
+                Some(&later.id)
+            )?,
             Some(later.id.clone()),
         );
-        assert!(store.update_exchange_compaction(
-            &foreign.session_id,
-            &exchange.id,
-            &progress,
-            |_| unreachable!("another session must not reach the mutation"),
-        )?.is_none());
+        assert!(
+            store
+                .update_exchange_compaction(
+                    &foreign.session_id,
+                    &exchange.id,
+                    &progress,
+                    |_| unreachable!("another session must not reach the mutation"),
+                )?
+                .is_none()
+        );
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER refuse_exchange_rewrite BEFORE UPDATE ON exchange_record
              BEGIN SELECT RAISE(ABORT,'compaction must update only its source row'); END;",
@@ -922,12 +1310,16 @@ mod tests {
         completed.result.context_tokens_before = None;
         completed.result.context_tokens_after = Some(30);
         for _ in 0..2 {
-            assert!(store.update_exchange_compaction(
-                &exchange.session_id,
-                &exchange.id,
-                &completed,
-                |retained| retained.observe(completed.clone(), 55),
-            )?.is_some());
+            assert!(
+                store
+                    .update_exchange_compaction(
+                        &exchange.session_id,
+                        &exchange.id,
+                        &completed,
+                        |retained| retained.observe(completed.clone(), 55),
+                    )?
+                    .is_some()
+            );
             assert_eq!(revision(&store)?, previous_revision + 1);
         }
         let retained = store
@@ -938,10 +1330,18 @@ mod tests {
         assert_eq!(retained.completed_at_ms, Some(55));
         assert_eq!(retained.result.context_tokens_before, Some(75));
         assert_eq!(retained.result.context_tokens_after, Some(30));
-        let restored = store.load_exchange(&exchange.id)?.context("existing exchange")?;
+        let restored = store
+            .load_exchange(&exchange.id)?
+            .context("existing exchange")?;
         assert_eq!(
-            restored.compactions().map(|row| (row.thread_id.as_str(), row.state)).collect::<Vec<_>>(),
-            [("original-thread", CompactionState::Completed), ("other-thread", CompactionState::Running)],
+            restored
+                .compactions()
+                .map(|row| (row.thread_id.as_str(), row.state))
+                .collect::<Vec<_>>(),
+            [
+                ("original-thread", CompactionState::Completed),
+                ("other-thread", CompactionState::Running)
+            ],
         );
         let unrelated = store
             .load_exchange_compaction(&foreign.session_id, &foreign.id, &progress)?
@@ -958,7 +1358,10 @@ mod tests {
             return indexed_recovery_unconfirms_exchange_owned_compaction(&mut store);
         }
         let mut exchange = super::super::test::running_exchange("recovering");
-        store.save_session(&super::super::test::session(&exchange.session_id, "D:/work"))?;
+        store.save_session(&super::super::test::session(
+            &exchange.session_id,
+            "D:/work",
+        ))?;
         let agent = crate::agent::Agent::primary(&exchange.session_id, 0);
         store.save_agent_run(&agent)?;
         let compaction = Compaction {
@@ -974,29 +1377,73 @@ mod tests {
         let node_id = exchange.node_list[0].id().to_owned();
         store.save_exchange(&exchange)?;
         store.interrupt_detached_execution(&exchange.session_id)?;
-        let recovered = store.load_exchange(&exchange.id)?.context("recovered exchange")?;
+        let recovered = store
+            .load_exchange(&exchange.id)?
+            .context("recovered exchange")?;
         assert_eq!(recovered.node_list[0].id(), node_id);
-        let retained = recovered.compactions().next().context("recovered compaction")?;
+        let retained = recovered
+            .compactions()
+            .next()
+            .context("recovered compaction")?;
         assert_eq!(retained.state, CompactionState::Unconfirmed);
         assert_eq!(retained.completed_at_ms, Some(80));
         Ok(())
     }
 
-    fn indexed_active_compaction_refuses_wrong_owner_and_tail(store: &mut SqliteStore) -> Result<()> {
+    fn indexed_active_compaction_refuses_wrong_owner_and_tail(
+        store: &mut SqliteStore,
+    ) -> Result<()> {
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         let (mut exchange, address) = indexed_compaction_turn(store, session, "active", 1, 40)?;
         let compaction = running_compaction(&address, "operation", 45);
-        let prior = Compaction { id: "prior".into(), ..compaction.clone() };
+        let prior = Compaction {
+            id: "prior".into(),
+            ..compaction.clone()
+        };
         project_active_compaction(store, &mut exchange, &address, &prior, 45)?;
-        let prior_node = exchange.source_node(0).context("missing prior source row")?.id().to_owned();
+        let prior_node = exchange
+            .source_node(0)
+            .context("missing prior source row")?
+            .id()
+            .to_owned();
 
-        let mut wrong_owner = store.load_exchange(&exchange.id)?.context("missing durable exchange")?;
+        let mut wrong_owner = store
+            .load_exchange(&exchange.id)?
+            .context("missing durable exchange")?;
         wrong_owner.agent_id = "another-owner".into();
-        assert!(store.retain_active_exchange_compaction(session, &wrong_owner, &compaction, 46, Some(&address)).is_err());
-        let mut wrong_tail = store.load_exchange(&exchange.id)?.context("missing durable exchange")?;
-        wrong_tail.observe_compaction(Compaction { id: "unstored".into(), ..compaction.clone() }, 46);
-        assert!(store.retain_active_exchange_compaction(session, &wrong_tail, &compaction, 46, Some(&address)).is_err());
+        assert!(
+            store
+                .retain_active_exchange_compaction(
+                    session,
+                    &wrong_owner,
+                    &compaction,
+                    46,
+                    Some(&address)
+                )
+                .is_err()
+        );
+        let mut wrong_tail = store
+            .load_exchange(&exchange.id)?
+            .context("missing durable exchange")?;
+        wrong_tail.observe_compaction(
+            Compaction {
+                id: "unstored".into(),
+                ..compaction.clone()
+            },
+            46,
+        );
+        assert!(
+            store
+                .retain_active_exchange_compaction(
+                    session,
+                    &wrong_tail,
+                    &compaction,
+                    46,
+                    Some(&address)
+                )
+                .is_err()
+        );
 
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_active_compaction_header_rewrite BEFORE UPDATE ON exchange
@@ -1005,46 +1452,113 @@ mod tests {
              WHEN NEW.kind = 'compaction_started'
              BEGIN SELECT RAISE(ABORT,'compaction source append refused'); END;",
         )?;
-        let error = store.retain_active_exchange_compaction(session, &exchange, &compaction, 46, Some(&address))
+        let error = store
+            .retain_active_exchange_compaction(session, &exchange, &compaction, 46, Some(&address))
             .expect_err("the refused source append must abort admission");
         assert!(format!("{error:#}").contains("compaction source append refused"));
-        assert_eq!(store.load_exchange(&exchange.id)?.context("missing durable exchange")?
-            .source_node_count(), 1);
-        store.connection().execute_batch("DROP TRIGGER forbid_active_compaction_insert")?;
+        assert_eq!(
+            store
+                .load_exchange(&exchange.id)?
+                .context("missing durable exchange")?
+                .source_node_count(),
+            1
+        );
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER forbid_active_compaction_insert")?;
 
-        let edit = store.retain_active_exchange_compaction(session, &exchange, &compaction, 46, Some(&address))?;
-        assert!(matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &prior_node));
-        assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((1, true)));
-        let completed = Compaction { state: CompactionState::Completed, ..compaction };
-        let edit = store.retain_active_exchange_compaction(session, &exchange, &completed, 48, Some(&address))?;
-        assert!(matches!(&edit.predecessor, CompactionPredecessor::Existing(_)));
-        assert_eq!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((1, true)));
-        let restored = store.load_exchange(&exchange.id)?.context("missing durable exchange")?;
+        let edit = store.retain_active_exchange_compaction(
+            session,
+            &exchange,
+            &compaction,
+            46,
+            Some(&address),
+        )?;
+        assert!(
+            matches!(&edit.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &prior_node)
+        );
+        assert_eq!(
+            exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+            Some((1, true))
+        );
+        let completed = Compaction {
+            state: CompactionState::Completed,
+            ..compaction
+        };
+        let edit = store.retain_active_exchange_compaction(
+            session,
+            &exchange,
+            &completed,
+            48,
+            Some(&address),
+        )?;
+        assert!(matches!(
+            &edit.predecessor,
+            CompactionPredecessor::Existing(_)
+        ));
+        assert_eq!(
+            exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+            Some((1, true))
+        );
+        let restored = store
+            .load_exchange(&exchange.id)?
+            .context("missing durable exchange")?;
         assert_eq!(restored.source_node_count(), 2);
-        assert_eq!(restored.source_node(0).context("missing prior row")?.id(), prior_node);
-        let state: Vec<_> = restored.compactions().map(|row| (row.id.as_str(), row.state)).collect();
-        assert_eq!(state, [("prior", CompactionState::Running), ("operation", CompactionState::Completed)]);
+        assert_eq!(
+            restored.source_node(0).context("missing prior row")?.id(),
+            prior_node
+        );
+        let state: Vec<_> = restored
+            .compactions()
+            .map(|row| (row.id.as_str(), row.state))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                ("prior", CompactionState::Running),
+                ("operation", CompactionState::Completed)
+            ]
+        );
         Ok(())
     }
 
-    fn indexed_late_compaction_rolls_back_failed_source_admission(store: &mut SqliteStore) -> Result<()> {
+    fn indexed_late_compaction_rolls_back_failed_source_admission(
+        store: &mut SqliteStore,
+    ) -> Result<()> {
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         let (mut original, address) = indexed_compaction_turn(store, session, "original", 1, 40)?;
         let prior = Compaction {
-            state: CompactionState::Completed, completed_at_ms: Some(46),
+            state: CompactionState::Completed,
+            completed_at_ms: Some(46),
             ..running_compaction(&address, "prior", 45)
         };
         project_active_compaction(store, &mut original, &address, &prior, 46)?;
-        let prior_node = original.source_node(0).context("missing original compaction")?.id().to_owned();
+        let prior_node = original
+            .source_node(0)
+            .context("missing original compaction")?
+            .id()
+            .to_owned();
         close_indexed_compaction_turn(
-            store, &mut original, &address, TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
+            store,
+            &mut original,
+            &address,
+            TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
         )?;
         let (current, current_address) = indexed_compaction_turn(store, session, "current", 2, 49)?;
-        let late = Compaction { id: "late".into(), started_at_ms: None, completed_at_ms: None, ..prior };
+        let late = Compaction {
+            id: "late".into(),
+            started_at_ms: None,
+            completed_at_ms: None,
+            ..prior
+        };
         let mut wrong_native_turn = address.clone();
         wrong_native_turn.turn_id = forge_provider_api::TurnId::new("unrecognized")?;
-        assert!(store.admit_late_exchange_compaction(session, &wrong_native_turn, &late, 50)?.is_none());
+        assert!(
+            store
+                .admit_late_exchange_compaction(session, &wrong_native_turn, &late, 50)?
+                .is_none()
+        );
 
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_late_compaction_header_rewrite BEFORE UPDATE ON exchange
@@ -1053,38 +1567,79 @@ mod tests {
              WHEN NEW.kind = 'compaction_finished' AND json_extract(NEW.details, '$.id') = 'late'
              BEGIN SELECT RAISE(ABORT,'late compaction append refused'); END;",
         )?;
-        let error = store.admit_late_exchange_compaction(session, &address, &late, 50)
+        let error = store
+            .admit_late_exchange_compaction(session, &address, &late, 50)
             .expect_err("the refused event must abort admission");
         assert!(format!("{error:#}").contains("late compaction append refused"));
-        let restored = store.load_exchange(&original.id)?.context("missing original exchange")?;
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("missing original exchange")?;
         assert_eq!(restored.source_node_count(), 1);
-        assert_eq!(restored.source_node(0).context("missing prior row")?.id(), prior_node);
-        store.connection().execute_batch("DROP TRIGGER forbid_late_compaction_event")?;
+        assert_eq!(
+            restored.source_node(0).context("missing prior row")?.id(),
+            prior_node
+        );
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER forbid_late_compaction_event")?;
 
-        let first = store.admit_late_exchange_compaction(session, &address, &late, 50)?
+        let first = store
+            .admit_late_exchange_compaction(session, &address, &late, 50)?
             .context("missing admitted late compaction")?;
-        assert!(matches!(&first.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &prior_node));
-        let repeat = store.admit_late_exchange_compaction(session, &address, &late, 50)?
+        assert!(
+            matches!(&first.predecessor, CompactionPredecessor::Tail(Some(id)) if id == &prior_node)
+        );
+        let repeat = store
+            .admit_late_exchange_compaction(session, &address, &late, 50)?
             .context("missing replayed late compaction")?;
         assert_eq!(repeat.node.id(), first.node.id());
-        assert!(matches!(&repeat.predecessor, CompactionPredecessor::Existing(_)));
-        assert!(store.admit_late_exchange_compaction(session, &current_address, &late, 50)?.is_none());
-        let restored = store.load_exchange(&original.id)?.context("missing original exchange")?;
+        assert!(matches!(
+            &repeat.predecessor,
+            CompactionPredecessor::Existing(_)
+        ));
+        assert!(
+            store
+                .admit_late_exchange_compaction(session, &current_address, &late, 50)?
+                .is_none()
+        );
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("missing original exchange")?;
         assert_eq!(restored.source_node_count(), 2);
-        assert_eq!(restored.source_node(0).context("missing prior row")?.id(), prior_node);
-        assert_eq!(restored.compactions().last().context("missing late compaction")?.completed_at_ms, Some(50));
-        assert!(store.load_exchange(&current.id)?.context("missing current exchange")?.compactions().next().is_none());
+        assert_eq!(
+            restored.source_node(0).context("missing prior row")?.id(),
+            prior_node
+        );
+        assert_eq!(
+            restored
+                .compactions()
+                .last()
+                .context("missing late compaction")?
+                .completed_at_ms,
+            Some(50)
+        );
+        assert!(
+            store
+                .load_exchange(&current.id)?
+                .context("missing current exchange")?
+                .compactions()
+                .next()
+                .is_none()
+        );
         Ok(())
     }
 
-    fn indexed_compaction_lifecycle_updates_only_its_admitted_row(store: &mut SqliteStore) -> Result<()> {
+    fn indexed_compaction_lifecycle_updates_only_its_admitted_row(
+        store: &mut SqliteStore,
+    ) -> Result<()> {
         let session = "session";
         let other_session = "other-session";
         for id in [session, other_session] {
             store.save_session(&super::super::test::session(id, "D:/work"))?;
         }
         let (mut original, address) = indexed_compaction_turn(store, session, "active", 1, 40)?;
-        let (mut foreign, foreign_address) = indexed_compaction_turn(store, other_session, "foreign", 1, 40)?;
+        let (mut foreign, foreign_address) =
+            indexed_compaction_turn(store, other_session, "foreign", 1, 40)?;
         let mut progress = running_compaction(&address, "same-operation", 40);
         progress.result.context_tokens_before = Some(75);
         let sibling = running_compaction(&address, "other-operation", 41);
@@ -1092,34 +1647,73 @@ mod tests {
         project_active_compaction(store, &mut original, &address, &progress, 40)?;
         project_active_compaction(store, &mut original, &address, &sibling, 41)?;
         project_active_compaction(store, &mut foreign, &foreign_address, &foreign_progress, 40)?;
-        assert_eq!(store.exchange_compaction_owner(session, &progress.thread_id, &progress.id, Some(&foreign.id))?,
-            Some(original.id.clone()));
-        assert_eq!(store.exchange_compaction_owner(other_session, &foreign_progress.thread_id, &progress.id, None)?,
-            Some(foreign.id.clone()));
-        assert!(store.observe_retained_exchange_compaction(other_session, &original.id, &progress, 55)?.is_none());
+        assert_eq!(
+            store.exchange_compaction_owner(
+                session,
+                &progress.thread_id,
+                &progress.id,
+                Some(&foreign.id)
+            )?,
+            Some(original.id.clone())
+        );
+        assert_eq!(
+            store.exchange_compaction_owner(
+                other_session,
+                &foreign_progress.thread_id,
+                &progress.id,
+                None
+            )?,
+            Some(foreign.id.clone())
+        );
+        assert!(
+            store
+                .observe_retained_exchange_compaction(other_session, &original.id, &progress, 55)?
+                .is_none()
+        );
         let (later, later_address) = indexed_compaction_turn(store, session, "later", 2, 42)?;
-        assert!(store.admit_late_exchange_compaction(session, &later_address, &progress, 42)?.is_none());
-        assert_eq!(store.exchange_compaction_owner(session, &progress.thread_id, &progress.id, Some(&later.id))?,
-            Some(original.id.clone()));
+        assert!(
+            store
+                .admit_late_exchange_compaction(session, &later_address, &progress, 42)?
+                .is_none()
+        );
+        assert_eq!(
+            store.exchange_compaction_owner(
+                session,
+                &progress.thread_id,
+                &progress.id,
+                Some(&later.id)
+            )?,
+            Some(original.id.clone())
+        );
 
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_compaction_lifecycle_header_rewrite BEFORE UPDATE ON exchange
              BEGIN SELECT RAISE(ABORT,'compaction rewrote its exchange header'); END;",
         )?;
-        let mut complete = Compaction { state: CompactionState::Completed, started_at_ms: None, ..progress };
+        let mut complete = Compaction {
+            state: CompactionState::Completed,
+            started_at_ms: None,
+            ..progress
+        };
         complete.result.context_tokens_before = None;
         complete.result.context_tokens_after = Some(30);
         for time in [55, 56] {
-            let edit = store.observe_retained_exchange_compaction(session, &original.id, &complete, time)?
+            let edit = store
+                .observe_retained_exchange_compaction(session, &original.id, &complete, time)?
                 .context("missing retained original compaction")?;
-            assert_eq!(original.project_retained_compaction_edit(&edit.node, &edit.predecessor)?, Some((0, time == 55)));
+            assert_eq!(
+                original.project_retained_compaction_edit(&edit.node, &edit.predecessor)?,
+                Some((0, time == 55))
+            );
         }
         let revisions: i64 = store.connection().query_row(
             "SELECT count(*) FROM session_event WHERE exchange_id = ?1 AND kind = 'compaction_updated'",
             [&original.id], |row| row.get(0),
         )?;
         assert_eq!(revisions, 1);
-        let restored = store.load_exchange(&original.id)?.context("missing original exchange")?;
+        let restored = store
+            .load_exchange(&original.id)?
+            .context("missing original exchange")?;
         let mut compactions = restored.compactions();
         let retained = compactions.next().context("missing retained compaction")?;
         assert_eq!(retained.state, CompactionState::Completed);
@@ -1128,51 +1722,92 @@ mod tests {
         assert_eq!(retained.result.context_tokens_before, Some(75));
         assert_eq!(retained.result.context_tokens_after, Some(30));
         assert_eq!(compactions.next(), Some(&sibling));
-        let foreign = store.load_exchange(&foreign.id)?.context("missing foreign exchange")?;
+        let foreign = store
+            .load_exchange(&foreign.id)?
+            .context("missing foreign exchange")?;
         assert_eq!(foreign.compactions().next(), Some(&foreign_progress));
         Ok(())
     }
 
-    fn indexed_recovery_unconfirms_exchange_owned_compaction(store: &mut SqliteStore) -> Result<()> {
+    fn indexed_recovery_unconfirms_exchange_owned_compaction(
+        store: &mut SqliteStore,
+    ) -> Result<()> {
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         store.acquire_session_lease(session, "replacement")?;
-        let (mut closed, closed_address) = indexed_compaction_turn(store, session, "closed", 1, 40)?;
+        let (mut closed, closed_address) =
+            indexed_compaction_turn(store, session, "closed", 1, 40)?;
         let background = running_compaction(&closed_address, "background", 45);
         project_active_compaction(store, &mut closed, &closed_address, &background, 45)?;
-        close_indexed_compaction_turn(store, &mut closed, &closed_address, TerminalCompactionPolicy::Preserve)?;
+        close_indexed_compaction_turn(
+            store,
+            &mut closed,
+            &closed_address,
+            TerminalCompactionPolicy::Preserve,
+        )?;
 
         let (mut exchange, address) = indexed_compaction_turn(store, session, "recovering", 2, 70)?;
-        let compaction = Compaction { manual: true, ..running_compaction(&address, "running", 80) };
+        let compaction = Compaction {
+            manual: true,
+            ..running_compaction(&address, "running", 80)
+        };
         project_active_compaction(store, &mut exchange, &address, &compaction, 80)?;
-        let node_id = exchange.source_node(0).context("missing active compaction")?.id().to_owned();
+        let node_id = exchange
+            .source_node(0)
+            .context("missing active compaction")?
+            .id()
+            .to_owned();
         store.connection().execute_batch(
             "CREATE TEMP TRIGGER forbid_compaction_recovery BEFORE INSERT ON session_event
              WHEN NEW.kind = 'compaction_updated'
              BEGIN SELECT RAISE(ABORT,'compaction recovery append refused'); END;",
         )?;
-        let error = store.recover_event_work(session, 120).expect_err("compaction write failure must abort recovery");
+        let error = store
+            .recover_event_work(session, 120)
+            .expect_err("compaction write failure must abort recovery");
         assert!(format!("{error:#}").contains("compaction recovery append refused"));
-        let previous = store.load_exchange(&exchange.id)?.context("missing unsettled exchange")?;
+        let previous = store
+            .load_exchange(&exchange.id)?
+            .context("missing unsettled exchange")?;
         assert_eq!(previous.turn[0].state(), crate::turn::TurnState::Running);
         assert_eq!(previous.compactions().next(), Some(&compaction));
-        store.connection().execute_batch("DROP TRIGGER forbid_compaction_recovery")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER forbid_compaction_recovery")?;
 
         store.recover_event_work(session, 120)?;
         store.recover_event_work(session, 140)?;
-        let recovered = store.load_exchange(&exchange.id)?.context("missing recovered exchange")?;
-        assert_eq!(recovered.source_node(0).context("missing recovered compaction")?.id(), node_id);
-        let retained = recovered.compactions().next().context("missing recovered compaction")?;
+        let recovered = store
+            .load_exchange(&exchange.id)?
+            .context("missing recovered exchange")?;
+        assert_eq!(
+            recovered
+                .source_node(0)
+                .context("missing recovered compaction")?
+                .id(),
+            node_id
+        );
+        let retained = recovered
+            .compactions()
+            .next()
+            .context("missing recovered compaction")?;
         assert_eq!(retained.state, CompactionState::Unconfirmed);
         assert_eq!(retained.completed_at_ms, Some(80));
         let mut revisions = store.connection().prepare(
             "SELECT turn_id, occurred_at_ms FROM session_event WHERE exchange_id = ?1 AND kind = 'compaction_updated'",
         )?;
-        let revisions = revisions.query_map([&exchange.id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(revisions, vec![(address.scope.turn_id.as_str().to_owned(), 120)]);
-        let restored = store.load_exchange(&closed.id)?.context("missing previously closed exchange")?;
+        let revisions = revisions
+            .query_map([&exchange.id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            revisions,
+            vec![(address.scope.turn_id.as_str().to_owned(), 120)]
+        );
+        let restored = store
+            .load_exchange(&closed.id)?
+            .context("missing previously closed exchange")?;
         assert_eq!(restored.state(), closed.state());
         assert_eq!(restored.compactions().next(), Some(&background));
         Ok(())
@@ -1197,8 +1832,18 @@ mod tests {
         compaction: &Compaction,
         at: i64,
     ) -> Result<()> {
-        let edit = store.retain_active_exchange_compaction(&exchange.session_id, exchange, compaction, at, Some(address))?;
-        assert!(exchange.project_retained_compaction_edit(&edit.node, &edit.predecessor)?.is_some());
+        let edit = store.retain_active_exchange_compaction(
+            &exchange.session_id,
+            exchange,
+            compaction,
+            at,
+            Some(address),
+        )?;
+        assert!(
+            exchange
+                .project_retained_compaction_edit(&edit.node, &edit.predecessor)?
+                .is_some()
+        );
         Ok(())
     }
 }

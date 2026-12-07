@@ -4,12 +4,20 @@ use crate::input::{InputDelivery, InputOperation, InputRoute, InputUpdate};
 impl SessionController {
     /// Classify a submit that has no applied delivery claim using the owner's published state.
     pub(super) fn automatic_prompt_status_route(&self) -> Result<Option<InputRoute>> {
-        let activity = self.observer.activity.read()
-            .map_err(|_| anyhow::anyhow!("session activity lock poisoned"))?.clone();
+        let activity = self
+            .observer
+            .activity
+            .read()
+            .map_err(|_| anyhow::anyhow!("session activity lock poisoned"))?
+            .clone();
         if activity.foreground_id.is_some() && self.observer.native_steer_supported()? {
             Ok(Some(InputRoute::Steering))
         } else if activity.phase != crate::exchange::ActivityPhase::Idle
-            || self.observer.admission.snapshot().is_ok_and(|state| state.has_elicitation)
+            || self
+                .observer
+                .admission
+                .snapshot()
+                .is_ok_and(|state| state.has_elicitation)
         {
             Ok(Some(InputRoute::Turn))
         } else {
@@ -118,7 +126,10 @@ impl SessionController {
             return Ok(Some(update));
         }
         if self.questions.has_clarification_operation(id)? {
-            return Ok(Some(InputUpdate::question_committed(id.into(), queue.snapshot()?)));
+            return Ok(Some(InputUpdate::question_committed(
+                id.into(),
+                queue.snapshot()?,
+            )));
         }
         Ok(None)
     }
@@ -242,14 +253,16 @@ impl SessionController {
         )? {
             crate::exchange::PendingInput::Empty => {
                 drop(control);
-                if matches!(self.exchange_owner.input_ready(sink.clone()).await?,
-                    crate::exchange::InputReadiness::Started)
-                {
+                if matches!(
+                    self.exchange_owner.input_ready(sink.clone()).await?,
+                    crate::exchange::InputReadiness::Started
+                ) {
                     return Ok(InputProgress::Started);
                 }
                 return self.complete_input_checks(sink, jobs).await;
             }
-            crate::exchange::PendingInput::Waiting | crate::exchange::PendingInput::WaitExecution => {
+            crate::exchange::PendingInput::Waiting
+            | crate::exchange::PendingInput::WaitExecution => {
                 drop(control);
                 return Ok(match self.exchange_owner.input_ready(sink.clone()).await? {
                     crate::exchange::InputReadiness::Started => InputProgress::Started,
@@ -325,10 +338,11 @@ impl SessionController {
         let snapshot = self.coordinator.submissions.snapshot()?;
         // Recover complete submissions without replaying provider work.
         if !snapshot.messages.iter().any(|message| {
-                !snapshot.suspended && message.is_direct_prompt()
-                    && message.delivery() == InputDelivery::Queued && message.reservation().is_none()
-            })
-            && crate::task::command::SessionCommand::approved_revision(&task)?.is_some()
+            !snapshot.suspended
+                && message.is_direct_prompt()
+                && message.delivery() == InputDelivery::Queued
+                && message.reservation().is_none()
+        }) && crate::task::command::SessionCommand::approved_revision(&task)?.is_some()
         {
             task.permit()
                 .validate(self.task_controller.current()?.as_ref())?;

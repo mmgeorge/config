@@ -119,15 +119,26 @@ async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
     let (second, second_result) = runner.launch_owned(second_run, None, None)?;
     assert_ne!(first, second);
     assert_eq!(
-        runner.running_summaries()?["runs"].as_array().unwrap().len(),
+        runner.running_summaries()?["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
     let conflict = MutationReservation::acquire(data.path(), workspace.path()).unwrap_err();
-    assert!(conflict.to_string().contains("repository_busy"), "{conflict}");
+    assert!(
+        conflict.to_string().contains("repository_busy"),
+        "{conflict}"
+    );
     runner.cancel(&second)?;
     let (first_result, second_result) = tokio::join!(first_result, second_result);
     let finished = first_result?.map_err(anyhow::Error::msg)?;
-    assert_eq!(finished.state, CheckState::Passed, "{:?}", finished.commands);
+    assert_eq!(
+        finished.state,
+        CheckState::Passed,
+        "{:?}",
+        finished.commands
+    );
     assert_eq!(
         second_result?.map_err(anyhow::Error::msg)?.state,
         CheckState::Interrupted
@@ -384,10 +395,7 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
         source_identity: "same source snapshot".into(),
     };
     std::fs::write(tool, "replacement tool reporting the same version")?;
-    assert_eq!(
-        evidence.signature,
-        inputs.signature()?
-    );
+    assert_eq!(evidence.signature, inputs.signature()?);
     assert!(!inputs.reusable());
     assert!(evidence.matches_inputs(&inputs.signature()?, &checkpoint)?);
     assert_eq!(run.commands[0].state, CheckState::Passed);

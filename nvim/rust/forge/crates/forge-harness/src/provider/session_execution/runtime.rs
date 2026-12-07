@@ -251,7 +251,10 @@ impl SessionExecutionRegistry {
     }
 
     /// Retire a closing session, collecting its provisional native opening if necessary.
-    pub(crate) async fn retire_for_shutdown(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
+    pub(crate) async fn retire_for_shutdown(
+        &self,
+        owner: &ThreadOwner,
+    ) -> Result<(), ProviderError> {
         let primary = match self.retire(owner, OwnerCloseReason::Shutdown).await {
             Ok(()) => return Ok(()),
             Err(error) => error,

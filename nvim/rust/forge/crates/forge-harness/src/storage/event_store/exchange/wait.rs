@@ -98,8 +98,14 @@ impl Occupancy {
         }
         self.observe_elapsed(elapsed_ms);
         if !was_active {
-            self.active_tools = self.active_tools.checked_add(1).context("too many active tools")?;
-            self.blockers = self.blockers.checked_add(1).context("too many active blockers")?;
+            self.active_tools = self
+                .active_tools
+                .checked_add(1)
+                .context("too many active tools")?;
+            self.blockers = self
+                .blockers
+                .checked_add(1)
+                .context("too many active blockers")?;
             self.tool_started_ms.get_or_insert(elapsed_ms);
             self.blocked_started_ms.get_or_insert(elapsed_ms);
         }
@@ -165,7 +171,10 @@ impl Occupancy {
     fn release_child(&mut self, waiting: bool, elapsed_ms: u64) -> Result<()> {
         self.observe_elapsed(elapsed_ms);
         if waiting {
-            ensure!(self.blockers > self.active_tools, "accepted input has no child occupancy to release");
+            ensure!(
+                self.blockers > self.active_tools,
+                "accepted input has no child occupancy to release"
+            );
             self.blockers -= 1;
             if self.blockers == 0 {
                 crate::exchange::close_activity_interval(
@@ -364,11 +373,19 @@ pub(in crate::storage) fn release_accepted_input_wait(
         "accepted input lost its child wait predecessor"
     );
     if waiting {
-        append(connection, owner, CHILD, now_ms, &WaitChange::Child { waiting: false })?;
+        append(
+            connection,
+            owner,
+            CHILD,
+            now_ms,
+            &WaitChange::Child { waiting: false },
+        )?;
     }
     retained.occupancy.release_child(
         waiting,
-        exchange.elapsed(now_ms).max(exchange.metrics.observed_elapsed_ms),
+        exchange
+            .elapsed(now_ms)
+            .max(exchange.metrics.observed_elapsed_ms),
     )?;
     runtime::retain_clock_observation(connection, owner, now_ms, &retained)
 }
@@ -442,15 +459,17 @@ pub(in crate::storage::event_store) fn approval_decisions(
          AND kind = 'exchange_wait_changed' AND json_extract(details, '$.kind') = 'approval_ended'
          AND event_id <= ?3 ORDER BY event_id",
     )?;
-    let rows = statement.query_map(params![owner.session_id, owner.exchange_id, cutoff], |row| {
-        row.get::<_, String>(0)
-    })?;
+    let rows = statement.query_map(
+        params![owner.session_id, owner.exchange_id, cutoff],
+        |row| row.get::<_, String>(0),
+    )?;
     rows.map(|details| {
         let WaitChange::ApprovalEnded { event } = crate::codec::from_str(&details?)? else {
             anyhow::bail!("retained approval has the wrong wait transition");
         };
         Ok(*event)
-    }).collect()
+    })
+    .collect()
 }
 
 fn latest(

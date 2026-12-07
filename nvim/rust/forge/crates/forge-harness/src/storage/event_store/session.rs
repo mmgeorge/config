@@ -172,7 +172,10 @@ pub(super) enum NativeForkOutcome<'outcome> {
 impl SessionRow {
     /// Capture an independent managed conversation under the root's agent tree.
     pub(super) fn managed_child(root: &Self, agent: &crate::agent::Agent) -> Result<Self> {
-        let selection = agent.selection.as_ref().context("managed child has no provider selection")?;
+        let selection = agent
+            .selection
+            .as_ref()
+            .context("managed child has no provider selection")?;
         let mut settings = root.settings.clone();
         settings.overrides = None;
         settings.application = None;
@@ -355,7 +358,10 @@ impl ForkState {
 /// and the parent's events untouched. The caller authorizes the write and canonicalizes its
 /// workspace before admission.
 pub(super) fn create(transaction: &Connection, session: &SessionRow) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "session creation requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "session creation requires a write transaction"
+    );
     ensure!(!session.deleted, "cannot create a deleted session");
     let mut settings = session.settings.clone();
     let (parent_id, cutoff, state) = if let Some(fork) = &session.fork {
@@ -467,7 +473,10 @@ pub(super) fn set_task(
     task: Option<&Task>,
     now_ms: i64,
 ) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "task updates require a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "task updates require a write transaction"
+    );
     let updated = transaction.execute(
         "UPDATE session SET task = ?2, updated_at_ms = max(updated_at_ms, ?3)
          WHERE id = ?1 AND deleted = 0",
@@ -576,7 +585,10 @@ fn write_settings_member(
     path: &str,
     value: &impl Serialize,
 ) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "settings updates require a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "settings updates require a write transaction"
+    );
     let updated = transaction.execute(
         "UPDATE session SET settings = json_set(settings, ?2, json(?3))
          WHERE id = ?1 AND deleted = 0",
@@ -609,7 +621,10 @@ pub(super) fn publish_fork_cutoff(
     source_thread_id: &str,
     now_ms: i64,
 ) -> Result<i64> {
-    ensure!(!transaction.is_autocommit(), "fork publication requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "fork publication requires a write transaction"
+    );
     let fork = waiting_fork(transaction, id, turn_id)?;
     let (owner, request_event_id, exchange_id) = requested_turn(transaction, turn_id)?;
     let finish = lineage::turn_finish(transaction, turn_id)?
@@ -657,7 +672,10 @@ pub(super) fn fail_pending_fork(
     message: String,
     now_ms: i64,
 ) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "fork failure requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "fork failure requires a write transaction"
+    );
     waiting_fork(transaction, id, turn_id)?;
     let state = ForkState::TurnUnavailable {
         turn_id: turn_id.to_owned(),
@@ -683,7 +701,10 @@ pub(super) fn settle_native_fork(
     outcome: NativeForkOutcome<'_>,
     now_ms: i64,
 ) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "native fork settlement requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "native fork settlement requires a write transaction"
+    );
     let state = get(transaction, id)?.and_then(|session| session.fork?.state);
     ensure!(
         matches!(state,

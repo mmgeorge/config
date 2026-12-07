@@ -486,9 +486,15 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
     "native count page did not reach the status header", { errors = errors })
   MiniTest.expect.equality(state.replica.file[state.replica.inventory.file[1].id].count,
     { { " +1", "ForgeAddRange" }, { " -1", "ForgeDeleteRange" } })
-  local settled_revision
+  local accepted_counts, settled_revision
   local unsubscribe = started.client.document_events_subscribe(state.document, function(event, update)
-    if event == "status.update" and update.phase == "settled" then settled_revision = update.delta.next end
+    if event ~= "status.update" then return end
+    if update.phase == "accepted" then
+      local predicted = update.delta.file[1]
+      accepted_counts = predicted and predicted.stats
+    elseif update.phase == "settled" then
+      settled_revision = update.delta.next
+    end
   end)
   MiniTest.finally(function() pcall(unsubscribe) end)
   local file_row = "Modified [tracked].txt"
@@ -500,8 +506,11 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
   end, "Stage did not settle", { errors = errors })
   MiniTest.expect.equality(vim.trim(repository.run({ "diff", "--cached", "--name-only" })), path)
   MiniTest.expect.equality(state.replica.inventory.file[1] and state.replica.inventory.file[1].section, "staged")
+  local counts = { state = "exact", added = 1, deleted = 1 }
+  MiniTest.expect.equality(accepted_counts, counts)
+  MiniTest.expect.equality(state.replica.inventory.file[1].stats, counts)
   local staged_row = assert(buffer.find_row(state.replica.buffer, "Staged changes (1):"))
-  MiniTest.expect.equality(buffer.find_row(state.replica.buffer, file_row), staged_row + 1)
+  MiniTest.expect.equality(buffer.find_row(state.replica.buffer, file_row .. " +1 -1"), staged_row + 1)
   wait_until(function()
     return stage_timings["status.delivery.host"] and stage_timings["status.delivery.received"] and stage_timings["status.delivery.apply"]
   end, "missing accepted delivery metrics", { errors = errors })
@@ -510,7 +519,7 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
     { received.operation, received.revision, received.wire_bytes, received.frames })
   MiniTest.expect.equality({ applied.operation, applied.revision }, { native.operation, native.revision })
   MiniTest.expect.equality({ native.frames, native.size_probe_us }, { 1, 0 })
-  if whole_section then MiniTest.expect.equality({ native.moved_count, native.file_count }, { 1, 0 }) end
+  if whole_section then MiniTest.expect.equality({ native.moved_count, native.file_count }, { 0, 1 }) end
   assert(native.message_bytes > 0 and native.frame_encode_us >= 0 and native.capacity_wait_us >= 0 and applied.buffer_apply_us >= 0)
 end
 
@@ -520,7 +529,7 @@ T["stage_from_subdirectory"] = function()
 end
 
 -- requires-forge-host
-T["collapsed_section_from_subdirectory_reuses_base_heading"] = function()
+T["collapsed_section_from_subdirectory_keeps_counts"] = function()
   stage_from_subdirectory(false, true)
 end
 
@@ -1314,7 +1323,9 @@ T["linked_merge_shows_the_git_draft_and_preserves_the_hook_message"] = function(
   assert(vim.b.forge_commit_buffer, "merge draft waited for Git")
   assert(not vim.b.ai_commit_generated and not vim.b.forge_ai_commit_populate_started)
   local lines = buffer.lines(vim.api.nvim_get_current_buf())
-  MiniTest.expect.equality(lines, vim.fn.readfile(state.replica.inventory.context.merge.message_path))
+  local prepared = vim.fn.readfile(state.replica.inventory.context.merge.message_path)
+  MiniTest.expect.equality(vim.list_slice(lines, 1, #prepared), prepared)
+  MiniTest.expect.equality(vim.tbl_contains(lines, "#\tnew file:   incoming.txt"), true)
   keymap.invoke("<C-c><C-c>")
   wait_until(function() return vim.trim(git_repository.run(linked, { "log", "-1", "--format=%s" })) == "Hook-authored message" end,
     "submitted merge did not run prepare-commit-msg", { errors = diagnostics, timeout_ms = 4000 })
@@ -1754,6 +1765,18 @@ T["commit_status_reuse"] = function()
   keymap.feed("cc")
   assert(vim.b.forge_commit_buffer and vim.api.nvim_buf_get_name(0):match("COMMIT_EDITMSG$"), "cc did not open the local draft")
   assert(buffer.line(0, 1) == forge_reuse.message, "first editor presentation omitted cached About")
+  local draft = buffer.lines(vim.api.nvim_get_current_buf())
+  local footer = vim.list_slice(draft, 3)
+  MiniTest.expect.equality(vim.tbl_filter(function(line)
+    return not line:find("-name.txt", 1, true)
+  end, footer), {
+    "# Changes to be committed:",
+    "#\tmodified:   tracked.txt",
+    "#",
+    "# Changes not staged for commit:",
+    "#\tdeleted:    deleted.txt",
+    "#\tuntracked:  untracked.txt",
+  })
   assert(generation_calls == 1 and comparison_calls == 0 and #held == 0, "opening editor performed generation or validation")
   assert(vim.wo.winbar:find("<C-a>", 1, true) and vim.wo.winbar:find("regenerate staged", 1, true), "regeneration help is missing")
   for _, mode in ipairs({ "n", "i" }) do
@@ -1765,6 +1788,7 @@ T["commit_status_reuse"] = function()
   assert(buffer.line(0, 1):find("Generating with ", 1, true), "regeneration omitted progress")
   held[1]()
   assert(buffer.line(0, 1) == "refactor: describe staged fixture", "Ctrl-A did not replace the message")
+  MiniTest.expect.equality(vim.list_slice(buffer.lines(vim.api.nvim_get_current_buf()), 3), footer)
   keymap.invoke("q")
   assert(vim.api.nvim_get_current_buf() == state.replica.buffer, "abort did not restore Status")
   require("forge.status").close(state)
@@ -1810,12 +1834,23 @@ T["commit_accept_preserves_status_tab"] = function()
   local refreshed
   require("forge.status").refresh(state, function(success) refreshed = success end)
   wait_until(function() return refreshed and buffer.find_row(state.replica.buffer, "next.txt") end, "missing next file")
+  local client = require("forge.client")
+  local request = client.request
+  local submitted
+  stub(client, "request", function(spec, ...)
+    if spec.method == "repository.status.document" and spec.params.operation == "commit" then
+      submitted = spec.params.message
+    end
+    return request(spec, ...)
+  end)
   keymap.invoke("cc")
   assert(vim.b.forge_commit_buffer, "cc waited for Git instead of opening the draft")
   assert(not vim.uv.fs_stat(repository.path .. "/.git/commit-started"))
+  vim.api.nvim_buf_set_lines(0, 1, 1, false, { "", "A body added after opening the draft." })
   keymap.invoke("<C-c><C-c>")
   MiniTest.expect.equality(vim.api.nvim_win_get_buf(status_window), state.replica.buffer)
   wait_until(function() return vim.uv.fs_stat(repository.path .. "/.git/commit-started") end, "Git never ran the hook")
+  MiniTest.expect.equality(submitted, "test: preserve the Status tab\n\nA body added after opening the draft.")
   vim.api.nvim_win_set_cursor(status_window, { assert(buffer.find_row(state.replica.buffer, "next.txt")), 0 })
   keymap.invoke("S")
   vim.fn.writefile({}, repository.path .. "/.git/commit-release")

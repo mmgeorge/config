@@ -82,7 +82,10 @@ impl ProviderPermissionContext {
     }
 
     /// Attach the root foreground's permission settlement tracker before callbacks bind.
-    pub(crate) fn track_tool_work(mut self, watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>) -> Self {
+    pub(crate) fn track_tool_work(
+        mut self,
+        watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
+    ) -> Self {
         self.tool_watchdog = watchdog;
         self
     }
@@ -250,8 +253,6 @@ impl ProviderPermissionContext {
 
 #[async_trait]
 impl ProviderPermissions for ProviderPermissionContext {
-
-
     async fn before_tool(
         &self,
         scope: &forge_provider_api::InvocationScope,
@@ -320,8 +321,18 @@ impl ProviderPermissionContext {
         let mut call = match self.tool_watchdog.as_ref() {
             Some(watchdog) => match watchdog.permission_call(scope, &request.subject) {
                 Ok(Some(call)) => Some(call),
-                Ok(None) => return Denial::unavailable("Harness is changing write scope. Retry on the resumed turn.").response(None),
-                Err(error) => return Denial::unavailable(format!("Harness could not admit this permission request: {error}")).response(None),
+                Ok(None) => {
+                    return Denial::unavailable(
+                        "Harness is changing write scope. Retry on the resumed turn.",
+                    )
+                    .response(None);
+                }
+                Err(error) => {
+                    return Denial::unavailable(format!(
+                        "Harness could not admit this permission request: {error}"
+                    ))
+                    .response(None);
+                }
             },
             None => None,
         };
@@ -344,7 +355,9 @@ impl ProviderPermissionContext {
                 response
             }
         };
-        if matches!(response, PermissionResponse::Allow) && let Some(call) = &mut call {
+        if matches!(response, PermissionResponse::Allow)
+            && let Some(call) = &mut call
+        {
             call.allow();
         }
         response

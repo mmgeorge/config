@@ -63,9 +63,16 @@ pub(crate) fn timeout_notice_for(
     call: Option<&crate::turn::ToolCall>,
     record: &crate::provider::tool_timeout::ToolTimeoutRecord,
 ) -> String {
-    let title = call.map_or_else(|| record.title.clone(), |call| {
-        super::transcript::tool_display_title(&call.kind, &call.title, call.command_shell.as_deref())
-    });
+    let title = call.map_or_else(
+        || record.title.clone(),
+        |call| {
+            super::transcript::tool_display_title(
+                &call.kind,
+                &call.title,
+                call.command_shell.as_deref(),
+            )
+        },
+    );
     format!(
         "Stopped: `{title}` exceeded its {} tool timeout.",
         record.timeout_label()
@@ -82,10 +89,17 @@ pub(super) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Optio
     if let Some(record) = timed_out(exchange, call) {
         return Some(timeout_line(record));
     }
-    if let Some(line) = exchange.approval_resolution.iter()
-        .filter(|event| matches_item(
-            event, &call.turn.provider().thread_id, call.turn.provider().turn_id.as_str(), &call.tool.id,
-        ))
+    if let Some(line) = exchange
+        .approval_resolution
+        .iter()
+        .filter(|event| {
+            matches_item(
+                event,
+                &call.turn.provider().thread_id,
+                call.turn.provider().turn_id.as_str(),
+                &call.tool.id,
+            )
+        })
         .find_map(approval_line)
     {
         return Some(line);
@@ -111,7 +125,10 @@ pub(super) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Optio
 
 /// Describe how the watchdog ended the tool in the expanded row.
 pub(crate) fn timeout_line(record: &crate::provider::tool_timeout::ToolTimeoutRecord) -> String {
-    format!("Failed: timed out after {}; execution stopped.", record.timeout_label())
+    format!(
+        "Failed: timed out after {}; execution stopped.",
+        record.timeout_label()
+    )
 }
 
 /// Match an approval by native item within the invocation that requested it.
@@ -134,21 +151,24 @@ pub(crate) fn matches_item(
 pub(crate) fn approval_line(event: &PermissionApprovalEvent) -> Option<String> {
     match event {
         PermissionApprovalEvent::Resolved(resolution) => {
-            resolution.targets.iter().find_map(|target| match &target.decision {
-                PermissionDecision::Deny { reason, .. } => {
-                    let label = match target.source {
-                        ApprovalDecisionSource::User => "Rejected by user",
-                        ApprovalDecisionSource::SavedPolicy => "Denied by Harness policy",
-                        ApprovalDecisionSource::ApprovalMode => "Denied by approval mode",
-                        ApprovalDecisionSource::Timeout => "Approval timed out",
-                    };
-                    Some(format!("{label}: {}", reason.as_str()))
-                }
-                PermissionDecision::TimedOut => {
-                    Some("Approval timed out; automatically rejected.".into())
-                }
-                PermissionDecision::Allow { .. } => None,
-            })
+            resolution
+                .targets
+                .iter()
+                .find_map(|target| match &target.decision {
+                    PermissionDecision::Deny { reason, .. } => {
+                        let label = match target.source {
+                            ApprovalDecisionSource::User => "Rejected by user",
+                            ApprovalDecisionSource::SavedPolicy => "Denied by Harness policy",
+                            ApprovalDecisionSource::ApprovalMode => "Denied by approval mode",
+                            ApprovalDecisionSource::Timeout => "Approval timed out",
+                        };
+                        Some(format!("{label}: {}", reason.as_str()))
+                    }
+                    PermissionDecision::TimedOut => {
+                        Some("Approval timed out; automatically rejected.".into())
+                    }
+                    PermissionDecision::Allow { .. } => None,
+                })
         }
         PermissionApprovalEvent::Cancelled(cancellation) => {
             Some(cancellation_line(&cancellation.reason).into())

@@ -841,7 +841,9 @@ async fn acceptance_reports_stale_review_paths() -> Result<()> {
     let paths = json!(["src/change.rs"]);
     assert_eq!(stale["result"]["paths"], paths, "{stale}");
 
-    fixture.dispatch(22, "session.plan.accept", selection).await?;
+    fixture
+        .dispatch(22, "session.plan.accept", selection)
+        .await?;
     let refused = fixture.response(22).await?;
     assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
     assert_eq!(refused["error"]["data"]["paths"], paths, "{refused}");
@@ -1064,20 +1066,37 @@ async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     let store = fixture.store()?;
-    let exchange = store.latest_exchange(&fixture.session_id)?
+    let exchange = store
+        .latest_exchange(&fixture.session_id)?
         .context("the submitting exchange is missing")?;
-    assert!(exchange.node_list.iter().any(|node| matches!(
-        node,
-        crate::exchange::ExchangeNode::ArtifactChange { change }
-            if change.path == plan.working_path && !change.revision_request
-    )), "reopened exchange omitted the submitted artifact");
-    fixture.dispatch(20, "session.preview", json!({"session_id": fixture.session_id})).await?;
+    assert!(
+        exchange.node_list.iter().any(|node| matches!(
+            node,
+            crate::exchange::ExchangeNode::ArtifactChange { change }
+                if change.path == plan.working_path && !change.revision_request
+        )),
+        "reopened exchange omitted the submitted artifact"
+    );
+    fixture
+        .dispatch(
+            20,
+            "session.preview",
+            json!({"session_id": fixture.session_id}),
+        )
+        .await?;
     let response = fixture.response(20).await?;
-    let lines = response["result"]["lines"].as_array()
+    let lines = response["result"]["lines"]
+        .as_array()
         .with_context(|| format!("preview failed: {response}"))?;
-    assert_eq!(lines.iter().filter_map(Value::as_str).filter(|line|
-        line.contains("Plan submitted") && line.contains("revision 1")
-    ).count(), 1, "saved preview must show the submitted revision once: {lines:?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|line| line.contains("Plan submitted") && line.contains("revision 1"))
+            .count(),
+        1,
+        "saved preview must show the submitted revision once: {lines:?}"
+    );
     fixture.finish().await
 }
 
@@ -1087,13 +1106,29 @@ async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
 async fn abrupt_close_keeps_a_plan_in_review_waiting() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     fixture.plan_in_review().await?;
-    let owner = fixture.controller.exchange_task.lock().await.take()
+    let owner = fixture
+        .controller
+        .exchange_task
+        .lock()
+        .await
+        .take()
         .context("planning session has no exchange owner")?;
     owner.abort();
     assert!(owner.await.is_err_and(|error| error.is_cancelled()));
-    fixture.controller.input_stopping.store(true, std::sync::atomic::Ordering::Release);
-    fixture.controller.coordinator.submissions.changed.notify_one();
-    fixture.controller.stop_session_tasks("before replacement recovery").await?;
+    fixture
+        .controller
+        .input_stopping
+        .store(true, std::sync::atomic::Ordering::Release);
+    fixture
+        .controller
+        .coordinator
+        .submissions
+        .changed
+        .notify_one();
+    fixture
+        .controller
+        .stop_session_tasks("before replacement recovery")
+        .await?;
     fixture.controller.broker.lock().await.release_lease()?;
 
     {
@@ -1843,7 +1878,9 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
         "the live transcript omitted the submission: {rows:#?}"
     );
     assert_eq!(
-        rows.iter().filter(|row| row.contains("Plan revision requested:")).count(),
+        rows.iter()
+            .filter(|row| row.contains("Plan revision requested:"))
+            .count(),
         1,
         "the live transcript must show one opening review decision: {rows:#?}"
     );
@@ -2001,47 +2038,67 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
 #[tokio::test]
 async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()> {
     use crate::buffer::session::PresentationRequest;
-    use forge_buffer::{identity::{DocumentId, ViewId}, node::NodeKind, patch::BufferSnapshot};
+    use forge_buffer::{
+        identity::{DocumentId, ViewId},
+        node::NodeKind,
+        patch::BufferSnapshot,
+    };
 
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     let opened_activity = if fixture.store()?.uses_event_history() {
-        fixture.settled("closed plan submission", |fixture| {
-            let store = fixture.store()?;
-            let Some(exchange) = store.latest_exchange(&fixture.session_id)? else {
-                return Ok(false);
-            };
-            store.has_exchange_summary(&fixture.session_id, &exchange.id)
-        }).await?;
+        fixture
+            .settled("closed plan submission", |fixture| {
+                let store = fixture.store()?;
+                let Some(exchange) = store.latest_exchange(&fixture.session_id)? else {
+                    return Ok(false);
+                };
+                store.has_exchange_summary(&fixture.session_id, &exchange.id)
+            })
+            .await?;
         let store = fixture.store()?;
-        let exchange = store.latest_exchange(&fixture.session_id)?
+        let exchange = store
+            .latest_exchange(&fixture.session_id)?
             .context("missing closed planning exchange")?;
         let document = DocumentId("acceptance-refresh".into());
         let view = ViewId("acceptance-refresh-view".into());
         let width = forge_buffer::width::WidthProfile::default();
-        let opened = fixture.service.document(
-            Some(fixture.session_id.clone()),
-            PresentationRequest::Open {
-                document: document.clone(), view: view.clone(), width: width.clone(),
-            },
-            &fixture.sink,
-        ).await?;
+        let opened = fixture
+            .service
+            .document(
+                Some(fixture.session_id.clone()),
+                PresentationRequest::Open {
+                    document: document.clone(),
+                    view: view.clone(),
+                    width: width.clone(),
+                },
+                &fixture.sink,
+            )
+            .await?;
         let snapshot: BufferSnapshot = serde_json::from_value(opened["transcript"].clone())?;
-        let activity = snapshot.block.iter().find_map(|block| {
-            block.metadata.node.as_ref().filter(|node| {
-                node.kind == NodeKind::Exchange
-                    && block.metadata.transcript_exchange.as_deref() == Some(exchange.id.as_str())
+        let activity = snapshot
+            .block
+            .iter()
+            .find_map(|block| {
+                block.metadata.node.as_ref().filter(|node| {
+                    node.kind == NodeKind::Exchange
+                        && block.metadata.transcript_exchange.as_deref()
+                            == Some(exchange.id.as_str())
+                })
             })
-        }).context("missing closed planning activity")?;
-        fixture.service.document(
-            Some(fixture.session_id.clone()),
-            serde_json::from_value(json!({
-                "operation":"node", "document":document, "view":view, "sequence":1,
-                "node":activity.id.0, "generation":activity.generation,
-                "action":"set_expansion", "expanded":true, "rows":1, "width":width,
-            }))?,
-            &fixture.sink,
-        ).await?;
+            .context("missing closed planning activity")?;
+        fixture
+            .service
+            .document(
+                Some(fixture.session_id.clone()),
+                serde_json::from_value(json!({
+                    "operation":"node", "document":document, "view":view, "sequence":1,
+                    "node":activity.id.0, "generation":activity.generation,
+                    "action":"set_expansion", "expanded":true, "rows":1, "width":width,
+                }))?,
+                &fixture.sink,
+            )
+            .await?;
         Some((document, exchange.id))
     } else {
         None
@@ -2056,22 +2113,39 @@ async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()
                 .load_plan(&plan.id)?
                 .is_some_and(|plan| plan.state == crate::plan::PlanState::Accepted)
                 && fixture.entered_execution_rows()? == 1
-                && fixture.controller.task_controller.current()?.is_none_or(|task| {
-                    task.next_action() != crate::task::TaskNextAction::Model
-                })
+                && fixture
+                    .controller
+                    .task_controller
+                    .current()?
+                    .is_none_or(|task| task.next_action() != crate::task::TaskNextAction::Model)
                 && store
                     .latest_exchange(&fixture.session_id)?
                     .is_some_and(|exchange| exchange.ordinal > 1 && exchange.is_finished()))
         })
         .await?;
     if let Some((document, exchange_id)) = opened_activity {
-        let snapshot = fixture.controller.presentation.lock().unwrap().snapshot(&document)?;
-        let notice_owners = snapshot.block.iter()
-            .filter(|block| block.text.rows().any(|row| row.contains("Approved plan entered execution")))
+        let snapshot = fixture
+            .controller
+            .presentation
+            .lock()
+            .unwrap()
+            .snapshot(&document)?;
+        let notice_owners = snapshot
+            .block
+            .iter()
+            .filter(|block| {
+                block
+                    .text
+                    .rows()
+                    .any(|row| row.contains("Approved plan entered execution"))
+            })
             .map(|block| block.metadata.transcript_exchange.as_deref())
             .collect::<Vec<_>>();
-        assert_eq!(notice_owners, [Some(exchange_id.as_str())],
-            "the open transcript should show one committed acceptance for the planning exchange");
+        assert_eq!(
+            notice_owners,
+            [Some(exchange_id.as_str())],
+            "the open transcript should show one committed acceptance for the planning exchange"
+        );
     }
     let start = fixture
         .store()?
@@ -2137,7 +2211,10 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
         TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
     };
     let fixture = ReviewFixture::open(true).await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     let plan = fixture.plan_in_review().await?;
     let control = fixture
         .controller
@@ -2187,14 +2264,17 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
     fixture
         .settled_while_running("the revision that ran again", |fixture| {
             let latest = fixture.store()?.latest_exchange(&fixture.session_id)?;
-            if latest.as_ref().is_some_and(|exchange| {
-                exchange.state() == crate::exchange::ExchangeState::Failed
-            }) {
+            if latest
+                .as_ref()
+                .is_some_and(|exchange| exchange.state() == crate::exchange::ExchangeState::Failed)
+            {
                 let failure = fixture.trace_events("exchange.configuration.effect_failed");
                 anyhow::bail!("compaction replacement failed: {failure:#?}");
             }
-            Ok(fixture.controller.coordinator.execution.available_permits() == 1
-                && latest.is_some_and(|exchange| exchange.turn.len() > 1))
+            Ok(
+                fixture.controller.coordinator.execution.available_permits() == 1
+                    && latest.is_some_and(|exchange| exchange.turn.len() > 1),
+            )
         })
         .await?;
     let turns = fixture.submitted_turns()?;
@@ -2494,11 +2574,15 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
             .list_plan_lifecycle(&fixture.session_id)?
             .into_iter()
             .filter(|event| {
-                event.plan_id == plan.id && event.model_revision == 2
+                event.plan_id == plan.id
+                    && event.model_revision == 2
                     && event.kind == crate::plan::PlanLifecycleKind::Accepted
             })
             .count();
-        assert_eq!(decision_count, 1, "the automatic amendment decision was not committed");
+        assert_eq!(
+            decision_count, 1,
+            "the automatic amendment decision was not committed"
+        );
     }
     let accepted = store.load_plan(&plan.id)?.context("plan missing")?;
     assert_eq!(accepted.accepted_revision, Some(2));
@@ -2510,7 +2594,12 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
     let entry = task.entry.as_ref().context("accepted entry missing")?;
     assert_eq!(entry.delivery, crate::task::TaskInputDelivery::Pending);
     let queue = fixture.controller.coordinator.submissions.snapshot()?;
-    assert!(queue.messages.iter().all(|message| message.id != entry.id.as_str()));
+    assert!(
+        queue
+            .messages
+            .iter()
+            .all(|message| message.id != entry.id.as_str())
+    );
     control
         .dispatch(
             &fixture.session_id,
@@ -2682,14 +2771,25 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
             Ok(fixture.task()?.status() == crate::task::TaskStatus::Waiting)
         })
         .await?;
-    let review_exchange = fixture.store()?.latest_exchange(&fixture.session_id)?
+    let review_exchange = fixture
+        .store()?
+        .latest_exchange(&fixture.session_id)?
         .context("amendment has no originating exchange")?;
-    fixture.dispatch(25, "session.preview", json!({"session_id":fixture.session_id})).await?;
+    fixture
+        .dispatch(
+            25,
+            "session.preview",
+            json!({"session_id":fixture.session_id}),
+        )
+        .await?;
     let preview = fixture.response(25).await?;
-    let lines = preview["result"]["lines"].as_array()
+    let lines = preview["result"]["lines"]
+        .as_array()
         .with_context(|| format!("preview failed: {preview}"))?;
     assert!(
-        lines.iter().filter_map(Value::as_str)
+        lines
+            .iter()
+            .filter_map(Value::as_str)
             .any(|line| line.contains("Plan revision requested · revision 2")),
         "the saved preview omitted the amendment heading: {lines:?}"
     );
@@ -2726,7 +2826,9 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         crate::plan::PlanExecutionState::Complete
     );
     assert_eq!(completed[0].revision, 1);
-    let resumed = fixture.store()?.latest_exchange(&fixture.session_id)?
+    let resumed = fixture
+        .store()?
+        .latest_exchange(&fixture.session_id)?
         .context("amendment continuation disappeared")?;
     assert_eq!(resumed.id, review_exchange.id);
     assert!(resumed.turn.len() > review_exchange.turn.len());
@@ -2910,7 +3012,12 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     let mut plan = crate::plan::test_fixture("review", "Review multiple files.");
     let mut design = crate::plan::DeclarationDesign::scratch(
         ["a", "b", "c"]
-            .map(|name| (format!("{name}.rs"), format!("pub fn {name}();\npub fn more_{name}();\n")))
+            .map(|name| {
+                (
+                    format!("{name}.rs"),
+                    format!("pub fn {name}();\npub fn more_{name}();\n"),
+                )
+            })
             .into(),
     )?;
     design.document.objective = "Review multiple files.".into();
@@ -2961,21 +3068,32 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     assert_eq!(viewed, [&headings[0].id, &headings[1].id]);
     // A Visual U on a single changed line splits only that file, even after reopening.
     let file = &headings[0].id.0;
-    let changed: Vec<_> = reopened.block.iter().filter(|b| b.metadata.change_scope.as_ref().is_some_and(|s|
-        &s.file==file && matches!(s.target,forge_buffer::change::ChangeTarget::Line{..}))).collect();
+    let changed: Vec<_> = reopened
+        .block
+        .iter()
+        .filter(|b| {
+            b.metadata.change_scope.as_ref().is_some_and(|s| {
+                &s.file == file
+                    && matches!(s.target, forge_buffer::change::ChangeTarget::Line { .. })
+            })
+        })
+        .collect();
     assert!(changed.len() >= 2);
     let block = changed[0];
     let request = serde_json::from_value(json!({"operation":"plan_action",
         "input":{"document":"reopened","revision":reopened.revision,"view":"view","sequence":1,
         "action":"unviewed","block":block.id,"position":{"row":0,"column":0},"target":block.metadata.target.first().map(|t| &t.id)},
         "selected_blocks":[block.id]}))?;
-    store.insert(open("reopened")?,store.admit(reopened.document.clone())?)?;
-    fixture.service.document(Some(fixture.session_id.clone()),request,&fixture.sink).await?;
-    let split=open("partial")?.snapshot();
-    let index=|id:&str| split.block.iter().position(|b| b.id.0==id).unwrap();
-    let boundary=index("plan:section:changes:viewed");
-    assert!(index(&changed[0].id.0)<boundary && index(&changed[1].id.0)>boundary);
-    assert!(index(file)<boundary && index(&format!("{file}:review-viewed"))>boundary);
+    store.insert(open("reopened")?, store.admit(reopened.document.clone())?)?;
+    fixture
+        .service
+        .document(Some(fixture.session_id.clone()), request, &fixture.sink)
+        .await?;
+    let split = open("partial")?.snapshot();
+    let index = |id: &str| split.block.iter().position(|b| b.id.0 == id).unwrap();
+    let boundary = index("plan:section:changes:viewed");
+    assert!(index(&changed[0].id.0) < boundary && index(&changed[1].id.0) > boundary);
+    assert!(index(file) < boundary && index(&format!("{file}:review-viewed")) > boundary);
     fixture.finish().await
 }
 

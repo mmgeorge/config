@@ -37,7 +37,10 @@ pub(in crate::storage) fn resume_clock(
     previous: &crate::exchange::ExchangeResumePredecessor<'_>,
 ) -> Result<()> {
     let before = super::super::encode(&StoredClock {
-        tool: ToolClock { clock: previous.clock, ..exchange.tool_clock() },
+        tool: ToolClock {
+            clock: previous.clock,
+            ..exchange.tool_clock()
+        },
         cancellation_requested: exchange.cancellation_requested,
         collection: previous.collection,
     })?;
@@ -119,12 +122,18 @@ pub(super) fn verify_settlement_predecessor(
           AND json_extract(payload,'$.active_tools')=?3 AND json_extract(payload,'$.blockers')=?4
           AND json_extract(payload,'$.observed_elapsed_ms')<=?5)",
         params![
-            exchange.id, clock, i64::try_from(active_tools)?, i64::try_from(blockers)?,
+            exchange.id,
+            clock,
+            i64::try_from(active_tools)?,
+            i64::try_from(blockers)?,
             i64::try_from(exchange.metrics.observed_elapsed_ms)?,
         ],
         |row| row.get(0),
     )?;
-    ensure!(current, "exchange settlement lost its durable timing predecessor");
+    ensure!(
+        current,
+        "exchange settlement lost its durable timing predecessor"
+    );
     Ok(())
 }
 
@@ -136,11 +145,13 @@ pub(super) fn verify_wait_predecessor(
     previous_blockers: usize,
     previous_occupancy: Option<(u64, Option<u64>)>,
 ) -> Result<()> {
-    let (clock, payload): (String, String) = connection.query_row(
-        "SELECT clock,payload FROM exchange_tool_timing WHERE exchange_id=?1",
-        [&exchange.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).context("wait transition has no durable timing")?;
+    let (clock, payload): (String, String) = connection
+        .query_row(
+            "SELECT clock,payload FROM exchange_tool_timing WHERE exchange_id=?1",
+            [&exchange.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("wait transition has no durable timing")?;
     let previous: StoredClock = serde_json::from_str(&clock)?;
     let timing: Timing = serde_json::from_str(&payload)?;
     let next = exchange.tool_clock();

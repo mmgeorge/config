@@ -33,7 +33,9 @@ impl ProviderCatalogRequest {
     /// Capture the validated owner for an asynchronous capability inspection.
     pub(crate) fn inspection_owner(&self) -> Result<super::ThreadOwner, super::ProviderError> {
         self.owner().map_err(|_| {
-            use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
+            use forge_provider_api::error::{
+                ProviderFailure, ProviderFailureKind, ProviderOperation,
+            };
             super::ProviderError::Failure(ProviderFailure::new(
                 ProviderOperation::Inspect,
                 ProviderFailureKind::Rejected,
@@ -187,7 +189,9 @@ impl ProviderInput {
         questions: forge_provider_api::forge::PendingQuestions,
     ) -> Self {
         if self.turn().open_questions() != (!questions.questions.is_empty()).then_some(&questions) {
-            Arc::make_mut(&mut self.0).turn.set_open_questions(questions);
+            Arc::make_mut(&mut self.0)
+                .turn
+                .set_open_questions(questions);
         }
         self
     }
@@ -200,7 +204,9 @@ impl ProviderInput {
         let ProviderInputContent { turn, attachments } = Arc::unwrap_or_clone(self.0);
         Self(Arc::new(ProviderInputContent {
             turn: turn
-                .retype_user_message(|input| forge_provider_api::forge::TurnKind::PlanDiscussion { input })
+                .retype_user_message(
+                    |input| forge_provider_api::forge::TurnKind::PlanDiscussion { input },
+                )
                 .with_pending_review(review),
             attachments,
         }))
@@ -213,7 +219,9 @@ impl ProviderInput {
 
     /// Carry outstanding user steers with the replacement request, not as new timeline inputs.
     pub(crate) fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
-        Arc::make_mut(&mut self.0).turn.set_restarted_steering(messages);
+        Arc::make_mut(&mut self.0)
+            .turn
+            .set_restarted_steering(messages);
     }
 
     /// Report settled child results with this input.

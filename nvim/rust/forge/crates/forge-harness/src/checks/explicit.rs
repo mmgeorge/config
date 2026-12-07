@@ -254,9 +254,10 @@ impl ScopeBinding for Selector {
             Self::Case(CaseAddress::Ids { ids }) => {
                 BTreeMap::from([("{ids}", ids.iter().map(String::as_str).collect())])
             }
-            Self::Case(CaseAddress::InFile { path, name }) => {
-                BTreeMap::from([("{path}", vec![path.as_str()]), ("{name}", vec![name.as_str()])])
-            }
+            Self::Case(CaseAddress::InFile { path, name }) => BTreeMap::from([
+                ("{path}", vec![path.as_str()]),
+                ("{name}", vec![name.as_str()]),
+            ]),
         }
     }
 
@@ -281,7 +282,10 @@ impl ScopeBinding for Selector {
                     }
                     selected.push(TestItemId::try_from(id.clone())?);
                 }
-                return Ok(TestSelection { ids: selected, affected: Vec::new() });
+                return Ok(TestSelection {
+                    ids: selected,
+                    affected: Vec::new(),
+                });
             }
             Self::Filter { .. } | Self::File { .. } | Self::Case(CaseAddress::InFile { .. }) => {
                 return Err(AdapterError::Selection(
@@ -551,7 +555,8 @@ impl Mappings {
                 mapping.selector
             );
             ensure!(
-                category == CheckCategory::Test || !matches!(mapping.selector, SelectorType::Case | SelectorType::Filter),
+                category == CheckCategory::Test
+                    || !matches!(mapping.selector, SelectorType::Case | SelectorType::Filter),
                 "case and filter require a test command"
             );
             mapping.validate()?;
@@ -597,7 +602,12 @@ impl Mapping {
             SelectorType::File => placeholders == BTreeSet::from(["{path}"]),
             SelectorType::Package => placeholders == BTreeSet::from(["{package}"]),
             SelectorType::Filter => {
-                nonblank(self.description.as_deref().context("filter requires a description of what it matches")?, "filter description")?;
+                nonblank(
+                    self.description
+                        .as_deref()
+                        .context("filter requires a description of what it matches")?,
+                    "filter description",
+                )?;
                 placeholders == BTreeSet::from(["{filter}"])
             }
             SelectorType::Case => {
@@ -775,15 +785,29 @@ mod tests {
         let info = definition.capabilities();
         assert_eq!(info["run"][3]["description"], "Match spec paths.");
         let args = |select| -> Result<_> {
-            let request = serde_json::from_value(json!({"check":"tests","operation":"run","select":select}))?;
-            Ok(definition.bind(Path::new("."), &request)?.unwrap().args.unwrap())
+            let request =
+                serde_json::from_value(json!({"check":"tests","operation":"run","select":select}))?;
+            Ok(definition
+                .bind(Path::new("."), &request)?
+                .unwrap()
+                .args
+                .unwrap())
         };
-        assert_eq!(args(json!({"type":"case","ids":["a test","b"]}))?, ["a test","b"]);
-        assert_eq!(args(json!({"type":"filter","filter":"some path"}))?, ["--filter","some path"]);
+        assert_eq!(
+            args(json!({"type":"case","ids":["a test","b"]}))?,
+            ["a test", "b"]
+        );
+        assert_eq!(
+            args(json!({"type":"filter","filter":"some path"}))?,
+            ["--filter", "some path"]
+        );
         assert!(args(json!({"type":"case","ids":[]})).is_err());
         assert!(args(json!({"type":"filter","filter":"  "})).is_err());
         let mut missing = declaration;
-        missing["checks"][0]["command"]["run"]["select"][3].as_object_mut().unwrap().remove("description");
+        missing["checks"][0]["command"]["run"]["select"][3]
+            .as_object_mut()
+            .unwrap()
+            .remove("description");
         assert!(definitions(&missing).is_err());
         Ok(())
     }

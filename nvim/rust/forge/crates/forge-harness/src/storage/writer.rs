@@ -292,7 +292,8 @@ impl HistoryWriter {
 
     fn for_version(root: &Path, version: u32) -> Result<Self> {
         anyhow::ensure!(
-            version == super::state::VERSION || version == super::event_store::HISTORY_SCHEMA.version,
+            version == super::state::VERSION
+                || version == super::event_store::HISTORY_SCHEMA.version,
             "no writer for history version {version}"
         );
         std::fs::create_dir_all(root)
@@ -582,7 +583,9 @@ impl HistoryWriter {
 
     /// Wake commit subscribers after a direct transaction returned success.
     pub(super) fn publish_commit(&self) {
-        self.shared().committed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        self.shared()
+            .committed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 }
 
@@ -753,7 +756,9 @@ fn run_batch(
         );
     } else {
         if changed {
-            shared.committed.send_modify(|revision| *revision = revision.wrapping_add(1));
+            shared
+                .committed
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
         for settle in awaiting {
             settle(Ok(()));

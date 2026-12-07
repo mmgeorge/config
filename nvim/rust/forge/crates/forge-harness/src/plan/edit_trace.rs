@@ -82,10 +82,7 @@ impl PlanEditStage {
         }
         self.payload["status"] = json!("completed");
         if let Value::Object(details) = details {
-            self.payload
-                .as_object_mut()
-                .unwrap()
-                .extend(details);
+            self.payload.as_object_mut().unwrap().extend(details);
         }
         self.completed = true;
     }

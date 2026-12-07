@@ -197,18 +197,35 @@ impl QuestionEvents {
 
 impl ExchangeOwner {
     /// Read an admitted command directly so a control request can capture its current target.
-    pub(crate) fn retained_command(&self, id: &CommandId) -> Result<Option<super::journal::CommandRecord>, CommandJournalError> {
-        let journal = self.intake.journal.lock().map_err(|_| CommandJournalError::CoreUnavailable)?;
-        journal.as_ref().map_or_else(|| Ok(None), |journal| journal.lookup(id))
+    pub(crate) fn retained_command(
+        &self,
+        id: &CommandId,
+    ) -> Result<Option<super::journal::CommandRecord>, CommandJournalError> {
+        let journal = self
+            .intake
+            .journal
+            .lock()
+            .map_err(|_| CommandJournalError::CoreUnavailable)?;
+        journal
+            .as_ref()
+            .map_or_else(|| Ok(None), |journal| journal.lookup(id))
     }
 
     /// Read composer submits that the owner has admitted and still needs to apply.
-    pub(crate) fn admitted_prompts(&self) -> Result<Vec<super::command::AdmittedPrompt>, CommandJournalError> {
+    pub(crate) fn admitted_prompts(
+        &self,
+    ) -> Result<Vec<super::command::AdmittedPrompt>, CommandJournalError> {
         if !matches!(*self.intake.availability.borrow(), QueueAvailability::Open) {
             return Ok(Vec::new());
         }
-        let journal = self.intake.journal.lock().map_err(|_| CommandJournalError::CoreUnavailable)?;
-        journal.as_ref().map_or_else(|| Ok(Vec::new()), CommandJournal::admitted_prompts)
+        let journal = self
+            .intake
+            .journal
+            .lock()
+            .map_err(|_| CommandJournalError::CoreUnavailable)?;
+        journal
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), CommandJournal::admitted_prompts)
     }
 
     /// Settle initialization through the owner and attach output for either outcome.

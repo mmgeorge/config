@@ -123,7 +123,9 @@ impl SteeringDispatchTarget {
 }
 
 enum InputDestination {
-    Foreground { check_owner: Option<crate::provider::ExchangeId> },
+    Foreground {
+        check_owner: Option<crate::provider::ExchangeId>,
+    },
     Steering {
         target: SteeringDispatchTarget,
         order: Option<OwnedSemaphorePermit>,
@@ -174,22 +176,35 @@ pub(super) struct InputDeliveryRun {
 impl InputDeliveryRun {
     pub(super) fn direct_task(&self) -> bool {
         self.message.route().is_none()
-            && matches!(self.message.purpose, crate::input::InputPurpose::TaskEntry { .. }
-                | crate::input::InputPurpose::TaskContinuation { .. })
+            && matches!(
+                self.message.purpose,
+                crate::input::InputPurpose::TaskEntry { .. }
+                    | crate::input::InputPurpose::TaskContinuation { .. }
+            )
     }
 
     fn direct_source(&self) -> bool {
         self.direct_task()
             || self.message.route().is_none()
-                && matches!(self.message.purpose, crate::input::InputPurpose::QuestionContinuation { .. }
-                    | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
-                    | crate::input::InputPurpose::Clarification { .. }
-                    | crate::input::InputPurpose::Question { .. })
+                && matches!(
+                    self.message.purpose,
+                    crate::input::InputPurpose::QuestionContinuation { .. }
+                        | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
+                        | crate::input::InputPurpose::Clarification { .. }
+                        | crate::input::InputPurpose::Question { .. }
+                )
     }
 
-    pub(super) fn fail_direct_source(&self, services: &OwnerServices) -> Result<(), super::input_receipts::InputReceiptError> {
+    pub(super) fn fail_direct_source(
+        &self,
+        services: &OwnerServices,
+    ) -> Result<(), super::input_receipts::InputReceiptError> {
         if self.direct_source() {
-            super::input_receipts::fail_direct_source(services, &self.message.purpose, self.input.id.as_str())?;
+            super::input_receipts::fail_direct_source(
+                services,
+                &self.message.purpose,
+                self.input.id.as_str(),
+            )?;
         }
         Ok(())
     }
@@ -460,7 +475,9 @@ impl InputDeliveryRun {
                         self.collect(children, services);
                         Ok(InputDeliveryProgress::waiting())
                     }
-                    SettingsProgress::WriteScope => unreachable!("queued model settings cannot change access"),
+                    SettingsProgress::WriteScope => {
+                        unreachable!("queued model settings cannot change access")
+                    }
                     SettingsProgress::Committed { mut updates } => {
                         let configured = broker
                             .owner_finish_configuration(None, None, None)
@@ -678,7 +695,8 @@ impl InputDeliveryRun {
                     | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                     | crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::Question { .. }
-                        if self.direct_source() => {
+                        if self.direct_source() =>
+                    {
                         SubmissionOrigin::QuestionInput(self.input.id.clone())
                     }
                     crate::input::InputPurpose::Clarification { .. }
@@ -750,12 +768,15 @@ impl InputDeliveryRun {
                 }
                 let input = if self.direct_source() {
                     receipts.register_direct(
-                        self.input.clone(), submission.clone(), self.message.clone(),
+                        self.input.clone(),
+                        submission.clone(),
+                        self.message.clone(),
                         if matches!(self.destination, InputDestination::Steering { .. }) {
                             crate::input::InputRoute::Steering
                         } else {
                             crate::input::InputRoute::Turn
-                        }, services,
+                        },
+                        services,
                     )
                 } else {
                     receipts.apply(
@@ -765,7 +786,8 @@ impl InputDeliveryRun {
                         },
                         services,
                     )
-                }.map_err(|error| OperationFailure::Domain(error.into()))?;
+                }
+                .map_err(|error| OperationFailure::Domain(error.into()))?;
                 if matches!(
                     submission
                         .record()
@@ -1223,7 +1245,9 @@ impl InputDeliveryRun {
             {
                 target.engine.get().cloned()
             }
-            (InputDestination::Foreground { .. }, _) | (InputDestination::Steering { .. }, _) => None,
+            (InputDestination::Foreground { .. }, _) | (InputDestination::Steering { .. }, _) => {
+                None
+            }
         };
         let mut retained = self
             .transition
@@ -1313,15 +1337,22 @@ impl InputDeliveryRun {
         if matches!(self.destination, InputDestination::Foreground { .. }) {
             return Ok(None);
         }
-        if !super::question_input::delivery_is_current(services, &self.message, self.direct_source())
-            .map_err(OperationFailure::Domain)?
+        if !super::question_input::delivery_is_current(
+            services,
+            &self.message,
+            self.direct_source(),
+        )
+        .map_err(OperationFailure::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));
         }
-        let suspended = !self.direct_source() && !self.message.purpose.runs_while_queue_paused()
-            && services.input_store(self.input.id.as_str())
+        let suspended = !self.direct_source()
+            && !self.message.purpose.runs_while_queue_paused()
+            && services
+                .input_store(self.input.id.as_str())
                 .and_then(crate::input::SessionInputQueue::snapshot)
-                .map_err(OperationFailure::Domain)?.suspended;
+                .map_err(OperationFailure::Domain)?
+                .suspended;
         Ok((suspended
             || *services.cancellation.subscribe().borrow()
             || services.tasks.configuration_is_uncertain())
@@ -1341,17 +1372,21 @@ impl InputDeliveryRun {
             | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
             InputAbandonment::Cancelled | InputAbandonment::Superseded => None,
         };
-        let input = if self.direct_source() { None } else { services
-            .input_store(self.input.id.as_str())
-            .map_err(OperationFailure::Domain)?
-            .delivery_if_current(
-                self.input.id.as_str(),
-                InputDeliveryGuard::Claimed(self.input.revision),
-                delivery,
-                None,
-                None,
-            )
-            .map_err(OperationFailure::Domain)? };
+        let input = if self.direct_source() {
+            None
+        } else {
+            services
+                .input_store(self.input.id.as_str())
+                .map_err(OperationFailure::Domain)?
+                .delivery_if_current(
+                    self.input.id.as_str(),
+                    InputDeliveryGuard::Claimed(self.input.revision),
+                    delivery,
+                    None,
+                    None,
+                )
+                .map_err(OperationFailure::Domain)?
+        };
         self.release_steering_order(services);
         Ok(InputDeliveryProgress::Finished {
             events: Vec::new(),
@@ -1419,14 +1454,20 @@ impl InputDeliveryRun {
         services: &OwnerServices,
         owner_closed: bool,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
-        let snapshot = (!self.direct_source()).then(|| services
-            .input_store(self.input.id.as_str())
-            .and_then(crate::input::SessionInputQueue::snapshot))
+        let snapshot = (!self.direct_source())
+            .then(|| {
+                services
+                    .input_store(self.input.id.as_str())
+                    .and_then(crate::input::SessionInputQueue::snapshot)
+            })
             .transpose()
             .map_err(OperationFailure::Domain)?;
-        if snapshot.as_ref().is_some_and(|snapshot| !snapshot.messages.iter().any(|message| {
-            message.id == self.input.id.as_str() && message.delivery() == InputDelivery::Delivering
-        })) {
+        if snapshot.as_ref().is_some_and(|snapshot| {
+            !snapshot.messages.iter().any(|message| {
+                message.id == self.input.id.as_str()
+                    && message.delivery() == InputDelivery::Delivering
+            })
+        }) {
             return Ok(Some(InputAbandonment::Superseded));
         }
         if *services.cancellation.subscribe().borrow() {
@@ -1435,11 +1476,17 @@ impl InputDeliveryRun {
         if owner_closed {
             return Ok(Some(InputAbandonment::Shutdown));
         }
-        if snapshot.is_some_and(|snapshot| snapshot.suspended) && !self.message.purpose.runs_while_queue_paused() {
+        if snapshot.is_some_and(|snapshot| snapshot.suspended)
+            && !self.message.purpose.runs_while_queue_paused()
+        {
             return Ok(Some(InputAbandonment::Paused));
         }
-        if !super::question_input::delivery_is_current(services, &self.message, self.direct_source())
-            .map_err(OperationFailure::Domain)?
+        if !super::question_input::delivery_is_current(
+            services,
+            &self.message,
+            self.direct_source(),
+        )
+        .map_err(OperationFailure::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));
         }
@@ -1472,7 +1519,9 @@ impl InputDeliveryRun {
             }
             DeliveryKind::ConfigurationOnly => self.stage = DeliveryStage::Local,
             DeliveryKind::Prompt => {
-                if matches!(self.destination, InputDestination::Foreground { .. }) && !self.collected {
+                if matches!(self.destination, InputDestination::Foreground { .. })
+                    && !self.collected
+                {
                     self.collect(ChildCollectionPolicy::Preserve, services);
                     return;
                 }
@@ -1480,7 +1529,9 @@ impl InputDeliveryRun {
                 let attachments = self.message.attachments.clone();
                 self.stage = DeliveryStage::Attachments {
                     task: tokio::spawn(async move {
-                        let selections = attachments.into_iter().map(serde_json::from_value)
+                        let selections = attachments
+                            .into_iter()
+                            .map(serde_json::from_value)
                             .collect::<serde_json::Result<_>>()?;
                         crate::attachment::resolve_history_selections(&history, selections).await
                     }),

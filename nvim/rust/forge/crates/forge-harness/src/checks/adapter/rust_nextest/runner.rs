@@ -457,15 +457,23 @@ impl RustNextestAdapter {
             .exact(context, &version, &workspace, &filter, Some(events))
             .await?;
         if let Some(Selector::Case(CaseAddress::Ids { ids })) = selector {
-            let found: BTreeSet<_> = items.iter().filter(|item| item.case).map(|item| item.id.as_str()).collect();
+            let found: BTreeSet<_> = items
+                .iter()
+                .filter(|item| item.case)
+                .map(|item| item.id.as_str())
+                .collect();
             if let Some(missing) = ids.iter().find(|id| !found.contains(id.as_str())) {
-                return Err(AdapterError::Selection(format!("unknown or ineligible nextest case: {missing}")));
+                return Err(AdapterError::Selection(format!(
+                    "unknown or ineligible nextest case: {missing}"
+                )));
             }
         }
         if let Some(Selector::Filter { filter }) = selector
             && !items.iter().any(|item| item.case)
         {
-            return Err(AdapterError::Selection(format!("no nextest cases match filter {filter:?}")));
+            return Err(AdapterError::Selection(format!(
+                "no nextest cases match filter {filter:?}"
+            )));
         }
         events.accept(TestEvent::Plan {
             cases: items

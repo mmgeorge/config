@@ -65,7 +65,8 @@ impl HarnessBroker {
                 if let Some(owner) = owner_by_exchange.get(question.exchange_id.as_str()) {
                     owner.clone()
                 } else {
-                    let exchange = self.store
+                    let exchange = self
+                        .store
                         .load_event_exchange_with_message_nodes(&question.exchange_id)?
                         .context("retired question has no source exchange")?;
                     let owner = TimelineOwner::exchange(&exchange);
@@ -171,7 +172,8 @@ impl HarnessBroker {
                     question,
                     self.clock.now_ms(),
                 )?;
-                self.store.save_interaction_question(&exchange, self.clock.now_ms())?;
+                self.store
+                    .save_interaction_question(&exchange, self.clock.now_ms())?;
                 admission.clarification = Some(ClarificationContext::Interaction);
                 let source = crate::provider::ExchangeId::from(exchange.id);
                 self.stage_selected_foreground_interaction(

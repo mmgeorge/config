@@ -30,21 +30,35 @@ struct CheckCounts {
 impl CheckRunFacts {
     /// Capture only the facts used by the Checks heading.
     pub(crate) fn capture(run: &CheckRun) -> Self {
-        let unresolved = run.planned_tests.as_ref()
+        let unresolved = run
+            .planned_tests
+            .as_ref()
             .and_then(|planned| planned.resolution_findings().into_iter().next());
-        let selected = || run.commands.iter()
-            .filter(|command| command.selected && command.state == CheckState::Skipped);
+        let selected = || {
+            run.commands
+                .iter()
+                .filter(|command| command.selected && command.state == CheckState::Skipped)
+        };
         let commands = CheckCounts::capture(run.commands.iter());
         let skipped = selected().find_map(|command| command.error.clone());
-        let finding = (commands.count == 0 && unresolved.is_none() && skipped.is_none()
+        let finding = (commands.count == 0
+            && unresolved.is_none()
+            && skipped.is_none()
             && matches!(run.state, CheckState::Failed | CheckState::Blocked))
-            .then(|| run.findings().into_iter().next()).flatten();
-        let duration_ms = run.commands.iter()
+        .then(|| run.findings().into_iter().next())
+        .flatten();
+        let duration_ms = run
+            .commands
+            .iter()
             .filter(|command| command.completed_at_ms.is_some())
             .filter_map(|command| command.elapsed_ms(0))
             .fold(0, u64::saturating_add);
-        let running_since_ms = run.commands.iter()
-            .filter(|command| command.state == CheckState::Running && command.completed_at_ms.is_none())
+        let running_since_ms = run
+            .commands
+            .iter()
+            .filter(|command| {
+                command.state == CheckState::Running && command.completed_at_ms.is_none()
+            })
             .filter_map(|command| command.started_at_ms)
             .collect();
         Self {
@@ -64,7 +78,8 @@ impl CheckRunFacts {
     pub(crate) fn interrupt(&mut self, completed_at_ms: i64) {
         self.state = CheckState::Interrupted;
         for started in self.running_since_ms.drain(..) {
-            let elapsed = u64::try_from(completed_at_ms.saturating_sub(started)).unwrap_or_default();
+            let elapsed =
+                u64::try_from(completed_at_ms.saturating_sub(started)).unwrap_or_default();
             self.duration_ms = self.duration_ms.saturating_add(elapsed);
         }
     }
@@ -76,7 +91,10 @@ impl CheckRunFacts {
         for run in runs {
             commands.merge(&run.commands);
         }
-        let duration = runs.iter().map(|run| run.duration_ms).fold(0, u64::saturating_add);
+        let duration = runs
+            .iter()
+            .map(|run| run.duration_ms)
+            .fold(0, u64::saturating_add);
         let details = commands.count != 0 || latest.selected_skip;
         let heading = format!(
             "Checks · {} · {}",
@@ -100,7 +118,11 @@ impl CheckRunFacts {
             CheckState::Blocked => "blocked",
             _ => return NO_AUTOMATIC_CHECKS.into(),
         };
-        let cause = self.unresolved.as_ref().or(self.skipped.as_ref()).or(self.finding.as_ref());
+        let cause = self
+            .unresolved
+            .as_ref()
+            .or(self.skipped.as_ref())
+            .or(self.finding.as_ref());
         cause.map_or_else(|| state.to_owned(), |cause| format!("{state} · {cause}"))
     }
 }
@@ -309,7 +331,9 @@ impl CheckCounts {
                 .map_or(command.command.as_str(), |context| {
                     context.definition_id.as_str()
                 });
-            counts.definitions.insert(definition.to_owned(), command.state);
+            counts
+                .definitions
+                .insert(definition.to_owned(), command.state);
             counts.count += 1;
             if let Some(result) = command
                 .result
@@ -318,7 +342,10 @@ impl CheckCounts {
             {
                 for case in &result.cases {
                     if let Some(status) = case.status {
-                        counts.cases.entry(definition.to_owned()).or_default()
+                        counts
+                            .cases
+                            .entry(definition.to_owned())
+                            .or_default()
                             .insert(case.id.as_str().to_owned(), status == CaseStatus::Passed);
                     }
                 }
@@ -331,7 +358,10 @@ impl CheckCounts {
         self.count += other.count;
         self.definitions.extend(other.definitions.clone());
         for (definition, cases) in &other.cases {
-            self.cases.entry(definition.clone()).or_default().extend(cases.clone());
+            self.cases
+                .entry(definition.clone())
+                .or_default()
+                .extend(cases.clone());
         }
     }
 
@@ -339,7 +369,9 @@ impl CheckCounts {
         if self.definitions.is_empty() {
             return None;
         }
-        let passed = self.definitions.values()
+        let passed = self
+            .definitions
+            .values()
             .filter(|state| **state == CheckState::Passed)
             .count();
         let qualifier = match labels {
@@ -349,8 +381,12 @@ impl CheckCounts {
         let mut summary = format!("{passed}/{} {qualifier}", self.definitions.len());
         let case_count: usize = self.cases.values().map(BTreeMap::len).sum();
         if case_count != 0 {
-            let passed = self.cases.values().flat_map(BTreeMap::values)
-                .filter(|passed| **passed).count();
+            let passed = self
+                .cases
+                .values()
+                .flat_map(BTreeMap::values)
+                .filter(|passed| **passed)
+                .count();
             summary.push_str(&format!(" · {passed}/{case_count} cases passed"));
         }
         let runs = self.count;
@@ -1151,9 +1187,10 @@ impl TimelineRenderer<'_> {
                 check.error.as_deref().unwrap_or("The check did not start."),
             )
         } else {
-            let (path, bytes) = check.structured_log.clone().unwrap_or_else(|| {
-                (check.output.clone(), check.output_bytes)
-            });
+            let (path, bytes) = check
+                .structured_log
+                .clone()
+                .unwrap_or_else(|| (check.output.clone(), check.output_bytes));
             ToolOutputView::check_log(call_id, path, bytes)
         };
         output.heading(&heading, crate::turn::ToolInstant::wall(self.now_ms));
@@ -1190,7 +1227,8 @@ impl TimelineRenderer<'_> {
             for chunk in 0..output.inline_prefix_chunks(limit)? {
                 let block = renderer.tool_body(&call_id, &output, true, chunk)?;
                 for target in &block.metadata.target {
-                    self.action.insert(target.id.clone(), TranscriptAction::Tool { call_id });
+                    self.action
+                        .insert(target.id.clone(), TranscriptAction::Tool { call_id });
                 }
                 self.push(block)?;
             }
@@ -1802,15 +1840,37 @@ mod tests {
         let legacy = render(&entry, &HashMap::new())?;
         let (legacy_id, legacy_log) = legacy.tool.iter().next().context("missing legacy log")?;
         assert_eq!(legacy_log.check_log_path().as_deref(), Some(log.as_path()));
-        let legacy_expanded = render(&entry, &HashMap::from([(format!("{legacy_id}:tool"), true)]))?;
-        let legacy_body = legacy_expanded.entry.block.iter().find(|block| {
-            block.text.wire_rows().iter().any(|row| row.contains("{\"count\":2}"))
-        }).context("missing plain legacy output")?;
-        assert!(legacy_body.metadata.decoration.iter().all(|span| !span.capture.ends_with(".json")));
+        let legacy_expanded = render(
+            &entry,
+            &HashMap::from([(format!("{legacy_id}:tool"), true)]),
+        )?;
+        let legacy_body = legacy_expanded
+            .entry
+            .block
+            .iter()
+            .find(|block| {
+                block
+                    .text
+                    .wire_rows()
+                    .iter()
+                    .any(|row| row.contains("{\"count\":2}"))
+            })
+            .context("missing plain legacy output")?;
+        assert!(
+            legacy_body
+                .metadata
+                .decoration
+                .iter()
+                .all(|span| !span.capture.ends_with(".json"))
+        );
         std::fs::write(&preview_path, stdout.repeat(110))?;
-        let TimelineEntry::Checks { run, .. } = &mut entry else { unreachable!() };
-        run.commands[0].structured_log =
-            Some((preview_path.clone(), std::fs::metadata(&preview_path)?.len()));
+        let TimelineEntry::Checks { run, .. } = &mut entry else {
+            unreachable!()
+        };
+        run.commands[0].structured_log = Some((
+            preview_path.clone(),
+            std::fs::metadata(&preview_path)?.len(),
+        ));
         let collapsed = render(&entry, &HashMap::new())?;
         assert_eq!(collapsed.tool.len(), 1);
         assert_eq!(
@@ -1847,7 +1907,10 @@ mod tests {
             .context("missing JSON syntax highlighting")?;
         assert_eq!(body.text.row_count(), 100);
         assert!(body.metadata.target.iter().any(|target| {
-            matches!(expanded.action.get(&target.id), Some(TranscriptAction::Tool { .. }))
+            matches!(
+                expanded.action.get(&target.id),
+                Some(TranscriptAction::Tool { .. })
+            )
         }));
         assert!(
             expanded

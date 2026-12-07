@@ -309,7 +309,10 @@ mod tests {
                 agents: Vec::new(),
                 checks: None,
             };
-            TimelineOperation::Replace { index: 0, entry: (&entry).into() }
+            TimelineOperation::Replace {
+                index: 0,
+                entry: (&entry).into(),
+            }
         };
         let patch = |operation| TimelinePatch {
             session_id: "session".into(),

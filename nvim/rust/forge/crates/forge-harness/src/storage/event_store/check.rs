@@ -93,24 +93,30 @@ impl CheckOwner<'_> {
         self.require_transaction(connection)?;
         ensure!(!name.trim().is_empty(), "check definition name is empty");
         let state = self.exchange.state(connection)?;
-        let after_close = automatic && if self.current(connection)?.is_some() {
-            self.admitted_after_close(connection)?
-        } else {
-            state == ExchangeState::Complete
-        };
-        let details = serde_json::to_string(&Admission { name: name.into(), after_close })?;
+        let after_close = automatic
+            && if self.current(connection)?.is_some() {
+                self.admitted_after_close(connection)?
+            } else {
+                state == ExchangeState::Complete
+            };
+        let details = serde_json::to_string(&Admission {
+            name: name.into(),
+            after_close,
+        })?;
         if let Some(event_id) = self.replay(connection, "check_admitted", Some(&details))? {
             return Ok(event_id);
         }
-        let finishing = automatic && state == ExchangeState::Finalizing && connection.query_row(
-            "SELECT COALESCE((
+        let finishing = automatic
+            && state == ExchangeState::Finalizing
+            && connection.query_row(
+                "SELECT COALESCE((
                  SELECT json_extract(details, '$.outcome') = 'complete' FROM session_event
                  WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_finalizing'
                  ORDER BY event_id DESC LIMIT 1
              ), 0)",
-            params![self.exchange.session_id, self.exchange.exchange_id],
-            |row| row.get::<_, bool>(0),
-        )?;
+                params![self.exchange.session_id, self.exchange.exchange_id],
+                |row| row.get::<_, bool>(0),
+            )?;
         ensure!(
             matches!(state, ExchangeState::Queued | ExchangeState::Running)
                 || finishing
@@ -137,7 +143,11 @@ impl CheckOwner<'_> {
         occurred_at_ms: i64,
         exit_code: Option<i32>,
     ) -> Result<i64> {
-        self.transition(connection, occurred_at_ms, CheckEvent::Collecting { exit_code })
+        self.transition(
+            connection,
+            occurred_at_ms,
+            CheckEvent::Collecting { exit_code },
+        )
     }
 
     /// Commit a terminal outcome with the result references written by the caller.
@@ -159,7 +169,11 @@ impl CheckOwner<'_> {
                 "SELECT run.id, run.name, run.state FROM \"check\" AS run
                  JOIN exchange ON exchange.id = run.exchange_id
                  WHERE run.id = ?1 AND run.exchange_id = ?2 AND exchange.session_id = ?3",
-                params![self.check_id, self.exchange.exchange_id, self.exchange.session_id],
+                params![
+                    self.check_id,
+                    self.exchange.exchange_id,
+                    self.exchange.session_id
+                ],
                 read_record,
             )
             .optional()?)
@@ -175,8 +189,19 @@ impl CheckOwner<'_> {
         )?;
         statement
             .query_map(
-                params![self.check_id, self.exchange.exchange_id, self.exchange.session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+                params![
+                    self.check_id,
+                    self.exchange.exchange_id,
+                    self.exchange.session_id
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
             )?
             .map(|row| {
                 let (event_id, occurred_at_ms, kind, details) = row?;
@@ -201,7 +226,9 @@ impl CheckOwner<'_> {
             CheckEvent::Started => ("check_started", None, Command(CheckState::Running)),
             CheckEvent::Collecting { exit_code } => (
                 "check_collecting",
-                Some(serde_json::to_string(&Collection { exit_code: *exit_code })?),
+                Some(serde_json::to_string(&Collection {
+                    exit_code: *exit_code,
+                })?),
                 Collecting,
             ),
             CheckEvent::Finished(finish) => (
@@ -215,13 +242,21 @@ impl CheckOwner<'_> {
         if let Some(event_id) = self.replay(connection, kind, details.as_deref())? {
             return Ok(event_id);
         }
-        let current = self.current(connection)?.context("check has no admitted owner")?;
+        let current = self
+            .current(connection)?
+            .context("check has no admitted owner")?;
         let exchange_state = self.exchange.state(connection)?;
         ensure!(
-            matches!(exchange_state, ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing)
-                || exchange_state == ExchangeState::Complete && self.admitted_after_close(connection)?
+            matches!(
+                exchange_state,
+                ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing
+            ) || exchange_state == ExchangeState::Complete
+                && self.admitted_after_close(connection)?
                 || exchange_state == ExchangeState::Cancelled
-                    && matches!(&event, CheckEvent::Collecting { .. } | CheckEvent::Finished(_))
+                    && matches!(
+                        &event,
+                        CheckEvent::Collecting { .. } | CheckEvent::Finished(_)
+                    )
                     && self.replay(connection, "check_retired", None)?.is_some(),
             "exchange {} has already settled",
             self.exchange.exchange_id
@@ -246,10 +281,17 @@ impl CheckOwner<'_> {
                             _ => None,
                         })
                         .context("collecting check has no process exit event")?;
-                    ensure!(collected == finish.exit_code, "check result conflicts with collected exit code");
+                    ensure!(
+                        collected == finish.exit_code,
+                        "check result conflicts with collected exit code"
+                    );
                 }
             }
-            _ => bail!("check {} cannot record {kind} from {:?}", self.check_id, current.state),
+            _ => bail!(
+                "check {} cannot record {kind} from {:?}",
+                self.check_id,
+                current.state
+            ),
         }
         connection.execute(
             "UPDATE \"check\" SET state = ?3 WHERE id = ?1 AND exchange_id = ?2",
@@ -258,7 +300,12 @@ impl CheckOwner<'_> {
         self.append(connection, occurred_at_ms, kind, details.as_deref())
     }
 
-    fn replay(self, connection: &Connection, kind: &str, details: Option<&str>) -> Result<Option<i64>> {
+    fn replay(
+        self,
+        connection: &Connection,
+        kind: &str,
+        details: Option<&str>,
+    ) -> Result<Option<i64>> {
         let previous: Option<(i64, String, String, Option<String>)> = connection
             .query_row(
                 "SELECT event_id, session_id, exchange_id, details FROM session_event
@@ -286,7 +333,11 @@ impl CheckOwner<'_> {
             "SELECT COALESCE(json_extract(details, '$.after_close'), 0)
              FROM session_event WHERE item_id = ?1 AND session_id = ?2
                AND exchange_id = ?3 AND kind = 'check_admitted'",
-            params![self.check_id, self.exchange.session_id, self.exchange.exchange_id],
+            params![
+                self.check_id,
+                self.exchange.session_id,
+                self.exchange.exchange_id
+            ],
             |row| row.get(0),
         )?)
     }
@@ -307,8 +358,14 @@ impl CheckOwner<'_> {
     }
 
     fn require_transaction(self, connection: &Connection) -> Result<()> {
-        ensure!(!connection.is_autocommit(), "check events require a write transaction");
-        ensure!(!self.check_id.trim().is_empty(), "check execution identity is empty");
+        ensure!(
+            !connection.is_autocommit(),
+            "check events require a write transaction"
+        );
+        ensure!(
+            !self.check_id.trim().is_empty(),
+            "check execution identity is empty"
+        );
         Ok(())
     }
 }
@@ -319,19 +376,33 @@ pub(super) fn retire_outstanding(
     exchange: ExchangeOwner<'_>,
     occurred_at_ms: i64,
 ) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "retiring checks requires a write transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "retiring checks requires a write transaction"
+    );
     let mut retired: std::collections::BTreeSet<_> = pending_result_ids(connection, exchange)?
-        .into_iter().collect();
-    retired.extend(outstanding(connection, exchange)?.into_iter().map(|check| check.id));
+        .into_iter()
+        .collect();
+    retired.extend(
+        outstanding(connection, exchange)?
+            .into_iter()
+            .map(|check| check.id),
+    );
     for check_id in retired {
-        let owner = CheckOwner { exchange, check_id: &check_id };
+        let owner = CheckOwner {
+            exchange,
+            check_id: &check_id,
+        };
         owner.append(connection, occurred_at_ms, "check_retired", None)?;
     }
     Ok(())
 }
 
 /// List original tool runs still owed to this exchange, independently of process collection.
-pub(super) fn pending_result_ids(connection: &Connection, exchange: ExchangeOwner<'_>) -> Result<Vec<String>> {
+pub(super) fn pending_result_ids(
+    connection: &Connection,
+    exchange: ExchangeOwner<'_>,
+) -> Result<Vec<String>> {
     let mut statement = connection.prepare_cached(
         "SELECT run.id FROM \"check\" AS run
          JOIN exchange ON exchange.id = run.exchange_id
@@ -345,7 +416,10 @@ pub(super) fn pending_result_ids(connection: &Connection, exchange: ExchangeOwne
              AND delivered.session_id = ?2 AND delivered.exchange_id = ?1 AND delivered.kind = 'check_result_delivered')
          ORDER BY run.id",
     )?;
-    Ok(statement.query_map(params![exchange.exchange_id, exchange.session_id], |row| row.get(0))?
+    Ok(statement
+        .query_map(params![exchange.exchange_id, exchange.session_id], |row| {
+            row.get(0)
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -364,7 +438,10 @@ pub(super) fn outstanding(
              AND retired.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished'))",
     )?;
     Ok(statement
-        .query_map(params![exchange.exchange_id, exchange.session_id], read_record)?
+        .query_map(
+            params![exchange.exchange_id, exchange.session_id],
+            read_record,
+        )?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -380,7 +457,10 @@ pub(super) fn runs_in_order(
          ORDER BY admitted.event_id",
     )?;
     Ok(statement
-        .query_map(params![exchange.exchange_id, exchange.session_id], read_record)?
+        .query_map(
+            params![exchange.exchange_id, exchange.session_id],
+            read_record,
+        )?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -391,11 +471,19 @@ fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRecord> {
     } else {
         CheckRunState::Command(
             serde_json::from_value(serde_json::Value::String(state)).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
             })?,
         )
     };
-    Ok(CheckRecord { id: row.get(0)?, name: row.get(1)?, state })
+    Ok(CheckRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        state,
+    })
 }
 
 fn state_key(state: CheckRunState) -> &'static str {
@@ -420,16 +508,24 @@ fn state_key(state: CheckRunState) -> &'static str {
 fn read_event(kind: &str, details: Option<&str>) -> Result<CheckEvent> {
     Ok(match kind {
         "check_admitted" => {
-            let admission: Admission = serde_json::from_str(details.context("missing check admission")?)?;
-            CheckEvent::Admitted { name: admission.name }
+            let admission: Admission =
+                serde_json::from_str(details.context("missing check admission")?)?;
+            CheckEvent::Admitted {
+                name: admission.name,
+            }
         }
         "check_started" => CheckEvent::Started,
         "check_collecting" => {
-            let collection: Collection = serde_json::from_str(details.context("missing check collection")?)?;
-            CheckEvent::Collecting { exit_code: collection.exit_code }
+            let collection: Collection =
+                serde_json::from_str(details.context("missing check collection")?)?;
+            CheckEvent::Collecting {
+                exit_code: collection.exit_code,
+            }
         }
         "check_retired" => CheckEvent::Retired,
-        "check_finished" => CheckEvent::Finished(serde_json::from_str(details.context("missing check result")?)?),
+        "check_finished" => CheckEvent::Finished(serde_json::from_str(
+            details.context("missing check result")?,
+        )?),
         _ => bail!("unknown check event kind {kind}"),
     })
 }

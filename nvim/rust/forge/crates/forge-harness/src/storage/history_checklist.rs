@@ -216,16 +216,19 @@ mod tests {
 
             store.save_event_exchange_opening(exchange)?;
             crate::storage::test::seed_event_turn_request(store, &address.scope, 29)?;
-            let start = exchange.observe_provider_evidence(
-                &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(30)),
-                },
-                30,
-                Vec::new(),
-            )?.turn_start.context("checklist fixture has no native start")?;
+            let start = exchange
+                .observe_provider_evidence(
+                    &address.scope.clone().into(),
+                    &ProviderEvent::Turn {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        event: TurnEvent::Started(TurnStarted::new(30)),
+                    },
+                    30,
+                    Vec::new(),
+                )?
+                .turn_start
+                .context("checklist fixture has no native start")?;
             assert!(store.save_native_turn_start(exchange, &start)?);
         } else {
             exchange.start_turn(address.clone(), 30)?;
@@ -269,7 +272,9 @@ mod tests {
         assert!(rejected.checklist.is_none());
         assert_eq!(rejected.metrics.observed_elapsed_ms, prior_elapsed);
 
-        store.connection().execute_batch("DROP TRIGGER reject_checklist_timing")?;
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER reject_checklist_timing")?;
         let reject_turn_rewrite = if store.uses_event_history() {
             "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON session_event
              WHEN OLD.kind IN ('turn_requested', 'turn_resolved', 'turn_timing')

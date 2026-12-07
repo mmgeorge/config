@@ -22,7 +22,10 @@ use std::sync::atomic::AtomicUsize;
 
 #[tokio::test]
 async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result<()> {
-    use crate::input::{InputAction, InputDelivery, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose, InputRoute, SessionInputQueue};
+    use crate::input::{
+        InputAction, InputDelivery, InputDraft, InputIntent, InputMessage, InputOperation,
+        InputPurpose, InputRoute, SessionInputQueue,
+    };
     use crate::provider::submission::SubmissionOrigin;
 
     let root = tempfile::tempdir()?;
@@ -39,7 +42,12 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
     }
     let session_id = broker.session.id.clone();
     request.session_id = Some(session_id.clone());
-    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, &Default::default())?;
+    let queue = SessionInputQueue::open(
+        &data,
+        &session_id,
+        &broker.submission_store,
+        &Default::default(),
+    )?;
     let input_id = "unsent";
     let text = "Restore this draft";
     let queued = queue.apply(InputOperation {
@@ -48,13 +56,23 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
         after_control: None,
         action: InputAction::Submit {
             message: Box::new(InputMessage::queued(InputDraft {
-                id: input_id.into(), text: text.into(), purpose: InputPurpose::User,
-                attachments: Vec::new(), config: None, intent: InputIntent::Queue,
+                id: input_id.into(),
+                text: text.into(),
+                purpose: InputPurpose::User,
+                attachments: Vec::new(),
+                config: None,
+                intent: InputIntent::Queue,
             })),
         },
     })?;
-    let revision = queued.upsert.first().context("opening input was not admitted")?.revision;
-    let claimed = queue.claim(input_id, revision, InputRoute::Turn)?.context("opening input was not claimed")?;
+    let revision = queued
+        .upsert
+        .first()
+        .context("opening input was not admitted")?
+        .revision;
+    let claimed = queue
+        .claim(input_id, revision, InputRoute::Turn)?
+        .context("opening input was not claimed")?;
     let input = ProviderInput::from_message(&claimed.message);
     let submission = broker.submission_store.prepare_input_request(
         &broker.provider_request(input.clone(), PromptMode::Chat)?,
@@ -63,7 +81,10 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
     )?;
     broker.input_submission = Some(Arc::clone(&submission));
     let staged = broker.stage_foreground_interaction(
-        text, PromptMode::Chat, Some(&ExchangeAdmission::chat(text.into())), input,
+        text,
+        PromptMode::Chat,
+        Some(&ExchangeAdmission::chat(text.into())),
+        input,
     )?;
     assert_eq!(staged.exchange.input_message_id.as_deref(), Some(input_id));
     assert_eq!(broker.session.name, text);
@@ -78,7 +99,12 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
     let broker = HarnessBroker::initialize(request)?;
     assert!(broker.store.load_exchange(&exchange_id)?.is_none());
     assert!(broker.session.name.is_empty());
-    let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, &Default::default())?;
+    let queue = SessionInputQueue::open(
+        &data,
+        &session_id,
+        &broker.submission_store,
+        &Default::default(),
+    )?;
     let restored = queue.snapshot()?;
     let [draft] = restored.messages.as_slice() else {
         anyhow::bail!("recovery did not leave exactly one draft");
@@ -128,11 +154,18 @@ async fn prepared_foreground_collection_prevents_native_submission() -> Result<(
         crate::provider::ThreadOwner::root(&broker.session.id),
         "unrelated-exchange".to_owned(),
     );
-    assert!(broker.begin_owned_foreground(&mut staged, wrong_scope).is_err());
+    assert!(
+        broker
+            .begin_owned_foreground(&mut staged, wrong_scope)
+            .is_err()
+    );
     assert!(staged.is_some());
     let mut transaction = broker.construct_foreground_transaction(&mut staged, engine)?;
     assert!(staged.is_none());
-    assert_eq!(transaction.state.interaction.id.as_ptr(), exchange_id_storage);
+    assert_eq!(
+        transaction.state.interaction.id.as_ptr(),
+        exchange_id_storage
+    );
     assert!(
         transaction.native.task.is_empty(),
         "prepared admission started native work before owner authorization"
@@ -242,7 +275,9 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         broker.clock.now_ms(),
     )?;
     if broker.store.uses_event_history() {
-        broker.store.save_event_exchange_close(&transaction.state.interaction)?;
+        broker
+            .store
+            .save_event_exchange_close(&transaction.state.interaction)?;
     } else {
         broker.store.save_exchange(&transaction.state.interaction)?;
     }

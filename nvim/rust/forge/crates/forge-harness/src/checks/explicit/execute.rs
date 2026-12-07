@@ -120,9 +120,8 @@ impl CheckAdapter for BuiltinAdapter<'_> {
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
         let selection = match (&self.1, &request.select) {
-            (BuiltinRunner::Nextest(_), Selector::Filter { .. }) | (BuiltinRunner::Vitest(_), _) => {
-                Default::default()
-            }
+            (BuiltinRunner::Nextest(_), Selector::Filter { .. })
+            | (BuiltinRunner::Vitest(_), _) => Default::default(),
             (BuiltinRunner::Nextest(_), selector) => selector.nextest_selection()?,
         };
         let mut events =
@@ -145,10 +144,13 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                         let file = match &request.select {
                             Selector::All => None,
                             Selector::File { path } => Some(
-                                super::confined(context.adapter.workspace, path, true)
-                                    .map_err(|error| AdapterError::Selection(format!("{error:#}")))?,
+                                super::confined(context.adapter.workspace, path, true).map_err(
+                                    |error| AdapterError::Selection(format!("{error:#}")),
+                                )?,
                             ),
-                            Selector::Package { .. } | Selector::Filter { .. } | Selector::Case(_) => {
+                            Selector::Package { .. }
+                            | Selector::Filter { .. }
+                            | Selector::Case(_) => {
                                 return Err(AdapterError::Selection(
                                     "vitest supports run.all and run.file".into(),
                                 ));

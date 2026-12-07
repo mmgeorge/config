@@ -63,7 +63,10 @@ pub(super) fn apply(
                 return Ok(boundary());
             }
             super::exchange::advance_elapsed(connection, owner, elapsed_ms)?;
-            Ok(Some(ObservedAgentContent::Elapsed { exchange_id: owner.id.clone(), elapsed_ms }))
+            Ok(Some(ObservedAgentContent::Elapsed {
+                exchange_id: owner.id.clone(),
+                elapsed_ms,
+            }))
         }
         TurnEvent::Usage(report) => {
             let mutation =

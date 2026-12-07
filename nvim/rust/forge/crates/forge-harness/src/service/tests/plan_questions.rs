@@ -304,10 +304,17 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         let notice = store
             .load_session_event(
                 &reopened.session_id,
-                &format!("{}:question-lost:{}", reopened.session_id, question.id.as_str()),
+                &format!(
+                    "{}:question-lost:{}",
+                    reopened.session_id,
+                    question.id.as_str()
+                ),
             )?
             .context("lost question has no transcript notice")?;
-        assert_eq!(notice.owner.exchange_id(), Some(question.exchange_id.as_str()));
+        assert_eq!(
+            notice.owner.exchange_id(),
+            Some(question.exchange_id.as_str())
+        );
     }
     let answer = "One point per unit of subtotal.";
     reopened.prompt(3, answer).await?;

@@ -15,10 +15,14 @@ use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineEntry};
 
 use super::super::{check, checkpoint, exchange, transcript, turn};
 use super::{
-    Body, DetailScope, DocumentBodyPage, DocumentTextBody, DocumentTextRole, HistoryPresentation, SessionEntry, SessionPage, authored_message_id,
-    finish_activity_heading, managed, project_document, project_document_notice, project_exchange, project_notice,
-    retain_indexed_summary, retained_section_phase, retained_text, summary_check::SettledChecks, summary_plan::SettledPlanResult, Row,
-    summary_host_change::SettledHostChange, summary_terminal::{self, TerminalNotice},
+    Body, DetailScope, DocumentBodyPage, DocumentTextBody, DocumentTextRole, HistoryPresentation,
+    Row, SessionEntry, SessionPage, authored_message_id, finish_activity_heading, managed,
+    project_document, project_document_notice, project_exchange, project_notice,
+    retain_indexed_summary, retained_section_phase, retained_text,
+    summary_check::SettledChecks,
+    summary_host_change::SettledHostChange,
+    summary_plan::SettledPlanResult,
+    summary_terminal::{self, TerminalNotice},
 };
 
 /// Width-independent facts needed to render a settled exchange without reading its detail events.
@@ -41,8 +45,14 @@ pub(in crate::storage::event_store) struct ExchangeSummary {
 #[derive(Debug, Deserialize, Serialize)]
 enum OpeningDisplay {
     Prompt,
-    Task { label: String, continuation: bool },
-    Answers { question_id: String, answered: usize },
+    Task {
+        label: String,
+        continuation: bool,
+    },
+    Answers {
+        question_id: String,
+        answered: usize,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -77,15 +87,25 @@ struct ChecklistHeading {
 
 #[derive(Debug, Deserialize, Serialize)]
 enum ExchangeResult {
-    UnconfirmedSteering { event_id: i64, body: TextReference },
-    Plan { event_id: i64, plan: Box<SettledPlanResult> },
-    ImplementationReport { event_id: i64, label: String },
+    UnconfirmedSteering {
+        event_id: i64,
+        body: TextReference,
+    },
+    Plan {
+        event_id: i64,
+        plan: Box<SettledPlanResult>,
+    },
+    ImplementationReport {
+        event_id: i64,
+        label: String,
+    },
 }
 
 impl ExchangeResult {
     fn event_id(&self) -> i64 {
         match self {
-            Self::UnconfirmedSteering { event_id, .. } | Self::Plan { event_id, .. }
+            Self::UnconfirmedSteering { event_id, .. }
+            | Self::Plan { event_id, .. }
             | Self::ImplementationReport { event_id, .. } => *event_id,
         }
     }
@@ -93,8 +113,16 @@ impl ExchangeResult {
 
 #[derive(Debug, Deserialize, Serialize)]
 enum SectionTail {
-    Response { event_id: i64, block: String, body: TextReference },
-    Notice { event_id: i64, notice: Box<SessionEventRecord>, has_body: bool },
+    Response {
+        event_id: i64,
+        block: String,
+        body: TextReference,
+    },
+    Notice {
+        event_id: i64,
+        notice: Box<SessionEventRecord>,
+        has_body: bool,
+    },
 }
 
 impl SectionTail {
@@ -135,7 +163,14 @@ pub(in crate::storage::event_store) fn summarize_exchange(
     opening_event_id: i64,
     closing_event_id: i64,
 ) -> Result<ExchangeSummary> {
-    summarize(connection, session_id, exchange_id, opening_event_id, closing_event_id, SummarySource::Durable)
+    summarize(
+        connection,
+        session_id,
+        exchange_id,
+        opening_event_id,
+        closing_event_id,
+        SummarySource::Durable,
+    )
 }
 
 /// Use the settled owner's resident clock and tool totals with durable display identities.
@@ -165,7 +200,11 @@ pub(in crate::storage::event_store) fn refresh_exchange_summary(
     previous: &ExchangeSummary,
 ) -> Result<ExchangeSummary> {
     summarize(
-        connection, session_id, exchange_id, opening_event_id, closing_event_id,
+        connection,
+        session_id,
+        exchange_id,
+        opening_event_id,
+        closing_event_id,
         SummarySource::Refresh(previous),
     )
 }
@@ -185,18 +224,38 @@ fn summarize(
     };
     let (root, page) = transcript::local_summary(connection, session_id, opening_event_id)?
         .context("settled exchange has no visible opening")?;
-    ensure!(root.exchange_id.as_deref() == Some(exchange_id), "summary exchange does not own its opening");
-    ensure!(opening_event_id < closing_event_id, "summary close precedes its opening");
-    let owner = exchange::ExchangeOwner { session_id, exchange_id };
+    ensure!(
+        root.exchange_id.as_deref() == Some(exchange_id),
+        "summary exchange does not own its opening"
+    );
+    ensure!(
+        opening_event_id < closing_event_id,
+        "summary close precedes its opening"
+    );
+    let owner = exchange::ExchangeOwner {
+        session_id,
+        exchange_id,
+    };
     let opening = authored_opening(
-        connection, &root.event, turn::opening_access(
-            connection, session_id, exchange_id, root.cutoff, root.event.details.as_deref(),
+        connection,
+        &root.event,
+        turn::opening_access(
+            connection,
+            session_id,
+            exchange_id,
+            root.cutoff,
+            root.event.details.as_deref(),
         )?,
     )?;
-    let admission = root.event.details.as_ref()
+    let admission = root
+        .event
+        .details
+        .as_ref()
         .map(|_| super::decode::<exchange::Opening>(&root.event))
         .transpose()?;
-    let opening_prompt_id = admission.as_ref().and_then(|opening| opening.prompt_id.clone());
+    let opening_prompt_id = admission
+        .as_ref()
+        .and_then(|opening| opening.prompt_id.clone());
     let opening_display = OpeningDisplay::from_admission(admission);
     let counts = match live {
         Some(exchange) => exchange.tool_counter,
@@ -239,13 +298,25 @@ fn summarize(
             let position = event.position()?;
             section.activity_before.get_or_insert(position);
             section.observe_phase(connection, &root, exchange_id, opened_at_ms, Some(at_ms))?;
-            section.capture_checks(connection, owner, first_response.take(), Some(position.event_id), &check_ids)?;
+            section.capture_checks(
+                connection,
+                owner,
+                first_response.take(),
+                Some(position.event_id),
+                &check_ids,
+            )?;
             check_ids.clear();
             section_turns.push(std::mem::take(&mut native_turns));
             sections.push(section);
             let access = if let Some(turn_id) = event.turn_id.as_deref() {
-                let owner = turn::TurnOwner { session_id, exchange_id, turn_id };
-                owner.timing_through(connection, root.cutoff)?.and_then(|(_, timing)| timing.access_label)
+                let owner = turn::TurnOwner {
+                    session_id,
+                    exchange_id,
+                    turn_id,
+                };
+                owner
+                    .timing_through(connection, root.cutoff)?
+                    .and_then(|(_, timing)| timing.access_label)
             } else {
                 None
             };
@@ -269,20 +340,29 @@ fn summarize(
             continue;
         }
         use transcript::EventKind;
-        if matches!(event.kind, EventKind::MessageOpened | EventKind::CommentaryOpened | EventKind::ToolOpened)
-            && let Some(turn_id) = &event.turn_id
+        if matches!(
+            event.kind,
+            EventKind::MessageOpened | EventKind::CommentaryOpened | EventKind::ToolOpened
+        ) && let Some(turn_id) = &event.turn_id
         {
             native_turns.insert(turn_id.clone());
         }
         match event.kind {
             EventKind::PlanLifecycle | EventKind::PlanAmendment => {
                 let plan = SettledPlanResult::capture(connection, session_id, exchange_id, event)?;
-                section.results.push(ExchangeResult::Plan { event_id: event.event_id, plan: Box::new(plan) });
+                section.results.push(ExchangeResult::Plan {
+                    event_id: event.event_id,
+                    plan: Box::new(plan),
+                });
                 continue;
             }
             EventKind::ImplementationReport => {
-                let reference: crate::plan::implementation_report::ImplementationReportRef = super::decode(event)?;
-                section.results.push(ExchangeResult::ImplementationReport { event_id: event.event_id, label: reference.summary() });
+                let reference: crate::plan::implementation_report::ImplementationReportRef =
+                    super::decode(event)?;
+                section.results.push(ExchangeResult::ImplementationReport {
+                    event_id: event.event_id,
+                    label: reference.summary(),
+                });
                 continue;
             }
             EventKind::CheckStarted | EventKind::CheckFinished => {
@@ -292,12 +372,20 @@ fn summarize(
                 continue;
             }
             EventKind::SteeringUnconfirmed | EventKind::SteeringAdopted
-                if matches!(Row::resolve_text_role(&entry, |_| Ok(false))?, Some(DocumentTextRole::UnconfirmedPrompt)) =>
+                if matches!(
+                    Row::resolve_text_role(&entry, |_| Ok(false))?,
+                    Some(DocumentTextRole::UnconfirmedPrompt)
+                ) =>
             {
                 if let Some(body) = Body::from_entry(&entry) {
                     section.results.push(ExchangeResult::UnconfirmedSteering {
                         event_id: event.event_id,
-                        body: TextReference::new(connection, body, DocumentTextRole::UnconfirmedPrompt, None)?,
+                        body: TextReference::new(
+                            connection,
+                            body,
+                            DocumentTextRole::UnconfirmedPrompt,
+                            None,
+                        )?,
                     });
                 }
                 continue;
@@ -310,12 +398,17 @@ fn summarize(
             let position = event.position()?;
             let role = Row::resolve_text_role(&entry, |run| {
                 check::result::precedes_response(
-                    connection, opening_event_id, run, section.activity_after.event_id,
-                    position.event_id, page.cutoff,
+                    connection,
+                    opening_event_id,
+                    run,
+                    section.activity_after.event_id,
+                    position.event_id,
+                    page.cutoff,
                 )
             })?;
             if matches!(role, Some(DocumentTextRole::Response)) {
-                let unchanged = previous.is_some_and(|summary| summary.confirms_response(event.event_id, &body));
+                let unchanged = previous
+                    .is_some_and(|summary| summary.confirms_response(event.event_id, &body));
                 if !unchanged && !has_visible_text(connection, &body)? {
                     continue;
                 }
@@ -330,13 +423,22 @@ fn summarize(
                 continue;
             }
         }
-        if matches!(event.kind, transcript::EventKind::TaskTimeline
-            | transcript::EventKind::CompactionStarted | transcript::EventKind::CompactionFinished)
-        {
-            let Some(TimelineEntry::SessionEvent { event: notice, .. }) = project_notice(session_id.to_owned(), &entry)?
-                else { continue; };
+        if matches!(
+            event.kind,
+            transcript::EventKind::TaskTimeline
+                | transcript::EventKind::CompactionStarted
+                | transcript::EventKind::CompactionFinished
+        ) {
+            let Some(TimelineEntry::SessionEvent { event: notice, .. }) =
+                project_notice(session_id.to_owned(), &entry)?
+            else {
+                continue;
+            };
             if matches!(notice.detail, SessionEventKind::TaskFinished { .. }) {
-                section.conclusion.push(TaskConclusion { event_id: event.event_id, notice });
+                section.conclusion.push(TaskConclusion {
+                    event_id: event.event_id,
+                    notice,
+                });
                 continue;
             }
             if !section.tail.is_empty() {
@@ -356,12 +458,17 @@ fn summarize(
     } else {
         section.observe_phase(connection, &root, exchange_id, opened_at_ms, None)?;
     }
-    let checklist: Option<(i64, String)> = connection.prepare_cached(
-        "SELECT event_id, details FROM session_event
+    let checklist: Option<(i64, String)> = connection
+        .prepare_cached(
+            "SELECT event_id, details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
            AND kind IN ('checklist_revised', 'tool_checklist_attributed')
          ORDER BY event_id DESC LIMIT 1",
-    )?.query_row(params![session_id, exchange_id, root.cutoff], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        )?
+        .query_row(params![session_id, exchange_id, root.cutoff], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
     if let Some((event_id, details)) = checklist {
         let snapshot: crate::exchange::ChecklistSnapshot = serde_json::from_str(&details)?;
         if let Some(label) = crate::buffer::projection::retained_checklist_heading(&snapshot) {
@@ -376,10 +483,21 @@ fn summarize(
         let before = sections.get(index + 1).map(|next| next.activity_after);
         let section = &mut sections[index];
         section.terminal = summary_terminal::capture(
-            connection, owner, root.cutoff, section.activity_after, before, split.then_some(turns),
+            connection,
+            owner,
+            root.cutoff,
+            section.activity_after,
+            before,
+            split.then_some(turns),
         )?;
         section.host_changes = SettledHostChange::capture(
-            connection, owner, root.cutoff, section.activity_after, before, index == 0, split,
+            connection,
+            owner,
+            root.cutoff,
+            section.activity_after,
+            before,
+            index == 0,
+            split,
         )?;
     }
     let disposition = owner.disposition(connection, root.cutoff)?;
@@ -396,9 +514,14 @@ fn summarize(
     let opening_plan = read_opening_plan(connection, session_id, exchange_id, root.cutoff)?;
     if matches!(opening_display, OpeningDisplay::Task { .. })
         && let [only] = sections.as_mut_slice()
-        && !only.has_activity && only.tail.is_empty() && only.results.is_empty()
-        && only.checklist.is_none() && only.checks.is_none() && only.terminal.is_empty()
-        && only.host_changes.is_empty() && managed_agents.is_none()
+        && !only.has_activity
+        && only.tail.is_empty()
+        && only.results.is_empty()
+        && only.checklist.is_none()
+        && only.checks.is_none()
+        && only.terminal.is_empty()
+        && only.host_changes.is_empty()
+        && managed_agents.is_none()
     {
         only.phase = None;
     }
@@ -459,14 +582,29 @@ impl ExchangeSummary {
         opening_event_id: i64,
         detail: DetailScope<'_>,
     ) -> Result<ProjectedEntry> {
-        self.render_sections(connection, width, session_id, exchange_id, Some((history_root, detail.expanded)), |section| {
-            if !detail.expanded.contains(&section.activity_fold(exchange_id)) {
-                return Ok(Vec::new());
-            }
-            section.materialize(
-                connection, history_root, session_id, width, opening_event_id, detail,
-            )
-        })
+        self.render_sections(
+            connection,
+            width,
+            session_id,
+            exchange_id,
+            Some((history_root, detail.expanded)),
+            |section| {
+                if !detail
+                    .expanded
+                    .contains(&section.activity_fold(exchange_id))
+                {
+                    return Ok(Vec::new());
+                }
+                section.materialize(
+                    connection,
+                    history_root,
+                    session_id,
+                    width,
+                    opening_event_id,
+                    detail,
+                )
+            },
+        )
     }
 
     /// Render the collapsed exchange with only its visible prompt and response ranges.
@@ -477,7 +615,9 @@ impl ExchangeSummary {
         session_id: &str,
         exchange_id: &str,
     ) -> Result<ProjectedEntry> {
-        self.render_sections(connection, width, session_id, exchange_id, None, |_| Ok(Vec::new()))
+        self.render_sections(connection, width, session_id, exchange_id, None, |_| {
+            Ok(Vec::new())
+        })
     }
 
     fn render_sections(
@@ -495,43 +635,98 @@ impl ExchangeSummary {
         for plan in &self.opening_plan {
             admission.extend(plan.render(width, exchange_id, expanded)?);
         }
-        if admission.is_empty() || !matches!(self.opening_display, OpeningDisplay::Task { continuation: true, .. }) {
+        if admission.is_empty()
+            || !matches!(
+                self.opening_display,
+                OpeningDisplay::Task {
+                    continuation: true,
+                    ..
+                }
+            )
+        {
             admission.push(self.render_opening(connection, &renderer, width, exchange_id)?);
         }
         let mut admission = admission.into_iter();
-        let mut entry = admission.next().context("settled exchange has no admission row")?;
+        let mut entry = admission
+            .next()
+            .context("settled exchange has no admission row")?;
         entry.retain_rows(admission);
         entry.entry.id = exchange_id.to_owned();
 
         let counts = (self.sections.len() == 1).then(|| (&self.tool_counts).into());
         for (index, section) in self.sections.iter().enumerate() {
-            section.render_activity(connection, &renderer, width, exchange_id, &mut entry, read_activity(section)?, counts)?;
+            section.render_activity(
+                connection,
+                &renderer,
+                width,
+                exchange_id,
+                &mut entry,
+                read_activity(section)?,
+                counts,
+            )?;
             let section_id = section.identity(exchange_id);
-            for steering in section.results.iter().filter(|row| matches!(row, ExchangeResult::UnconfirmedSteering { .. })) {
-                entry.retain_rows(steering.render(connection, &renderer, width, &section_id, expanded)?);
+            for steering in section
+                .results
+                .iter()
+                .filter(|row| matches!(row, ExchangeResult::UnconfirmedSteering { .. }))
+            {
+                entry.retain_rows(steering.render(
+                    connection,
+                    &renderer,
+                    width,
+                    &section_id,
+                    expanded,
+                )?);
             }
             if let Some(checklist) = &section.checklist {
-                let expanded = expanded.is_some_and(|choices| choices.contains(&FoldId(format!("{section_id}:provider-checklist"))));
-                let owner = exchange::ExchangeOwner { session_id, exchange_id };
-                entry.retain_rows([checklist.render(connection, owner, &renderer, width, &section_id, expanded)?]);
+                let expanded = expanded.is_some_and(|choices| {
+                    choices.contains(&FoldId(format!("{section_id}:provider-checklist")))
+                });
+                let owner = exchange::ExchangeOwner {
+                    session_id,
+                    exchange_id,
+                };
+                entry.retain_rows([checklist.render(
+                    connection,
+                    owner,
+                    &renderer,
+                    width,
+                    &section_id,
+                    expanded,
+                )?]);
             }
             for change in &section.host_changes {
                 entry.retain_rows([change.render(width, session_id, &section_id)?]);
             }
             if index + 1 == self.sections.len() {
-                let agents_expanded = expanded.is_some_and(|choices| choices.contains(&FoldId(format!("{exchange_id}:agents"))));
+                let agents_expanded = expanded.is_some_and(|choices| {
+                    choices.contains(&FoldId(format!("{exchange_id}:agents")))
+                });
                 if let Some(agents) = &self.managed_agents {
                     entry.retain_rows([agents.render(width, exchange_id, agents_expanded)?]);
                 }
                 entry.retain_rows(self.render_edits(&renderer, width, exchange_id)?);
             }
             if let Some(checks) = &section.checks {
-                let detail = expansion.filter(|(_, choices)| choices.contains(&FoldId(format!("{section_id}:results:checks"))))
+                let detail = expansion
+                    .filter(|(_, choices)| {
+                        choices.contains(&FoldId(format!("{section_id}:results:checks")))
+                    })
                     .map(|(root, _)| (connection, root));
-                let owner = exchange::ExchangeOwner { session_id, exchange_id };
+                let owner = exchange::ExchangeOwner {
+                    session_id,
+                    exchange_id,
+                };
                 entry.retain_rows([checks.render(detail, owner, width, &section_id)?]);
             }
-            section.render_reply_and_results(connection, &renderer, width, &section_id, &mut entry, expanded)?;
+            section.render_reply_and_results(
+                connection,
+                &renderer,
+                width,
+                &section_id,
+                &mut entry,
+                expanded,
+            )?;
         }
         Ok(entry)
     }
@@ -549,17 +744,40 @@ impl ExchangeSummary {
             OpeningDisplay::Prompt => {
                 let opening_id = BlockId(format!("{exchange_id}:prompt"));
                 if let Some(opening) = &self.opening {
-                    let mut prompt = opening.render(connection, renderer, width, opening_id, exchange_id)?;
-                    prompt.entry.block[0].metadata.prompt_input_id.clone_from(&self.opening_prompt_id);
+                    let mut prompt =
+                        opening.render(connection, renderer, width, opening_id, exchange_id)?;
+                    prompt.entry.block[0]
+                        .metadata
+                        .prompt_input_id
+                        .clone_from(&self.opening_prompt_id);
                     return Ok(prompt);
                 }
                 ("prompt", "Exchange".into(), None, false)
             }
-            OpeningDisplay::Task { label, continuation } =>
-                (if *continuation { "origin" } else { "start" }, format!("◇ {label}"), None, self.opening.is_some()),
-            OpeningDisplay::Answers { question_id, answered } => {
-                let noun = if *answered == 1 { "question" } else { "questions" };
-                ("prompt", format!("▸ Answered {answered} {noun}"), Some(question_id), true)
+            OpeningDisplay::Task {
+                label,
+                continuation,
+            } => (
+                if *continuation { "origin" } else { "start" },
+                format!("◇ {label}"),
+                None,
+                self.opening.is_some(),
+            ),
+            OpeningDisplay::Answers {
+                question_id,
+                answered,
+            } => {
+                let noun = if *answered == 1 {
+                    "question"
+                } else {
+                    "questions"
+                };
+                (
+                    "prompt",
+                    format!("▸ Answered {answered} {noun}"),
+                    Some(question_id),
+                    true,
+                )
             }
         };
         let id = BlockId(format!("{exchange_id}:{suffix}"));
@@ -586,26 +804,38 @@ impl ExchangeSummary {
         width: &WidthProfile,
         exchange_id: &str,
     ) -> Result<Option<ProjectedEntry>> {
-        self.edits.as_ref().map(|(summary, source)| {
-            use checkpoint::EditsSummary;
-            match summary {
-                EditsSummary::Compared { files: 0, .. } => Ok(None),
-                EditsSummary::Compared { files, additions, deletions } => {
-                    let stats = forge_diff::patch::PatchStats {
-                        file_count: *files, additions: *additions, deletions: *deletions,
-                    };
-                    ProjectedEntry::retained_edits(width, exchange_id, stats, source.clone()).map(Some)
+        self.edits
+            .as_ref()
+            .map(|(summary, source)| {
+                use checkpoint::EditsSummary;
+                match summary {
+                    EditsSummary::Compared { files: 0, .. } => Ok(None),
+                    EditsSummary::Compared {
+                        files,
+                        additions,
+                        deletions,
+                    } => {
+                        let stats = forge_diff::patch::PatchStats {
+                            file_count: *files,
+                            additions: *additions,
+                            deletions: *deletions,
+                        };
+                        ProjectedEntry::retained_edits(width, exchange_id, stats, source.clone())
+                            .map(Some)
+                    }
+                    EditsSummary::Unavailable { reason } => {
+                        let mut block = renderer.literal(
+                            BlockId(format!("{exchange_id}:results:changes")),
+                            &format!("◇ Edits unavailable: {reason}"),
+                            0,
+                        )?;
+                        block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                        ProjectedEntry::retained_block(block, width, false).map(Some)
+                    }
                 }
-                EditsSummary::Unavailable { reason } => {
-                    let mut block = renderer.literal(
-                        BlockId(format!("{exchange_id}:results:changes")),
-                        &format!("◇ Edits unavailable: {reason}"), 0,
-                    )?;
-                    block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-                    ProjectedEntry::retained_block(block, width, false).map(Some)
-                }
-            }
-        }).transpose().map(Option::flatten)
+            })
+            .transpose()
+            .map(Option::flatten)
     }
 }
 
@@ -622,23 +852,36 @@ impl Section {
             return Ok(());
         }
         let next_turn = if let Some(first_response) = first_response {
-            connection.prepare_cached(
-                "SELECT event_id FROM session_event
+            connection
+                .prepare_cached(
+                    "SELECT event_id FROM session_event
                  WHERE session_id = ?1 AND exchange_id = ?2
                    AND kind = 'turn_requested' AND event_id > ?3 ORDER BY event_id LIMIT 1",
-            )?.query_row(params![owner.session_id, owner.exchange_id, first_response], |row| row.get::<_, i64>(0)).optional()?
+                )?
+                .query_row(
+                    params![owner.session_id, owner.exchange_id, first_response],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
         } else {
             None
         };
         let before = next_section.into_iter().chain(next_turn).min();
-        self.checks = SettledChecks::capture(connection, owner, self.activity_after.event_id, before)?;
-        self.has_activity |= check_ids.iter().any(|id| !self.checks.as_ref().is_some_and(|checks| checks.contains_run(id)));
+        self.checks =
+            SettledChecks::capture(connection, owner, self.activity_after.event_id, before)?;
+        self.has_activity |= check_ids.iter().any(|id| {
+            !self
+                .checks
+                .as_ref()
+                .is_some_and(|checks| checks.contains_run(id))
+        });
         Ok(())
     }
 
     fn identity(&self, exchange_id: &str) -> String {
         self.follow_up_prompt_id.as_ref().map_or_else(
-            || exchange_id.to_owned(), |id| format!("{exchange_id}:follow-up:{id}"),
+            || exchange_id.to_owned(),
+            |id| format!("{exchange_id}:follow-up:{id}"),
         )
     }
 
@@ -657,32 +900,62 @@ impl Section {
         detail: DetailScope<'_>,
     ) -> Result<Vec<ProjectedEntry>> {
         let (root, mut page) = transcript::local_activity(
-            connection, session_id, opening_event_id, self.activity_after, self.activity_before, |event| {
+            connection,
+            session_id,
+            opening_event_id,
+            self.activity_after,
+            self.activity_before,
+            |event| {
                 use transcript::EventKind;
                 match event.kind {
                     EventKind::ToolOpened => {
                         let group = transcript::grouping_boundary(
-                            connection, opening_event_id, event.position()?, i64::MAX,
-                        )?.map(|boundary| boundary.position()).transpose()?
-                            .map_or(opening_event_id, |position| position.event_id);
+                            connection,
+                            opening_event_id,
+                            event.position()?,
+                            i64::MAX,
+                        )?
+                        .map(|boundary| boundary.position())
+                        .transpose()?
+                        .map_or(opening_event_id, |position| position.event_id);
                         if !super::group_expanded(detail.expanded, "thought", group) {
                             return Ok(false);
                         }
-                        Ok(super::retained_tool_kind(event)? == crate::turn::ToolKind::FileChange
-                            || super::group_expanded(detail.expanded, "tools", group))
+                        Ok(
+                            super::retained_tool_kind(event)? == crate::turn::ToolKind::FileChange
+                                || super::group_expanded(detail.expanded, "tools", group),
+                        )
                     }
-                    EventKind::CommentaryOpened => Ok(super::group_expanded(detail.expanded, "thought", event.event_id)),
+                    EventKind::CommentaryOpened => Ok(super::group_expanded(
+                        detail.expanded,
+                        "thought",
+                        event.event_id,
+                    )),
                     _ => Ok(true),
                 }
             },
-        )?.context("settled activity lost its opening")?;
+        )?
+        .context("settled activity lost its opening")?;
         page.display.entries.retain(|entry| {
             let event = &entry.introduction;
-            !self.results.iter().any(|row| row.event_id() == event.event_id)
-                && !self.conclusion.iter().any(|row| row.event_id == event.event_id)
+            !self
+                .results
+                .iter()
+                .any(|row| row.event_id() == event.event_id)
+                && !self
+                    .conclusion
+                    .iter()
+                    .any(|row| row.event_id == event.event_id)
                 && !self.tail.iter().any(|row| row.event_id() == event.event_id)
-                && !(matches!(event.kind, transcript::EventKind::CheckStarted | transcript::EventKind::CheckFinished)
-                    && self.checks.as_ref().is_some_and(|checks| event.item_id.as_deref().is_some_and(|id| checks.contains_run(id))))
+                && !(matches!(
+                    event.kind,
+                    transcript::EventKind::CheckStarted | transcript::EventKind::CheckFinished
+                ) && self.checks.as_ref().is_some_and(|checks| {
+                    event
+                        .item_id
+                        .as_deref()
+                        .is_some_and(|id| checks.contains_run(id))
+                }))
         });
         let mut page = project_exchange(connection, opening_event_id, page)?;
         for row in &mut page.rows {
@@ -694,13 +967,24 @@ impl Section {
         page.preceding_follow_up = None;
         page.following_follow_up_at_ms = None;
         let source = SessionPage {
-            entries: vec![SessionEntry::Exchange { root, continued: true, page }],
+            entries: vec![SessionEntry::Exchange {
+                root,
+                continued: true,
+                page,
+            }],
             #[cfg(test)]
             next: None,
         };
         Ok(project_document(
-            connection, history_root, session_id, source, width, HistoryPresentation::Transcript, Some(detail),
-        )?.entries)
+            connection,
+            history_root,
+            session_id,
+            source,
+            width,
+            HistoryPresentation::Transcript,
+            Some(detail),
+        )?
+        .entries)
     }
 
     fn observe_phase(
@@ -713,7 +997,12 @@ impl Section {
     ) -> Result<()> {
         if root.event.details.is_some() {
             let (phase, elapsed) = retained_section_phase(
-                connection, root, exchange_id, HistoryPresentation::Transcript, opened_at_ms, next_at_ms,
+                connection,
+                root,
+                exchange_id,
+                HistoryPresentation::Transcript,
+                opened_at_ms,
+                next_at_ms,
             )?;
             self.phase = Some(phase);
             self.elapsed_ms = elapsed;
@@ -734,15 +1023,27 @@ impl Section {
     ) -> Result<()> {
         let owner = self.identity(exchange_id);
         let owner = owner.as_str();
-        if let Some((opening, prompt_id)) = self.opening.as_ref().zip(self.follow_up_prompt_id.as_ref()) {
-            let mut prompt = opening.render(connection, renderer, width, BlockId(format!("{owner}:prompt")), owner)?;
+        if let Some((opening, prompt_id)) =
+            self.opening.as_ref().zip(self.follow_up_prompt_id.as_ref())
+        {
+            let mut prompt = opening.render(
+                connection,
+                renderer,
+                width,
+                BlockId(format!("{owner}:prompt")),
+                owner,
+            )?;
             prompt.entry.block[0].metadata.prompt_input_id = Some(prompt_id.clone());
             entry.retain_rows([prompt]);
         }
         if let Some(phase) = &self.phase {
             let id = BlockId(format!("{owner}:summary"));
             let mut heading = crate::buffer::projection::retained_exchange_heading(
-                width, id.clone(), phase, self.elapsed_ms, counts,
+                width,
+                id.clone(),
+                phase,
+                self.elapsed_ms,
+                counts,
             )?;
             heading.metadata.transcript_exchange = Some(owner.to_owned());
             let mut activity = ProjectedEntry::retained_block(heading, width, false)?;
@@ -788,7 +1089,11 @@ impl Section {
         entry: &mut ProjectedEntry,
         expanded: Option<&std::collections::HashSet<FoldId>>,
     ) -> Result<()> {
-        for row in self.results.iter().filter(|row| !matches!(row, ExchangeResult::UnconfirmedSteering { .. })) {
+        for row in self
+            .results
+            .iter()
+            .filter(|row| !matches!(row, ExchangeResult::UnconfirmedSteering { .. }))
+        {
             entry.retain_rows(row.render(connection, renderer, width, owner, expanded)?);
         }
         for row in &self.tail {
@@ -796,9 +1101,9 @@ impl Section {
                 SectionTail::Response { block, body, .. } => {
                     body.render(connection, renderer, width, BlockId(block.clone()), owner)?
                 }
-                SectionTail::Notice { notice, has_body, .. } => {
-                    render_owned_notice(notice, *has_body, width, owner)?
-                }
+                SectionTail::Notice {
+                    notice, has_body, ..
+                } => render_owned_notice(notice, *has_body, width, owner)?,
             };
             entry.retain_rows([projected]);
         }
@@ -826,7 +1131,9 @@ impl TaskConclusion {
                 node_count: 0,
                 occurred_at_ms: Some(self.notice.created_at_ms),
                 content: PlanEventContent::Execution {
-                    event: PlanExecutionLifecycleEvent::Completed { title: outcome.title.clone() },
+                    event: PlanExecutionLifecycleEvent::Completed {
+                        title: outcome.title.clone(),
+                    },
                 },
             };
             return SettledPlanResult::event(event).render(width, owner, None);
@@ -842,7 +1149,9 @@ fn render_owned_notice(
     owner: &str,
 ) -> Result<ProjectedEntry> {
     let timeline = TimelineEntry::SessionEvent {
-        id: notice.id.clone(), created_at_ms: notice.created_at_ms, event: notice.clone(),
+        id: notice.id.clone(),
+        created_at_ms: notice.created_at_ms,
+        event: notice.clone(),
     };
     let mut projected = project_document_notice(&timeline, has_body, width, false)?;
     for block in &mut projected.entry.block {
@@ -861,7 +1170,9 @@ fn has_visible_text(connection: &Connection, body: &Body<'_>) -> Result<bool> {
         if !text.trim().is_empty() {
             return Ok(true);
         }
-        let Some(next) = page.next_offset else { return Ok(false); };
+        let Some(next) = page.next_offset else {
+            return Ok(false);
+        };
         let consumed = text.len();
         pending.drain(..consumed);
         offset = next;
@@ -872,16 +1183,32 @@ impl OpeningDisplay {
     fn from_admission(opening: Option<exchange::Opening>) -> Self {
         use crate::input::UserInputContent;
         use exchange::OpeningInput;
-        let Some(opening) = opening else { return Self::Prompt; };
+        let Some(opening) = opening else {
+            return Self::Prompt;
+        };
         match opening.input {
-            OpeningInput::TaskStarted { start } => Self::Task { label: start.heading(), continuation: false },
-            OpeningInput::TaskContinuation { reason } => Self::Task { label: reason, continuation: true },
-            OpeningInput::Generated { content: UserInputContent::QuestionResponse { responses } }
-                if !responses.is_empty() && responses.iter().all(|response| matches!(
-                    response.reply.response, forge_provider_api::QuestionReplyResponse::Answer { .. }
-                )) =>
+            OpeningInput::TaskStarted { start } => Self::Task {
+                label: start.heading(),
+                continuation: false,
+            },
+            OpeningInput::TaskContinuation { reason } => Self::Task {
+                label: reason,
+                continuation: true,
+            },
+            OpeningInput::Generated {
+                content: UserInputContent::QuestionResponse { responses },
+            } if !responses.is_empty()
+                && responses.iter().all(|response| {
+                    matches!(
+                        response.reply.response,
+                        forge_provider_api::QuestionReplyResponse::Answer { .. }
+                    )
+                }) =>
             {
-                Self::Answers { question_id: responses[0].reply.question_id.clone(), answered: responses.len() }
+                Self::Answers {
+                    question_id: responses[0].reply.question_id.clone(),
+                    answered: responses.len(),
+                }
             }
             OpeningInput::UserText | OpeningInput::Generated { .. } => Self::Prompt,
         }
@@ -898,9 +1225,15 @@ impl ExchangeResult {
         expanded: Option<&std::collections::HashSet<FoldId>>,
     ) -> Result<Vec<ProjectedEntry>> {
         match self {
-            Self::UnconfirmedSteering { event_id, body } => body.render(
-                connection, renderer, width, super::block_id(*event_id), owner,
-            ).map(|entry| vec![entry]),
+            Self::UnconfirmedSteering { event_id, body } => body
+                .render(
+                    connection,
+                    renderer,
+                    width,
+                    super::block_id(*event_id),
+                    owner,
+                )
+                .map(|entry| vec![entry]),
             Self::Plan { plan, .. } => plan.render(width, owner, expanded),
             Self::ImplementationReport { event_id, label } => {
                 let id = BlockId(format!("history-event:{event_id}:implementation-report"));
@@ -957,11 +1290,15 @@ fn read_opening_plan(
          ORDER BY event_id",
     )?;
     let mut result = Vec::new();
-    let rows = statement.query_map(params![session_id, exchange_id, cutoff], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(params![session_id, exchange_id, cutoff], |row| {
+        row.get::<_, String>(0)
+    })?;
     for row in rows {
         let record: PlanLifecycleRecord = serde_json::from_str(&row?)?;
-        if matches!(record.kind, PlanLifecycleKind::Accepted | PlanLifecycleKind::ChangesRequested)
-            && let Some((_, mut event)) = crate::timeline::lifecycle_event(record, "")
+        if matches!(
+            record.kind,
+            PlanLifecycleKind::Accepted | PlanLifecycleKind::ChangesRequested
+        ) && let Some((_, mut event)) = crate::timeline::lifecycle_event(record, "")
         {
             super::summary_plan::fill_plan_title(connection, session_id, &mut event)?;
             result.push(SettledPlanResult::event(event));
@@ -982,10 +1319,16 @@ impl TextReference {
             None => usize::try_from(connection.query_row(
                 "SELECT coalesce((SELECT byte_offset + length(bytes) FROM content_chunk
                     WHERE stream_id = ?1 ORDER BY byte_offset DESC LIMIT 1), 0)",
-                [body.stream_id], |row| row.get::<_, i64>(0),
+                [body.stream_id],
+                |row| row.get::<_, i64>(0),
             )?)?,
         };
-        Ok(Self { stream_id: body.stream_id.to_owned(), byte_end, role, access_label })
+        Ok(Self {
+            stream_id: body.stream_id.to_owned(),
+            byte_end,
+            role,
+            access_label,
+        })
     }
 
     fn render(
@@ -996,7 +1339,10 @@ impl TextReference {
         id: BlockId,
         exchange_id: &str,
     ) -> Result<ProjectedEntry> {
-        let source = Body { stream_id: &self.stream_id, byte_end: Some(self.byte_end) };
+        let source = Body {
+            stream_id: &self.stream_id,
+            byte_end: Some(self.byte_end),
+        };
         let mut body = DocumentTextBody::preview(connection, source, self.role)?;
         body.access_label.clone_from(&self.access_label);
         retained_text(body, renderer, id, exchange_id, width)
@@ -1008,11 +1354,21 @@ fn authored_opening(
     event: &transcript::Event,
     label: Option<String>,
 ) -> Result<Option<TextReference>> {
-    event.stream_id.as_deref().map(|stream_id| {
-        TextReference::new(
-            connection, Body { stream_id, byte_end: None }, DocumentTextRole::Prompt, label,
-        )
-    }).transpose()
+    event
+        .stream_id
+        .as_deref()
+        .map(|stream_id| {
+            TextReference::new(
+                connection,
+                Body {
+                    stream_id,
+                    byte_end: None,
+                },
+                DocumentTextRole::Prompt,
+                label,
+            )
+        })
+        .transpose()
 }
 
 pub(super) fn deferred_block(heading: &BlockId, exchange_id: &str) -> BufferBlock {

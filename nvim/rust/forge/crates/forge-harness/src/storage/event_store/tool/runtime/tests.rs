@@ -1,6 +1,7 @@
 use forge_provider_api::{
-    InspectableArguments, ItemCompletion, ItemId, ItemStart, ProviderEvent, TextUpdate, ToolCompletion,
-    ToolItemEvent, ToolOutcome, TurnEvent, turn::{TurnCompletionReason, TurnStarted},
+    InspectableArguments, ItemCompletion, ItemId, ItemStart, ProviderEvent, TextUpdate,
+    ToolCompletion, ToolItemEvent, ToolOutcome, TurnEvent,
+    turn::{TurnCompletionReason, TurnStarted},
 };
 
 use crate::{
@@ -20,17 +21,28 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     let mut exchange = crate::storage::test::running_exchange("exchange");
     store.save_event_exchange_opening(&exchange)?;
     let address = test_support::address(&exchange, "native-turn");
-    let call = ToolAddress { turn: address.clone(), item_id: ItemId::new("command")? };
+    let call = ToolAddress {
+        turn: address.clone(),
+        item_id: ItemId::new("command")?,
+    };
     let owner = turn_owner("session", &call)?;
     let transaction = store.connection_mut().transaction()?;
     owner.request(&transaction, 9)?;
     transaction.commit()?;
     let scope = address.scope.clone().into();
-    let start = exchange.observe_provider_evidence(&scope, &ProviderEvent::Turn {
-        thread_id: address.thread_id.clone(),
-        turn_id: address.turn_id.clone(),
-        event: TurnEvent::Started(TurnStarted::new(10)),
-    }, 10, Vec::new())?.turn_start.context("missing initial start")?;
+    let start = exchange
+        .observe_provider_evidence(
+            &scope,
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(10)),
+            },
+            10,
+            Vec::new(),
+        )?
+        .turn_start
+        .context("missing initial start")?;
     assert!(store.save_native_turn_start(&exchange, &start)?);
     let event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
@@ -38,53 +50,102 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         item_id: call.item_id.clone(),
         event,
     };
-    let admission = exchange.observe_provider_evidence(
-        &scope,
-        &event(ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-            name: "exec".into(),
-            title: "original".into(),
-            semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::Value::Null),
-        }))),
-        11,
-        Vec::new(),
-    )?.tool_lifecycle.context("missing tool admission")?;
+    let admission = exchange
+        .observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Started(ItemStart::CommandExecution(
+                ToolDescriptor {
+                    name: "exec".into(),
+                    title: "original".into(),
+                    semantics: Default::default(),
+                    arguments: InspectableArguments::new(serde_json::Value::Null),
+                },
+            ))),
+            11,
+            Vec::new(),
+        )?
+        .tool_lifecycle
+        .context("missing tool admission")?;
     assert!(store.save_addressed_item_admission(&exchange, None, Some(&admission))?);
     let id = item_id(owner, &call);
-    let tool = ToolOwner { turn: owner, item_id: &id };
-    let original_turn = exchange.turn_by_address(&address).context("missing live tool turn")?.id().to_owned();
+    let tool = ToolOwner {
+        turn: owner,
+        item_id: &id,
+    };
+    let original_turn = exchange
+        .turn_by_address(&address)
+        .context("missing live tool turn")?
+        .id()
+        .to_owned();
     let original: i64 = store.connection().query_row(
-        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'", [&id], |row| row.get(0),
+        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'",
+        [&id],
+        |row| row.get(0),
     )?;
-    for (observation, now) in [(ToolItemEvent::ExecutionStarted, 12), (ToolItemEvent::Backgrounded, 13)] {
-        let update = exchange.observe_provider_evidence(&scope, &event(ItemEvent::Tool {
-            event: observation,
-        }), now, Vec::new())?.tool_lifecycle.context("missing tool activity")?;
+    for (observation, now) in [
+        (ToolItemEvent::ExecutionStarted, 12),
+        (ToolItemEvent::Backgrounded, 13),
+    ] {
+        let update = exchange
+            .observe_provider_evidence(
+                &scope,
+                &event(ItemEvent::Tool { event: observation }),
+                now,
+                Vec::new(),
+            )?
+            .tool_lifecycle
+            .context("missing tool activity")?;
         store.save_tool_lifecycle(&exchange, &update)?;
     }
-    let update = exchange.observe_provider_evidence(&scope, &event(ItemEvent::Tool {
-        event: ToolItemEvent::TitleChanged("renamed".into()),
-    }), 14, Vec::new())?.tool_metadata.context("missing metadata change")?;
+    let update = exchange
+        .observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Tool {
+                event: ToolItemEvent::TitleChanged("renamed".into()),
+            }),
+            14,
+            Vec::new(),
+        )?
+        .tool_metadata
+        .context("missing metadata change")?;
     store.save_tool_metadata(&exchange, &update, None)?;
     assert!(store.save_tool_metadata(&exchange, &update, None).is_err());
-    let append = exchange.observe_provider_evidence(&scope, &event(ItemEvent::Tool {
-        event: ToolItemEvent::Output(TextUpdate::Append("λ".into())),
-    }), 15, Vec::new())?.tool_output.context("missing output append")?;
+    let append = exchange
+        .observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append("λ".into())),
+            }),
+            15,
+            Vec::new(),
+        )?
+        .tool_output
+        .context("missing output append")?;
     store.save_tool_output_delta_behind(&exchange, &append)?;
     store.save_tool_output_delta_behind(&exchange, &append)?;
     let page = store.tool_output_page(&exchange.id, &original_turn, "command", 0, 1)?;
     assert_eq!(page.output, "λ");
     assert_eq!(page.total_chars, 1);
     let transaction = store.connection_mut().transaction()?;
-    owner.finish(&transaction, 16, &super::super::super::turn::TurnFinish {
-        outcome: TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
-        checkpoint_id: None,
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: None,
-    })?;
-    let exchange_owner = ExchangeOwner { session_id: "session", exchange_id: &exchange.id };
-    let pending = super::super::super::recovery::outstanding(&transaction, "session")?.pending_work();
+    owner.finish(
+        &transaction,
+        16,
+        &super::super::super::turn::TurnFinish {
+            outcome: TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
+            checkpoint_id: None,
+            observed_duration_ms: None,
+            reported_duration_ms: None,
+            cause: None,
+        },
+    )?;
+    let exchange_owner = ExchangeOwner {
+        session_id: "session",
+        exchange_id: &exchange.id,
+    };
+    let pending =
+        super::super::super::recovery::outstanding(&transaction, "session")?.pending_work();
     let close = exchange_owner.close(
         &transaction,
         17,
@@ -103,8 +164,10 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     };
     let first_summary = saved_summary(&store)?;
     assert_eq!((first_summary.0, first_summary.2), (close, 0));
-    let SettledToolAppend::Appended { exchange_id, output } =
-        store.append_settled_tool_output("session", call.clone(), "🙂")?
+    let SettledToolAppend::Appended {
+        exchange_id,
+        output,
+    } = store.append_settled_tool_output("session", call.clone(), "🙂")?
     else {
         bail!("late background append was not accepted");
     };
@@ -121,17 +184,35 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         output: None,
         changes: Default::default(),
     }));
-    assert!(matches!(store.update_settled_tool("session", call.clone(), &completion, 25)?, SettledToolUpdate::Updated { .. }));
+    assert!(matches!(
+        store.update_settled_tool("session", call.clone(), &completion, 25)?,
+        SettledToolUpdate::Updated { .. }
+    ));
     let refreshed = saved_summary(&store)?;
     assert_eq!((refreshed.0, refreshed.2), (close, 1));
-    assert!(matches!(store.update_settled_tool("session", call.clone(), &completion, 26)?, SettledToolUpdate::Ignored));
+    assert!(matches!(
+        store.update_settled_tool("session", call.clone(), &completion, 26)?,
+        SettledToolUpdate::Ignored
+    ));
     assert_eq!(saved_summary(&store)?, refreshed);
-    assert!(store.append_settled_tool_output("session", call.clone(), "obsolete").is_err());
+    assert!(
+        store
+            .append_settled_tool_output("session", call.clone(), "obsolete")
+            .is_err()
+    );
     let opening_id: i64 = store.connection().query_row(
-        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'", [&id], |row| row.get(0),
+        "SELECT event_id FROM session_event WHERE item_id = ?1 AND kind = 'tool_opened'",
+        [&id],
+        |row| row.get(0),
     )?;
     assert_eq!(opening_id, original);
-    assert_eq!(snapshot(store.connection(), tool, &call)?.tool.title, "renamed");
-    assert_eq!(snapshot(store.connection(), tool, &call)?.tool.state(), ToolState::Completed);
+    assert_eq!(
+        snapshot(store.connection(), tool, &call)?.tool.title,
+        "renamed"
+    );
+    assert_eq!(
+        snapshot(store.connection(), tool, &call)?.tool.state(),
+        ToolState::Completed
+    );
     Ok(())
 }

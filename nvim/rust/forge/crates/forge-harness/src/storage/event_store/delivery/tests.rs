@@ -1,7 +1,10 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-use super::{Opening, PendingDelivery, RecipientDelivery, RecoveryBoundary, Route, Source, Transition, recover};
+use super::{
+    Opening, PendingDelivery, RecipientDelivery, RecoveryBoundary, Route, Source, Transition,
+    recover,
+};
 use crate::storage::event_store::schema;
 
 #[test]
@@ -13,11 +16,22 @@ fn recovery_seeks_carried_deliveries_and_applies_later_settlement() -> Result<()
     let carried = delivery("carried");
     let settled_opening = settled.open(&transaction, 0, None, &opening("settled"), None)?;
     let carried_opening = carried.open(&transaction, 1, None, &opening("carried"), None)?;
-    let attachment = carried.transition(&transaction, 2, carried_opening, Transition::Attach("assignment"))?;
+    let attachment = carried.transition(
+        &transaction,
+        2,
+        carried_opening,
+        Transition::Attach("assignment"),
+    )?;
     settled.transition(&transaction, 3, settled_opening, Transition::Retire)?;
     let close = close_event(&transaction, "child", "assignment")?;
-    let pending = [PendingDelivery { delivery_id: "carried".into(), opening_event_id: carried_opening }];
-    let boundary = || RecoveryBoundary { event_id: close, pending: &pending };
+    let pending = [PendingDelivery {
+        delivery_id: "carried".into(),
+        opening_event_id: carried_opening,
+    }];
+    let boundary = || RecoveryBoundary {
+        event_id: close,
+        pending: &pending,
+    };
 
     let recovered = recover(&transaction, "child", Some(boundary()))?;
     assert_eq!(recovered[0].latest_event_id, attachment);
@@ -39,16 +53,44 @@ fn idle_recipient_keeps_admission_order_and_sender_across_reattachment() -> Resu
     let first_opening = opening("first");
     let first_id = first.open(&transaction, 0, None, &first_opening, Some("body"))?;
     second.open(&transaction, 1, None, &opening("second"), None)?;
-    assert!(recover(&transaction, "child", None)?.iter().all(|delivery| delivery.route == Route::Inbox));
+    assert!(
+        recover(&transaction, "child", None)?
+            .iter()
+            .all(|delivery| delivery.route == Route::Inbox)
+    );
     exchange(&transaction, "child", "first-assignment")?;
     exchange(&transaction, "child", "next-assignment")?;
-    let attached = first.transition(&transaction, 2, first_id, Transition::Attach("first-assignment"))?;
+    let attached = first.transition(
+        &transaction,
+        2,
+        first_id,
+        Transition::Attach("first-assignment"),
+    )?;
     let returned = first.transition(&transaction, 3, attached, Transition::Return)?;
-    assert_eq!(first.transition(&transaction, 3, attached, Transition::Return)?, returned);
-    let reattached = first.transition(&transaction, 4, returned, Transition::Attach("next-assignment"))?;
-    assert!(first.transition(&transaction, 5, attached, Transition::Return).is_err());
-    assert_eq!(first.open(&transaction, 5, None, &first_opening, Some("body"))?, first_id);
-    assert!(first.open(&transaction, 5, None, &opening("conflict"), Some("body")).is_err());
+    assert_eq!(
+        first.transition(&transaction, 3, attached, Transition::Return)?,
+        returned
+    );
+    let reattached = first.transition(
+        &transaction,
+        4,
+        returned,
+        Transition::Attach("next-assignment"),
+    )?;
+    assert!(
+        first
+            .transition(&transaction, 5, attached, Transition::Return)
+            .is_err()
+    );
+    assert_eq!(
+        first.open(&transaction, 5, None, &first_opening, Some("body"))?,
+        first_id
+    );
+    assert!(
+        first
+            .open(&transaction, 5, None, &opening("conflict"), Some("body"))
+            .is_err()
+    );
 
     let pending = recover(&transaction, "child", None)?;
     assert_eq!(pending.len(), 2);
@@ -71,20 +113,46 @@ fn recovery_ignores_inherited_delivery_events() -> Result<()> {
     let transaction = connection.transaction()?;
     exchange(&transaction, "child", "assignment")?;
     let opening_id = delivery("shared-id").open(
-        &transaction, 1, Some("assignment"), &opening("inherited"), None,
+        &transaction,
+        1,
+        Some("assignment"),
+        &opening("inherited"),
+        None,
     )?;
     let close = close_event(&transaction, "child", "assignment")?;
     session(&transaction, "fork", Some("child"), Some(close))?;
     assert!(recover(&transaction, "fork", None)?.is_empty());
-    let pending = [PendingDelivery { delivery_id: "shared-id".into(), opening_event_id: opening_id }];
-    assert!(recover(&transaction, "fork", Some(RecoveryBoundary { event_id: close, pending: &pending })).is_err());
+    let pending = [PendingDelivery {
+        delivery_id: "shared-id".into(),
+        opening_event_id: opening_id,
+    }];
+    assert!(
+        recover(
+            &transaction,
+            "fork",
+            Some(RecoveryBoundary {
+                event_id: close,
+                pending: &pending
+            })
+        )
+        .is_err()
+    );
 
-    RecipientDelivery { session_id: "fork", delivery_id: "shared-id" }
-        .open(&transaction, 3, None, &opening("local"), None)?;
-    assert_eq!(recover(&transaction, "fork", None)?[0].opening.operation_id, "local");
+    RecipientDelivery {
+        session_id: "fork",
+        delivery_id: "shared-id",
+    }
+    .open(&transaction, 3, None, &opening("local"), None)?;
+    assert_eq!(
+        recover(&transaction, "fork", None)?[0].opening.operation_id,
+        "local"
+    );
     let parent = recover(&transaction, "child", None)?;
     assert_eq!(parent[0].opening.operation_id, "inherited");
-    assert_eq!(parent[0].original_exchange_id.as_deref(), Some("assignment"));
+    assert_eq!(
+        parent[0].original_exchange_id.as_deref(),
+        Some("assignment")
+    );
     Ok(())
 }
 
@@ -95,7 +163,12 @@ fn database() -> Result<Connection> {
     Ok(connection)
 }
 
-fn session(connection: &Connection, id: &str, parent: Option<&str>, cutoff: Option<i64>) -> Result<()> {
+fn session(
+    connection: &Connection,
+    id: &str,
+    parent: Option<&str>,
+    cutoff: Option<i64>,
+) -> Result<()> {
     connection.execute(
         "INSERT INTO session (
              id, workspace_path, name, purpose, parent_id, fork_event_id, provider, settings,
@@ -126,10 +199,15 @@ fn close_event(connection: &Connection, session_id: &str, exchange_id: &str) -> 
 fn opening(operation_id: &str) -> Opening {
     Opening {
         operation_id: operation_id.into(),
-        source: Source::ChildMessage { sender_session_id: "parent".into() },
+        source: Source::ChildMessage {
+            sender_session_id: "parent".into(),
+        },
     }
 }
 
 fn delivery(delivery_id: &str) -> RecipientDelivery<'_> {
-    RecipientDelivery { session_id: "child", delivery_id }
+    RecipientDelivery {
+        session_id: "child",
+        delivery_id,
+    }
 }

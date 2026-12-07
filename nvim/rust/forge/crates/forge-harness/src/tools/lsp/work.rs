@@ -120,12 +120,14 @@ mod tests {
             scope,
             call_id: forge_provider_api::control::ToolCallId::new("rename")?,
             native_item_id: None,
-            changes: forge_provider_api::ProviderChangeSet::from(vec![forge_provider_api::ProviderFileChange {
-                path: "before.txt".into(),
-                move_path: Some("after.txt".into()),
-                kind: forge_provider_api::ProviderChangeKind::Move,
-                diff: String::new(),
-            }]),
+            changes: forge_provider_api::ProviderChangeSet::from(vec![
+                forge_provider_api::ProviderFileChange {
+                    path: "before.txt".into(),
+                    move_path: Some("after.txt".into()),
+                    kind: forge_provider_api::ProviderChangeKind::Move,
+                    diff: String::new(),
+                },
+            ]),
         };
         let (entered, started) = oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();

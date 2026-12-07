@@ -434,7 +434,8 @@ impl BrokerObserver {
                     plan.review = None;
                     let mut revised = if executing {
                         let mut revised = task.take().unwrap();
-                        let WorkflowSnapshot::Implement { execution } = &mut revised.workflow else {
+                        let WorkflowSnapshot::Implement { execution } = &mut revised.workflow
+                        else {
                             unreachable!()
                         };
                         execution.record.findings.push(format!(
@@ -628,7 +629,11 @@ impl BrokerObserver {
     }
 
     /// Inspect a specific working review against the sources its design applies to.
-    pub(crate) fn plan_review_stale_paths(&self, plan_id: &str, digest: &str) -> Result<Vec<String>> {
+    pub(crate) fn plan_review_stale_paths(
+        &self,
+        plan_id: &str,
+        digest: &str,
+    ) -> Result<Vec<String>> {
         let reviewed = self.capture_plan_review(plan_id, digest)?;
         let design = reviewed
             .document
@@ -893,7 +898,8 @@ impl BrokerObserver {
         })?;
         // The reviewed snapshot describes project defaults; task preferences apply at execution admission.
         let checks = crate::checks::ConfigSnapshot::load_effective(
-            Path::new(&session.workspace), &self.data_root,
+            Path::new(&session.workspace),
+            &self.data_root,
         )?;
         anyhow::ensure!(
             design.check_configuration.as_ref() == Some(&checks),
@@ -1453,16 +1459,19 @@ mod tests {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, now)?;
-        let start = exchange.observe_provider_evidence(
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(now)),
-            },
-            now,
-            Vec::new(),
-        )?.turn_start.context("fixture native turn was not admitted")?;
+        let start = exchange
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(now)),
+                },
+                now,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("fixture native turn was not admitted")?;
         assert!(broker.store.save_native_turn_start(exchange, &start)?);
         Ok(())
     }
@@ -1484,8 +1493,10 @@ mod tests {
             Vec::new(),
             None,
         )?;
-        let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
-        let terminal = exchange.prepare_terminal_turn(address, &completed, now)?
+        let completed =
+            crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+        let terminal = exchange
+            .prepare_terminal_turn(address, &completed, now)?
             .context("fixture native turn was not available for collection")?;
         broker.store.save_terminal_turn(exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
@@ -1495,11 +1506,26 @@ mod tests {
     /// Close the fixture source that entered review, keeping its committed amendment visible.
     fn close_indexed_review_source(fixture: &mut ResolvingExecution) -> Result<()> {
         if fixture.broker.store.uses_event_history() {
-            if let Some(address) = fixture.exchange.turn.last().map(|turn| turn.provider().clone()) {
-                complete_indexed_review_turn(&mut fixture.broker, &mut fixture.exchange, &address, 5)?;
+            if let Some(address) = fixture
+                .exchange
+                .turn
+                .last()
+                .map(|turn| turn.provider().clone())
+            {
+                complete_indexed_review_turn(
+                    &mut fixture.broker,
+                    &mut fixture.exchange,
+                    &address,
+                    5,
+                )?;
             }
-            fixture.exchange.finish(crate::exchange::ExchangeOutcome::Complete, 6)?;
-            fixture.broker.store.save_event_exchange_close(&fixture.exchange)?;
+            fixture
+                .exchange
+                .finish(crate::exchange::ExchangeOutcome::Complete, 6)?;
+            fixture
+                .broker
+                .store
+                .save_event_exchange_close(&fixture.exchange)?;
         }
         Ok(())
     }
@@ -1644,7 +1670,10 @@ mod tests {
         if broker.store.uses_event_history() {
             complete_indexed_review_turn(broker, &mut fixture.exchange, &address, 5)?;
         } else {
-            fixture.exchange.turn.push(crate::turn::Turn::new("phase-turn".into(), address, 1));
+            fixture
+                .exchange
+                .turn
+                .push(crate::turn::Turn::new("phase-turn".into(), address, 1));
             fixture.exchange.turn.last_mut().unwrap().finish(
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -1813,9 +1842,15 @@ pub fn owner() {}
             "attributed_matches_checkpoint":true,"node_list":[]
         }))?;
         if execution_fixture.broker.store.uses_event_history() {
-            execution_fixture.broker.store.save_event_exchange_opening(&execution_fixture.exchange)?;
+            execution_fixture
+                .broker
+                .store
+                .save_event_exchange_opening(&execution_fixture.exchange)?;
         } else {
-            execution_fixture.broker.store.save_exchange(&execution_fixture.exchange)?;
+            execution_fixture
+                .broker
+                .store
+                .save_exchange(&execution_fixture.exchange)?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution {

@@ -302,7 +302,8 @@ impl SqliteStore {
                 if let Some(change) = incremental {
                     Some(change)
                 } else {
-                    let pending = pending::load(&transaction, head.key(), Some(&target.address.scope))?;
+                    let pending =
+                        pending::load(&transaction, head.key(), Some(&target.address.scope))?;
                     let mut exchange = match &owner {
                         Some(_) => exchange::load(&transaction, head.key(), &target.id)?,
                         None => target.admit(
@@ -316,7 +317,8 @@ impl SqliteStore {
                             event,
                         )?,
                     };
-                    let (changed, committed) = target.reduce(&mut exchange, pending, event, now_ms)?;
+                    let (changed, committed) =
+                        target.reduce(&mut exchange, pending, event, now_ms)?;
                     if changed || owner.is_none() {
                         let items = match event {
                             ProviderEvent::Item { item_id, .. } => exchange::Items::One(item_id),
@@ -328,7 +330,8 @@ impl SqliteStore {
                         };
                         exchange::write(&transaction, head.key(), &exchange, items)?;
                     }
-                    let edits = committed.into_iter()
+                    let edits = committed
+                        .into_iter()
                         .map(|effect| pending::remove(&transaction, head.key(), effect))
                         .collect::<Result<Vec<_>>>()?;
                     if !edits.is_empty() {
@@ -457,18 +460,27 @@ impl SqliteStore {
                     observed_at_ms: now_ms,
                 };
                 let ordinal = host::append_event(&transaction, head.key(), &event)?;
-                (ObservedHostHistoryEdit::Policy { ordinal, event: Box::new(event) }, change)
+                (
+                    ObservedHostHistoryEdit::Policy {
+                        ordinal,
+                        event: Box::new(event),
+                    },
+                    change,
+                )
             }
             HostObservation::Files(effect) => {
                 let previous = pending::predecessor(&transaction, head.key(), effect)?;
-                let admitted = previous.as_ref()
+                let admitted = previous
+                    .as_ref()
                     .filter(|retained| retained.native_item_id.is_some())
                     .unwrap_or(effect);
                 let (edit, change) = if let Some((owner, _)) = &owner
                     && host::admits_file(&transaction, owner, admitted)?
                 {
                     let change = host::file(&transaction, owner, admitted)?;
-                    let edit = previous.map(|effect| pending::remove(&transaction, head.key(), effect)).transpose()?;
+                    let edit = previous
+                        .map(|effect| pending::remove(&transaction, head.key(), effect))
+                        .transpose()?;
                     (edit, change)
                 } else {
                     let edit = pending::retain(&transaction, head.key(), previous, effect)?;
@@ -477,7 +489,10 @@ impl SqliteStore {
                 if edit.is_some() {
                     pending::advance(&transaction, &mut head)?;
                 }
-                (ObservedHostHistoryEdit::Pending(edit.into_iter().collect()), change)
+                (
+                    ObservedHostHistoryEdit::Pending(edit.into_iter().collect()),
+                    change,
+                )
             }
         };
         transaction.commit()?;
@@ -2243,7 +2258,10 @@ mod tests {
             params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
             |row| row.get(0),
         )?;
-        assert_eq!(super::super::decode::<crate::tools::lsp::HostFileChange>(&pending_file)?, pending);
+        assert_eq!(
+            super::super::decode::<crate::tools::lsp::HostFileChange>(&pending_file)?,
+            pending
+        );
         store.connection().execute(
             "UPDATE observed_pending_file SET payload='{}' WHERE binding_id=?1 AND agent_id=?2 AND call_id=?3",
             params![binding.as_str(), association.agent_id().as_str(), pending.call_id.as_str()],
@@ -2307,13 +2325,20 @@ mod tests {
         store.observe_native_agent_file_change(&association, &missed, 30)?;
         let mut next = pending;
         next.call_id = forge_provider_api::control::ToolCallId::new("later-pending-effect")?;
-        let ObservedAgentCommit::Content { previous, head, change } =
-            store.observe_native_agent_file_change(&association, &next, 30)?
+        let ObservedAgentCommit::Content {
+            previous,
+            head,
+            change,
+        } = store.observe_native_agent_file_change(&association, &next, 30)?
         else {
             anyhow::bail!("expected addressed pending file receipt");
         };
         assert_eq!(previous.updated_at_ms(), head.updated_at_ms());
-        assert!(late_stream.update_observed_content(&previous, &head, change)?.is_none());
+        assert!(
+            late_stream
+                .update_observed_content(&previous, &head, change)?
+                .is_none()
+        );
         Ok(())
     }
 }

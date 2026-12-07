@@ -1,4 +1,7 @@
-use super::{CheckRun, CommandCheck, PreparedCheckRun, model::{CheckCommand, CheckRunContext}};
+use super::{
+    CheckRun, CommandCheck, PreparedCheckRun,
+    model::{CheckCommand, CheckRunContext},
+};
 use crate::checkpoint::CheckpointRecord;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,8 +27,13 @@ impl<'run> CheckInputs<'run> {
     /// Borrow a retained command's original execution inputs.
     pub(super) fn retained(run: &'run CheckRun, command: &'run CommandCheck) -> Result<Self> {
         Self::new(
-            run.context.as_ref().context("legacy check run has no execution context")?,
-            command.context.as_ref().context("legacy command has no execution context")?,
+            run.context
+                .as_ref()
+                .context("legacy check run has no execution context")?,
+            command
+                .context
+                .as_ref()
+                .context("legacy command has no execution context")?,
             &command.command,
             run.shell,
             &run.environment_digest,
@@ -127,7 +135,6 @@ impl CheckEvidence {
         signature: &str,
         checkpoint: &CheckpointRecord,
     ) -> Result<bool> {
-        Ok(self.signature == signature
-            && self.checkpoint.changed_paths(checkpoint)?.is_empty())
+        Ok(self.signature == signature && self.checkpoint.changed_paths(checkpoint)?.is_empty())
     }
 }

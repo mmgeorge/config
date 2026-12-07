@@ -118,7 +118,10 @@ impl ActiveCommand {
     }
 
     /// Attach a retry to the exact command, including a submit awaiting handoff.
-    pub(super) fn observer_command(&mut self, id: &super::command::CommandId) -> &mut QueuedCommand {
+    pub(super) fn observer_command(
+        &mut self,
+        id: &super::command::CommandId,
+    ) -> &mut QueuedCommand {
         if let Self::NativeCommand(run) = self {
             if let Some(input) = run.handoff_input.as_mut()
                 && input.command.record.request.id == *id
@@ -151,10 +154,7 @@ impl ActiveCommand {
         match self {
             Self::Task(run) => run.dispatch_lost(work),
             Self::NativeCommand(run) => run.dispatch_lost(work),
-            Self::Agent(_)
-            | Self::Rollback(_)
-            | Self::Input(_)
-            | Self::Configuration(_) => {}
+            Self::Agent(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
@@ -174,7 +174,11 @@ impl ActiveCommand {
             Self::NativeCommand(run) => match run.handoff_input.as_mut() {
                 Some(input) => CommandEvent::Input(input.next().await),
                 None => {
-                    let status = if run.preserves_checks() { foreground } else { collection };
+                    let status = if run.preserves_checks() {
+                        foreground
+                    } else {
+                        collection
+                    };
                     CommandEvent::NativeCommand(run.next(status.clone()).await)
                 }
             },

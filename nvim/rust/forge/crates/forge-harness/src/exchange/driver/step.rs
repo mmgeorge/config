@@ -764,7 +764,10 @@ impl ExchangeDriver {
             let task = task?;
             let native_children = native_children?;
             let mut input = Vec::new();
-            if restore && !active && !stops_work && self.execution_state == ExecutionState::Ready
+            if restore
+                && !active
+                && !stops_work
+                && self.execution_state == ExecutionState::Ready
                 && let Some(update) = services.input.drain_idle_stop_drafts(id.as_str())?
             {
                 return Ok((
@@ -867,13 +870,17 @@ impl ExchangeDriver {
                 };
                 let update = if restore {
                     let (update, steers) = services.input.suspend_and_return_stop_drafts(
-                        id.as_str(), unproven.as_deref(), interrupted.as_ref(),
+                        id.as_str(),
+                        unproven.as_deref(),
+                        interrupted.as_ref(),
                     )?;
                     stopped_steers = steers;
                     update
                 } else {
                     services.input.suspend_for_stop(
-                        id.as_str(), unproven.as_deref(), interrupted.as_ref(),
+                        id.as_str(),
+                        unproven.as_deref(),
+                        interrupted.as_ref(),
                     )?
                 };
                 input.push(update);
@@ -896,16 +903,26 @@ impl ExchangeDriver {
                 )
             };
             if crate::storage::database::EVENT_HISTORY_ACTIVE
-                && let CancellationOutcome::Cancelled { exchange } | CancellationOutcome::Retracted { exchange } = &outcome
+                && let CancellationOutcome::Cancelled { exchange }
+                | CancellationOutcome::Retracted { exchange } = &outcome
             {
                 let cleanup = (|| -> anyhow::Result<()> {
-                    let runs = services.check_inbox.snapshot()?.messages.into_iter()
+                    let runs = services
+                        .check_inbox
+                        .snapshot()?
+                        .messages
+                        .into_iter()
                         .filter_map(|message| match message.purpose {
-                            crate::input::InputPurpose::CheckResult { exchange_id, run_id }
-                                if exchange_id == exchange.as_str() => Some(run_id),
+                            crate::input::InputPurpose::CheckResult {
+                                exchange_id,
+                                run_id,
+                            } if exchange_id == exchange.as_str() => Some(run_id),
                             _ => None,
-                        }).collect();
-                    services.check_inbox.retire_stopped_check_inputs(Some(&runs))
+                        })
+                        .collect();
+                    services
+                        .check_inbox
+                        .retire_stopped_check_inputs(Some(&runs))
                 })();
                 if let Err(error) = cleanup {
                     tracing::error!(session_id, %exchange, %error, "could not clear committed check retirement from the live inbox");
@@ -978,8 +995,11 @@ impl ExchangeDriver {
                     children,
                     quiescence,
                     publications: services.publications.clone(),
-                    drafts: (restore && result.is_ok())
-                        .then(|| services.input.collect_stop_drafts(id.as_str(), stopped_steers)),
+                    drafts: (restore && result.is_ok()).then(|| {
+                        services
+                            .input
+                            .collect_stop_drafts(id.as_str(), stopped_steers)
+                    }),
                 },
                 services.permissions.clone(),
                 session_id.clone(),

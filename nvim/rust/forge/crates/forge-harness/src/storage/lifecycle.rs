@@ -36,13 +36,7 @@ impl SessionMetadataWriter {
         };
         let client_id = owner.client_id.clone();
         store.session_lock.insert(self.session_id.clone(), owner);
-        store.rename_owned_session(
-            &self.session_id,
-            &client_id,
-            name,
-            expected_name,
-            now_ms,
-        )
+        store.rename_owned_session(&self.session_id, &client_id, name, expected_name, now_ms)
     }
 }
 
@@ -70,9 +64,12 @@ impl SqliteStore {
         name: &str,
     ) -> Result<HarnessSession> {
         if self.uses_event_history() {
-            return self.event_session_change_automatic_name(session_id, client_id, name, |current| {
-                current.trim().is_empty()
-            });
+            return self.event_session_change_automatic_name(
+                session_id,
+                client_id,
+                name,
+                |current| current.trim().is_empty(),
+            );
         }
         self.session_owner(session_id, client_id)?;
         let transaction = self
@@ -110,9 +107,12 @@ impl SqliteStore {
         derived_name: &str,
     ) -> Result<HarnessSession> {
         if self.uses_event_history() {
-            return self.event_session_change_automatic_name(session_id, client_id, "", |current| {
-                current == derived_name
-            });
+            return self.event_session_change_automatic_name(
+                session_id,
+                client_id,
+                "",
+                |current| current == derived_name,
+            );
         }
         self.session_owner(session_id, client_id)?;
         let transaction = self

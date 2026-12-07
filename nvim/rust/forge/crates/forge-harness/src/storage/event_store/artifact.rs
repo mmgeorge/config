@@ -124,9 +124,8 @@ pub(super) fn artifact_insert(connection: &Connection, artifact: &Artifact) -> R
 
 /// Look up metadata without reading the object. An absent row yields `None`.
 pub(super) fn artifact_get(connection: &Connection, id: &str) -> Result<Option<Artifact>> {
-    let mut statement = connection.prepare(
-        "SELECT id, storage_kind, object_key, byte_length FROM artifact WHERE id = ?1",
-    )?;
+    let mut statement = connection
+        .prepare("SELECT id, storage_kind, object_key, byte_length FROM artifact WHERE id = ?1")?;
     let mut rows = statement.query([id])?;
     rows.next()?.map(|row| decode_artifact(row, 0)).transpose()
 }
@@ -171,8 +170,12 @@ pub(super) fn reference_insert(
              FROM artifact_reference JOIN artifact ON artifact_reference.artifact_id = artifact.id
              WHERE owner_kind = ?1 AND owner_id = ?2 AND role = ?3 AND ordinal = ?4",
         )?;
-        let mut rows =
-            statement.query(params![scope.owner_kind, scope.owner_id, scope.role, ordinal])?;
+        let mut rows = statement.query(params![
+            scope.owner_kind,
+            scope.owner_id,
+            scope.role,
+            ordinal
+        ])?;
         let existing = rows.next()?.map(decode_reference).transpose()?;
         ensure!(
             existing.as_ref() == Some(reference),
@@ -266,14 +269,22 @@ pub(super) fn checkpoint_get_using(
 }
 
 impl crate::storage::SqliteStore {
-    pub(in crate::storage) fn save_event_checkpoint(&mut self, checkpoint: &CheckpointRecord) -> Result<String> {
-        let transaction = self.connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    pub(in crate::storage) fn save_event_checkpoint(
+        &mut self,
+        checkpoint: &CheckpointRecord,
+    ) -> Result<String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let checkpoint_id = checkpoint_put(&transaction, &self.objects, checkpoint)?;
         transaction.commit()?;
         Ok(checkpoint_id)
     }
 
-    pub(in crate::storage) fn load_event_checkpoint(&self, id: &str) -> Result<Option<CheckpointRecord>> {
+    pub(in crate::storage) fn load_event_checkpoint(
+        &self,
+        id: &str,
+    ) -> Result<Option<CheckpointRecord>> {
         self.read_snapshot(|| {
             let mut manifest = checkpoint_get(&self.connection, &self.objects, id)?;
             if let Some(manifest) = &mut manifest {

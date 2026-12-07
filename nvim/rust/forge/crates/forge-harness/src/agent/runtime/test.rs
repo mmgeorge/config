@@ -6,7 +6,8 @@ use crate::session::{ApprovalMode, SessionStore};
 use crate::storage::SqliteStore;
 
 #[tokio::test]
-async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_primary_owner() -> Result<()> {
+async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_primary_owner()
+-> Result<()> {
     let directory = tempfile::tempdir()?;
     crate::storage::layout::prepare(directory.path())?;
     let (observed, scope) = tokio::sync::oneshot::channel();
@@ -16,7 +17,13 @@ async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_prima
             &forge_providers::registry::nonselectable_id().unwrap(),
         )?,
         move |request, _writer, start, _cancel| {
-            observed.lock().unwrap().take().unwrap().send(request.scope.clone()).unwrap();
+            observed
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(request.scope.clone())
+                .unwrap();
             async move {
                 start.observed(1).await?;
                 Ok(crate::provider::test_support::native_result(
@@ -53,8 +60,16 @@ async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_prima
     assert_eq!(scope.owner(), child);
     assert_eq!(scope.exchange_id.as_str(), admitted.task.id);
     loop {
-        match coordinator.try_receive().context("child completion missing")? {
-            AgentCommand::Completed { owner, task_id, output, .. } => {
+        match coordinator
+            .try_receive()
+            .context("child completion missing")?
+        {
+            AgentCommand::Completed {
+                owner,
+                task_id,
+                output,
+                ..
+            } => {
                 assert_eq!(owner, assignment);
                 assert_eq!(task_id, admitted.task.id);
                 (*output)?;
@@ -96,12 +111,14 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
                         call_id: forge_provider_api::control::ToolCallId::new("committed-call")
                             .unwrap(),
                         native_item_id: None,
-                        changes: forge_provider_api::ProviderChangeSet::from(vec![forge_provider_api::ProviderFileChange {
-                            path: path.to_string_lossy().into_owned(),
-                            move_path: None,
-                            kind: forge_provider_api::ProviderChangeKind::Update,
-                            diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
-                        }]),
+                        changes: forge_provider_api::ProviderChangeSet::from(vec![
+                            forge_provider_api::ProviderFileChange {
+                                path: path.to_string_lossy().into_owned(),
+                                move_path: None,
+                                kind: forge_provider_api::ProviderChangeKind::Update,
+                                diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                            },
+                        ]),
                     });
                 slot.publish(completion)?;
                 Ok(crate::provider::test_support::native_result(

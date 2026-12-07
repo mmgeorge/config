@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     broker::{Clock, SystemClock},
-    exchange::{Exchange, ExchangeOutcome, ExchangeResumePredecessor, ExchangeState, HistoryDisposition},
+    exchange::{
+        Exchange, ExchangeOutcome, ExchangeResumePredecessor, ExchangeState, HistoryDisposition,
+    },
     plan::execution::PlanExecutionLifecycleEvent,
-    provider::{ThreadOwner, submission::{SubmissionRecord, SubmissionState}},
+    provider::{
+        ThreadOwner,
+        submission::{SubmissionRecord, SubmissionState},
+    },
     question::{QuestionRecord, QuestionResolution},
     session::ApprovalMode,
     storage::SqliteStore,
@@ -36,8 +41,15 @@ pub(crate) enum TerminalExchangeDecision<'decision> {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum DecisionIdentity {
-    RequiredAnswer { question_id: String, message_id: String },
-    PlanReview { execution_id: String, entry_id: String, revision: u32 },
+    RequiredAnswer {
+        question_id: String,
+        message_id: String,
+    },
+    PlanReview {
+        execution_id: String,
+        entry_id: String,
+        revision: u32,
+    },
 }
 
 #[derive(Serialize)]
@@ -63,7 +75,8 @@ impl SqliteStore {
         exchange: &Exchange,
         previous: &ExchangeResumePredecessor<'_>,
     ) -> Result<()> {
-        let question = exchange.elicitation()
+        let question = exchange
+            .elicitation()
             .filter(|question| question.clarification_active)
             .context("clarification has no active question set")?;
         self.save_indexed_resume(exchange, previous, None, Some(question))
@@ -102,22 +115,37 @@ impl SqliteStore {
                 || terminal.is_some() && predecessor == ExchangeState::Complete,
             "resume lost its durable exchange predecessor"
         );
-        verify_predecessor(&transaction, owner, exchange, previous, predecessor, question)?;
+        verify_predecessor(
+            &transaction,
+            owner,
+            exchange,
+            previous,
+            predecessor,
+            question,
+        )?;
         let decision_identity = if let Some((decision, submission)) = terminal {
-            ensure!(previous.submission.as_str() == submission.id
-                && submission.delivery == SubmissionState::Prepared,
-                "continuation receipt changed");
+            ensure!(
+                previous.submission.as_str() == submission.id
+                    && submission.delivery == SubmissionState::Prepared,
+                "continuation receipt changed"
+            );
             let decision = verify_terminal_decision(&transaction, owner, &decision, submission)?;
             if predecessor == ExchangeState::Complete {
                 let previous_close = super::latest_local_close(&transaction, owner.session_id)?
-                    .filter(|closed| closed.exchange_id == owner.exchange_id
-                        && closed.details.outcome == ExchangeOutcome::Complete)
+                    .filter(|closed| {
+                        closed.exchange_id == owner.exchange_id
+                            && closed.details.outcome == ExchangeOutcome::Complete
+                    })
                     .context("continuation lost the latest completed exchange")?;
                 let replayed: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM session_event
                        WHERE session_id=?1 AND exchange_id=?2 AND kind='exchange_resumed'
                          AND json_extract(details,'$.decision')=?3)",
-                    params![owner.session_id, owner.exchange_id, serde_json::to_string(&decision)?],
+                    params![
+                        owner.session_id,
+                        owner.exchange_id,
+                        serde_json::to_string(&decision)?
+                    ],
                     |row| row.get(0),
                 )?;
                 ensure!(!replayed, "this decision already continued the exchange");
@@ -165,7 +193,11 @@ impl SqliteStore {
         Self::write_event_task_exchange(&transaction, owner.session_id, exchange, now)?;
         Self::write_event_exchange_clock(&transaction, exchange, now)?;
         transaction.commit()?;
-        self.publish_admission_exchange(owner.session_id, owner.exchange_id, Some(question.is_some()))
+        self.publish_admission_exchange(
+            owner.session_id,
+            owner.exchange_id,
+            Some(question.is_some()),
+        )
     }
 }
 
@@ -192,7 +224,12 @@ fn verify_terminal_decision(
     ensure!(
         latest == owner.exchange_id
             && submission.request.owner()? == ThreadOwner::root(owner.session_id)
-            && submission.request.provider_session_id.as_ref().map(|id| id.as_str()) == native_thread.as_deref(),
+            && submission
+                .request
+                .provider_session_id
+                .as_ref()
+                .map(|id| id.as_str())
+                == native_thread.as_deref(),
         "continuation does not own the latest exchange and provider thread"
     );
     let unsettled: bool = connection.query_row(
@@ -207,7 +244,13 @@ fn verify_terminal_decision(
 
     match decision {
         TerminalExchangeDecision::RequiredAnswer(question) => {
-            SqliteStore::verify_required_answer_continuation(connection, owner.session_id, owner.exchange_id, question, submission)?;
+            SqliteStore::verify_required_answer_continuation(
+                connection,
+                owner.session_id,
+                owner.exchange_id,
+                question,
+                submission,
+            )?;
             let QuestionResolution::Answered { message_id, .. } = &question.resolution else {
                 anyhow::bail!("required answer is unresolved");
             };
@@ -216,7 +259,9 @@ fn verify_terminal_decision(
                 message_id: message_id.clone(),
             })
         }
-        TerminalExchangeDecision::PlanReview { task } => verify_plan_review(connection, owner, task, submission),
+        TerminalExchangeDecision::PlanReview { task } => {
+            verify_plan_review(connection, owner, task, submission)
+        }
     }
 }
 
@@ -227,12 +272,21 @@ fn verify_plan_review(
     submission: &SubmissionRecord,
 ) -> Result<DecisionIdentity> {
     let retained: Task = crate::codec::from_str(
-        &SqliteStore::event_task_payload(connection, owner.session_id)?.context("review task is missing")?,
+        &SqliteStore::event_task_payload(connection, owner.session_id)?
+            .context("review task is missing")?,
     )?;
-    let entry = task.entry.as_ref().context("review has no continuation entry")?;
-    let current = retained.entry.as_ref().context("retained review entry is missing")?;
-    let (WorkflowSnapshot::Implement { execution }, WorkflowSnapshot::Implement { execution: saved }) =
-        (&task.workflow, &retained.workflow)
+    let entry = task
+        .entry
+        .as_ref()
+        .context("review has no continuation entry")?;
+    let current = retained
+        .entry
+        .as_ref()
+        .context("retained review entry is missing")?;
+    let (
+        WorkflowSnapshot::Implement { execution },
+        WorkflowSnapshot::Implement { execution: saved },
+    ) = (&task.workflow, &retained.workflow)
     else {
         anyhow::bail!("review no longer owns an implementation task");
     };
@@ -241,7 +295,12 @@ fn verify_plan_review(
         params![owner.session_id, saved.record.plan_id],
         |row| row.get(0),
     )?;
-    let review = saved.record.lifecycle.iter().rev().find(|event| matches!(event.event, PlanExecutionLifecycleEvent::Review { .. }));
+    let review = saved
+        .record
+        .lifecycle
+        .iter()
+        .rev()
+        .find(|event| matches!(event.event, PlanExecutionLifecycleEvent::Review { .. }));
     ensure!(
         retained.id == task.id && retained.revision == task.revision
             && current.id == entry.id && current.resumed
@@ -369,7 +428,10 @@ fn verify_predecessor(
                 owner.session_id,
                 owner.exchange_id,
                 i64::MAX
-            )?.as_ref().map(|(_, elicitation)| elicitation) == question,
+            )?
+            .as_ref()
+            .map(|(_, elicitation)| elicitation)
+                == question,
         "resume lost its durable exchange predecessor"
     );
     Ok(())

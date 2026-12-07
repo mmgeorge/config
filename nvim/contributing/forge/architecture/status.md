@@ -126,7 +126,14 @@ The editor applies section edits against the base revision. It uses the row inde
 
 Changing a source generation invalidates demand, counts, and body targets for that file. Read-only demand accepts an older inventory revision for a live handle, so unrelated updates cannot fail a visible read. An inventory revision gap requests a full snapshot. A body revision gap requests only that body. Refresh requests coalesce into one active and one pending refresh.
 
-Headers keep their counts through mutations, because whole-file stage and unstage transfer the selected side's counts to the destination. Displayed counts can therefore go stale after external edits, and they never serve as content identity or a write precondition. Unknown counts stay distinct from zero.
+An on-demand worktree count retains the canonical blob ID on the host's file
+model for the counted generation. Whole-file stage copies that count to the
+predicted Staged heading when the source stamp still matches and the old index
+matches HEAD. The prediction sends the new heading with its count. Settlement
+keeps the count when the confirmed HEAD and index match the counted comparison.
+If the write stages different bytes, the heading requests counts for the new
+comparison. Counts are display data and never serve as a write precondition.
+Unknown counts stay distinct from zero.
 
 ## Mutations
 
@@ -192,7 +199,11 @@ A failed group marks all its targets uncertain, keeps completed earlier groups,
 and leaves later groups unstarted. An unverified write quarantines conflicting
 writes until a read-only observation reconciles them. A HEAD change cancels queued mutations.
 
-When confirmation changes a file's source generation but not its displayed heading, Lua updates the unloaded file's model and drops its old count without reinstalling its buffer row or folds. Loaded bodies that changed generation still go through normal body invalidation.
+When confirmation changes a file's source generation but leaves its heading
+text identical, Lua updates the unloaded file's model and drops any count
+decoration from the old generation without reinstalling the row or folds.
+Counts included in the confirmed heading stay visible. Loaded bodies that
+changed generation still go through normal body invalidation.
 
 Each verification metadata pass resolves the worktree root once, shares resolved
 parent directories among siblings, and checks their resolutions again before

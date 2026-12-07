@@ -17,7 +17,10 @@ use super::{PlanRow, freeze_reviewed, get, list, read_frozen, reconcile_files, w
 fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
     use crate::{
         session::SessionStore,
-        storage::{SqliteStore, test::{running_exchange, session}},
+        storage::{
+            SqliteStore,
+            test::{running_exchange, session},
+        },
     };
 
     let directory = tempfile::tempdir()?;
@@ -42,7 +45,9 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
     };
     store.save_plan_lifecycle(&decision)?;
     assert_eq!(
-        store.unanchored_revision_request(&plan.session_id, &plan.id)?.as_deref(),
+        store
+            .unanchored_revision_request(&plan.session_id, &plan.id)?
+            .as_deref(),
         Some(decision.id.as_str())
     );
 
@@ -51,24 +56,40 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
     store.save_revision_exchange(&exchange, &decision.id)?;
     let mut duplicate = running_exchange("duplicate");
     duplicate.ordinal = store.next_exchange_ordinal("session")?;
-    assert!(store.save_revision_exchange(&duplicate, &decision.id).is_err());
+    assert!(
+        store
+            .save_revision_exchange(&duplicate, &decision.id)
+            .is_err()
+    );
     drop(store);
 
     let reopened = SqliteStore::open_event_history(directory.path())?;
     assert_eq!(
-        reopened.load_exchange(&exchange.id)?.map(|recovered| recovered.ordinal),
+        reopened
+            .load_exchange(&exchange.id)?
+            .map(|recovered| recovered.ordinal),
         Some(exchange.ordinal),
     );
-    assert_eq!(reopened.next_exchange_ordinal("session")?, exchange.ordinal + 1);
+    assert_eq!(
+        reopened.next_exchange_ordinal("session")?,
+        exchange.ordinal + 1
+    );
     assert!(reopened.load_exchange(&duplicate.id)?.is_none());
-    assert!(reopened.unanchored_revision_request(&plan.session_id, &plan.id)?.is_none());
+    assert!(
+        reopened
+            .unanchored_revision_request(&plan.session_id, &plan.id)?
+            .is_none()
+    );
     let lifecycle = reopened.list_plan_lifecycle(&plan.session_id)?;
     let [record] = lifecycle.as_slice() else {
         panic!("expected one decision, got {lifecycle:?}");
     };
     assert_eq!(record.id, decision.id);
     assert_eq!(
-        record.anchor.as_ref().map(|anchor| (anchor.exchange_id.as_str(), anchor.node_count)),
+        record
+            .anchor
+            .as_ref()
+            .map(|anchor| (anchor.exchange_id.as_str(), anchor.node_count)),
         Some((exchange.id.as_str(), exchange.source_node_count()))
     );
     Ok(())
@@ -113,11 +134,14 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
     };
     assert!(store.save_plan_deviation("foreign", &deviation).is_err());
     store.save_plan_deviation("owner", &deviation)?;
-    store.save_plan_deviation("owner", &PlanDeviation {
-        id: "second".into(),
-        created_at_ms: 3,
-        ..deviation.clone()
-    })?;
+    store.save_plan_deviation(
+        "owner",
+        &PlanDeviation {
+            id: "second".into(),
+            created_at_ms: 3,
+            ..deviation.clone()
+        },
+    )?;
     deviation.disposition = PlanDeviationDisposition::UserApproved;
     deviation.resolved_at_ms = Some(4);
     store.save_plan_deviation("owner", &deviation)?;
@@ -126,7 +150,11 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
         plan_id: "foreign-plan".into(),
         ..deviation.clone()
     };
-    assert!(store.save_plan_deviation("foreign", &foreign_update).is_err());
+    assert!(
+        store
+            .save_plan_deviation("foreign", &foreign_update)
+            .is_err()
+    );
 
     let audit = PlanAudit {
         id: "audit".into(),
@@ -152,8 +180,17 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
         execution_id: "execution".into(),
         accepted_revision: 1,
         kind: PlanResolutionKind::Completed,
-        task_summary: PlanTaskSummary { completed: 1, blocked: 0, total: 1 },
-        test_summary: PlanTestSummary { passed: 1, failed: 0, skipped: 0, not_run: 0 },
+        task_summary: PlanTaskSummary {
+            completed: 1,
+            blocked: 0,
+            total: 1,
+        },
+        test_summary: PlanTestSummary {
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            not_run: 0,
+        },
         deviation_ids: vec![deviation.id],
         audit_id: audit.id,
         resolved_at_ms: 6,
@@ -164,10 +201,22 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
 
     let reopened = SqliteStore::open_event_history(directory.path())?;
     let deviations = reopened.list_plan_deviation("owner")?;
-    assert_eq!(deviations.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-    assert_eq!(deviations[0].disposition, PlanDeviationDisposition::UserApproved);
+    assert_eq!(
+        deviations
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(
+        deviations[0].disposition,
+        PlanDeviationDisposition::UserApproved
+    );
     assert_eq!(reopened.list_plan_audit("owner")?[0].passed_tests, 1);
-    assert_eq!(reopened.list_plan_resolution("owner")?[0].kind, PlanResolutionKind::Completed);
+    assert_eq!(
+        reopened.list_plan_resolution("owner")?[0].kind,
+        PlanResolutionKind::Completed
+    );
     assert!(reopened.list_plan_deviation("foreign")?.is_empty());
     let event_count: i64 = reopened.connection.query_row(
         "SELECT count(*) FROM session_event WHERE kind IN ('plan_deviation', 'plan_audit', 'plan_resolution')",

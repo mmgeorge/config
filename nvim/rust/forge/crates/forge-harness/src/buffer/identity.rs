@@ -41,7 +41,10 @@ impl DisplayId {
                 occurrence: occurrence.parse().ok()?,
             }));
         }
-        source.parse().ok().map(|id| Self(DisplayIdentity::Live(id)))
+        source
+            .parse()
+            .ok()
+            .map(|id| Self(DisplayIdentity::Live(id)))
     }
 
     #[cfg(test)]
@@ -55,7 +58,10 @@ impl fmt::Display for DisplayId {
         match self.0 {
             DisplayIdentity::Live(id) => write!(formatter, "display:{id}"),
             DisplayIdentity::Indexed(id) => write!(formatter, "display:indexed:{id}"),
-            DisplayIdentity::History { event_id, occurrence } => {
+            DisplayIdentity::History {
+                event_id,
+                occurrence,
+            } => {
                 write!(formatter, "display:history:{event_id}:{occurrence}")
             }
         }
@@ -99,7 +105,10 @@ pub(super) struct DisplayProjection<'registry> {
 impl DisplayRegistry {
     /// Name the independently projected detail rows by their durable introduction.
     pub(crate) fn for_history(event_id: i64) -> Self {
-        Self { history_event: Some(event_id), ..Self::default() }
+        Self {
+            history_event: Some(event_id),
+            ..Self::default()
+        }
     }
 
     pub(super) fn project(&mut self, owner: String) -> DisplayProjection<'_> {
@@ -119,7 +128,8 @@ impl DisplayRegistry {
         owner: &'registry str,
     ) -> impl Iterator<Item = (&'registry ToolAddress, DisplayId)> {
         self.id.iter().filter_map(move |(key, &id)| {
-            if key.owner == owner && key.scope.is_none()
+            if key.owner == owner
+                && key.scope.is_none()
                 && let DisplaySource::Tool(source) = &key.source
             {
                 Some((source, id))
@@ -131,9 +141,13 @@ impl DisplayRegistry {
 
     fn identify(&mut self, key: DisplayKey) -> DisplayId {
         *self.id.entry(key).or_insert_with(|| {
-            let id = DisplayId(self.history_event.map_or(DisplayIdentity::Live(self.next), |event_id| {
-                DisplayIdentity::History { event_id, occurrence: self.next }
-            }));
+            let id = DisplayId(self.history_event.map_or(
+                DisplayIdentity::Live(self.next),
+                |event_id| DisplayIdentity::History {
+                    event_id,
+                    occurrence: self.next,
+                },
+            ));
             self.next += 1;
             id
         })

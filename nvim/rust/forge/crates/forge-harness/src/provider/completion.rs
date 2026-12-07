@@ -78,7 +78,10 @@ impl CompletionSlot {
         let mut state = self.state.lock().map_err(|_| publication_failure())?;
         let mut file_changes = Vec::new();
         for change in &completion.host_file_changes {
-            let previous = state.file_changes.iter().chain(file_changes.iter().copied())
+            let previous = state
+                .file_changes
+                .iter()
+                .chain(file_changes.iter().copied())
                 .find(|previous| {
                     previous.scope == change.scope && previous.call_id == change.call_id
                 });

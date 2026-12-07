@@ -154,33 +154,59 @@ enum ExchangeSlot {
 }
 
 impl ExchangeLocation {
-    fn exchange<'entry>(&self, mut entry: &'entry TimelineEntry, id: &str) -> Option<&'entry Exchange> {
+    fn exchange<'entry>(
+        &self,
+        mut entry: &'entry TimelineEntry,
+        id: &str,
+    ) -> Option<&'entry Exchange> {
         for branch in &self.route {
             entry = match (entry, branch) {
-                (TimelineEntry::Exchange { agent_by_id, .. }, AgentBranch::Delegation(key)) => agent_by_id.get(key.as_ref())?,
-                (TimelineEntry::AgentLifecycle { agent, .. }, AgentBranch::Managed(position)) => agent.get(*position)?,
-                (TimelineEntry::ObservedAgent { children, .. }, AgentBranch::Observed(position)) => children.get(*position)?,
+                (TimelineEntry::Exchange { agent_by_id, .. }, AgentBranch::Delegation(key)) => {
+                    agent_by_id.get(key.as_ref())?
+                }
+                (TimelineEntry::AgentLifecycle { agent, .. }, AgentBranch::Managed(position)) => {
+                    agent.get(*position)?
+                }
+                (
+                    TimelineEntry::ObservedAgent { children, .. },
+                    AgentBranch::Observed(position),
+                ) => children.get(*position)?,
                 _ => return None,
             };
         }
         let exchange = match (entry, self.slot) {
             (TimelineEntry::Exchange { exchange, .. }, ExchangeSlot::Root) => exchange.as_ref(),
-            (TimelineEntry::AgentLifecycle { exchange, .. }, ExchangeSlot::Managed(position)) => exchange.get(position)?,
-            (TimelineEntry::ObservedAgent { agent, .. }, ExchangeSlot::Observed(position)) => agent.exchanges().get(position)?,
+            (TimelineEntry::AgentLifecycle { exchange, .. }, ExchangeSlot::Managed(position)) => {
+                exchange.get(position)?
+            }
+            (TimelineEntry::ObservedAgent { agent, .. }, ExchangeSlot::Observed(position)) => {
+                agent.exchanges().get(position)?
+            }
             _ => return None,
         };
         (exchange.id == id).then_some(exchange)
     }
 
-    fn target_entry_mut<'entry>(&self, entry: &'entry mut TimelineEntry) -> Option<&'entry mut TimelineEntry> {
+    fn target_entry_mut<'entry>(
+        &self,
+        entry: &'entry mut TimelineEntry,
+    ) -> Option<&'entry mut TimelineEntry> {
         target_agent_entry_mut(entry, &self.route)
     }
 
-    fn exchange_mut<'entry>(&self, entry: &'entry mut TimelineEntry, id: &str) -> Option<&'entry mut Exchange> {
+    fn exchange_mut<'entry>(
+        &self,
+        entry: &'entry mut TimelineEntry,
+        id: &str,
+    ) -> Option<&'entry mut Exchange> {
         let exchange = match (self.target_entry_mut(entry)?, self.slot) {
             (TimelineEntry::Exchange { exchange, .. }, ExchangeSlot::Root) => exchange.as_mut(),
-            (TimelineEntry::AgentLifecycle { exchange, .. }, ExchangeSlot::Managed(position)) => exchange.get_mut(position)?,
-            (TimelineEntry::ObservedAgent { agent, .. }, ExchangeSlot::Observed(position)) => agent.exchange_at_mut(position)?,
+            (TimelineEntry::AgentLifecycle { exchange, .. }, ExchangeSlot::Managed(position)) => {
+                exchange.get_mut(position)?
+            }
+            (TimelineEntry::ObservedAgent { agent, .. }, ExchangeSlot::Observed(position)) => {
+                agent.exchange_at_mut(position)?
+            }
             _ => return None,
         };
         (exchange.id == id).then_some(exchange)
@@ -204,7 +230,8 @@ impl ExchangeLocation {
         questions: &mut Option<crate::question::QuestionRows>,
     ) -> Result<Option<bool>> {
         if let ExchangeSlot::Observed(_) = self.slot {
-            let Some(TimelineEntry::ObservedAgent { agent, .. }) = self.target_entry_mut(entry) else {
+            let Some(TimelineEntry::ObservedAgent { agent, .. }) = self.target_entry_mut(entry)
+            else {
                 return Ok(None);
             };
             return Ok(agent.replace_exchange(replacement, questions)?);
@@ -234,9 +261,15 @@ fn target_agent_entry_mut<'entry>(
 ) -> Option<&'entry mut TimelineEntry> {
     for branch in route {
         entry = match (entry, branch) {
-            (TimelineEntry::Exchange { agent_by_id, .. }, AgentBranch::Delegation(key)) => agent_by_id.get_mut(key.as_ref())?,
-            (TimelineEntry::AgentLifecycle { agent, .. }, AgentBranch::Managed(position)) => agent.get_mut(*position)?,
-            (TimelineEntry::ObservedAgent { children, .. }, AgentBranch::Observed(position)) => children.get_mut(*position)?,
+            (TimelineEntry::Exchange { agent_by_id, .. }, AgentBranch::Delegation(key)) => {
+                agent_by_id.get_mut(key.as_ref())?
+            }
+            (TimelineEntry::AgentLifecycle { agent, .. }, AgentBranch::Managed(position)) => {
+                agent.get_mut(*position)?
+            }
+            (TimelineEntry::ObservedAgent { children, .. }, AgentBranch::Observed(position)) => {
+                children.get_mut(*position)?
+            }
             _ => return None,
         };
     }
@@ -271,7 +304,6 @@ impl TimelineEntry {
         }
     }
 
-
     /// Return the stable identity used by incremental timeline reconciliation.
     pub fn id(&self) -> String {
         self.id_ref().to_owned()
@@ -300,7 +332,13 @@ impl TimelineEntry {
         index: &mut HashMap<String, ObservedAgentLocation>,
     ) {
         self.visit_observed_paths(&mut Vec::new(), &mut |id, route| {
-            index.insert(id.to_owned(), ObservedAgentLocation { entry, route: route.into() });
+            index.insert(
+                id.to_owned(),
+                ObservedAgentLocation {
+                    entry,
+                    route: route.into(),
+                },
+            );
         });
     }
 
@@ -342,11 +380,25 @@ impl TimelineEntry {
         route: &mut Vec<AgentBranch>,
         index: &mut HashMap<String, ExchangeLocation>,
     ) {
-        let insert = |index: &mut HashMap<String, ExchangeLocation>, exchange: &Exchange, route: &[AgentBranch], slot| {
-            index.insert(exchange.id.clone(), ExchangeLocation { entry: owner, route: route.into(), slot });
+        let insert = |index: &mut HashMap<String, ExchangeLocation>,
+                      exchange: &Exchange,
+                      route: &[AgentBranch],
+                      slot| {
+            index.insert(
+                exchange.id.clone(),
+                ExchangeLocation {
+                    entry: owner,
+                    route: route.into(),
+                    slot,
+                },
+            );
         };
         match self {
-            Self::Exchange { exchange, agent_by_id, .. } => {
+            Self::Exchange {
+                exchange,
+                agent_by_id,
+                ..
+            } => {
                 insert(index, exchange, route, ExchangeSlot::Root);
                 for (key, agent) in agent_by_id {
                     route.push(AgentBranch::Delegation(key.as_str().into()));
@@ -354,7 +406,9 @@ impl TimelineEntry {
                     route.pop();
                 }
             }
-            Self::AgentLifecycle { exchange, agent, .. } => {
+            Self::AgentLifecycle {
+                exchange, agent, ..
+            } => {
                 for (position, exchange) in exchange.iter().enumerate() {
                     insert(index, exchange, route, ExchangeSlot::Managed(position));
                 }
@@ -364,7 +418,9 @@ impl TimelineEntry {
                     route.pop();
                 }
             }
-            Self::ObservedAgent { agent, children, .. } => {
+            Self::ObservedAgent {
+                agent, children, ..
+            } => {
                 for (position, exchange) in agent.exchanges().iter().enumerate() {
                     insert(index, exchange, route, ExchangeSlot::Observed(position));
                 }
@@ -439,7 +495,6 @@ impl TimelineEntry {
             _ => {}
         }
     }
-
 
     fn created_at_ms(&self) -> i64 {
         match self {
@@ -592,7 +647,9 @@ impl TimelineProjector {
             if let Some(owner) = run.owner.exchange_id() {
                 let exchange = exchanges
                     .get(owner)
-                    .and_then(|location| location.exchange_mut(&mut timeline[location.entry], owner))
+                    .and_then(|location| {
+                        location.exchange_mut(&mut timeline[location.entry], owner)
+                    })
                     .with_context(|| {
                         format!("check event owner is absent from the timeline: {}", run.id)
                     })?;
@@ -707,9 +764,12 @@ impl TimelineProjector {
                 continue;
             }
             if let Some(owner) = event.owner.exchange_id() {
-                anchored_events.entry(owner.to_owned()).or_default().push(std::sync::Arc::new(TimelineEvent::Session {
-                    event: Box::new(event),
-                }));
+                anchored_events
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .push(std::sync::Arc::new(TimelineEvent::Session {
+                        event: Box::new(event),
+                    }));
                 continue;
             }
             result.push(TimelineEntry::SessionEvent {
@@ -724,9 +784,15 @@ impl TimelineProjector {
                 entry.index_exchanges(index, &mut exchanges);
             }
             for (owner, events) in anchored_events {
-                let exchange = exchanges.get(&owner)
+                let exchange = exchanges
+                    .get(&owner)
                     .and_then(|location| location.exchange_mut(&mut result[location.entry], &owner))
-                    .with_context(|| format!("session event owner is absent from the timeline: {}", events[0].id()))?;
+                    .with_context(|| {
+                        format!(
+                            "session event owner is absent from the timeline: {}",
+                            events[0].id()
+                        )
+                    })?;
                 ownership::insert_session_events(exchange, events)?;
             }
         }
@@ -797,7 +863,8 @@ fn project_agent_tree(
         }
         if !attached_exchange.contains(&exchange.id)
             && let Some(run) = run_by_id.get(exchange.agent_id.as_str()).or_else(|| {
-                run_by_id.get(exchange.session_id.as_str())
+                run_by_id
+                    .get(exchange.session_id.as_str())
                     .filter(|run| agent_owns_exchange(run, &exchange))
             })
         {
@@ -954,11 +1021,22 @@ mod tests {
             let mut actual = Vec::new();
             entry.visit_exchanges(&mut |exchange| {
                 actual.push(exchange.id.clone());
-                let event = exchange.node_list.iter().filter_map(|node| match node {
-                    ExchangeNode::TimelineEvent { event } => Some(event.id()),
-                    _ => None,
-                }).collect::<Vec<_>>();
-                assert_eq!(event, if exchange.id == expected { expected_events } else { &[] });
+                let event = exchange
+                    .node_list
+                    .iter()
+                    .filter_map(|node| match node {
+                        ExchangeNode::TimelineEvent { event } => Some(event.id()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    event,
+                    if exchange.id == expected {
+                        expected_events
+                    } else {
+                        &[]
+                    }
+                );
             });
             assert_eq!(actual, [entry.id(), expected.to_owned()]);
         }

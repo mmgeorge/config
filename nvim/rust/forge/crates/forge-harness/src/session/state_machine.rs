@@ -148,10 +148,11 @@ impl SessionPhase {
     /// stayed empty while the prompt read `[submitting]`.
     pub(crate) fn preparing_fork(self, fork_state: &crate::session::ProviderForkState) -> Self {
         match (self, fork_state) {
-            (Self::Idle, crate::session::ProviderForkState::Preparing { .. }
-                | crate::session::ProviderForkState::WaitingForTurn { .. }) => {
-                Self::PreparingFork
-            }
+            (
+                Self::Idle,
+                crate::session::ProviderForkState::Preparing { .. }
+                | crate::session::ProviderForkState::WaitingForTurn { .. },
+            ) => Self::PreparingFork,
             (phase, _) => phase,
         }
     }
@@ -595,7 +596,11 @@ mod paused_tests {
             execution: None,
         };
         working.apply_execution(&record);
-        let SessionPhase::Working { execution: Some(execution), .. } = working else {
+        let SessionPhase::Working {
+            execution: Some(execution),
+            ..
+        } = working
+        else {
             panic!("expected working execution status");
         };
         assert_eq!(execution.id, record.id);

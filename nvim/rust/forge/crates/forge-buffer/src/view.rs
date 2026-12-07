@@ -50,16 +50,25 @@ impl DocumentViews {
                 .checked_add(1)
                 .ok_or(ContractError("view admission identity exhausted"))?;
         }
-        Ok(DocumentViewChange { id, profile: Some(profile) })
+        Ok(DocumentViewChange {
+            id,
+            profile: Some(profile),
+        })
     }
 
     /// Prepare a close without removing the current width owner.
     pub fn prepare_close(&self, id: &ViewId) -> DocumentViewChange {
-        DocumentViewChange { id: id.clone(), profile: None }
+        DocumentViewChange {
+            id: id.clone(),
+            profile: None,
+        }
     }
 
     /// Borrow the width that would own the layout after this change.
-    pub fn profile_after<'view>(&'view self, change: &'view DocumentViewChange) -> Option<&'view WidthProfile> {
+    pub fn profile_after<'view>(
+        &'view self,
+        change: &'view DocumentViewChange,
+    ) -> Option<&'view WidthProfile> {
         match &change.profile {
             Some(profile) if self.owner.as_ref().is_none_or(|owner| owner == &change.id) => {
                 Some(profile)

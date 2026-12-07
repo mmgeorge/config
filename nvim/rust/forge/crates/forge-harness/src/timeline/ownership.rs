@@ -136,7 +136,8 @@ pub(crate) fn insert_event(exchange: &mut Exchange, event: TimelineEvent) -> Res
     let append = event.position == exchange.source_node_count()
         && exchange.node_list.last().is_none_or(|node| match node {
             ExchangeNode::TimelineEvent { event: previous } => {
-                (previous.created_at_ms(), previous.id()) <= (event.event.created_at_ms(), event.event.id())
+                (previous.created_at_ms(), previous.id())
+                    <= (event.event.created_at_ms(), event.event.id())
             }
             _ => source_node(node),
         });

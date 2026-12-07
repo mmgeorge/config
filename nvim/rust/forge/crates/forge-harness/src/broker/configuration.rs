@@ -1204,7 +1204,10 @@ impl HarnessBroker {
         candidate: &ConfigurationCandidate,
     ) -> Result<Option<ConfigurationReconcileJob>> {
         self.validate_configuration_authority(&candidate.authority)?;
-        if matches!(candidate.effect(), ConfigurationEffect::Local | ConfigurationEffect::WriteScope) {
+        if matches!(
+            candidate.effect(),
+            ConfigurationEffect::Local | ConfigurationEffect::WriteScope
+        ) {
             return Ok(None);
         }
         self.validate_native_configuration_authority(&candidate.authority)?;
@@ -1339,7 +1342,10 @@ impl HarnessBroker {
             });
         let refresh_check_policy =
             candidate.automatic_checks.is_some() || candidate.authority.settings_revision.is_some();
-        let resource_selection = candidate.resource_selection.as_ref().map(ResourceSelection::from);
+        let resource_selection = candidate
+            .resource_selection
+            .as_ref()
+            .map(ResourceSelection::from);
         let session_tools = candidate.session_tools;
         let mut uncertainty = candidate.uncertainty.take();
         let commit_deadline = candidate.commit_deadline;

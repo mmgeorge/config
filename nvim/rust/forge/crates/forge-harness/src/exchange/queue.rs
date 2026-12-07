@@ -151,7 +151,9 @@ impl CommandQueue {
             .snapshot()
             .map_err(|_| CommandJournalError::DomainCommit)?;
         if input.suspended
-            || services.input.resumed_recovery_hold(entry.id.as_str())
+            || services
+                .input
+                .resumed_recovery_hold(entry.id.as_str())
                 .map_err(|_| CommandJournalError::DomainCommit)?
         {
             return Ok(None);

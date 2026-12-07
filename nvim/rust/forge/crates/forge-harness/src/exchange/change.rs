@@ -16,7 +16,9 @@ impl ProviderChangeIndex {
     }
 
     /// Count reported workspace paths and the textual rows of their successful edits.
-    pub(crate) fn workspace_stats(section: ConversationSection<'_>) -> forge_diff::patch::PatchStats {
+    pub(crate) fn workspace_stats(
+        section: ConversationSection<'_>,
+    ) -> forge_diff::patch::PatchStats {
         let mut paths = BTreeSet::new();
         let mut additions = 0;
         let mut deletions = 0;
@@ -36,10 +38,15 @@ impl ProviderChangeIndex {
             }
         };
         if section.is_split() {
-            section.tools()
+            section
+                .tools()
                 .filter(|(_, tool)| successful_file_change(tool))
                 .flat_map(|(_, tool)| tool.change.files())
-                .chain(section.host_file_changes().flat_map(|effect| effect.changes.files()))
+                .chain(
+                    section
+                        .host_file_changes()
+                        .flat_map(|effect| effect.changes.files()),
+                )
                 .for_each(record);
         } else {
             reported_changes(section.exchange).for_each(record);

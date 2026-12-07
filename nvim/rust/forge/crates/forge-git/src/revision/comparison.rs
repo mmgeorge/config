@@ -116,6 +116,7 @@ pub async fn observe_stash(
                         analysis: Default::default(),
                         worktree: WorktreeStamp::Unobserved,
                         origin: None,
+                        worktree_count: None,
                     })
                     .collect::<Vec<_>>();
                 crate::snapshot::collect_line_stats(
@@ -283,6 +284,7 @@ pub async fn observe(
                     change,
                     worktree: WorktreeStamp::Unobserved,
                     origin,
+                    worktree_count: None,
                 });
             }
             if head.is_none() {

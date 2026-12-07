@@ -173,7 +173,9 @@ impl ObservedPendingFileEdit {
     /// Check only the pending callback addressed by this edit.
     pub(crate) fn can_project(&self, agent: &ObservedAgent) -> bool {
         let (effect, previous) = self.predecessor();
-        agent.pending_file_position(effect).map(|position| &agent.history.pending_file_changes[position])
+        agent
+            .pending_file_position(effect)
+            .map(|position| &agent.history.pending_file_changes[position])
             == previous
     }
 
@@ -329,9 +331,10 @@ impl ObservedAgent {
     }
 
     fn pending_file_position(&self, effect: &HostFileChange) -> Option<usize> {
-        self.history.pending_file_changes.iter().position(|pending| {
-            pending.scope == effect.scope && pending.call_id == effect.call_id
-        })
+        self.history
+            .pending_file_changes
+            .iter()
+            .position(|pending| pending.scope == effect.scope && pending.call_id == effect.call_id)
     }
 
     /// Assemble a complete child from one committed read snapshot.
@@ -1006,7 +1009,6 @@ impl ObservedAgentHistory {
     pub(crate) fn push_host_event(&mut self, event: ObservedHostEvent) {
         self.host_events.push(event);
     }
-
 }
 
 /// Bind replay identity to the exact typed contents published at one native sequence.

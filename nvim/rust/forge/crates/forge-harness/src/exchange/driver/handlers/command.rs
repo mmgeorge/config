@@ -41,7 +41,9 @@ impl ExchangeDriver {
         match wake {
             CommandEvent::Input(prepared) => {
                 let run = match command.as_mut() {
-                    Some(ActiveCommand::NativeCommand(native)) => native.handoff_input.take()
+                    Some(ActiveCommand::NativeCommand(native)) => native
+                        .handoff_input
+                        .take()
                         .expect("input evidence belongs to the steering handoff"),
                     _ => {
                         let Some(ActiveCommand::Input(run)) = command.take() else {
@@ -600,9 +602,13 @@ impl ExchangeDriver {
                 let Some(ActiveCommand::NativeCommand(mut run)) = command.take() else {
                     unreachable!("native policy evidence belongs to the active policy command")
                 };
-                if !*closed && !self.commands.storage_unavailable()
+                if !*closed
+                    && !self.commands.storage_unavailable()
                     && run.preparing_steering_replacement()
-                    && matches!(event, crate::exchange::native_command::NativeCommandEvent::Ready)
+                    && matches!(
+                        event,
+                        crate::exchange::native_command::NativeCommandEvent::Ready
+                    )
                 {
                     // The native interrupt has settled. Apply already-admitted input before
                     // freezing the replacement, using the ordinary submit path and FIFO order.
@@ -622,9 +628,12 @@ impl ExchangeDriver {
                         *command = Some(ActiveCommand::NativeCommand(run));
                         return WakeEnd::RestartStep;
                     }
-                    if self.execution_state == ExecutionState::Ready && self.commands.pending_stop().is_some() {
+                    if self.execution_state == ExecutionState::Ready
+                        && self.commands.pending_stop().is_some()
+                    {
                         *command = Some(ActiveCommand::NativeCommand(run));
-                        self.command_start(env, state, step, *closed, true, foreground_status).await;
+                        self.command_start(env, state, step, *closed, true, foreground_status)
+                            .await;
                         return WakeEnd::RestartStep;
                     }
                 }
@@ -715,7 +724,8 @@ impl ExchangeDriver {
                     Ok(NativeCommandProgress::Finished(outcome)) => {
                         if outcome.configuration_resume_failed() {
                             self.failed_parking_command = Some(id.clone());
-                            self.failed_parking_reason = Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE);
+                            self.failed_parking_reason =
+                                Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE);
                         }
                         let run = *run;
                         self.commands

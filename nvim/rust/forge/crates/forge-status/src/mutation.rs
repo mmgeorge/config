@@ -247,7 +247,12 @@ impl ProjectedIndex {
         }
         match self.index {
             IndexSource::Worktree => {
-                observed.change.staged_stats = self.original.change.unstaged_stats;
+                observed.change.staged_stats =
+                    if self.original.change.staged == ChangeKind::Unchanged {
+                        self.original.change.unstaged_stats
+                    } else {
+                        LineStats::Unknown
+                    };
             }
             IndexSource::Head => {
                 observed.change.unstaged_stats = self.original.change.staged_stats;
@@ -258,6 +263,29 @@ impl ProjectedIndex {
             }
         }
         Ok(observed)
+    }
+
+    fn reuse_stage_count(&self, file: &FileTarget, observed: &mut ObservedPath) {
+        let Some(count) = file.worktree_count else {
+            return;
+        };
+        if !matches!(self.index, IndexSource::Worktree)
+            || self.original.change.staged != ChangeKind::Unchanged
+            || file.stamp != observed.worktree
+        {
+            return;
+        }
+        let (head, _) = object_state(&self.original.change);
+        let (previous_head, previous_index) = object_state(&file.record);
+        let base = if file.section == StatusSection::Staged {
+            previous_head
+        } else {
+            previous_index
+        };
+        if base == head || (base.mode == 0 && head.mode == 0) {
+            observed.change.staged_stats = count.statistics;
+            observed.worktree_count = Some(count);
+        }
     }
 
     pub(crate) async fn sources(
@@ -1556,6 +1584,12 @@ impl StatusService {
                 .map(|id| &document.file[id])
                 .map(|file| (file.record.path.clone(), observed(file)))
                 .collect();
+            let counted: HashMap<_, _> = previous_ids
+                .iter()
+                .map(|id| &document.file[id])
+                .filter(|file| file.worktree_count.is_some())
+                .map(|file| (&file.record.path, file))
+                .collect();
             let mut source_statistics = HashMap::new();
             for path in affected {
                 if document
@@ -1567,7 +1601,13 @@ impl StatusService {
                 }
                 if let Some(projected) = journal.projected.get(path) {
                     let mut observed = projected.record(hash)?;
+                    if let Some(previous) = counted.get(path) {
+                        projected.reuse_stage_count(previous, &mut observed);
+                    }
                     for section in [StatusSection::Staged, StatusSection::Unstaged] {
+                        if section == StatusSection::Staged && observed.worktree_count.is_some() {
+                            continue;
+                        }
                         if let Some(source) = projected.captured_sources(section) {
                             let analysis = self
                                 .diff
@@ -1598,7 +1638,23 @@ impl StatusService {
                     let mut confirmed = confirmed.clone();
                     if let Some(previous) = observation.get(path) {
                         if confirmed.change.staged_stats == LineStats::Unknown {
-                            confirmed.change.staged_stats = previous.change.staged_stats;
+                            if let Some(file) = counted.get(path).filter(|file| {
+                                file.section == StatusSection::Staged && file.projected.is_some()
+                            }) {
+                                let count = file.worktree_count.expect("counted source");
+                                let (head, index) = object_state(&confirmed.change);
+                                if head == object_state(&file.record).0
+                                    && index.object == count.blob
+                                {
+                                    confirmed.change.staged_stats = count.statistics;
+                                    source_statistics.insert(
+                                        (path.clone(), StatusSection::Staged),
+                                        count.statistics,
+                                    );
+                                }
+                            } else {
+                                confirmed.change.staged_stats = previous.change.staged_stats;
+                            }
                         }
                         if confirmed.change.unstaged_stats == LineStats::Unknown {
                             confirmed.change.unstaged_stats = previous.change.unstaged_stats;
@@ -1653,6 +1709,9 @@ impl StatusService {
                 let file = entry.get_mut();
                 file.projected = journal.projected.get(&file.record.path).cloned();
                 let Some(projection) = &file.projected else {
+                    if file.section == StatusSection::Staged {
+                        file.worktree_count = None;
+                    }
                     continue;
                 };
                 if !loaded.contains_key(&file.record.path) {
@@ -2474,6 +2533,7 @@ fn move_collapsed_section(
         if !can_move_heading(&file.record, file.section, &observed.change, section) {
             return Ok(None);
         }
+        projection.reuse_stage_count(file, &mut observed);
         prepared.push((observed, section, projection));
     }
     let mut delta = doc.empty_delta();
@@ -2488,7 +2548,7 @@ fn move_collapsed_section(
         let mut file = doc.file.remove(slot).expect("prepared section file");
         doc.sequence += 1;
         delta.removed.push(file.id);
-        delta.moved.push((file.id, doc.sequence, section));
+        let previous = file.id;
         file.id = doc.sequence;
         file.generation = 1;
         file.section = section;
@@ -2497,8 +2557,14 @@ fn move_collapsed_section(
         file.origin_stamp = observed.origin;
         file.projected = Some(projection.clone());
         file.source_statistics = None;
+        file.worktree_count = observed.worktree_count;
         file.context_requested = false;
         file.notice_delivered = false;
+        if file.worktree_count.is_some() {
+            delta.file.push(file.semantic());
+        } else {
+            delta.moved.push((previous, file.id, section));
+        }
         inserted.push(file.id);
         *slot = file_target(file.id);
         doc.file.insert(slot.clone(), file);
@@ -3188,6 +3254,7 @@ mod tests {
                                 worktree: file.stamp.clone(),
                                 origin: file.origin_stamp.clone(),
                                 analysis: Default::default(),
+                                worktree_count: None,
                             },
                             index: IndexSource::Captured(old.clone()),
                             mode: 0o100644,

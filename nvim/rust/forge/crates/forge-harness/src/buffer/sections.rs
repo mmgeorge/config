@@ -1389,7 +1389,10 @@ impl SectionProjection {
     }
 
     pub(super) fn expanded_folds(&self, entry: &str) -> HashSet<FoldId> {
-        self.entry_sections.get(entry).into_iter().flatten()
+        self.entry_sections
+            .get(entry)
+            .into_iter()
+            .flatten()
             .filter(|node| self.expansion(node) == Some(true))
             .map(|node| FoldId(node.clone()))
             .collect()
@@ -1759,19 +1762,37 @@ fn render(
             let id = &node.id.0;
             let mut block = super::message::project(source_block, node, intent.get(id).copied())?;
             let more = node.more
-                && block.metadata.node.as_ref().is_some_and(|node| {
-                    node.display == forge_buffer::node::NodeDisplay::Full
-                });
-            let boundary = more.then(|| deferred_body(source_block, &node.id, revision)).transpose()?;
+                && block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.display == forge_buffer::node::NodeDisplay::Full);
+            let boundary = more
+                .then(|| deferred_body(source_block, &node.id, revision))
+                .transpose()?;
             if more {
-                let published = block.metadata.node.as_mut().context("message lost its node")?;
+                let published = block
+                    .metadata
+                    .node
+                    .as_mut()
+                    .context("message lost its node")?;
                 published.loaded_rows = block.text.row_count();
                 published.loaded_bytes = block.text.byte_count();
-                if let Some(fold) = block.metadata.fold.iter_mut().find(|fold| fold.id == node.id) {
-                    let boundary = boundary.as_ref().expect("deferred message has a visible boundary");
+                if let Some(fold) = block
+                    .metadata
+                    .fold
+                    .iter_mut()
+                    .find(|fold| fold.id == node.id)
+                {
+                    let boundary = boundary
+                        .as_ref()
+                        .expect("deferred message has a visible boundary");
                     fold.end = BlockAnchor {
                         block: boundary.id.clone(),
-                        position: TextPosition { row: boundary.text.row_count(), column: 0 },
+                        position: TextPosition {
+                            row: boundary.text.row_count(),
+                            column: 0,
+                        },
                     };
                 }
             }
@@ -1919,7 +1940,12 @@ fn deferred_body(source: &BufferBlock, id: &FoldId, revision: u64) -> Result<Buf
         metadata: BlockMetadata {
             transcript_exchange: source.metadata.transcript_exchange.clone(),
             content_node: Some(id.clone()),
-            section: vec![DeferredSection { id: id.clone(), revision, open: true, more: true }],
+            section: vec![DeferredSection {
+                id: id.clone(),
+                revision,
+                open: true,
+                more: true,
+            }],
             ..Default::default()
         },
     })

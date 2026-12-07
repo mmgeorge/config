@@ -7,7 +7,10 @@ use rusqlite::{OptionalExtension, params};
 use crate::{
     exchange::ExchangeState,
     provider::ThreadOwner,
-    storage::{SqliteStore, continuation::{ContinuationExchange, ContinuationTask}},
+    storage::{
+        SqliteStore,
+        continuation::{ContinuationExchange, ContinuationTask},
+    },
     turn::TurnState,
 };
 
@@ -20,14 +23,17 @@ impl SqliteStore {
         root_session: &str,
         exchange_id: &str,
     ) -> Result<Option<ExchangeState>> {
-        Ok(self.connection.query_row(
-            "SELECT parent.state FROM exchange AS parent
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT parent.state FROM exchange AS parent
              JOIN session AS owner ON owner.id = parent.session_id
              WHERE parent.id = ?2 AND
                 (owner.id = ?1 OR json_extract(owner.purpose, '$.root_session_id') = ?1)",
-            params![root_session, exchange_id],
-            |row| read_state(row, 0),
-        ).optional()?)
+                params![root_session, exchange_id],
+                |row| read_state(row, 0),
+            )
+            .optional()?)
     }
 
     /// Find the assignments whose original parent has yet to consume their reports.
@@ -48,13 +54,15 @@ impl SqliteStore {
                AND (owner.id = ?1 OR json_extract(owner.purpose, '$.root_session_id') = ?1)
              ORDER BY opened.event_id",
         )?;
-        Ok(statement.query_map(params![root_session, exchange_id], |row| {
-            Ok(ContinuationTask {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                state: read_state(row, 2)?,
-            })
-        })?.collect::<rusqlite::Result<_>>()?)
+        Ok(statement
+            .query_map(params![root_session, exchange_id], |row| {
+                Ok(ContinuationTask {
+                    id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    state: read_state(row, 2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Read the started invocations and terminal turn state from the assignment's child session.
@@ -63,14 +71,19 @@ impl SqliteStore {
         root_session: &str,
         task: &ContinuationTask,
     ) -> Result<Option<ContinuationExchange>> {
-        let owner: Option<(String, Option<String>)> = self.connection.query_row(
-            "SELECT child.session_id, json_extract(owner.purpose, '$.root_session_id')
+        let owner: Option<(String, Option<String>)> = self
+            .connection
+            .query_row(
+                "SELECT child.session_id, json_extract(owner.purpose, '$.root_session_id')
              FROM exchange AS child JOIN session AS owner ON owner.id = child.session_id
              WHERE child.id = ?1",
-            [&task.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        let Some((child_session, root)) = owner else { return Ok(None); };
+                [&task.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((child_session, root)) = owner else {
+            return Ok(None);
+        };
         ensure!(
             child_session == task.agent_id && root.as_deref() == Some(root_session),
             "managed continuation crossed its original exchange owner"
@@ -83,15 +96,23 @@ impl SqliteStore {
         let thread_id = ThreadOwner::root(child_session.as_str()).thread_id();
         let mut invocations = Vec::new();
         let mut last_turn = None;
-        for turn in statement.query_map(params![task.id, child_session], |row| row.get::<_, String>(0))? {
+        for turn in statement.query_map(params![task.id, child_session], |row| {
+            row.get::<_, String>(0)
+        })? {
             let turn = turn?;
-            let owner = TurnOwner { session_id: &child_session, exchange_id: &task.id, turn_id: &turn };
+            let owner = TurnOwner {
+                session_id: &child_session,
+                exchange_id: &task.id,
+                turn_id: &turn,
+            };
             if owner.native_started_at(&self.connection)?.is_none() {
                 continue;
             }
             last_turn = Some(owner.retained_finish(&self.connection)?.map_or(
                 TurnState::Running,
-                |finish| TurnState::Finished { outcome: finish.outcome },
+                |finish| TurnState::Finished {
+                    outcome: finish.outcome,
+                },
             ));
             invocations.push(InvocationScope {
                 thread_id: thread_id.clone(),
@@ -99,6 +120,10 @@ impl SqliteStore {
                 turn_id: TurnId::new(turn)?,
             });
         }
-        Ok(Some(ContinuationExchange { id: task.id.clone(), last_turn, invocations }))
+        Ok(Some(ContinuationExchange {
+            id: task.id.clone(),
+            last_turn,
+            invocations,
+        }))
     }
 }

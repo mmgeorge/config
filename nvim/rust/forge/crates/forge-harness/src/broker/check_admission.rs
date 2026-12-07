@@ -216,7 +216,9 @@ impl HarnessBroker {
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
-        let desired = self.store.open_settings_for_history()?
+        let desired = self
+            .store
+            .open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -283,7 +285,9 @@ impl HarnessBroker {
         if run.state == CheckState::Interrupted {
             return Err(TurnCancelled.into());
         }
-        let desired = self.store.open_settings_for_history()?
+        let desired = self
+            .store
+            .open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -389,7 +393,9 @@ impl HarnessBroker {
         &self,
         tx: &mut AutomaticCheckTransaction,
     ) -> Result<AutomaticCheckAction> {
-        let desired = self.store.open_settings_for_history()?
+        let desired = self
+            .store
+            .open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -411,10 +417,11 @@ impl HarnessBroker {
             .load_exchange(&tx.interaction.id)?
             .ok_or_else(|| anyhow::anyhow!("automatic check exchange disappeared"))?;
         let foreground_finalizing = tx.interaction.state() == ExchangeState::Finalizing;
-        if !foreground_finalizing && interaction
-            .turn
-            .last()
-            .is_some_and(|turn| self.host_settlement.is_settling(&turn.provider().scope))
+        if !foreground_finalizing
+            && interaction
+                .turn
+                .last()
+                .is_some_and(|turn| self.host_settlement.is_settling(&turn.provider().scope))
         {
             return Ok(AutomaticCheckAction::Revalidate);
         }
@@ -469,7 +476,9 @@ impl HarnessBroker {
         if capture.cancelled.requested.load(Ordering::Acquire) {
             return Err(TurnCancelled.into());
         }
-        let desired = self.store.open_settings_for_history()?
+        let desired = self
+            .store
+            .open_settings_for_history()?
             .get(
                 &self.session.workspace,
                 &self.session.id,
@@ -526,27 +535,28 @@ impl HarnessBroker {
             return Ok(false);
         };
         Ok(current.id == capture.exchange_id
-            && (!capture.foreground_finalizing || (
-                self.check_exchange_ready(&current, true)
-                    && current.check_owner == interaction.check_owner
-            ))
+            && (!capture.foreground_finalizing
+                || (self.check_exchange_ready(&current, true)
+                    && current.check_owner == interaction.check_owner))
             && (!check_timeline
                 || self
                     .store
                     .capture_timeline_owner(&self.session.id, &interaction.id)?
                     == capture.owner)
             && current.turn.last().map(|turn| &turn.provider().scope) == capture.scope.as_ref()
-            && (capture.foreground_finalizing || capture
-                .scope
-                .as_ref()
-                .is_none_or(|scope| !self.host_settlement.is_settling(scope))))
+            && (capture.foreground_finalizing
+                || capture
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| !self.host_settlement.is_settling(scope))))
     }
 
     fn check_exchange_ready(&self, interaction: &Exchange, foreground_finalizing: bool) -> bool {
         if foreground_finalizing {
             self.store.uses_event_history()
                 && interaction.state() == ExchangeState::Finalizing
-                && interaction.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Complete)
+                && interaction.finalization_outcome()
+                    == Some(crate::exchange::ExchangeOutcome::Complete)
         } else {
             interaction.state() == ExchangeState::Complete
         }
@@ -663,7 +673,11 @@ mod tests {
                 excluded: Default::default(),
                 created_at_ms: 1,
             };
-            exchange.checkpoint_before = Some(broker.store.save_initial_checkpoint(&baseline, &exchange, &exchange.id)?);
+            exchange.checkpoint_before = Some(broker.store.save_initial_checkpoint(
+                &baseline,
+                &exchange,
+                &exchange.id,
+            )?);
             exchange.check_owner = Some(exchange.id.clone());
             exchange.finish(crate::exchange::ExchangeOutcome::Complete, 2)?;
             broker.store.save_event_exchange_close(&exchange)?;

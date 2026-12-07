@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, InputSequence, TargetId, ViewId};
+use forge_buffer::identity::{
+    BlockId, DocumentId, DocumentRevision, FoldId, InputSequence, TargetId, ViewId,
+};
 use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
@@ -11,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::exchange::{ConversationSection, Exchange};
 use crate::session::state_machine::SessionPhase;
-use crate::storage::{DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, SqliteStore};
+use crate::storage::{
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, SqliteStore,
+};
 use crate::timeline::{
     TimelineEntry,
     stream::{TimelineOperation, TimelinePatch, TimelineStream},
@@ -295,16 +299,22 @@ impl OpenPresentation {
             return Ok(false);
         };
         let fold_kind = self.sections.nodes.kind(node);
-        if !matches!(fold_kind, Some(NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup))
-            && !(fold_kind == Some(NodeKind::Group)
-                && (node.strip_suffix(":agents") == Some(owner)
-                    || node.ends_with(":results:checks")
-                    || node.ends_with(":provider-checklist")
-                    || node.ends_with(":request")))
+        if !matches!(
+            fold_kind,
+            Some(NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup)
+        ) && !(fold_kind == Some(NodeKind::Group)
+            && (node.strip_suffix(":agents") == Some(owner)
+                || node.ends_with(":results:checks")
+                || node.ends_with(":provider-checklist")
+                || node.ends_with(":request")))
         {
             return Ok(false);
         }
-        let Some(history) = self.history.as_mut().filter(|history| history.entries.contains(owner)) else {
+        let Some(history) = self
+            .history
+            .as_mut()
+            .filter(|history| history.entries.contains(owner))
+        else {
             return Ok(false);
         };
         let owner = owner.to_owned();
@@ -326,7 +336,8 @@ impl OpenPresentation {
             width,
             &choices,
             timeline.latest_completed_exchange(&owner),
-        )? else {
+        )?
+        else {
             return Ok(false);
         };
         if !self.unsettled_exchange.contains(&owner) {
@@ -342,10 +353,17 @@ impl OpenPresentation {
         Ok(true)
     }
 
-    fn replace_indexed_entry(&mut self, mut projected: ProjectedEntry, status_id: &str) -> Result<()> {
+    fn replace_indexed_entry(
+        &mut self,
+        mut projected: ProjectedEntry,
+        status_id: &str,
+    ) -> Result<()> {
         let id = projected.entry.id.clone();
         let replaces = self.transcript.entry_position(&id).is_some();
-        let history = self.history.as_ref().context("indexed history is not open")?;
+        let history = self
+            .history
+            .as_ref()
+            .context("indexed history is not open")?;
         let settling = replaces && !history.entries.contains(&id);
         let mut previous_blocks = Vec::new();
         let mut unloaded_nodes = HashSet::new();
@@ -363,16 +381,25 @@ impl OpenPresentation {
             let Some(body) = projected.text_body.get_mut(&block.id) else {
                 continue;
             };
-            let retained = history.text_body.get(&block.id)
+            let retained = history
+                .text_body
+                .get(&block.id)
                 .is_some_and(|previous| body.retain_prefix(previous));
-            if !retained && !matches!(body.role, DocumentTextRole::Response | DocumentTextRole::Commentary) {
+            if !retained
+                && !matches!(
+                    body.role,
+                    DocumentTextRole::Response | DocumentTextRole::Commentary
+                )
+            {
                 continue;
             }
             let rendered = project_indexed_text(block, body, width, &self.excerpts)?;
             for target in &block.metadata.target {
                 projected.action.remove(&target.id);
             }
-            projected.syntax.remove(&TargetId(format!("{}:markdown-syntax", block.id.0)));
+            projected
+                .syntax
+                .remove(&TargetId(format!("{}:markdown-syntax", block.id.0)));
             projected.action.extend(rendered.action);
             projected.syntax.extend(rendered.syntax);
             *block = rendered.block;
@@ -386,11 +413,13 @@ impl OpenPresentation {
                 unloaded_nodes.remove(&fold.id);
             }
         }
-        self.staging.retain_summary_inputs(&id, &projected.entry.block);
+        self.staging
+            .retain_summary_inputs(&id, &projected.entry.block);
         let entry = entry_presentation(&mut projected);
         if !replaces {
             let before = self.transcript.entry_position(status_id).map(|_| status_id);
-            self.transcript.insert_history(before, vec![projected.entry])?;
+            self.transcript
+                .insert_history(before, vec![projected.entry])?;
         } else {
             self.transcript.replace_entries(vec![projected.entry])?;
         }
@@ -427,18 +456,30 @@ impl OpenPresentation {
         for tool in projected.tool.values_mut() {
             tool.own(&id);
         }
-        let expanded_tools: Vec<_> = projected.tool.keys().filter_map(|&call| {
-            let node = format!("{call}:tool");
-            (self.sections.expansion(&node) == Some(true)).then(|| {
-                let limit = self.sections.nodes.tool_limit.get(&node).copied()
-                    .unwrap_or(super::tool::INITIAL_INLINE_BYTES);
-                (call, limit)
+        let expanded_tools: Vec<_> = projected
+            .tool
+            .keys()
+            .filter_map(|&call| {
+                let node = format!("{call}:tool");
+                (self.sections.expansion(&node) == Some(true)).then(|| {
+                    let limit = self
+                        .sections
+                        .nodes
+                        .tool_limit
+                        .get(&node)
+                        .copied()
+                        .unwrap_or(super::tool::INITIAL_INLINE_BYTES);
+                    (call, limit)
+                })
             })
-        }).collect();
+            .collect();
         self.action.extend(projected.action);
         self.syntax.extend(projected.syntax);
         self.sections.nodes.tool.extend(projected.tool);
-        let history = self.history.as_mut().context("indexed history is not open")?;
+        let history = self
+            .history
+            .as_mut()
+            .context("indexed history is not open")?;
         for block in previous_blocks {
             history.text_body.remove(&block);
             history.body.remove(&block.0);
@@ -454,12 +495,20 @@ impl OpenPresentation {
         Ok(())
     }
 
-    fn refresh_indexed_exchange(&mut self, store: &SqliteStore, session_id: &str, id: &str) -> Result<bool> {
+    fn refresh_indexed_exchange(
+        &mut self,
+        store: &SqliteStore,
+        session_id: &str,
+        id: &str,
+    ) -> Result<bool> {
         let Some(history) = self.history.as_mut() else {
             return Ok(false);
         };
         let width = self.transcript.views.profile().unwrap_or(&self.last_width);
-        let expanded = history.expanded.get(id).cloned()
+        let expanded = history
+            .expanded
+            .get(id)
+            .cloned()
             .unwrap_or_else(|| self.sections.expanded_folds(id));
         let indexed = if expanded.is_empty() {
             store.indexed_transcript_summary(session_id, id, width)?
@@ -469,7 +518,12 @@ impl OpenPresentation {
         let Some(mut indexed) = indexed else {
             return self.remove_indexed_entry(id);
         };
-        if history.entries.contains(id) && !self.unsettled_exchange.iter().any(|exchange| exchange == id) {
+        if history.entries.contains(id)
+            && !self
+                .unsettled_exchange
+                .iter()
+                .any(|exchange| exchange == id)
+        {
             settle_responses(&mut indexed);
         }
         if !expanded.is_empty() {
@@ -488,7 +542,8 @@ impl OpenPresentation {
             let mut indexed = store.indexed_transcript_fold_aliases(exchange, &folds)?;
             for (source, call) in self.display.tools(&exchange.id) {
                 if folds.contains(&FoldId(format!("{call}:tool")))
-                    && let Some(opening) = store.indexed_tool_opening(&exchange.session_id, source)?
+                    && let Some(opening) =
+                        store.indexed_tool_opening(&exchange.session_id, source)?
                 {
                     let call = super::identity::DisplayId::indexed(opening);
                     indexed.insert(FoldId(format!("{call}:tool")));
@@ -501,7 +556,11 @@ impl OpenPresentation {
     }
 
     fn remove_indexed_entry(&mut self, id: &str) -> Result<bool> {
-        let Some(history) = self.history.as_mut().filter(|history| history.entries.contains(id)) else {
+        let Some(history) = self
+            .history
+            .as_mut()
+            .filter(|history| history.entries.contains(id))
+        else {
             return Ok(false);
         };
         let Some(index) = self.transcript.entry_position(id) else {
@@ -511,7 +570,10 @@ impl OpenPresentation {
             history.text_body.remove(&block.id);
             history.body.remove(&block.id.0);
         }
-        self.transcript.tool_layout(vec![TranscriptChange::Remove { index, id: id.to_owned() }])?;
+        self.transcript.tool_layout(vec![TranscriptChange::Remove {
+            index,
+            id: id.to_owned(),
+        }])?;
         self.staging.retire_summary_inputs(id);
         history.entries.remove(id);
         history.expanded.remove(id);
@@ -536,7 +598,12 @@ impl OpenPresentation {
             return Ok(());
         };
         let store = crate::storage::HistoryReader::current(&history.root)?;
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width).clone();
+        let width = self
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.last_width)
+            .clone();
         let Some(mut page) = store.indexed_transcript_summaries(session_id, &width)? else {
             return Ok(());
         };
@@ -548,7 +615,8 @@ impl OpenPresentation {
         for mut projected in page.entries {
             let id = &projected.entry.id;
             if let Some(folds) = expanded.get(id)
-                && let Some(detail) = store.indexed_transcript_expansion(session_id, id, &width, folds)?
+                && let Some(detail) =
+                    store.indexed_transcript_expansion(session_id, id, &width, folds)?
             {
                 projected = detail;
             }
@@ -565,12 +633,18 @@ impl OpenPresentation {
         let Some(history) = self.history.as_ref().filter(|_| self.agent_scope.is_none()) else {
             return live;
         };
-        indexed_response_window(live, self.transcript.entry_ids().rev().filter_map(|id| {
-            if !history.entries.contains(id) {
-                return None;
-            }
-            self.entry.get(id)?.response_exchange.map(|response| (id, response))
-        }))
+        indexed_response_window(
+            live,
+            self.transcript.entry_ids().rev().filter_map(|id| {
+                if !history.entries.contains(id) {
+                    return None;
+                }
+                self.entry
+                    .get(id)?
+                    .response_exchange
+                    .map(|response| (id, response))
+            }),
+        )
     }
 
     fn refresh_staging(&mut self, timeline: &TimelineStream) -> Result<()> {
@@ -767,10 +841,7 @@ impl SessionPresentation {
     pub(crate) fn conversation_history(&self) -> Result<String> {
         crate::provider::text_generation::history(self.timeline.entry_list())
     }
-    pub(crate) fn dispatch(
-        &mut self,
-        request: PresentationRequest,
-    ) -> Result<serde_json::Value> {
+    pub(crate) fn dispatch(&mut self, request: PresentationRequest) -> Result<serde_json::Value> {
         use serde_json::{json, to_value};
         let now_ms = self.clock.now_ms();
         match request {
@@ -818,7 +889,10 @@ impl SessionPresentation {
                 request.width.validate()?;
                 if !more {
                     open.materialize_indexed_fold(
-                        &self.timeline, &self.session_id, &request.node, expanded,
+                        &self.timeline,
+                        &self.session_id,
+                        &request.node,
+                        expanded,
                     )?;
                 }
                 if !expanded {
@@ -1009,9 +1083,10 @@ impl SessionPresentation {
                 Ok(snapshot)
             }
             PresentationRequest::Input { input } => match self.action(input)? {
-                TranscriptAction::Diff { .. } | TranscriptAction::CheckpointDiff { .. }
-                    | TranscriptAction::ProviderChanges { .. }
-                    | TranscriptAction::IndexedPlanPatch { .. } => Ok(json!({"kind":"diff"})),
+                TranscriptAction::Diff { .. }
+                | TranscriptAction::CheckpointDiff { .. }
+                | TranscriptAction::ProviderChanges { .. }
+                | TranscriptAction::IndexedPlanPatch { .. } => Ok(json!({"kind":"diff"})),
                 action => Ok(to_value(action)?),
             },
             PresentationRequest::Close { document } => {
@@ -1087,17 +1162,22 @@ impl SessionPresentation {
         automatic_route: Option<crate::input::InputRoute>,
         steering_exchange: Option<forge_provider_api::ExchangeId>,
     ) -> Result<()> {
-        self.steering_availability = steering_exchange.filter(|_| !input.suspended).map(|exchange| {
-            SteeringAvailability {
-                exchange,
-                pending: admitted.iter().any(|prompt| prompt.can_steer)
-                    || input.messages.iter().any(crate::input::InputMessage::is_pending_steering),
-            }
-        });
+        self.steering_availability =
+            steering_exchange
+                .filter(|_| !input.suspended)
+                .map(|exchange| SteeringAvailability {
+                    exchange,
+                    pending: admitted.iter().any(|prompt| prompt.can_steer)
+                        || input
+                            .messages
+                            .iter()
+                            .any(crate::input::InputMessage::is_pending_steering),
+                });
         let pending = staging::PendingInputRows::from_input(admitted, input, automatic_route);
         if let Some(open) = self.open.as_mut() {
             let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-            open.staging.replace_pending(pending, &self.timeline, width, &mut open.status)?;
+            open.staging
+                .replace_pending(pending, &self.timeline, width, &mut open.status)?;
         } else {
             self.pending_input = pending;
         }
@@ -1108,9 +1188,10 @@ impl SessionPresentation {
         availability: Option<&SteeringAvailability>,
         open: &OpenPresentation,
     ) -> bool {
-        open.agent_scope.is_none() && availability.is_some_and(|available| {
-            available.pending || open.staging.has_awaiting_steer(available.exchange.as_str())
-        })
+        open.agent_scope.is_none()
+            && availability.is_some_and(|available| {
+                available.pending || open.staging.has_awaiting_steer(available.exchange.as_str())
+            })
     }
 
     pub(crate) fn update_checks(
@@ -1135,14 +1216,18 @@ impl SessionPresentation {
         if !store.has_exchange_summary(&self.session_id, id)? {
             return self.update_checks(run, activity);
         }
-        let changed = if let Some(open) = self.open.as_mut()
+        let changed = if let Some(open) = self
+            .open
+            .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
         {
             open.refresh_indexed_exchange(store, &self.session_id, id)?
         } else {
             false
         };
-        let mut patch = self.timeline.update_checks_with_settled_owner(run, activity)?;
+        let mut patch = self
+            .timeline
+            .update_checks_with_settled_owner(run, activity)?;
         if patch.is_empty() {
             patch = self.timeline.indexed_document_change(changed)?;
         }
@@ -1174,13 +1259,16 @@ impl SessionPresentation {
         }
         let mut document_changed = self.retire_indexed_task_notices(retired_task_notices)?;
         let mut settled = HashSet::new();
-        if let Some(open) = self.open.as_mut()
-            .filter(|open| open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none())
-        {
-            let current: HashSet<_> = entry.iter().filter_map(|entry| match entry {
-                TimelineEntry::Exchange { exchange, .. } => Some(exchange.id.as_str()),
-                _ => None,
-            }).collect();
+        if let Some(open) = self.open.as_mut().filter(|open| {
+            open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
+        }) {
+            let current: HashSet<_> = entry
+                .iter()
+                .filter_map(|entry| match entry {
+                    TimelineEntry::Exchange { exchange, .. } => Some(exchange.id.as_str()),
+                    _ => None,
+                })
+                .collect();
             for exchange in self.timeline.root_exchanges() {
                 if !current.contains(exchange.id.as_str())
                     && store.has_exchange_summary(&self.session_id, &exchange.id)?
@@ -1191,14 +1279,19 @@ impl SessionPresentation {
                 }
             }
         }
-        let patch = self.timeline.reconcile_presentation(entry, document_changed)?;
+        let patch = self
+            .timeline
+            .reconcile_presentation(entry, document_changed)?;
         self.project_patch_with_settlements(&patch, &settled);
         Ok(patch)
     }
 
     fn retire_indexed_task_notices(&mut self, retired: Vec<String>) -> Result<bool> {
-        let Some(open) = self.open.as_mut()
-            .filter(|open| open.agent_scope.is_none() && open.failure.is_none()) else {
+        let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
+        else {
             return Ok(false);
         };
         let mut changed = false;
@@ -1209,7 +1302,10 @@ impl SessionPresentation {
     }
 
     pub(crate) fn live_root_exchange_ids(&self) -> Vec<String> {
-        self.timeline.root_exchanges().map(|exchange| exchange.id.clone()).collect()
+        self.timeline
+            .root_exchanges()
+            .map(|exchange| exchange.id.clone())
+            .collect()
     }
 
     pub(crate) fn set_status_thoughts(&mut self, enabled: bool) -> Result<TimelinePatch> {
@@ -1277,7 +1373,9 @@ impl SessionPresentation {
         status_thoughts: bool,
     ) -> Result<TimelinePatch> {
         let id = exchange.id.clone();
-        let settled = if let Some(open) = self.open.as_mut()
+        let settled = if let Some(open) = self
+            .open
+            .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
             && open.adopt_indexed_exchange(store, &exchange)?
         {
@@ -1285,16 +1383,24 @@ impl SessionPresentation {
         } else {
             HashSet::new()
         };
-        let patch = self.timeline.settle_indexed_exchange(exchange, status, status_thoughts)?;
+        let patch = self
+            .timeline
+            .settle_indexed_exchange(exchange, status, status_thoughts)?;
         self.project_patch_with_settlements(&patch, &settled);
         Ok(patch)
     }
 
-    pub(crate) fn refresh_indexed_exchange(&mut self, store: &SqliteStore, id: &str) -> Result<TimelinePatch> {
+    pub(crate) fn refresh_indexed_exchange(
+        &mut self,
+        store: &SqliteStore,
+        id: &str,
+    ) -> Result<TimelinePatch> {
         if !store.has_exchange_summary(&self.session_id, id)? {
             self.timeline.discard_completed_exchange(id);
         }
-        let changed = if let Some(open) = self.open.as_mut()
+        let changed = if let Some(open) = self
+            .open
+            .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
         {
             open.refresh_indexed_exchange(store, &self.session_id, id)?
@@ -1316,10 +1422,15 @@ impl SessionPresentation {
             open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
         }) {
             let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-            if let Some(notice) = store.indexed_transcript_compaction(&self.session_id, item_id, width)? {
+            if let Some(notice) =
+                store.indexed_transcript_compaction(&self.session_id, item_id, width)?
+            {
                 let id = notice.entry.id.clone();
                 let reload = open.sections.expansion(&id) == Some(true)
-                    && open.history.as_ref().is_some_and(|history| history.body.contains_key(&id));
+                    && open
+                        .history
+                        .as_ref()
+                        .is_some_and(|history| history.body.contains_key(&id));
                 open.replace_indexed_entry(notice, &format!("{}:status", self.session_id))?;
                 if reload {
                     render_indexed_summary(open, &self.session_id, &id, false)?;
@@ -1339,12 +1450,17 @@ impl SessionPresentation {
         exchange_ids: &[String],
     ) -> Result<TimelinePatch> {
         let mut changed = false;
-        if let Some(open) = self.open.as_mut()
+        if let Some(open) = self
+            .open
+            .as_mut()
             .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
         {
             store.read_snapshot(|| {
                 for id in exchange_ids {
-                    if open.history.as_ref().is_some_and(|history| history.entries.contains(id))
+                    if open
+                        .history
+                        .as_ref()
+                        .is_some_and(|history| history.entries.contains(id))
                         && store.has_exchange_summary(&self.session_id, id)?
                     {
                         changed |= open.refresh_indexed_exchange(store, &self.session_id, id)?;
@@ -1358,11 +1474,17 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    pub(crate) fn refresh_rolled_back_exchanges(&mut self, store: &SqliteStore, ids: &[String]) -> Result<TimelinePatch> {
+    pub(crate) fn refresh_rolled_back_exchanges(
+        &mut self,
+        store: &SqliteStore,
+        ids: &[String],
+    ) -> Result<TimelinePatch> {
         let mut changed = false;
         for id in ids {
             self.timeline.discard_completed_exchange(id);
-            if let Some(open) = self.open.as_mut()
+            if let Some(open) = self
+                .open
+                .as_mut()
                 .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
             {
                 changed |= open.refresh_indexed_exchange(store, &self.session_id, id)?;
@@ -1946,7 +2068,10 @@ impl SessionPresentation {
             open.sections.register(view.clone());
             open.input.entry(view).or_insert(InputSequence(0));
             return Ok(PresentationOpen {
-                can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), open),
+                can_interrupt_steering: Self::can_interrupt_steering(
+                    self.steering_availability.as_ref(),
+                    open,
+                ),
                 exchange_speed: timeline_speed(&self.timeline, open.agent_scope.as_deref()),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
@@ -1965,7 +2090,11 @@ impl SessionPresentation {
         let (mut history, mut projected) = match indexed {
             Some(mut page) => {
                 exclude_live_exchanges(&self.timeline, &mut page);
-                let entries = page.entries.iter().map(|entry| entry.entry.id.clone()).collect();
+                let entries = page
+                    .entries
+                    .iter()
+                    .map(|entry| entry.entry.id.clone())
+                    .collect();
                 let history = IndexedHistory {
                     root: page.history_root,
                     entries,
@@ -1981,10 +2110,13 @@ impl SessionPresentation {
         let mut display = super::identity::DisplayRegistry::default();
         let live = self.timeline.recent_response_exchanges(None);
         let unsettled = if history.is_some() {
-            let unsettled = indexed_response_window(live, projected.iter().rev().filter_map(|projection| {
-                let id = projection.entry.id.as_str();
-                response_exchange(projection).map(|response| (id, response))
-            }));
+            let unsettled = indexed_response_window(
+                live,
+                projected.iter().rev().filter_map(|projection| {
+                    let id = projection.entry.id.as_str();
+                    response_exchange(projection).map(|response| (id, response))
+                }),
+            );
             for projection in &mut projected {
                 if !unsettled.contains(&projection.entry.id) {
                     settle_responses(projection);
@@ -1995,10 +2127,19 @@ impl SessionPresentation {
             live
         };
         let mut visible_entry = projected.iter().any(|entry| {
-            entry.entry.block.iter().any(|block| block.text.row_count() > 0)
+            entry
+                .entry
+                .block
+                .iter()
+                .any(|block| block.text.row_count() > 0)
         });
         for entry in self.timeline.entry_list() {
-            if history.is_some() && !matches!(entry, TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }) {
+            if history.is_some()
+                && !matches!(
+                    entry,
+                    TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }
+                )
+            {
                 continue;
             }
             let mut entry = project_with_options(
@@ -2043,7 +2184,10 @@ impl SessionPresentation {
                 projected.entry.id.clone(),
                 entry_presentation(&mut projected),
             );
-            if history.as_ref().is_some_and(|history| history.entries.contains(&projected.entry.id)) {
+            if history
+                .as_ref()
+                .is_some_and(|history| history.entries.contains(&projected.entry.id))
+            {
                 staging.retain_summary_inputs(&projected.entry.id, &projected.entry.block);
             }
             block.push(projected.entry);
@@ -2108,12 +2252,18 @@ impl SessionPresentation {
             failure: None,
         };
         open.staging.replace_pending(
-            self.pending_input.take(), &self.timeline, &open.last_width, &mut open.status,
+            self.pending_input.take(),
+            &self.timeline,
+            &open.last_width,
+            &mut open.status,
         )?;
         open.refresh_staging(&self.timeline)?;
         self.activity_due_ms = activity_label_due(&open, self.timeline.ticking_entries(), now_ms);
         let opened = PresentationOpen {
-            can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), &open),
+            can_interrupt_steering: Self::can_interrupt_steering(
+                self.steering_availability.as_ref(),
+                &open,
+            ),
             exchange_speed: timeline_speed(&self.timeline, None),
             diff_view: forge_diff::view::DiffViewOptions::default(),
             status: open.status.snapshot(),
@@ -2185,7 +2335,10 @@ impl SessionPresentation {
             Some(open.sections.document.snapshot()?)
         };
         Ok(PresentationSync {
-            can_interrupt_steering: Self::can_interrupt_steering(self.steering_availability.as_ref(), open),
+            can_interrupt_steering: Self::can_interrupt_steering(
+                self.steering_availability.as_ref(),
+                open,
+            ),
             exchange_speed,
             diff_view: open.diff.view.committed(),
             status: open.status.snapshot(),
@@ -2691,33 +2844,30 @@ impl SessionPresentation {
         if open.failure.is_some() {
             return;
         }
-        let staging_changed = open
-            .staging
-            .update_history(&self.timeline, &patch.operation, settled);
-        let response_layout_changed = patch
-            .operation
-            .iter()
-            .any(|operation| match operation {
-                TimelineOperation::ToolOutput { .. }
-                | TimelineOperation::ToolOutputReplaced { .. }
-                | TimelineOperation::ToolLifecycle { .. }
-                | TimelineOperation::ClockPaused { .. }
-                | TimelineOperation::AgentWait { .. }
-                | TimelineOperation::ExchangeUsage { .. } => false,
-                TimelineOperation::Message { layout_changed, .. } => *layout_changed,
-                TimelineOperation::Insert { entry, .. }
-                | TimelineOperation::Replace { entry, .. } => {
-                    entry.changed_exchange.is_none()
-                        && entry.observed_heading.is_none()
-                        && matches!(
-                            entry.detail,
-                            crate::timeline::stream::EntryDetail::Exchange { .. }
-                        )
-                }
-                TimelineOperation::Remove { .. } => true,
-            });
-        let unsettled = (response_layout_changed || (open.history.is_some() && patch.operation.is_empty()))
-            .then(|| open.recent_response_window(&self.timeline));
+        let staging_changed =
+            open.staging
+                .update_history(&self.timeline, &patch.operation, settled);
+        let response_layout_changed = patch.operation.iter().any(|operation| match operation {
+            TimelineOperation::ToolOutput { .. }
+            | TimelineOperation::ToolOutputReplaced { .. }
+            | TimelineOperation::ToolLifecycle { .. }
+            | TimelineOperation::ClockPaused { .. }
+            | TimelineOperation::AgentWait { .. }
+            | TimelineOperation::ExchangeUsage { .. } => false,
+            TimelineOperation::Message { layout_changed, .. } => *layout_changed,
+            TimelineOperation::Insert { entry, .. } | TimelineOperation::Replace { entry, .. } => {
+                entry.changed_exchange.is_none()
+                    && entry.observed_heading.is_none()
+                    && matches!(
+                        entry.detail,
+                        crate::timeline::stream::EntryDetail::Exchange { .. }
+                    )
+            }
+            TimelineOperation::Remove { .. } => true,
+        });
+        let unsettled = (response_layout_changed
+            || (open.history.is_some() && patch.operation.is_empty()))
+        .then(|| open.recent_response_window(&self.timeline));
         let applied = if open.agent_scope.is_some() {
             if patch.operation.iter().all(|operation| {
                 matches!(
@@ -2889,7 +3039,11 @@ fn response_exchange(projected: &ProjectedEntry) -> Option<bool> {
             continue;
         }
         exchange = true;
-        if block.metadata.layout.as_ref().and_then(|layout| layout.marker.as_ref())
+        if block
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
             .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
         {
             return Some(true);
@@ -2903,7 +3057,9 @@ fn indexed_response_window<'entry>(
     mut live: Vec<String>,
     mut saved: impl Iterator<Item = (&'entry str, bool)>,
 ) -> Vec<String> {
-    if live.is_empty() && let Some((last, _)) = saved.next() {
+    if live.is_empty()
+        && let Some((last, _)) = saved.next()
+    {
         live.push(last.to_owned());
     }
     for (id, response) in saved {
@@ -3247,7 +3403,11 @@ fn render_indexed_text(open: &mut OpenPresentation, identity: &str, more: bool) 
     } else if !source.release_prefix() {
         return Ok(false);
     }
-    let previous = open.transcript.document.block(&id).context("authored body is missing")?;
+    let previous = open
+        .transcript
+        .document
+        .block(&id)
+        .context("authored body is missing")?;
     let width = open.transcript.views.profile().unwrap_or(&open.last_width);
     let rendered = project_indexed_text(previous, source, width, &open.excerpts)?;
     install_indexed_body(open, rendered, None)?;
@@ -3262,7 +3422,11 @@ fn project_indexed_text(
 ) -> Result<super::projection::ProjectedMessage> {
     use super::projection::MarkdownRole;
 
-    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    let indent = previous
+        .metadata
+        .layout
+        .as_ref()
+        .map_or(2, |layout| layout.indent);
     let role = match body.role {
         DocumentTextRole::Prompt | DocumentTextRole::UnconfirmedPrompt => None,
         DocumentTextRole::Response => Some(MarkdownRole::Response),
@@ -3270,19 +3434,27 @@ fn project_indexed_text(
     };
     let mut rendered = if let Some(label) = body.access_label.as_deref() {
         let renderer = super::transcript::TranscriptRenderer::new(width)?;
-        let mut block = renderer.prompt_with_access(previous.id.clone(), body.text()?, Some(label))?;
+        let mut block =
+            renderer.prompt_with_access(previous.id.clone(), body.text()?, Some(label))?;
         block.metadata.node.clone_from(&previous.metadata.node);
-        block.metadata.transcript_exchange.clone_from(&previous.metadata.transcript_exchange);
-        block.metadata.prompt_input_id.clone_from(&previous.metadata.prompt_input_id);
+        block
+            .metadata
+            .transcript_exchange
+            .clone_from(&previous.metadata.transcript_exchange);
+        block
+            .metadata
+            .prompt_input_id
+            .clone_from(&previous.metadata.prompt_input_id);
         super::layout::materialize(&mut block)?;
         super::message::prepare(&mut block, width)?;
         super::projection::ProjectedMessage {
-            block, action: HashMap::new(), syntax: HashMap::new(), message_tail: None,
+            block,
+            action: HashMap::new(),
+            syntax: HashMap::new(),
+            message_tail: None,
         }
     } else {
-        super::projection::reproject_message(
-            previous, body.text()?, role, indent, width, excerpts,
-        )?
+        super::projection::reproject_message(previous, body.text()?, role, indent, width, excerpts)?
     };
     if let Some(node) = &mut rendered.block.metadata.node {
         node.more = body.has_more();
@@ -3298,7 +3470,11 @@ fn render_indexed_summary(
 ) -> Result<bool> {
     use super::projection::MarkdownRole;
 
-    let Some(history) = open.history.as_ref().filter(|_| identity.starts_with("history-event:")) else {
+    let Some(history) = open
+        .history
+        .as_ref()
+        .filter(|_| identity.starts_with("history-event:"))
+    else {
         return Ok(false);
     };
     let heading_id = BlockId(identity.to_owned());
@@ -3318,24 +3494,54 @@ fn render_indexed_summary(
         Some(_) => return Ok(false),
     };
     let page = SqliteStore::indexed_transcript_body(
-        &history.root, session_id, &heading_id, offset, super::sections::PAGE_BYTES,
-    )?.context("retained summary is outside the visible transcript")?;
+        &history.root,
+        session_id,
+        &heading_id,
+        offset,
+        super::sections::PAGE_BYTES,
+    )?
+    .context("retained summary is outside the visible transcript")?;
     let mut bytes = loaded.map_or_else(Vec::new, |loaded| loaded.bytes.clone());
     bytes.extend_from_slice(&page.bytes);
     let text = DocumentBodyPage::visible_text(&bytes, page.next_offset.is_some())?;
     let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    let indent = previous
+        .metadata
+        .layout
+        .as_ref()
+        .map_or(2, |layout| layout.indent);
     let rendered = super::projection::reproject_message(
-        previous, text, Some(MarkdownRole::Detail), indent, width, &open.excerpts,
+        previous,
+        text,
+        Some(MarkdownRole::Detail),
+        indent,
+        width,
+        &open.excerpts,
     )?;
-    let mut heading = open.transcript.document.block(&heading_id).context("retained summary heading is missing")?.clone();
-    heading.metadata.node.as_mut().context("retained summary heading has no node")?.more = page.next_offset.is_some();
+    let mut heading = open
+        .transcript
+        .document
+        .block(&heading_id)
+        .context("retained summary heading is missing")?
+        .clone();
+    heading
+        .metadata
+        .node
+        .as_mut()
+        .context("retained summary heading has no node")?
+        .more = page.next_offset.is_some();
     install_indexed_body(open, rendered, Some(heading))?;
     if page.next_offset.is_none() {
         bytes = Vec::new();
     }
     let history = open.history.as_mut().expect("indexed history is open");
-    history.body.insert(identity.to_owned(), IndexedBodyPrefix { bytes, next_offset: page.next_offset });
+    history.body.insert(
+        identity.to_owned(),
+        IndexedBodyPrefix {
+            bytes,
+            next_offset: page.next_offset,
+        },
+    );
     Ok(true)
 }
 
@@ -3346,22 +3552,37 @@ fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Resul
     if history.body.remove(identity).is_none() {
         return Ok(());
     }
-    let heading = open.transcript.document.block(&BlockId(identity.to_owned()))
+    let heading = open
+        .transcript
+        .document
+        .block(&BlockId(identity.to_owned()))
         .context("retained summary heading is missing")?;
     let mut heading = heading.clone();
-    heading.metadata.node.as_mut().context("retained summary heading has no node")?.more = true;
-    let body = open.transcript.document.block(&BlockId(format!("{identity}:summary")))
+    heading
+        .metadata
+        .node
+        .as_mut()
+        .context("retained summary heading has no node")?
+        .more = true;
+    let body = open
+        .transcript
+        .document
+        .block(&BlockId(format!("{identity}:summary")))
         .context("retained summary body is missing")?;
     let mut block = body.clone();
     block.text = Default::default();
     block.metadata.decoration.clear();
     block.metadata.target.clear();
-    install_indexed_body(open, super::projection::ProjectedMessage {
-        block,
-        action: HashMap::new(),
-        syntax: HashMap::new(),
-        message_tail: None,
-    }, Some(heading))
+    install_indexed_body(
+        open,
+        super::projection::ProjectedMessage {
+            block,
+            action: HashMap::new(),
+            syntax: HashMap::new(),
+            message_tail: None,
+        },
+        Some(heading),
+    )
 }
 
 fn install_indexed_body(
@@ -3370,14 +3591,33 @@ fn install_indexed_body(
     heading: Option<forge_buffer::block::BufferBlock>,
 ) -> Result<()> {
     let id = &rendered.block.id;
-    let previous = open.transcript.document.block(id).context("indexed body is missing")?;
-    let retired = previous.metadata.target.iter().map(|target| target.id.clone()).collect::<Vec<_>>();
-    let owner = open.transcript.block_owner(id).context("indexed body has no entry")?;
-    let entry = open.entry.get_mut(owner).context("indexed entry is missing")?;
+    let previous = open
+        .transcript
+        .document
+        .block(id)
+        .context("indexed body is missing")?;
+    let retired = previous
+        .metadata
+        .target
+        .iter()
+        .map(|target| target.id.clone())
+        .collect::<Vec<_>>();
+    let owner = open
+        .transcript
+        .block_owner(id)
+        .context("indexed body has no entry")?;
+    let entry = open
+        .entry
+        .get_mut(owner)
+        .context("indexed entry is missing")?;
     let syntax = TargetId(format!("{}:markdown-syntax", id.0));
-    let changes = heading.into_iter().chain([rendered.block]).map(|block| {
-        TranscriptChange::Block { block: Box::new(block) }
-    }).collect();
+    let changes = heading
+        .into_iter()
+        .chain([rendered.block])
+        .map(|block| TranscriptChange::Block {
+            block: Box::new(block),
+        })
+        .collect();
     open.transcript.tool_layout(changes)?;
     for target in &retired {
         open.action.remove(target);
@@ -3395,13 +3635,21 @@ fn install_indexed_body(
 }
 
 fn exclude_live_exchanges(timeline: &TimelineStream, page: &mut DocumentPage) {
-    let live: HashSet<&str> = timeline.entry_list().iter().filter_map(|entry| match entry {
-        TimelineEntry::Exchange { exchange, .. } => Some(exchange.id.as_str()),
-        _ => None,
-    }).collect();
+    let live: HashSet<&str> = timeline
+        .entry_list()
+        .iter()
+        .filter_map(|entry| match entry {
+            TimelineEntry::Exchange { exchange, .. } => Some(exchange.id.as_str()),
+            _ => None,
+        })
+        .collect();
     page.entries.retain(|entry| {
         !entry.entry.block.iter().any(|block| {
-            block.metadata.transcript_exchange.as_deref().is_some_and(|exchange| live.contains(exchange))
+            block
+                .metadata
+                .transcript_exchange
+                .as_deref()
+                .is_some_and(|exchange| live.contains(exchange))
         })
     });
 }
@@ -3413,8 +3661,10 @@ fn reflow_indexed_markdown(open: &mut OpenPresentation, width: &WidthProfile) ->
     };
     let mut replacement = Vec::new();
     for (id, body) in &history.text_body {
-        if matches!(body.role, DocumentTextRole::Response | DocumentTextRole::Commentary)
-            && let Some(block) = open.transcript.document.block(id)
+        if matches!(
+            body.role,
+            DocumentTextRole::Response | DocumentTextRole::Commentary
+        ) && let Some(block) = open.transcript.document.block(id)
         {
             replacement.push(project_indexed_text(block, body, width, &open.excerpts)?);
         }
@@ -3436,13 +3686,18 @@ fn reflow(
         None => timeline
             .entry_list()
             .iter()
-            .filter(|entry| open.history.as_ref().is_none_or(|history| {
-                if matches!(*entry, TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }) {
-                    return true;
-                }
-                let id = entry.id();
-                !history.entries.contains(&id) && open.transcript.entry_position(&id).is_some()
-            }))
+            .filter(|entry| {
+                open.history.as_ref().is_none_or(|history| {
+                    if matches!(
+                        *entry,
+                        TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }
+                    ) {
+                        return true;
+                    }
+                    let id = entry.id();
+                    !history.entries.contains(&id) && open.transcript.entry_position(&id).is_some()
+                })
+            })
             .map(ProjectionSource::Entry)
             .collect::<Vec<_>>(),
         Some(run_id) => timeline
@@ -3466,17 +3721,26 @@ fn reflow(
     let unsettled = open.recent_response_window(timeline);
     let mut blocks = Vec::new();
     if let Some(history) = open.history.as_ref().filter(|_| open.agent_scope.is_none()) {
-        for id in open.transcript.entry_ids().filter(|id| history.entries.contains(*id)) {
+        for id in open
+            .transcript
+            .entry_ids()
+            .filter(|id| history.entries.contains(*id))
+        {
             let source = open.transcript.source_entry(id)?;
             let mut block = source.block.into_iter().cloned().collect::<Vec<_>>();
             for block in &mut block {
                 super::message::prepare(block, &width)?;
             }
-            blocks.push(TranscriptEntry { id: source.id.to_owned(), block });
+            blocks.push(TranscriptEntry {
+                id: source.id.to_owned(),
+                block,
+            });
         }
     }
     let preserved: Vec<_> = blocks.iter().map(|entry| entry.id.clone()).collect();
-    let mut visible_entry = blocks.iter().any(|entry| entry.block.iter().any(|block| block.text.row_count() > 0));
+    let mut visible_entry = blocks
+        .iter()
+        .any(|entry| entry.block.iter().any(|block| block.text.row_count() > 0));
     for entry in source {
         let mut entry = project_with_options(
             entry,
@@ -3529,7 +3793,11 @@ fn reflow(
         blocks.push(projection.entry);
     }
     if open.history.is_some() && open.agent_scope.is_none() {
-        blocks.sort_by_key(|entry| open.transcript.entry_position(&entry.id).unwrap_or(usize::MAX));
+        blocks.sort_by_key(|entry| {
+            open.transcript
+                .entry_position(&entry.id)
+                .unwrap_or(usize::MAX)
+        });
     }
     let patch = open.transcript.replace_scope(blocks, timeline_revision)?;
     for id in preserved {
@@ -3956,7 +4224,11 @@ fn apply_projection<'operation>(
                 ProjectionOptions {
                     excerpts: &open.excerpts,
                     leading_separator: index > 0
-                        || indexed_root && open.history.as_ref().is_some_and(|history| !history.entries.is_empty()),
+                        || indexed_root
+                            && open
+                                .history
+                                .as_ref()
+                                .is_some_and(|history| !history.entries.is_empty()),
                     show_token_usage,
                 },
                 &open.sections.nodes.choice,
@@ -4339,7 +4611,12 @@ fn apply_projection<'operation>(
     let mut removed = Vec::new();
     for operation in operations {
         if let TimelineOperation::Remove { id, .. } = operation {
-            if indexed_root && open.history.as_ref().is_some_and(|history| history.entries.contains(id)) {
+            if indexed_root
+                && open
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.entries.contains(id))
+            {
                 continue;
             }
             open.sections.retire_entry(id);
@@ -4398,11 +4675,21 @@ fn indexed_root_changes(
     timeline: &TimelineStream,
     changes: Vec<TranscriptChange>,
 ) -> Result<(Vec<TranscriptChange>, Vec<String>)> {
-    let history = open.history.as_ref().context("indexed root history is missing")?;
-    let read_order = || open.transcript.entry_ids().map(str::to_owned).collect::<Vec<_>>();
+    let history = open
+        .history
+        .as_ref()
+        .context("indexed root history is missing")?;
+    let read_order = || {
+        open.transcript
+            .entry_ids()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
     let index_of = |order: Option<&[String]>, id: &str| {
-        order.map_or_else(|| open.transcript.entry_position(id),
-            |entries| entries.iter().position(|entry| entry == id))
+        order.map_or_else(
+            || open.transcript.entry_position(id),
+            |entries| entries.iter().position(|entry| entry == id),
+        )
     };
     let mut order = None;
     let mut removed_history = HashSet::new();
@@ -4411,19 +4698,34 @@ fn indexed_root_changes(
         let change = match change {
             TranscriptChange::Insert { entry, .. } => {
                 if let Some(index) = index_of(order.as_deref(), &entry.id) {
-                    if history.entries.contains(&entry.id) && matches!(timeline.entry(&entry.id), Some(TimelineEntry::Exchange { .. })) {
+                    if history.entries.contains(&entry.id)
+                        && matches!(
+                            timeline.entry(&entry.id),
+                            Some(TimelineEntry::Exchange { .. })
+                        )
+                    {
                         removed_history.insert(entry.id.clone());
                     }
                     projected.push(TranscriptChange::Replace { index, entry });
                     continue;
                 }
-                let rank = timeline.entry_position(&entry.id).context("new live entry is missing")?;
+                let rank = timeline
+                    .entry_position(&entry.id)
+                    .context("new live entry is missing")?;
                 let entries = order.get_or_insert_with(read_order);
-                let position = entries.iter().position(|existing| {
-                    timeline.entry_position(existing).is_some_and(|rank_after| rank_after > rank)
-                }).unwrap_or(entries.len());
+                let position = entries
+                    .iter()
+                    .position(|existing| {
+                        timeline
+                            .entry_position(existing)
+                            .is_some_and(|rank_after| rank_after > rank)
+                    })
+                    .unwrap_or(entries.len());
                 entries.insert(position, entry.id.clone());
-                TranscriptChange::Insert { index: position, entry }
+                TranscriptChange::Insert {
+                    index: position,
+                    entry,
+                }
             }
             TranscriptChange::Replace { entry, .. } => {
                 let Some(index) = index_of(order.as_deref(), &entry.id) else {
@@ -6294,7 +6596,8 @@ mod tests {
         let rows = staging::PendingInputRows::resolve(queue, steering, paused, questions)?;
         let open = OpenPresentation::document_mut(&mut owner.open, document)?;
         let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-        open.staging.replace_pending(rows, &owner.timeline, width, &mut open.status)
+        open.staging
+            .replace_pending(rows, &owner.timeline, width, &mut open.status)
     }
 
     #[test]
@@ -6303,8 +6606,11 @@ mod tests {
 
         let history_root = tempfile::tempdir()?;
         let width = WidthProfile::default();
-        let retained = super::super::transcript::TranscriptRenderer::new(&width)?
-            .literal(BlockId("history-event:1".into()), "Saved prompt", 0)?;
+        let retained = super::super::transcript::TranscriptRenderer::new(&width)?.literal(
+            BlockId("history-event:1".into()),
+            "Saved prompt",
+            0,
+        )?;
         let omitted = || TimelineEntry::SessionEvent {
             id: "old-task-progress".into(),
             created_at_ms: 0,
@@ -6313,7 +6619,9 @@ mod tests {
                 created_at_ms: 0,
                 session_id: "session".into(),
                 owner: TimelineOwner::session("session"),
-                detail: SessionEventKind::TaskAdvancement { message: "Old task progress".into() },
+                detail: SessionEventKind::TaskAdvancement {
+                    message: "Old task progress".into(),
+                },
             },
         };
         let mut owner = SessionPresentation::new("session".into());
@@ -6330,23 +6638,38 @@ mod tests {
             }),
         )?;
         let mut revised = interaction_entry("kept");
-        let TimelineEntry::Exchange { exchange, .. } = &mut revised else { unreachable!() };
+        let TimelineEntry::Exchange { exchange, .. } = &mut revised else {
+            unreachable!()
+        };
         exchange.prompt = "Updated live prompt".into();
         exchange.opening = crate::exchange::ExchangeOpening::user_text(exchange.prompt.clone());
         owner.reconcile(vec![interaction_entry("added"), omitted(), revised])?;
         owner.sync(&document, opened.transcript.revision)?;
         assert_eq!(
-            owner.document(&document)?.transcript.entry_ids().collect::<Vec<_>>(),
+            owner
+                .document(&document)?
+                .transcript
+                .entry_ids()
+                .collect::<Vec<_>>(),
             ["history-event:1", "added", "kept"],
         );
         let current = owner.snapshot(&document)?;
-        assert!(current.block.iter().flat_map(|block| block.text.rows())
-            .any(|row| row.contains("Updated live prompt")));
+        assert!(
+            current
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .any(|row| row.contains("Updated live prompt"))
+        );
 
         owner.reconcile(vec![interaction_entry("newer")])?;
         owner.sync(&document, current.revision)?;
         assert_eq!(
-            owner.document(&document)?.transcript.entry_ids().collect::<Vec<_>>(),
+            owner
+                .document(&document)?
+                .transcript
+                .entry_ids()
+                .collect::<Vec<_>>(),
             ["history-event:1", "newer"],
         );
         Ok(())
@@ -6475,13 +6798,11 @@ mod tests {
             ViewId("view".into()),
             WidthProfile::default(),
         )?;
-        owner.dispatch(
-            PresentationRequest::SelectAgent {
-                document: document.clone(),
-                sequence: 1,
-                run_id: Some(run_id),
-            },
-        )?;
+        owner.dispatch(PresentationRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 1,
+            run_id: Some(run_id),
+        })?;
 
         let read_root = crate::provider::test_support::native_event(
             root_turn.scope.clone(),
@@ -6568,13 +6889,11 @@ mod tests {
         );
         assert!(owner.append_read_rows(&child, child_start, None)?.is_none());
 
-        owner.dispatch(
-            PresentationRequest::SelectAgent {
-                document: document.clone(),
-                sequence: 2,
-                run_id: None,
-            },
-        )?;
+        owner.dispatch(PresentationRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 2,
+            run_id: None,
+        })?;
         assert!(
             owner
                 .document(&document)?
@@ -9444,20 +9763,18 @@ mod tests {
             .clone();
         retained.text = BufferText::from_rows(["keep this unrelated block"])?;
         open.transcript.document.replace_block(retained)?;
-        presentation.dispatch(
-            PresentationRequest::Node {
-                request: NodeRequest {
-                    document,
-                    view,
-                    sequence: 1,
-                    node: tool_node,
-                    generation,
-                    action: NodeAction::SetExpansion { expanded: true },
-                    rows: 80,
-                    width: WidthProfile::default(),
-                },
+        presentation.dispatch(PresentationRequest::Node {
+            request: NodeRequest {
+                document,
+                view,
+                sequence: 1,
+                node: tool_node,
+                generation,
+                action: NodeAction::SetExpansion { expanded: true },
+                rows: 80,
+                width: WidthProfile::default(),
             },
-        )?;
+        })?;
         let preview = BlockId(format!("{display}:preview"));
         let has_row = |presentation: &SessionPresentation, text: &str| {
             presentation
@@ -9538,14 +9855,26 @@ mod tests {
             store.save_session(&crate::storage::test::session("session", &workspace))?;
             let mut save = |id: &str, text: &str| {
                 store.save_checkpoint(&crate::checkpoint::CheckpointRecord {
-                    id: id.into(), session_id: "session".into(), workspace: workspace.to_string(), head: "UNBORN".into(), tree: None,
+                    id: id.into(),
+                    session_id: "session".into(),
+                    workspace: workspace.to_string(),
+                    head: "UNBORN".into(),
+                    tree: None,
                     retained: None,
-                    file: vec![crate::checkpoint::CheckpointFile { path: "source.rs".into(), object_id: store.objects.put(text.as_bytes())?, mode: 0o100644 }],
-                    deleted: Vec::new(), checkout: Default::default(), excluded: Default::default(), created_at_ms: 0,
+                    file: vec![crate::checkpoint::CheckpointFile {
+                        path: "source.rs".into(),
+                        object_id: store.objects.put(text.as_bytes())?,
+                        mode: 0o100644,
+                    }],
+                    deleted: Vec::new(),
+                    checkout: Default::default(),
+                    excluded: Default::default(),
+                    created_at_ms: 0,
                 })
             };
             Ok((save("before", before)?, save("after", &saved_after)?))
-        }).await??;
+        })
+        .await??;
         let patch = format!(
             "--- a/source.rs\n+++ b/source.rs\n@@ -1,4 +1,4 @@\n{}{}",
             before
@@ -9688,16 +10017,14 @@ mod tests {
         {
             let mut owner = presentation.lock().unwrap();
             owner.snapshot(&document)?;
-            owner.dispatch(
-                PresentationRequest::Resize {
-                    document: document.clone(),
-                    view: view.clone(),
-                    width: WidthProfile {
-                        columns: 120,
-                        ..Default::default()
-                    },
+            owner.dispatch(PresentationRequest::Resize {
+                document: document.clone(),
+                view: view.clone(),
+                width: WidthProfile {
+                    columns: 120,
+                    ..Default::default()
                 },
-            )?;
+            })?;
             assert_eq!(
                 owner.open.as_ref().unwrap().diff.view.committed(),
                 forge_diff::view::DiffViewOptions::default()
@@ -9709,9 +10036,7 @@ mod tests {
                     .row(0)
                     .is_some_and(|text| text.contains("updated();"))
             }));
-            let recovered = owner.dispatch(
-                PresentationRequest::Snapshot { document },
-            )?;
+            let recovered = owner.dispatch(PresentationRequest::Snapshot { document })?;
             assert_eq!(
                 recovered["diff_view"],
                 serde_json::json!({"presentation":"full","visibility":"all"})
@@ -10125,22 +10450,20 @@ mod tests {
                 }
                 for node in folded {
                     sequence += 1;
-                    owner.dispatch(
-                        PresentationRequest::Node {
-                            request: super::super::nodes::NodeRequest {
-                                document: document.clone(),
-                                view: view.clone(),
-                                sequence,
-                                node: node.id.0.clone(),
-                                generation: node.generation,
-                                action: super::super::nodes::NodeAction::SetExpansion {
-                                    expanded: true,
-                                },
-                                rows: 80,
-                                width: WidthProfile::default(),
+                    owner.dispatch(PresentationRequest::Node {
+                        request: super::super::nodes::NodeRequest {
+                            document: document.clone(),
+                            view: view.clone(),
+                            sequence,
+                            node: node.id.0.clone(),
+                            generation: node.generation,
+                            action: super::super::nodes::NodeAction::SetExpansion {
+                                expanded: true,
                             },
+                            rows: 80,
+                            width: WidthProfile::default(),
                         },
-                    )?;
+                    })?;
                 }
                 ensure!(sequence < 64, "expansion never settled");
             }
@@ -11604,7 +11927,14 @@ mod tests {
                 "previous":[], "resolution":{"kind":"pending"}, "discussion":[]
             }]
         }))?;
-        set_staging(&mut owner, &document, Vec::new(), vec![staged], None, &questions)?;
+        set_staging(
+            &mut owner,
+            &document,
+            Vec::new(),
+            vec![staged],
+            None,
+            &questions,
+        )?;
         let snapshot = owner.open.as_ref().context("open")?.status.snapshot();
         let text = snapshot
             .block

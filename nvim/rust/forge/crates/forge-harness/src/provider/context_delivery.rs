@@ -275,19 +275,9 @@ mod tests {
         assert!(first.agent.is_some());
         delivery.commit(&first);
         assert!(delivery.pending(agent_sections(&agent)).is_empty());
-        assert!(
-            delivery
-                .pending(agent_sections(&updated))
-                .agent
-                .is_some()
-        );
+        assert!(delivery.pending(agent_sections(&updated)).agent.is_some());
         delivery.clear();
-        assert!(
-            delivery
-                .pending(agent_sections(&agent))
-                .agent
-                .is_some()
-        );
+        assert!(delivery.pending(agent_sections(&agent)).agent.is_some());
     }
 
     #[test]
@@ -320,7 +310,12 @@ mod tests {
             ..paused.clone()
         };
         assert!(delivery.pending(sections(&changed_kind)).task.is_some());
-        assert!(delivery.pending(sections(&changed_objective)).task.is_some());
+        assert!(
+            delivery
+                .pending(sections(&changed_objective))
+                .task
+                .is_some()
+        );
         delivery.clear();
         assert!(delivery.pending(sections(&paused)).task.is_some());
     }

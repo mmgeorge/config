@@ -210,15 +210,18 @@ impl ExchangeDriver {
                 if !safe {
                     self.execution_stop_begin(services);
                 }
-                let receipt = self.input_receipts.apply(
-                    InputReceiptFact::WorkerFailed {
-                        input: input.clone(),
-                    },
-                    services,
-                ).and_then(|update| {
-                    run.fail_direct_source(services)?;
-                    Ok(update)
-                });
+                let receipt = self
+                    .input_receipts
+                    .apply(
+                        InputReceiptFact::WorkerFailed {
+                            input: input.clone(),
+                        },
+                        services,
+                    )
+                    .and_then(|update| {
+                        run.fail_direct_source(services)?;
+                        Ok(update)
+                    });
                 let changed = match receipt {
                     Ok(changed) => changed,
                     Err(failure) => {

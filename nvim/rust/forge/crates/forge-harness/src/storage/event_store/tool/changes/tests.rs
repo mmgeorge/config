@@ -1,5 +1,6 @@
 use forge_provider_api::{
-    InspectableArguments, ItemId, ProviderChangeKind, ProviderFileChange, ToolDescriptor, ToolOutcome,
+    InspectableArguments, ItemId, ProviderChangeKind, ProviderFileChange, ToolDescriptor,
+    ToolOutcome,
     turn::{TurnCompletionReason, TurnOutcome},
 };
 
@@ -29,32 +30,53 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
         [],
         |row| row.get::<_, i64>(0),
     )?;
-    let turn = TurnOwner { session_id: "source", exchange_id: "exchange", turn_id: "turn" };
+    let turn = TurnOwner {
+        session_id: "source",
+        exchange_id: "exchange",
+        turn_id: "turn",
+    };
     turn.request(&transaction, 1)?;
-    let tool = ToolOwner { turn, item_id: "file-change" };
-    let tool_opened = tool.open(&transaction, 2, &ToolOpening {
-        native_item_id: ItemId::new("native-tool")?,
-        kind: crate::turn::ToolKind::FileChange,
-        descriptor: ToolDescriptor {
-            name: "patch".into(),
-            title: "Edit file".into(),
-            semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::Value::Null),
+    let tool = ToolOwner {
+        turn,
+        item_id: "file-change",
+    };
+    let tool_opened = tool.open(
+        &transaction,
+        2,
+        &ToolOpening {
+            native_item_id: ItemId::new("native-tool")?,
+            kind: crate::turn::ToolKind::FileChange,
+            descriptor: ToolDescriptor {
+                name: "patch".into(),
+                title: "Edit file".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(serde_json::Value::Null),
+            },
+            runtime: None,
         },
-        runtime: None,
-    })?;
-    tool.finish(&transaction, 3, &ToolFinish {
-        outcome: ToolOutcome::Succeeded,
-        observed_duration_ms: None,
-        cause: None,
-    })?;
-    let finish = turn.finish(&transaction, 3, &TurnFinish {
-        outcome: TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
-        checkpoint_id: None,
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: None,
-    })?;
+    )?;
+    tool.finish(
+        &transaction,
+        3,
+        &ToolFinish {
+            outcome: ToolOutcome::Succeeded,
+            observed_duration_ms: None,
+            cause: None,
+        },
+    )?;
+    let finish = turn.finish(
+        &transaction,
+        3,
+        &TurnFinish {
+            outcome: TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
+            checkpoint_id: None,
+            observed_duration_ms: None,
+            reported_duration_ms: None,
+            cause: None,
+        },
+    )?;
     for (child, cutoff) in [("before", opening), ("after", finish)] {
         transaction.execute(
             "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -63,24 +85,45 @@ fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<(
             params![child, cutoff],
         )?;
     }
-    let changes = |diff: &str| ProviderChangeSet::from(vec![ProviderFileChange {
-        path: "seed.txt".into(),
-        move_path: None,
-        kind: ProviderChangeKind::Update,
-        diff: diff.into(),
-    }]);
-    tool.changes(&transaction, 4, &changes("@@ -1 +1 @@\n-before\n+first patch"))?;
+    let changes = |diff: &str| {
+        ProviderChangeSet::from(vec![ProviderFileChange {
+            path: "seed.txt".into(),
+            move_path: None,
+            kind: ProviderChangeKind::Update,
+            diff: diff.into(),
+        }])
+    };
+    tool.changes(
+        &transaction,
+        4,
+        &changes("@@ -1 +1 @@\n-before\n+first patch"),
+    )?;
     let (summary, first) = display(&transaction, tool, "after", tool_opened)?.unwrap();
-    assert_eq!(summary, EditsSummary::Compared { files: 1, additions: 1, deletions: 1 });
+    assert_eq!(
+        summary,
+        EditsSummary::Compared {
+            files: 1,
+            additions: 1,
+            deletions: 1
+        }
+    );
 
-    tool.changes(&transaction, 5, &changes("@@ -1,2 +1,2 @@\n-before\n+incomplete patch"))?;
+    tool.changes(
+        &transaction,
+        5,
+        &changes("@@ -1,2 +1,2 @@\n-before\n+incomplete patch"),
+    )?;
     let (summary, malformed) = display(&transaction, tool, "after", tool_opened)?.unwrap();
     assert!(matches!(summary, EditsSummary::Unavailable { .. }));
     let (_, hidden) = display(&transaction, tool, "before", tool_opened)?.unwrap();
     transaction.commit()?;
 
     assert!(first.load(directory.path())?.contains("+first patch"));
-    assert!(malformed.load(directory.path())?.contains("+incomplete patch"));
+    assert!(
+        malformed
+            .load(directory.path())?
+            .contains("+incomplete patch")
+    );
     assert!(hidden.load(directory.path()).is_err());
     Ok(())
 }

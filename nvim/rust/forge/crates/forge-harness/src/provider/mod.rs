@@ -42,11 +42,11 @@ pub mod submission;
 pub use forge_provider_api::ServiceTier;
 pub use forge_provider_api::submission::{DispatchObserver, DispatchTracker};
 pub(crate) mod text_generation;
+pub(crate) use catalog::ResourceCatalogScope;
 pub use catalog::{
     CatalogCapability, McpDefinition, McpStatus, McpToolDefinition, ProviderCatalogRequest,
     ProviderInput, ResourceScope, SkillDefinition,
 };
-pub(crate) use catalog::ResourceCatalogScope;
 mod thread_owner;
 pub use execution::{
     AgentId, EventScope, ExchangeId, InvocationScope, ScopeOwner, SessionId, TaskId, ThreadOwner,

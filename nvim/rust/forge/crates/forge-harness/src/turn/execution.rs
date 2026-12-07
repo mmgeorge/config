@@ -1,8 +1,8 @@
 use super::{Message, MessageKind, MessageState, TurnItem};
 use crate::provider::ScopeOwner;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use forge_provider_api::{AgentMessageRole, MessageClassification};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::provider::TurnAddress;
@@ -102,8 +102,17 @@ impl TurnCompletion {
         self.streaming.iter().rev()
     }
 
-    pub(crate) fn changed_usage_reports(&self) -> impl Iterator<Item = (&forge_provider_api::TurnUsageReport, Option<&forge_provider_api::TurnUsageReport>)> {
-        self.reports.values().filter_map(|edit| Some((edit.merged.as_ref()?, edit.previous.as_ref())))
+    pub(crate) fn changed_usage_reports(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &forge_provider_api::TurnUsageReport,
+            Option<&forge_provider_api::TurnUsageReport>,
+        ),
+    > {
+        self.reports
+            .values()
+            .filter_map(|edit| Some((edit.merged.as_ref()?, edit.previous.as_ref())))
     }
 
     pub(crate) fn changes_message_layout(&self) -> bool {
@@ -127,14 +136,16 @@ impl TurnMetadataChange {
                     state == TurnState::Running || previous.is_none(),
                     "completed turn rejects model changes"
                 );
-                Ok(Some(Self::Model { previous: previous.cloned(), model: model.clone() }))
-            }
-            forge_provider_api::TurnEvent::Error { error } => {
-                Ok((!errors.contains(error)).then_some(Self::Diagnostic {
-                    position: errors.len(),
-                    error: *error,
+                Ok(Some(Self::Model {
+                    previous: previous.cloned(),
+                    model: model.clone(),
                 }))
             }
+            forge_provider_api::TurnEvent::Error { error } => Ok((!errors.contains(error))
+                .then_some(Self::Diagnostic {
+                    position: errors.len(),
+                    error: *error,
+                })),
             _ => Ok(None),
         }
     }
@@ -305,8 +316,12 @@ impl Turn {
     /// Show a changed access policy when a positively started attempt follows an interruption.
     pub(crate) fn restarted_access_after(&self, previous: &Self) -> Option<&str> {
         self.access_label().filter(|label| {
-            matches!(previous.state(), TurnState::Finished { outcome: TurnOutcome::Interrupted })
-                && previous.access_label() != Some(*label)
+            matches!(
+                previous.state(),
+                TurnState::Finished {
+                    outcome: TurnOutcome::Interrupted
+                }
+            ) && previous.access_label() != Some(*label)
         })
     }
 
@@ -339,7 +354,9 @@ impl Turn {
             TurnMetadataChange::Model { previous, model } if &self.resolved_model == previous => {
                 self.resolved_model = Some(model.clone());
             }
-            TurnMetadataChange::Diagnostic { position, error } if self.errors.len() == *position => {
+            TurnMetadataChange::Diagnostic { position, error }
+                if self.errors.len() == *position =>
+            {
                 self.errors.push(*error);
             }
             _ => return false,
@@ -389,26 +406,39 @@ impl Turn {
         self.validate_outcome(result.outcome())?;
         let mut reports = BTreeMap::new();
         for report in result.final_usage() {
-            let edit = reports.entry(report.report_id().clone()).or_insert_with(|| CompletionReport {
-                previous: self.usage_reports.get(report.report_id()).cloned(),
-                merged: None,
-            });
-            if let Some(merged) = Self::merge_report(edit.merged.as_ref().or(edit.previous.as_ref()), report)? {
+            let edit = reports
+                .entry(report.report_id().clone())
+                .or_insert_with(|| CompletionReport {
+                    previous: self.usage_reports.get(report.report_id()).cloned(),
+                    merged: None,
+                });
+            if let Some(merged) =
+                Self::merge_report(edit.merged.as_ref().or(edit.previous.as_ref()), report)?
+            {
                 edit.merged = Some(merged);
             }
         }
         let mut measured_duration_ms = self.measured_duration_ms;
         for edit in reports.values() {
-            if let Some(duration) = edit.merged.as_ref().and_then(|report| *report.reported_duration_ms())
-                && edit.previous.as_ref().is_none_or(|previous| previous.reported_duration_ms().is_none())
+            if let Some(duration) = edit
+                .merged
+                .as_ref()
+                .and_then(|report| *report.reported_duration_ms())
+                && edit
+                    .previous
+                    .as_ref()
+                    .is_none_or(|previous| previous.reported_duration_ms().is_none())
             {
                 *measured_duration_ms.get_or_insert(0) += u128::from(duration);
             }
         }
-        let reported_duration_ms = result.reported_duration_ms().or_else(|| match measured_duration_ms {
-            Some(duration) => u64::try_from(duration).ok(),
-            None => self.reported_duration_ms,
-        });
+        let reported_duration_ms =
+            result
+                .reported_duration_ms()
+                .or_else(|| match measured_duration_ms {
+                    Some(duration) => u64::try_from(duration).ok(),
+                    None => self.reported_duration_ms,
+                });
         let mut pending_role = AgentMessageRole::Response;
         let mut finishes = Vec::new();
         for (message, bytes) in streaming {
@@ -427,7 +457,8 @@ impl Turn {
                 settled_role,
                 visible: message.has_visible_text,
                 layout_changed: message.has_visible_text
-                    && (settled_role.is_some() || message.role() == Some(AgentMessageRole::Response)),
+                    && (settled_role.is_some()
+                        || message.role() == Some(AgentMessageRole::Response)),
             });
         }
         Ok(Some(TurnCompletion {
@@ -448,13 +479,18 @@ impl Turn {
     pub(crate) fn can_apply_completion(&self, completion: &TurnCompletion) -> bool {
         self.can_apply_completion_header(completion)
             && self.streaming_message.len() == completion.streaming.len()
-            && self.streaming_message.iter().rev().zip(&completion.streaming).all(|(&position, edit)| {
-                let message = &self.message[position];
-                edit.matches_metadata(message)
-                    && message.text().len() == edit.bytes
-                    && self.message_by_id.get(&edit.id) == Some(&position)
-                    && self.message_by_provider.get(&edit.provider_id) == Some(&position)
-            })
+            && self
+                .streaming_message
+                .iter()
+                .rev()
+                .zip(&completion.streaming)
+                .all(|(&position, edit)| {
+                    let message = &self.message[position];
+                    edit.matches_metadata(message)
+                        && message.text().len() == edit.bytes
+                        && self.message_by_id.get(&edit.id) == Some(&position)
+                        && self.message_by_provider.get(&edit.provider_id) == Some(&position)
+                })
     }
 
     fn can_apply_completion_header(&self, completion: &TurnCompletion) -> bool {
@@ -465,7 +501,10 @@ impl Turn {
             && self.completed_at_ms == completion.previous_completed_at_ms
             && self.measured_duration_ms == completion.previous_measured_duration_ms
             && self.completed.is_none()
-            && completion.reports.iter().all(|(id, edit)| self.usage_reports.get(id) == edit.previous.as_ref())
+            && completion
+                .reports
+                .iter()
+                .all(|(id, edit)| self.usage_reports.get(id) == edit.previous.as_ref())
     }
 
     /// Install the validated completion after its accounting has been accepted.
@@ -487,7 +526,9 @@ impl Turn {
         debug_assert!(self.streaming_message.is_empty());
         let result = completion.completed.result();
         if self.state == TurnState::Running {
-            self.state = TurnState::Finished { outcome: result.outcome() };
+            self.state = TurnState::Finished {
+                outcome: result.outcome(),
+            };
         }
         for (report, _) in completion.changed_usage_reports() {
             self.retain_usage_report(report.clone());
@@ -503,7 +544,11 @@ impl Turn {
     }
 
     /// Project the latest resolved model and ordered diagnostics from a committed history read.
-    pub(crate) fn restore_metadata_history(&mut self, model: Option<forge_provider_api::ResolvedModel>, errors: Vec<forge_provider_api::ProviderFailure>) {
+    pub(crate) fn restore_metadata_history(
+        &mut self,
+        model: Option<forge_provider_api::ResolvedModel>,
+        errors: Vec<forge_provider_api::ProviderFailure>,
+    ) {
         self.resolved_model = model;
         self.errors = errors;
     }
@@ -915,8 +960,10 @@ impl Turn {
         collection: Option<forge_provider_api::CompletedTurn>,
     ) -> Result<()> {
         if let Some(collection) = &collection {
-            ensure!(collection.result().outcome() == outcome,
-                "retained collection disagrees with the terminal event");
+            ensure!(
+                collection.result().outcome() == outcome,
+                "retained collection disagrees with the terminal event"
+            );
             if let Some(completion) = self.prepare_completion(collection)? {
                 self.apply_completion(&completion);
             }
@@ -944,13 +991,23 @@ impl Turn {
     pub(crate) fn stage_finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> TurnFinishUndo {
         assert_eq!(self.state, TurnState::Running);
         let streaming = std::mem::take(&mut self.streaming_message);
-        let unclassified = streaming.iter().copied().filter(|&index| {
-            matches!(self.message[index].content, super::message::MessageContent::Agent {
-                classification: forge_provider_api::MessageClassification::Unclassified,
+        let unclassified = streaming
+            .iter()
+            .copied()
+            .filter(|&index| {
+                matches!(
+                    self.message[index].content,
+                    super::message::MessageContent::Agent {
+                        classification: forge_provider_api::MessageClassification::Unclassified,
+                    }
+                )
             })
-        }).collect();
+            .collect();
         self.settle_streaming(outcome, now_ms, &streaming);
-        TurnFinishUndo { streaming, unclassified }
+        TurnFinishUndo {
+            streaming,
+            unclassified,
+        }
     }
 
     /// Reinstate the streaming items and elapsed-time boundary from before settlement.
@@ -980,10 +1037,16 @@ impl Turn {
     }
 }
 
-fn settled_message_role(message: &Message, pending: &mut AgentMessageRole) -> Option<AgentMessageRole> {
-    if matches!(message.content, super::message::MessageContent::Agent {
-        classification: MessageClassification::Unclassified,
-    }) {
+fn settled_message_role(
+    message: &Message,
+    pending: &mut AgentMessageRole,
+) -> Option<AgentMessageRole> {
+    if matches!(
+        message.content,
+        super::message::MessageContent::Agent {
+            classification: MessageClassification::Unclassified,
+        }
+    ) {
         Some(std::mem::replace(pending, AgentMessageRole::Commentary))
     } else {
         None
@@ -1190,11 +1253,19 @@ mod tests {
             20,
             None,
             vec![],
-            vec![TurnUsageReport::accounting(final_report_id.clone(), 20, None, Some(8))?],
+            vec![TurnUsageReport::accounting(
+                final_report_id.clone(),
+                20,
+                None,
+                Some(8),
+            )?],
             None,
         )?;
-        let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
-        let receipt = turn.prepare_completion(&completed)?.expect("first native result");
+        let completed =
+            crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+        let receipt = turn
+            .prepare_completion(&completed)?
+            .expect("first native result");
         let mut metadata = fixture()?.message;
         let bytes: Vec<_> = metadata
             .iter_mut()
@@ -1210,16 +1281,20 @@ mod tests {
             .expect("streaming metadata is sufficient for native completion");
         stale.record_item_message(
             &last,
-            &ItemEvent::Message { event: MessageItemEvent::Classified(
-                MessageClassification::Known(AgentMessageRole::Commentary),
-            ) },
+            &ItemEvent::Message {
+                event: MessageItemEvent::Classified(MessageClassification::Known(
+                    AgentMessageRole::Commentary,
+                )),
+            },
             Vec::new(),
         )?;
         assert!(!stale.can_apply_completion(&receipt));
         assert!(turn.can_apply_completion(&receipt));
         assert!(turn.completed().is_none());
-        assert_eq!(receipt.streaming_message_ids().collect::<Vec<_>>(),
-            turn.streaming_message_ids().collect::<Vec<_>>());
+        assert_eq!(
+            receipt.streaming_message_ids().collect::<Vec<_>>(),
+            turn.streaming_message_ids().collect::<Vec<_>>()
+        );
         turn.apply_completion(&receipt);
         assert!(projected.can_apply_completion(&sparse));
         projected.apply_completion(&sparse);
@@ -1234,10 +1309,20 @@ mod tests {
             message.state() == MessageState::Interrupted && message.text().is_empty()
         }));
         assert_eq!(metadata[1].role(), Some(AgentMessageRole::Response));
-        assert_eq!(crate::codec::to_value(&turn)?, crate::codec::to_value(&projected)?);
-        assert_eq!(turn.messages()[0].role(), Some(AgentMessageRole::Commentary));
+        assert_eq!(
+            crate::codec::to_value(&turn)?,
+            crate::codec::to_value(&projected)?
+        );
+        assert_eq!(
+            turn.messages()[0].role(),
+            Some(AgentMessageRole::Commentary)
+        );
         assert_eq!(turn.messages()[1].role(), Some(AgentMessageRole::Response));
-        assert!(turn.messages().iter().all(|message| message.state() == MessageState::Interrupted));
+        assert!(
+            turn.messages()
+                .iter()
+                .all(|message| message.state() == MessageState::Interrupted)
+        );
         assert_eq!(turn.duration_ms(), Some(8));
         assert_eq!(turn.usage_reports.len(), 1);
         assert!(turn.usage_reports.contains_key(&final_report_id));
@@ -1245,7 +1330,9 @@ mod tests {
 
         let mut late = Turn::new("late".into(), turn.provider().clone(), 10);
         late.finish(normal(), 15)?;
-        let receipt = late.prepare_completion(&completed)?.expect("first native result after settlement");
+        let receipt = late
+            .prepare_completion(&completed)?
+            .expect("first native result after settlement");
         assert_eq!(receipt.previous_completed_at_ms, Some(15));
         late.apply_completion(&receipt);
         assert_eq!(late.completed_at_ms(), Some(20));

@@ -361,45 +361,85 @@ impl ExchangeDriver {
                 }
                 if let Some(selected) = direct {
                     let result = async {
-                        let view = broker.lock().await.owner_control_view().map_err(InputOfferError::Queue)?;
+                        let view = broker
+                            .lock()
+                            .await
+                            .owner_control_view()
+                            .map_err(InputOfferError::Queue)?;
                         let open = view.selection.is_some();
-                        publish_input_events(view.events, Some(&output), services, trace, session, &input, step);
-                        if checks_pending || open && !matches!(selected.purpose,
-                            crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
+                        publish_input_events(
+                            view.events,
+                            Some(&output),
+                            services,
+                            trace,
+                            session,
+                            &input,
+                            step,
+                        );
+                        if checks_pending
+                            || open
+                                && !matches!(
+                                    selected.purpose,
+                                    crate::input::InputPurpose::Question { .. }
+                                        | crate::input::InputPurpose::Clarification { .. }
+                                )
                         {
                             return Ok(false);
                         }
                         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let current = match &selected.purpose {
-                            crate::input::InputPurpose::Question { .. } =>
-                                crate::exchange::question_input::pending_reply(services, None, |_| false)
-                                    .map_err(InputOfferError::Queue)?,
-                            crate::input::InputPurpose::Clarification { .. } =>
+                            crate::input::InputPurpose::Question { .. } => {
+                                crate::exchange::question_input::pending_reply(
+                                    services,
+                                    None,
+                                    |_| false,
+                                )
+                                .map_err(InputOfferError::Queue)?
+                            }
+                            crate::input::InputPurpose::Clarification { .. } => {
                                 crate::exchange::question_input::pending_clarification(services)
-                                    .map_err(InputOfferError::Queue)?,
+                                    .map_err(InputOfferError::Queue)?
+                            }
                             crate::input::InputPurpose::QuestionContinuation { .. }
-                            | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } =>
-                                crate::exchange::question_input::pending_continuation(services, &snapshot)
-                                    .map_err(InputOfferError::Queue)?,
+                            | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } => {
+                                crate::exchange::question_input::pending_continuation(
+                                    services, &snapshot,
+                                )
+                                .map_err(InputOfferError::Queue)?
+                            }
                             _ => {
-                                let current = services.tasks.current().map_err(InputOfferError::Queue)?;
-                                crate::exchange::task_input::pending(services, current.as_ref(), &snapshot)?
+                                let current =
+                                    services.tasks.current().map_err(InputOfferError::Queue)?;
+                                crate::exchange::task_input::pending(
+                                    services,
+                                    current.as_ref(),
+                                    &snapshot,
+                                )?
                             }
                         };
                         let Some(current) = current else {
                             return Ok(false);
                         };
-                        if current.id != selected.id || !crate::exchange::question_input::delivery_is_current(
-                            services, &current, true,
-                        ).map_err(InputOfferError::Queue)? {
+                        if current.id != selected.id
+                            || !crate::exchange::question_input::delivery_is_current(
+                                services, &current, true,
+                            )
+                            .map_err(InputOfferError::Queue)?
+                        {
                             return Ok(false);
                         }
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
-                            current, execution, control, Some(output.clone()), None, services,
+                            current,
+                            execution,
+                            control,
+                            Some(output.clone()),
+                            None,
+                            services,
                         ));
                         Ok(true)
-                    }.await;
+                    }
+                    .await;
                     notify_input_offer(reply, result, trace, session, &input, step);
                     return;
                 }
@@ -442,14 +482,19 @@ impl ExchangeDriver {
                             let gate = broker.lock().await.exchange_waiting_for_check_results();
                             match gate {
                                 Ok(None) => {}
-                                Ok(Some(owner)) if foreground_target.is_none()
-                                    && message.steering_kind() == Some(crate::input::SteeringInputKind::User) =>
+                                Ok(Some(owner))
+                                    if foreground_target.is_none()
+                                        && message.steering_kind()
+                                            == Some(crate::input::SteeringInputKind::User) =>
                                 {
                                     check_owner = Some(owner);
                                 }
                                 other => {
-                                    let outcome = other.map(|_| false).map_err(InputOfferError::Queue);
-                                    notify_input_offer(reply, outcome, trace, session, &input, step);
+                                    let outcome =
+                                        other.map(|_| false).map_err(InputOfferError::Queue);
+                                    notify_input_offer(
+                                        reply, outcome, trace, session, &input, step,
+                                    );
                                     return;
                                 }
                             }
@@ -500,7 +545,11 @@ impl ExchangeDriver {
                         let claim = if check_owner.is_some() {
                             store.claim_steering_turn(input.id.as_str(), input.revision)
                         } else {
-                            store.claim(input.id.as_str(), input.revision, crate::input::InputRoute::Turn)
+                            store.claim(
+                                input.id.as_str(),
+                                input.revision,
+                                crate::input::InputRoute::Turn,
+                            )
                         };
                         let claim = match claim {
                             Ok(Some(claim)) => claim,

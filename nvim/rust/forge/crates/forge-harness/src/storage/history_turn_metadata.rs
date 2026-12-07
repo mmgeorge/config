@@ -55,13 +55,16 @@ impl SqliteStore {
         if self.uses_event_history() {
             return self.save_event_provider_retry(exchange, address, previous, now_ms);
         }
-        let transaction = self.connection
+        let transaction = self
+            .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner = load_owner(&transaction, &exchange.session_id, address)?
             .context("provider retry lost its original durable turn")?;
         ensure!(
             owner.exchange_id == exchange.id
-                && exchange.turn_by_address(address).is_some_and(|turn| turn.id() == owner.turn_id),
+                && exchange
+                    .turn_by_address(address)
+                    .is_some_and(|turn| turn.id() == owner.turn_id),
             "provider retry changed its owning exchange"
         );
         let changed = transaction.execute(
@@ -69,12 +72,19 @@ impl SqliteStore {
              WHERE id=?1 AND session_id=?2 AND agent_id=?3
                AND json_extract(payload,'$.state')='running'
                AND json(coalesce(payload -> '$.provider_retry','null'))=json(?4)",
-            params![exchange.id, exchange.session_id, exchange.agent_id,
-                super::encode(&previous)?, super::encode(&exchange.provider_retry)?],
+            params![
+                exchange.id,
+                exchange.session_id,
+                exchange.agent_id,
+                super::encode(&previous)?,
+                super::encode(&exchange.provider_retry)?
+            ],
         )?;
         ensure!(changed == 1, "provider retry lost its durable predecessor");
         history_order::advance_observed_elapsed(
-            &transaction, &exchange.id, exchange.metrics.observed_elapsed_ms,
+            &transaction,
+            &exchange.id,
+            exchange.metrics.observed_elapsed_ms,
         )?;
         transaction.commit()?;
         Ok(())
@@ -171,11 +181,16 @@ impl SqliteStore {
         turn_id: &str,
     ) -> Result<bool> {
         if self.uses_event_history() {
-            return Ok(self.latest_exchange_frontier(session_id)?.is_some_and(|frontier| {
-                frontier.id == exchange_id && frontier.turn_count > 0
-                    && (frontier.last_turn.is_some_and(|address| address.scope.turn_id.as_str() == turn_id)
-                        || format!("{}:turn:{}", frontier.id, frontier.turn_count) == turn_id)
-            }));
+            return Ok(self
+                .latest_exchange_frontier(session_id)?
+                .is_some_and(|frontier| {
+                    frontier.id == exchange_id
+                        && frontier.turn_count > 0
+                        && (frontier
+                            .last_turn
+                            .is_some_and(|address| address.scope.turn_id.as_str() == turn_id)
+                            || format!("{}:turn:{}", frontier.id, frontier.turn_count) == turn_id)
+                }));
         }
         Ok(self.connection.query_row(
             "SELECT ?2 IS (SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?4
@@ -223,8 +238,8 @@ impl SqliteStore {
             return self.event_terminal_replay(session_id, address, received);
         }
         self.read_snapshot(|| {
-            let Some(owner) = load_owner(self.connection(), session_id, address)?
-                .filter(|owner| owner.settled)
+            let Some(owner) =
+                load_owner(self.connection(), session_id, address)?.filter(|owner| owner.settled)
             else {
                 return Ok(false);
             };
@@ -420,10 +435,17 @@ mod tests {
         if indexed {
             store.save_event_exchange_opening(&exchange)?;
             super::super::test::seed_event_turn_request(&store, &address.scope, 9)?;
-            let start = exchange.observe_provider_evidence(
-                &scope, &evidence(TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10))),
-                10, Vec::new(),
-            )?.turn_start.context("admitted native start")?;
+            let start = exchange
+                .observe_provider_evidence(
+                    &scope,
+                    &evidence(TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(10),
+                    )),
+                    10,
+                    Vec::new(),
+                )?
+                .turn_start
+                .context("admitted native start")?;
             assert!(store.save_native_turn_start(&exchange, &start)?);
         } else {
             exchange.start_turn(address.clone(), 10)?;
@@ -490,23 +512,45 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER forbid_metadata_rewrite")?;
-        let outcome = crate::turn::TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal };
+        let outcome = crate::turn::TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        };
         if indexed {
-            let message = exchange.observe_provider_evidence(&scope, &ProviderEvent::Item {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                item_id: forge_provider_api::ItemId::new("history-body")?,
-                event: forge_provider_api::ItemEvent::Started(forge_provider_api::ItemStart::AgentMessage(
-                    forge_provider_api::AgentMessageStart {
-                        text: "retained message".to_owned().into(),
-                        classification: forge_provider_api::MessageClassification::Unclassified,
+            let message = exchange
+                .observe_provider_evidence(
+                    &scope,
+                    &ProviderEvent::Item {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        item_id: forge_provider_api::ItemId::new("history-body")?,
+                        event: forge_provider_api::ItemEvent::Started(
+                            forge_provider_api::ItemStart::AgentMessage(
+                                forge_provider_api::AgentMessageStart {
+                                    text: "retained message".to_owned().into(),
+                                    classification:
+                                        forge_provider_api::MessageClassification::Unclassified,
+                                },
+                            ),
+                        ),
                     },
-                )),
-            }, 16, Vec::new())?.message.context("admitted message")?;
+                    16,
+                    Vec::new(),
+                )?
+                .message
+                .context("admitted message")?;
             assert!(store.save_addressed_item_admission(&exchange, Some(&message), None)?);
-            let result = forge_provider_api::TurnResult::new(outcome, 18, None, Vec::new(), Vec::new(), None)?;
-            let receipt = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
-            let terminal = exchange.prepare_terminal_turn(&address, &receipt, 18)?
+            let result = forge_provider_api::TurnResult::new(
+                outcome,
+                18,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )?;
+            let receipt =
+                crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+            let terminal = exchange
+                .prepare_terminal_turn(&address, &receipt, 18)?
                 .context("terminal evidence")?;
             store.save_terminal_turn(&exchange, &terminal)?;
             exchange.apply_terminal_turn(&terminal);

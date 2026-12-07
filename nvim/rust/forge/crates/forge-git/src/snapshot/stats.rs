@@ -11,7 +11,10 @@ use forge_diff::{
 use super::count_cache::{
     CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
 };
-use super::{ChangeKind, LineStats, LineStatsTiming, ObservedPath, PathState, PreparedAnalysis};
+use super::{
+    ChangeKind, LineStats, LineStatsTiming, ObservedPath, PathState, PreparedAnalysis,
+    WorktreeLineCount, WorktreeStamp,
+};
 use crate::{
     RepositoryIdentity,
     content::{
@@ -39,6 +42,7 @@ pub(crate) fn collect(
             path.change.staged_stats = LineStats::Unknown;
             path.change.unstaged_stats = LineStats::Unknown;
             path.analysis = Default::default();
+            path.worktree_count = None;
         }
         timing.eligible_pairs = timing.skipped_pairs;
         return Ok(timing);
@@ -56,6 +60,7 @@ pub(crate) fn collect(
     let mut unstaged_position = 0;
     let mut staged_position = unstaged_count;
     for path in paths {
+        path.worktree_count = None;
         let eligible_pairs =
             usize::from(eligible(&path.change, false)) + usize::from(eligible(&path.change, true));
         if eligible_pairs == 0 {
@@ -112,6 +117,10 @@ pub(crate) fn collect(
                         path.change.staged_stats = cached.count;
                     } else {
                         path.change.unstaged_stats = cached.count;
+                        path.worktree_count = cached.worktree_blob.map(|blob| WorktreeLineCount {
+                            statistics: cached.count,
+                            blob,
+                        });
                     }
                     path.analysis[usize::from(staged)] = cached.analysis;
                     continue;
@@ -140,6 +149,18 @@ pub(crate) fn collect(
             {
                 path.worktree = stamp.clone();
             }
+            let worktree_blob = if staged || count_cache.is_none() {
+                None
+            } else if matches!(origin, ContentOrigin::Supplied) {
+                path.worktree = WorktreeStamp::Missing;
+                Some(gix::ObjectId::null(local.object_hash()))
+            } else {
+                Some(gix::objs::compute_hash(
+                    local.object_hash(),
+                    gix::objs::Kind::Blob,
+                    source.new.bytes(),
+                )?)
+            };
             timing.source_bytes += source.old.bytes().len() + source.new.bytes().len();
             let started = Instant::now();
             let key = retain.then(|| AnalysisKey {
@@ -190,7 +211,11 @@ pub(crate) fn collect(
             if staged {
                 path.change.staged_stats = count
             } else {
-                path.change.unstaged_stats = count
+                path.change.unstaged_stats = count;
+                path.worktree_count = worktree_blob.map(|blob| WorktreeLineCount {
+                    statistics: count,
+                    blob,
+                });
             }
             if retained {
                 path.analysis[usize::from(staged)] = Some(PreparedAnalysis::new(
@@ -207,6 +232,7 @@ pub(crate) fn collect(
                         CountStamp::acquired(&path.worktree)
                     },
                     count,
+                    worktree_blob,
                     analysis: path.analysis[usize::from(staged)].clone(),
                 };
                 let bytes = entry.retained_bytes(&count_key);

@@ -82,7 +82,10 @@ pub enum ExchangeNode {
 const PROJECTED_QUESTION_PREFIX: &str = "question:";
 
 impl ExchangeNode {
-    pub(crate) fn instruction_read(turn_id: &str, read: forge_provider_api::InstructionRead) -> Self {
+    pub(crate) fn instruction_read(
+        turn_id: &str,
+        read: forge_provider_api::InstructionRead,
+    ) -> Self {
         Self::InstructionRead {
             id: format!("{turn_id}:instruction:{}", read.path),
             turn_id: turn_id.to_owned(),
@@ -111,8 +114,14 @@ impl ExchangeNode {
     }
 
     /// Name the first committed compaction row in its exchange.
-    pub(crate) fn compaction_id(exchange_id: &str, compaction: &crate::provider::Compaction) -> String {
-        format!("{exchange_id}:compaction:{}:{}", compaction.thread_id, compaction.id)
+    pub(crate) fn compaction_id(
+        exchange_id: &str,
+        compaction: &crate::provider::Compaction,
+    ) -> String {
+        format!(
+            "{exchange_id}:compaction:{}:{}",
+            compaction.thread_id, compaction.id
+        )
     }
 
     pub(super) fn question_replies(&self) -> &[crate::input::QuestionReplyContent] {
@@ -234,7 +243,9 @@ impl PlanSubmissionNodes {
         if let Some(resolution) = self.resolution {
             exchange.append_content_node(ExchangeNode::PlanCommentResolution { resolution });
         }
-        exchange.append_content_node(ExchangeNode::ArtifactChange { change: self.artifact });
+        exchange.append_content_node(ExchangeNode::ArtifactChange {
+            change: self.artifact,
+        });
     }
 }
 
@@ -318,7 +329,12 @@ pub struct ExchangeInput {
 
 impl ExchangeInput {
     pub(crate) fn is_check_result(&self) -> bool {
-        matches!(&self.intent, InputIntent::User { content: crate::input::UserInputContent::CheckResult { .. } })
+        matches!(
+            &self.intent,
+            InputIntent::User {
+                content: crate::input::UserInputContent::CheckResult { .. }
+            }
+        )
     }
 
     /// Report whether this input waits in the status area for its provider's consumption report.

@@ -2950,7 +2950,12 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
     ) -> Result<(), ProviderError> {
         let records = &self.operations;
         operations
-            .release(&records.open, &records.models, &records.submit, &records.close)
+            .release(
+                &records.open,
+                &records.models,
+                &records.submit,
+                &records.close,
+            )
             .await?;
         Ok(())
     }

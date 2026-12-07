@@ -2,13 +2,13 @@ use anyhow::Result;
 use forge_provider_api::turn::TurnOutcome;
 use rusqlite::{Connection, params};
 
+use super::super::exchange::ExchangeOwner;
 use super::{
     ForkSelection, VisibleRange, latest_fork_selection, settled_turn_at, turn_finish,
     visible_ranges,
 };
-use crate::storage::event_store::{schema, turn};
 use crate::exchange::{ExchangeOutcome, HistoryDisposition};
-use super::super::exchange::ExchangeOwner;
+use crate::storage::event_store::{schema, turn};
 
 #[test]
 fn nested_forks_can_pin_an_inherited_event_from_a_tombstoned_source() -> Result<()> {
@@ -108,13 +108,31 @@ fn forks_keep_the_disposition_visible_before_source_rollback() -> Result<()> {
     exchange(&transaction, "root", "latest")?;
     request(&transaction, "root", "latest", "latest-turn")?;
     let latest_finish = finish(&transaction, "root", "latest", "latest-turn")?;
-    let latest = ExchangeOwner { session_id: "root", exchange_id: "latest" };
-    latest.close(&transaction, 4, ExchangeOutcome::Interrupted, None, Default::default())?;
+    let latest = ExchangeOwner {
+        session_id: "root",
+        exchange_id: "latest",
+    };
+    latest.close(
+        &transaction,
+        4,
+        ExchangeOutcome::Interrupted,
+        None,
+        Default::default(),
+    )?;
     session(&transaction, "child", Some("root"), Some(latest_finish))?;
     let retired = latest.record_rollback(&transaction, 5, HistoryDisposition::RolledBack)?;
-    assert_eq!(latest.record_rollback(&transaction, 6, HistoryDisposition::RolledBack)?, retired);
-    assert_eq!(latest.disposition(&transaction, latest_finish)?, HistoryDisposition::Current);
-    assert_eq!(latest.disposition(&transaction, retired)?, HistoryDisposition::RolledBack);
+    assert_eq!(
+        latest.record_rollback(&transaction, 6, HistoryDisposition::RolledBack)?,
+        retired
+    );
+    assert_eq!(
+        latest.disposition(&transaction, latest_finish)?,
+        HistoryDisposition::Current
+    );
+    assert_eq!(
+        latest.disposition(&transaction, retired)?,
+        HistoryDisposition::RolledBack
+    );
 
     let ForkSelection::Settled(source) = latest_fork_selection(&transaction, "root")? else {
         panic!("previous current history should remain forkable");
@@ -150,7 +168,8 @@ fn retraction_hides_the_opening_until_an_earlier_fork_cutoff() -> Result<()> {
     let cursor = transcript::session_page(&transaction, "root", None, 1)?.next;
     assert_eq!(
         cursor,
-        Some(Cursor::WithinExchange { opening_event_id: latest,
+        Some(Cursor::WithinExchange {
+            opening_event_id: latest,
             position: super::super::transcript::ExchangeCursor { before: None },
         }),
     );
@@ -167,17 +186,42 @@ fn retraction_hides_the_opening_until_an_earlier_fork_cutoff() -> Result<()> {
         assert_eq!(finish.event_id, expected_finish);
     }
     assert!(settled_turn_at(&transaction, "root", "latest").is_err());
-    assert_eq!(settled_turn_at(&transaction, "child", "latest")?.unwrap().event_id, latest_finish);
-    assert_eq!(turn_finish(&transaction, "latest-turn")?.unwrap().event_id, latest_finish);
+    assert_eq!(
+        settled_turn_at(&transaction, "child", "latest")?
+            .unwrap()
+            .event_id,
+        latest_finish
+    );
+    assert_eq!(
+        turn_finish(&transaction, "latest-turn")?.unwrap().event_id,
+        latest_finish
+    );
 
     let roots = transcript::openings(&transaction, "root", Some(retracted), 10)?;
-    assert_eq!(roots.entries.iter().map(|opening| opening.event_id).collect::<Vec<_>>(), [earlier]);
+    assert_eq!(
+        roots
+            .entries
+            .iter()
+            .map(|opening| opening.event_id)
+            .collect::<Vec<_>>(),
+        [earlier]
+    );
     assert!(transcript::entry(&transaction, "root", latest)?.is_none());
     assert!(transcript::entry(&transaction, "root", item)?.is_none());
-    assert_eq!(transcript::entry(&transaction, "child", item)?.unwrap().introduction.event_id, item);
+    assert_eq!(
+        transcript::entry(&transaction, "child", item)?
+            .unwrap()
+            .introduction
+            .event_id,
+        item
+    );
     assert!(transcript::exchange_page(&transaction, "root", latest, None, 10).is_err());
     assert_eq!(
-        transcript::exchange_page(&transaction, "child", latest, None, 10)?.display.entries[0].introduction.event_id,
+        transcript::exchange_page(&transaction, "child", latest, None, 10)?
+            .display
+            .entries[0]
+            .introduction
+            .event_id,
         item,
     );
     let older = transcript::session_page(&transaction, "root", cursor, 1)?;

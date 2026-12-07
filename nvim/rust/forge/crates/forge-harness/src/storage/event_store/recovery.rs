@@ -15,7 +15,8 @@ use super::{
     delivery::{self, Delivery, RecoveryBoundary},
     exchange::{self, LocalClose, PendingWork, UnfinishedExchange},
     question::{self, CurrentQuestion},
-    session, tool::{ToolFinish, ToolOwner},
+    session,
+    tool::{ToolFinish, ToolOwner},
     turn::{InterruptionCause, TurnFinish, TurnOwner},
 };
 
@@ -34,9 +35,21 @@ impl Outstanding {
     /// Retain the work that the next owner must seek at this close boundary.
     pub(super) fn pending_work(&self) -> PendingWork {
         PendingWork {
-            pending_tool_ids: self.tools.iter().map(|tool| tool.owner().item_id.to_owned()).collect(),
-            pending_question_ids: self.questions.iter().map(|question| question.id.as_str().to_owned()).collect(),
-            pending_deliveries: self.deliveries.iter().map(|delivery| delivery.identity.clone()).collect(),
+            pending_tool_ids: self
+                .tools
+                .iter()
+                .map(|tool| tool.owner().item_id.to_owned())
+                .collect(),
+            pending_question_ids: self
+                .questions
+                .iter()
+                .map(|question| question.id.as_str().to_owned())
+                .collect(),
+            pending_deliveries: self
+                .deliveries
+                .iter()
+                .map(|delivery| delivery.identity.clone())
+                .collect(),
         }
     }
 }
@@ -202,7 +215,10 @@ pub(super) fn interrupt_detached(
         )?;
     }
     for exchange in &unresolved.exchanges {
-        let owner = exchange::ExchangeOwner { session_id, exchange_id: &exchange.exchange_id };
+        let owner = exchange::ExchangeOwner {
+            session_id,
+            exchange_id: &exchange.exchange_id,
+        };
         compaction::unconfirm_detached_exchange(connection, owner, occurred_at_ms)?;
     }
     Ok(unresolved)
@@ -210,8 +226,15 @@ pub(super) fn interrupt_detached(
 
 impl SqliteStore {
     /// Settle local detached activity after the replacement owner has recovered its process scope.
-    pub(in crate::storage) fn recover_event_work(&mut self, session_id: &str, now_ms: i64) -> Result<()> {
-        ensure!(self.session_lock.contains_key(session_id), "recovery requires the session lock");
+    pub(in crate::storage) fn recover_event_work(
+        &mut self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        ensure!(
+            self.session_lock.contains_key(session_id),
+            "recovery requires the session lock"
+        );
 
         // Claim all child scopes before collecting any processes or publishing recovery state.
         let children = delegation::managed_child_ids(&self.connection, session_id)?;
@@ -225,16 +248,27 @@ impl SqliteStore {
         }
 
         // Settle child work before preparing the parent for workspace finalization.
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = session::get(&transaction, session_id)?.context("recovery session is unavailable")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row =
+            session::get(&transaction, session_id)?.context("recovery session is unavailable")?;
         ensure!(!row.deleted, "recovery session is deleted");
         for work in exchange::unfinished_exchanges(&transaction, session_id)? {
-            let owner = exchange::ExchangeOwner { session_id, exchange_id: &work.exchange_id };
+            let owner = exchange::ExchangeOwner {
+                session_id,
+                exchange_id: &work.exchange_id,
+            };
             if exchange::runtime::clock_observation(&transaction, owner, i64::MAX)?
                 .is_some_and(|clock| clock.cancellation_requested)
             {
                 delegation::retire_stopped_assignments(&transaction, owner, now_ms)?;
-                Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, now_ms)?;
+                Self::retire_stopped_check_deliveries(
+                    &transaction,
+                    &self.data_root,
+                    owner,
+                    now_ms,
+                )?;
                 check::retire_outstanding(&transaction, owner, now_ms)?;
             }
         }
@@ -258,10 +292,13 @@ impl SqliteStore {
                 continue;
             }
             if exchange.state != ExchangeState::Running
-                || unresolved.checks_by_exchange.contains_key(&exchange.exchange_id)
+                || unresolved
+                    .checks_by_exchange
+                    .contains_key(&exchange.exchange_id)
                 || unresolved.questions.iter().any(|question| {
                     question.exchange_id == exchange.exchange_id
-                        && question.opening.requirement == crate::question::QuestionRequirement::Required
+                        && question.opening.requirement
+                            == crate::question::QuestionRequirement::Required
                 })
             {
                 continue;
@@ -274,7 +311,11 @@ impl SqliteStore {
             if cancellation_requested {
                 owner.begin_finalization(&transaction, now_ms, ExchangeOutcome::Cancelled)?;
             } else {
-                owner.begin_interrupted_finalization(&transaction, now_ms, InterruptionCause::OwnerLost)?;
+                owner.begin_interrupted_finalization(
+                    &transaction,
+                    now_ms,
+                    InterruptionCause::OwnerLost,
+                )?;
             }
         }
 
@@ -354,22 +395,37 @@ mod tests {
         assert!(store.interrupt_detached_execution("session").is_err());
         store.lock_session("session", "replacement")?;
         let transaction = store.connection_mut().transaction()?;
-        let turn = TurnOwner { session_id: "session", exchange_id: "running", turn_id: "detached" };
+        let turn = TurnOwner {
+            session_id: "session",
+            exchange_id: "running",
+            turn_id: "detached",
+        };
         turn.request(&transaction, 23)?;
-        turn.observe_timing(&transaction, 28, TurnTiming {
-            native_started_at_ms: Some(24),
-            observed_duration_ms: Some(4),
-            access_label: None,
-        })?;
+        turn.observe_timing(
+            &transaction,
+            28,
+            TurnTiming {
+                native_started_at_ms: Some(24),
+                observed_duration_ms: Some(4),
+                access_label: None,
+            },
+        )?;
         transaction.commit()?;
 
         store.interrupt_detached_execution("session")?;
         store.interrupt_detached_execution("session")?;
-        let owner = exchange::ExchangeOwner { session_id: "session", exchange_id: "running" };
+        let owner = exchange::ExchangeOwner {
+            session_id: "session",
+            exchange_id: "running",
+        };
         assert_eq!(owner.state(store.connection())?, ExchangeState::Finalizing);
-        assert_eq!(owner.finalization_cause(store.connection())?, Some(InterruptionCause::OwnerLost));
+        assert_eq!(
+            owner.finalization_cause(store.connection())?,
+            Some(InterruptionCause::OwnerLost)
+        );
         let finish = super::super::lineage::turn_finish(store.connection(), turn.turn_id)?
-            .and_then(|finish| finish.details).context("missing recovered turn")?;
+            .and_then(|finish| finish.details)
+            .context("missing recovered turn")?;
         assert_eq!(finish.observed_duration_ms, Some(4));
         let count: i64 = store.connection().query_row(
             "SELECT count(*) FROM session_event WHERE exchange_id = 'running' AND kind = 'exchange_finalizing'",

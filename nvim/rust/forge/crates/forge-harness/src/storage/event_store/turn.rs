@@ -50,15 +50,23 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         let attempt = addressed_owner(&exchange.session_id, address)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let presentation_id = attempt.acknowledged_id(&transaction)?
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let presentation_id = attempt
+            .acknowledged_id(&transaction)?
             .context("provider retry lost its original durable turn")?;
         ensure!(
             attempt.exchange_id == exchange.id
-                && exchange.turn_by_address(address).is_some_and(|turn| turn.id() == presentation_id),
+                && exchange
+                    .turn_by_address(address)
+                    .is_some_and(|turn| turn.id() == presentation_id),
             "provider retry changed its owning exchange"
         );
-        let owner = ExchangeOwner { session_id: attempt.session_id, exchange_id: attempt.exchange_id };
+        let owner = ExchangeOwner {
+            session_id: attempt.session_id,
+            exchange_id: attempt.exchange_id,
+        };
         ensure!(
             owner.state(&transaction)? == ExchangeState::Running
                 && provider_retry(&transaction, owner, i64::MAX)?.as_ref() == previous,
@@ -75,22 +83,37 @@ impl SqliteStore {
             )?;
         }
         super::exchange::runtime::advance_observed_elapsed(
-            &transaction, owner, exchange.metrics.observed_elapsed_ms, now_ms,
+            &transaction,
+            owner,
+            exchange.metrics.observed_elapsed_ms,
+            now_ms,
         )?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Append the accepted metadata edit under the exact executing or finished request.
-    pub(in crate::storage) fn save_event_turn_metadata(&mut self, exchange: &Exchange, edit: &TurnMetadataEdit) -> Result<()> {
+    pub(in crate::storage) fn save_event_turn_metadata(
+        &mut self,
+        exchange: &Exchange,
+        edit: &TurnMetadataEdit,
+    ) -> Result<()> {
         let owner = addressed_owner(&exchange.session_id, &edit.address)?;
-        ensure!(owner.exchange_id == exchange.id, "turn metadata changed its owning exchange");
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            owner.exchange_id == exchange.id,
+            "turn metadata changed its owning exchange"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = crate::provider::retry::now_ms();
         owner.write_metadata(&transaction, edit, now)?;
         super::exchange::runtime::advance_observed_elapsed(
             &transaction,
-            super::exchange::ExchangeOwner { session_id: owner.session_id, exchange_id: owner.exchange_id },
+            super::exchange::ExchangeOwner {
+                session_id: owner.session_id,
+                exchange_id: owner.exchange_id,
+            },
             edit.elapsed_ms,
             now,
         )?;
@@ -106,16 +129,21 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<SettledTurnMetadata> {
         let owner = addressed_owner(session_id, address)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(finish) = owner.retained_finish(&transaction)? else {
             return Ok(SettledTurnMetadata::Unresolved);
         };
         let Some(turn_id) = owner.acknowledged_id(&transaction)? else {
             return Ok(SettledTurnMetadata::Unresolved);
         };
-        let state = TurnState::Finished { outcome: finish.outcome };
+        let state = TurnState::Finished {
+            outcome: finish.outcome,
+        };
         let (model, errors) = owner.metadata(&transaction)?;
-        let Some(change) = TurnMetadataChange::prepare(state, model.as_ref(), &errors, event)? else {
+        let Some(change) = TurnMetadataChange::prepare(state, model.as_ref(), &errors, event)?
+        else {
             return Ok(SettledTurnMetadata::Duplicate);
         };
         let edit = TurnMetadataEdit {
@@ -126,9 +154,13 @@ impl SqliteStore {
         };
         owner.write_metadata(&transaction, &edit, now_ms)?;
         if matches!(edit.change, TurnMetadataChange::Diagnostic { .. }) {
-            super::exchange_summary::refresh_closed(&transaction, super::exchange::ExchangeOwner {
-                session_id: owner.session_id, exchange_id: owner.exchange_id,
-            })?;
+            super::exchange_summary::refresh_closed(
+                &transaction,
+                super::exchange::ExchangeOwner {
+                    session_id: owner.session_id,
+                    exchange_id: owner.exchange_id,
+                },
+            )?;
         }
         transaction.commit()?;
         Ok(SettledTurnMetadata::Committed {
@@ -161,27 +193,42 @@ impl SqliteStore {
         self.read_snapshot(|| {
             Ok((owner.native_started_at(&self.connection)?.is_some()
                 && owner.retained_finish(&self.connection)?.is_some())
-                .then(|| owner.exchange_id.to_owned()))
+            .then(|| owner.exchange_id.to_owned()))
         })
     }
 
-    pub(in crate::storage) fn event_native_start_replay(&self, session_id: &str, address: &TurnAddress, started_at_ms: i64) -> Result<bool> {
+    pub(in crate::storage) fn event_native_start_replay(
+        &self,
+        session_id: &str,
+        address: &TurnAddress,
+        started_at_ms: i64,
+    ) -> Result<bool> {
         let owner = addressed_owner(session_id, address)?;
         let Some(native_start) = owner.native_started_at(&self.connection)? else {
             return Ok(false);
         };
-        ensure!(native_start == started_at_ms, "native start timestamp cannot change");
+        ensure!(
+            native_start == started_at_ms,
+            "native start timestamp cannot change"
+        );
         Ok(true)
     }
 
-    pub(in crate::storage) fn event_terminal_replay(&self, session_id: &str, address: &TurnAddress, received: &CompletedTurn) -> Result<bool> {
+    pub(in crate::storage) fn event_terminal_replay(
+        &self,
+        session_id: &str,
+        address: &TurnAddress,
+        received: &CompletedTurn,
+    ) -> Result<bool> {
         let owner = addressed_owner(session_id, address)?;
         self.read_snapshot(|| {
             let Some(finish) = super::lineage::turn_finish(&self.connection, owner.turn_id)? else {
                 return Ok(false);
             };
-            ensure!(finish.session_id == owner.session_id && finish.exchange_id == owner.exchange_id,
-                "terminal replay belongs to another owner");
+            ensure!(
+                finish.session_id == owner.session_id && finish.exchange_id == owner.exchange_id,
+                "terminal replay belongs to another owner"
+            );
             let Some(receipt) = owner.collection(&self.connection)? else {
                 return Ok(false);
             };
@@ -197,22 +244,39 @@ pub(super) fn provider_retry(
     owner: ExchangeOwner<'_>,
     cutoff: i64,
 ) -> Result<Option<ProviderRetry>> {
-    let details: Option<String> = connection.query_row(
-        "SELECT details FROM session_event
+    let details: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'provider_retry_changed'
            AND event_id <= ?3 ORDER BY event_id DESC LIMIT 1",
-        params![owner.session_id, owner.exchange_id, cutoff],
-        |row| row.get(0),
-    ).optional()?;
-    Ok(details.as_deref().map(serde_json::from_str).transpose()?.flatten())
+            params![owner.session_id, owner.exchange_id, cutoff],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(details
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .flatten())
 }
 
-pub(super) fn addressed_owner<'turn>(session_id: &'turn str, address: &'turn TurnAddress) -> Result<TurnOwner<'turn>> {
+pub(super) fn addressed_owner<'turn>(
+    session_id: &'turn str,
+    address: &'turn TurnAddress,
+) -> Result<TurnOwner<'turn>> {
     let scope = &address.scope;
     let owner = ThreadOwner::root(session_id);
-    ensure!(scope.owner() == owner && address.thread_id == owner.thread_id() && address.turn_id == scope.turn_id,
-        "turn does not belong to the addressed session runtime");
-    Ok(TurnOwner { session_id, exchange_id: scope.exchange_id.as_str(), turn_id: scope.turn_id.as_str() })
+    ensure!(
+        scope.owner() == owner
+            && address.thread_id == owner.thread_id()
+            && address.turn_id == scope.turn_id,
+        "turn does not belong to the addressed session runtime"
+    );
+    Ok(TurnOwner {
+        session_id,
+        exchange_id: scope.exchange_id.as_str(),
+        turn_id: scope.turn_id.as_str(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -249,12 +313,19 @@ pub(super) fn resolve_native(
     session_id: &str,
     native_turn_id: &TurnId,
 ) -> Result<Option<NativeTurn>> {
-    Ok(connection.query_row(
-        "SELECT exchange_id, turn_id FROM session_event WHERE session_id = ?1
+    Ok(connection
+        .query_row(
+            "SELECT exchange_id, turn_id FROM session_event WHERE session_id = ?1
              AND kind = 'turn_resolved' AND json_extract(details, '$.native_turn_id') = ?2",
-        params![session_id, native_turn_id.as_str()],
-        |row| Ok(NativeTurn { exchange_id: row.get(0)?, turn_id: row.get(1)? }),
-    ).optional()?)
+            params![session_id, native_turn_id.as_str()],
+            |row| {
+                Ok(NativeTurn {
+                    exchange_id: row.get(0)?,
+                    turn_id: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// Read the first native turn's access, using the opening's admission scope before it starts.
@@ -297,9 +368,17 @@ pub(super) fn presentation_id(connection: &Connection, owner: TurnOwner<'_>) -> 
 }
 
 /// Resolve a renderer turn key to its local request at the inclusive history boundary.
-pub(super) fn request_id(connection: &Connection, exchange: &str, turn: &str, cutoff: i64) -> Result<Option<String>> {
-    let Some(ordinal) = turn.strip_prefix(exchange).and_then(|key| key.strip_prefix(":turn:"))
-        .and_then(|ordinal| ordinal.parse::<i64>().ok()).filter(|ordinal| *ordinal > 0)
+pub(super) fn request_id(
+    connection: &Connection,
+    exchange: &str,
+    turn: &str,
+    cutoff: i64,
+) -> Result<Option<String>> {
+    let Some(ordinal) = turn
+        .strip_prefix(exchange)
+        .and_then(|key| key.strip_prefix(":turn:"))
+        .and_then(|ordinal| ordinal.parse::<i64>().ok())
+        .filter(|ordinal| *ordinal > 0)
     else {
         return Ok(Some(turn.to_owned()));
     };
@@ -323,18 +402,35 @@ impl TurnOwner<'_> {
         self.append(connection, occurred_at_ms, TurnEvent::Requested)
     }
 
-    fn write_metadata(self, connection: &Connection, edit: &TurnMetadataEdit, now_ms: i64) -> Result<()> {
-        let retained_state = self.retained_finish(connection)?
-            .map_or(TurnState::Running, |finish| TurnState::Finished { outcome: finish.outcome });
-        ensure!(retained_state == edit.state, "turn metadata changed its execution state");
+    fn write_metadata(
+        self,
+        connection: &Connection,
+        edit: &TurnMetadataEdit,
+        now_ms: i64,
+    ) -> Result<()> {
+        let retained_state =
+            self.retained_finish(connection)?
+                .map_or(TurnState::Running, |finish| TurnState::Finished {
+                    outcome: finish.outcome,
+                });
+        ensure!(
+            retained_state == edit.state,
+            "turn metadata changed its execution state"
+        );
         let (model, errors) = self.metadata(connection)?;
         let (kind, detail) = match &edit.change {
-            TurnMetadataChange::Model { previous, model: next } => {
+            TurnMetadataChange::Model {
+                previous,
+                model: next,
+            } => {
                 ensure!(&model == previous, "model changed its retained predecessor");
                 ("turn_model_resolved", serde_json::to_string(next)?)
             }
             TurnMetadataChange::Diagnostic { position, error } => {
-                ensure!(errors.len() == *position && !errors.contains(error), "diagnostic changed its retained predecessor");
+                ensure!(
+                    errors.len() == *position && !errors.contains(error),
+                    "diagnostic changed its retained predecessor"
+                );
                 ("turn_diagnostic", serde_json::to_string(error)?)
             }
         };
@@ -352,25 +448,48 @@ impl TurnOwner<'_> {
         let Some(finish) = super::lineage::turn_finish(connection, self.turn_id)? else {
             return Ok(None);
         };
-        ensure!(finish.session_id == self.session_id && finish.exchange_id == self.exchange_id,
-            "retained finish belongs to a different exchange");
-        Ok(Some(finish.details.context("turn finish has no terminal evidence")?))
+        ensure!(
+            finish.session_id == self.session_id && finish.exchange_id == self.exchange_id,
+            "retained finish belongs to a different exchange"
+        );
+        Ok(Some(
+            finish
+                .details
+                .context("turn finish has no terminal evidence")?,
+        ))
     }
 
     pub(super) fn native_started_at(self, connection: &Connection) -> Result<Option<i64>> {
-        Ok(self.timing(connection)?.and_then(|(_, timing)| timing.native_started_at_ms))
+        Ok(self
+            .timing(connection)?
+            .and_then(|(_, timing)| timing.native_started_at_ms))
     }
 
     fn acknowledged_id(self, connection: &Connection) -> Result<Option<String>> {
-        self.native_started_at(connection)?.map(|_| presentation_id(connection, self)).transpose()
+        self.native_started_at(connection)?
+            .map(|_| presentation_id(connection, self))
+            .transpose()
     }
 
-    pub(super) fn metadata(self, connection: &Connection) -> Result<(Option<forge_provider_api::ResolvedModel>, Vec<forge_provider_api::ProviderFailure>)> {
+    pub(super) fn metadata(
+        self,
+        connection: &Connection,
+    ) -> Result<(
+        Option<forge_provider_api::ResolvedModel>,
+        Vec<forge_provider_api::ProviderFailure>,
+    )> {
         self.metadata_through(connection, i64::MAX)
     }
 
     /// Load model and failure observations through an inclusive history boundary.
-    pub(super) fn metadata_through(self, connection: &Connection, cutoff: i64) -> Result<(Option<forge_provider_api::ResolvedModel>, Vec<forge_provider_api::ProviderFailure>)> {
+    pub(super) fn metadata_through(
+        self,
+        connection: &Connection,
+        cutoff: i64,
+    ) -> Result<(
+        Option<forge_provider_api::ResolvedModel>,
+        Vec<forge_provider_api::ProviderFailure>,
+    )> {
         let model: Option<String> = connection.query_row(
             "SELECT details FROM session_event WHERE turn_id = ?1 AND session_id = ?2 AND exchange_id = ?3
                 AND kind = 'turn_model_resolved' AND event_id <= ?4 ORDER BY event_id DESC LIMIT 1",
@@ -380,15 +499,29 @@ impl TurnOwner<'_> {
             "SELECT details FROM session_event WHERE turn_id = ?1 AND session_id = ?2 AND exchange_id = ?3
                 AND kind = 'turn_diagnostic' AND event_id <= ?4 ORDER BY event_id",
         )?;
-        let errors = statement.query_map(params![self.turn_id, self.session_id, self.exchange_id, cutoff], |row| row.get::<_, String>(0))?
+        let errors = statement
+            .query_map(
+                params![self.turn_id, self.session_id, self.exchange_id, cutoff],
+                |row| row.get::<_, String>(0),
+            )?
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect::<Result<Vec<_>>>()?;
-        Ok((model.as_deref().map(serde_json::from_str).transpose()?, errors))
+        Ok((
+            model.as_deref().map(serde_json::from_str).transpose()?,
+            errors,
+        ))
     }
 
     /// Retain the exact provider accounting and input coverage before publishing the finish.
-    pub(super) fn retain_collection(self, connection: &Connection, receipt: &CompletedTurn) -> Result<()> {
-        ensure!(!connection.is_autocommit(), "turn collection requires a transaction");
+    pub(super) fn retain_collection(
+        self,
+        connection: &Connection,
+        receipt: &CompletedTurn,
+    ) -> Result<()> {
+        ensure!(
+            !connection.is_autocommit(),
+            "turn collection requires a transaction"
+        );
         if let Some(previous) = self.collection(connection)? {
             ensure!(previous == *receipt, "collected turn result cannot change");
             return Ok(());
@@ -404,13 +537,17 @@ impl TurnOwner<'_> {
     }
 
     pub(super) fn collection(self, connection: &Connection) -> Result<Option<CompletedTurn>> {
-        let details: Option<String> = connection.query_row(
-            "SELECT details FROM session_event WHERE turn_id = ?1 AND session_id = ?2
+        let details: Option<String> = connection
+            .query_row(
+                "SELECT details FROM session_event WHERE turn_id = ?1 AND session_id = ?2
                 AND exchange_id = ?3 AND kind = 'turn_collected'",
-            params![self.turn_id, self.session_id, self.exchange_id],
-            |row| row.get(0),
-        ).optional()?;
-        details.map(|details| Ok(serde_json::from_str(&details)?)).transpose()
+                params![self.turn_id, self.session_id, self.exchange_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        details
+            .map(|details| Ok(serde_json::from_str(&details)?))
+            .transpose()
     }
 
     /// Record the native turn ID after a request has an acknowledged provider identity.
@@ -450,18 +587,25 @@ impl TurnOwner<'_> {
         occurred_at_ms: i64,
         timing: TurnTiming,
     ) -> Result<i64> {
-        ensure!(!connection.is_autocommit(), "turn timing requires a write transaction");
+        ensure!(
+            !connection.is_autocommit(),
+            "turn timing requires a write transaction"
+        );
         let previous = self.timing(connection)?;
         if let Some((event_id, previous)) = previous {
             if previous == timing {
                 return Ok(event_id);
             }
             ensure!(
-                previous.native_started_at_ms.is_none() || (previous.native_started_at_ms == timing.native_started_at_ms
-                    && previous.access_label == timing.access_label),
+                previous.native_started_at_ms.is_none()
+                    || (previous.native_started_at_ms == timing.native_started_at_ms
+                        && previous.access_label == timing.access_label),
                 "native turn start changed"
             );
-            ensure!(timing.observed_duration_ms >= previous.observed_duration_ms, "observed turn duration decreased");
+            ensure!(
+                timing.observed_duration_ms >= previous.observed_duration_ms,
+                "observed turn duration decreased"
+            );
         }
         connection.query_row(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
@@ -482,16 +626,24 @@ impl TurnOwner<'_> {
     }
 
     /// Load the timing published under this exact local turn through the visible boundary.
-    pub(super) fn timing_through(self, connection: &Connection, cutoff: i64) -> Result<Option<(i64, TurnTiming)>> {
-        let previous: Option<(i64, String)> = connection.query_row(
-            "SELECT event_id, details FROM session_event
+    pub(super) fn timing_through(
+        self,
+        connection: &Connection,
+        cutoff: i64,
+    ) -> Result<Option<(i64, TurnTiming)>> {
+        let previous: Option<(i64, String)> = connection
+            .query_row(
+                "SELECT event_id, details FROM session_event
              WHERE turn_id = ?1 AND kind = 'turn_timing' AND session_id = ?2 AND exchange_id = ?3
              AND event_id <= ?4
              ORDER BY event_id DESC LIMIT 1",
-            params![self.turn_id, self.session_id, self.exchange_id, cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        previous.map(|(event_id, detail)| Ok((event_id, serde_json::from_str(&detail)?))).transpose()
+                params![self.turn_id, self.session_id, self.exchange_id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        previous
+            .map(|(event_id, detail)| Ok((event_id, serde_json::from_str(&detail)?)))
+            .transpose()
     }
 
     fn append(
@@ -613,10 +765,13 @@ mod tests {
         assert!(other.request(&transaction, 3).is_err());
         assert!(other.resolve(&transaction, 3, &native_id).is_err());
         let resolution_id = owner.resolve(&transaction, 3, &native_id)?;
-        assert_eq!(resolve_native(&transaction, "source", &native_id)?, Some(NativeTurn {
-            exchange_id: "exchange".to_owned(),
-            turn_id: "turn".to_owned(),
-        }));
+        assert_eq!(
+            resolve_native(&transaction, "source", &native_id)?,
+            Some(NativeTurn {
+                exchange_id: "exchange".to_owned(),
+                turn_id: "turn".to_owned(),
+            })
+        );
         assert_eq!(resolve_native(&transaction, "other", &native_id)?, None);
         let finish_id = owner.finish(&transaction, 5, &finish)?;
         assert!(request_id < resolution_id && resolution_id < finish_id);

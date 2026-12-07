@@ -195,8 +195,9 @@ impl HarnessBroker {
             Some(proof.parent()) == scope.invocation(),
             "native agent lifecycle crosses original parent"
         );
-        let committed = self.store
-            .observe_native_agent(&proof, source, event, self.clock.now_ms())?;
+        let committed =
+            self.store
+                .observe_native_agent(&proof, source, event, self.clock.now_ms())?;
         self.trace.record(
             &self.session.id,
             "agent.native_observed",
@@ -289,8 +290,9 @@ impl HarnessBroker {
             record.key().agent_id(),
             Some(&change.scope.turn_id()?),
         )?;
-        let committed = self.store
-            .observe_native_agent_file_change(&proof, change, self.clock.now_ms())?;
+        let committed =
+            self.store
+                .observe_native_agent_file_change(&proof, change, self.clock.now_ms())?;
         change.recorded()?;
         Ok(committed)
     }
@@ -464,15 +466,22 @@ impl HarnessBroker {
                     }
                 };
                 let prepared = if let ProviderEvent::Turn {
-                    thread_id, turn_id, event: forge_provider_api::TurnEvent::Usage(report),
+                    thread_id,
+                    turn_id,
+                    event: forge_provider_api::TurnEvent::Usage(report),
                 } = event.as_ref()
-                    && let Some(invocation) = scope.invocation().filter(|invocation| Some(*invocation) == proof.turn())
+                    && let Some(invocation) = scope
+                        .invocation()
+                        .filter(|invocation| Some(*invocation) == proof.turn())
                 {
                     let key = crate::agent::ObservedAgentKey::new(
-                        source.binding_id.clone(), proof.agent_id().clone(),
+                        source.binding_id.clone(),
+                        proof.agent_id().clone(),
                     );
                     let address = crate::provider::TurnAddress {
-                        scope: invocation.clone(), thread_id: thread_id.clone(), turn_id: turn_id.clone(),
+                        scope: invocation.clone(),
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
                     };
                     self.presentation
                         .lock()
@@ -542,16 +551,22 @@ impl HarnessBroker {
         Ok(AppliedProviderEvent::Effects(effects))
     }
 
-    fn publish_observed_commit(&mut self, committed: ObservedAgentCommit) -> Result<AppliedProviderEvent> {
+    fn publish_observed_commit(
+        &mut self,
+        committed: ObservedAgentCommit,
+    ) -> Result<AppliedProviderEvent> {
         let patch = match committed {
             ObservedAgentCommit::Replay => return Ok(AppliedProviderEvent::None),
             ObservedAgentCommit::Reconcile => None,
-            ObservedAgentCommit::Content { previous, head, change } => {
-                self.presentation
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                    .update_observed_content(&previous, &head, change)?
-            }
+            ObservedAgentCommit::Content {
+                previous,
+                head,
+                change,
+            } => self
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .update_observed_content(&previous, &head, change)?,
         };
         Ok(AppliedProviderEvent::Timeline(match patch {
             Some(patch) => patch,

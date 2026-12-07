@@ -9,7 +9,8 @@ use crate::broker::{Clock, SystemClock};
 use crate::exchange::command::{CommandFailure, InputId};
 use crate::input::{InputDelivery, InputMessage, InputPurpose, InputRoute, InputSnapshot};
 use crate::provider::{
-    SessionId, ThreadOwner, session_execution::AcceptedInputDelivery,
+    SessionId, ThreadOwner,
+    session_execution::AcceptedInputDelivery,
     submission::{Submission, SubmissionRecord, SubmissionState, SubmissionStore},
 };
 use crate::storage::{
@@ -21,7 +22,9 @@ use super::{
     queue::{AdmissionResult, PromptQueue},
 };
 use crate::storage::event_store::{
-    artifact, steering::{self, AcceptedPrompt, ConfirmedSteering}, turn::TurnOwner,
+    artifact,
+    steering::{self, AcceptedPrompt, ConfirmedSteering},
+    turn::TurnOwner,
 };
 
 impl SqliteStore {
@@ -50,13 +53,24 @@ impl SqliteStore {
         receipt: &SubmissionId,
     ) -> Result<Option<crate::exchange::InputConsumption>> {
         let owner = ThreadOwner::from_thread_id(&scope.thread_id)?;
-        steering::consumption(connection, owner.session_id().as_str(), scope, prompt_id, receipt)
+        steering::consumption(
+            connection,
+            owner.session_id().as_str(),
+            scope,
+            prompt_id,
+            receipt,
+        )
     }
 
     /// Load the exact provider receipt that owns a canonical input observation.
-    pub(crate) fn event_prompt_receipt(root: &Path, receipt: &SubmissionId) -> Result<SubmissionRecord> {
+    pub(crate) fn event_prompt_receipt(
+        root: &Path,
+        receipt: &SubmissionId,
+    ) -> Result<SubmissionRecord> {
         let trace = Arc::new(crate::trace::TraceStore::open(root)?);
-        SubmissionStore::open(root, trace)?.submission(receipt.as_str())?.record()
+        SubmissionStore::open(root, trace)?
+            .submission(receipt.as_str())?
+            .record()
     }
 
     /// Bind a queued steer to its authenticated turn before the adapter dispatches.
@@ -75,18 +89,29 @@ impl SqliteStore {
         tokio::task::spawn_blocking(move || {
             HistoryWriter::for_root(&root)?.commit(move |transaction| {
                 let record = submission.record()?;
-                let Some(id) = record.input_message_id.as_deref().filter(|_| record.is_user_input()) else {
+                let Some(id) = record
+                    .input_message_id
+                    .as_deref()
+                    .filter(|_| record.is_user_input())
+                else {
                     return Ok(());
                 };
                 let id = InputId::new(id)?;
                 let owner = ThreadOwner::from_thread_id(&scope.thread_id)?;
                 let session_id = owner.session_id();
-                ensure!(record.request.owner()? == owner, "steering receipt crosses sessions");
-                let key = PromptKey { session_id, id: &id };
+                ensure!(
+                    record.request.owner()? == owner,
+                    "steering receipt crosses sessions"
+                );
+                let key = PromptKey {
+                    session_id,
+                    id: &id,
+                };
                 ensure!(
                     record.attempt_id == attempt_id
                         && matches!(record.delivery, SubmissionState::Prepared)
-                        && record.steering_target() == Some((&scope, AcceptedInputDelivery::Steering)),
+                        && record.steering_target()
+                            == Some((&scope, AcceptedInputDelivery::Steering)),
                     "steering receipt has no prepared target for this turn"
                 );
                 let active: bool = transaction.query_row(
@@ -97,13 +122,22 @@ impl SqliteStore {
                      ) AND NOT EXISTS(
                          SELECT 1 FROM session_event WHERE turn_id = ?3 AND kind = 'turn_finished'
                      )",
-                    (session_id.as_str(), scope.exchange_id.as_str(), scope.turn_id.as_str()),
+                    (
+                        session_id.as_str(),
+                        scope.exchange_id.as_str(),
+                        scope.turn_id.as_str(),
+                    ),
                     |row| row.get(0),
                 )?;
                 ensure!(active, "steering turn is no longer active");
                 if key.get(transaction)?.is_none() {
                     ensure!(
-                        Self::bind_event_generated_dispatch(transaction, &scope, &record, id.as_str())?,
+                        Self::bind_event_generated_dispatch(
+                            transaction,
+                            &scope,
+                            &record,
+                            id.as_str()
+                        )?,
                         "steering dispatch has no saved input"
                     );
                     return Ok(());
@@ -135,7 +169,15 @@ impl SqliteStore {
         consumption_observed: bool,
         now_ms: i64,
     ) -> Result<()> {
-        Self::retain_event_prompt_acceptance_at(connection, scope, record, prompt_id, consumption_observed, None, now_ms)
+        Self::retain_event_prompt_acceptance_at(
+            connection,
+            scope,
+            record,
+            prompt_id,
+            consumption_observed,
+            None,
+            now_ms,
+        )
     }
 
     pub(in crate::storage) fn retain_event_prompt_acceptance_at(
@@ -157,14 +199,23 @@ impl SqliteStore {
         );
         ensure!(
             matches!(record.delivery, SubmissionState::Accepted { .. })
-                || consumption_observed && matches!(record.delivery, SubmissionState::Sending { .. }),
+                || consumption_observed
+                    && matches!(record.delivery, SubmissionState::Sending { .. }),
             "prompt receipt has no provider acceptance",
         );
-        let key = PromptKey { session_id, id: prompt_id };
-        let prompt = key.get(connection)?.context("acceptance has no submitted prompt")?;
+        let key = PromptKey {
+            session_id,
+            id: prompt_id,
+        };
+        let prompt = key
+            .get(connection)?
+            .context("acceptance has no submitted prompt")?;
         let receipt = SubmissionId::try_from(record.id.as_str())?;
         let actual_delivery = if let Some((invocation, delivery)) = record.steering_target() {
-            ensure!(invocation == scope, "prompt receipt belongs to another invocation");
+            ensure!(
+                invocation == scope,
+                "prompt receipt belongs to another invocation"
+            );
             delivery
         } else {
             let opening_turn: bool = connection.query_row(
@@ -184,14 +235,23 @@ impl SqliteStore {
                  WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
                  AND kind = 'prompt_dispatch_bound' AND item_id = ?4
                  AND json_extract(details, '$.prompt_id') = ?5)",
-                (session_id.as_str(), scope.exchange_id.as_str(), scope.turn_id.as_str(),
-                    receipt.as_str(), prompt_id.as_str()),
+                (
+                    session_id.as_str(),
+                    scope.exchange_id.as_str(),
+                    scope.turn_id.as_str(),
+                    receipt.as_str(),
+                    prompt_id.as_str(),
+                ),
                 |row| row.get(0),
             )?;
             ensure!(
-                opening_turn && (bound_receipt
-                    || prompt.exchange_id.as_ref() == Some(&scope.exchange_id)
-                        && prompt.delivery().and_then(|delivery| delivery.receipt.as_ref()) == Some(&receipt)),
+                opening_turn
+                    && (bound_receipt
+                        || prompt.exchange_id.as_ref() == Some(&scope.exchange_id)
+                            && prompt
+                                .delivery()
+                                .and_then(|delivery| delivery.receipt.as_ref())
+                                == Some(&receipt)),
                 "opening prompt receipt has no bound initial invocation",
             );
             AcceptedInputDelivery::TurnPrompt
@@ -208,7 +268,8 @@ impl SqliteStore {
             receipt: &receipt,
             delivery: actual_delivery,
             authored_stream: &prompt.body_stream_id,
-        }.retain(connection, now_ms, &text)?;
+        }
+        .retain(connection, now_ms, &text)?;
 
         let visible_follow_up = match actual_delivery {
             AcceptedInputDelivery::Steering => consumption_observed,
@@ -223,29 +284,46 @@ impl SqliteStore {
             }
             AcceptedInputDelivery::TurnPrompt => false,
         };
-        if visible_follow_up && steering::restart(
-            connection,
-            super::super::exchange::ExchangeOwner { session_id: session_id.as_str(), exchange_id: scope.exchange_id.as_str() },
-            receipt.as_str(),
-            i64::MAX,
-        )?.is_none() {
-            ConfirmedSteering { turn, prompt_id, receipt: &receipt, dispatch }.retain(connection, now_ms, &text)?;
+        if visible_follow_up
+            && steering::restart(
+                connection,
+                super::super::exchange::ExchangeOwner {
+                    session_id: session_id.as_str(),
+                    exchange_id: scope.exchange_id.as_str(),
+                },
+                receipt.as_str(),
+                i64::MAX,
+            )?
+            .is_none()
+        {
+            ConfirmedSteering {
+                turn,
+                prompt_id,
+                receipt: &receipt,
+                dispatch,
+            }
+            .retain(connection, now_ms, &text)?;
         } else if actual_delivery == AcceptedInputDelivery::Steering
             && turn.retained_finish(connection)?.is_some()
         {
             steering::retain_unconfirmed(connection, turn, now_ms)?;
         }
         if prompt.state == State::Sending
-            && (actual_delivery != AcceptedInputDelivery::TurnPrompt || !record.has_steering_target() || dispatch.is_some())
+            && (actual_delivery != AcceptedInputDelivery::TurnPrompt
+                || !record.has_steering_target()
+                || dispatch.is_some())
             && prompt.exchange_id.as_ref() == Some(&scope.exchange_id)
             && let Some(delivery) = prompt.delivery()
             && delivery.receipt.as_ref() == Some(&receipt)
         {
-            key.transition(connection, Transition::Accept {
-                exchange_id: &scope.exchange_id,
-                route: delivery.route,
-                receipt,
-            })?;
+            key.transition(
+                connection,
+                Transition::Accept {
+                    exchange_id: &scope.exchange_id,
+                    route: delivery.route,
+                    receipt,
+                },
+            )?;
         }
         Ok(())
     }
@@ -274,7 +352,10 @@ impl SqliteStore {
                 turn_id: forge_provider_api::TurnId::new(turn_id)?,
             }
         };
-        ensure!(scope.exchange_id == *exchange_id, "accepted receipt changed exchanges");
+        ensure!(
+            scope.exchange_id == *exchange_id,
+            "accepted receipt changed exchanges"
+        );
         if let Some(root) = recovery_root {
             Self::restore_event_prompt_acceptance(connection, root, &scope, record, id, now_ms)
         } else {
@@ -294,8 +375,12 @@ impl SqliteStore {
         let mut dispatch = None;
         if record.steering_target() == Some((scope, AcceptedInputDelivery::TurnPrompt)) {
             let owner = ThreadOwner::from_thread_id(&scope.thread_id)?;
-            ensure!(record.request.owner()? == owner && record.input_message_id.as_deref() == Some(id.as_str())
-                && record.is_user_input(), "recovered dispatch belongs to another prompt or owner");
+            ensure!(
+                record.request.owner()? == owner
+                    && record.input_message_id.as_deref() == Some(id.as_str())
+                    && record.is_user_input(),
+                "recovered dispatch belongs to another prompt or owner"
+            );
             let retained: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_event WHERE item_id = ?1
                   AND session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4 AND kind = 'steering_confirmed')",
@@ -311,21 +396,38 @@ impl SqliteStore {
                 )?;
                 ensure!(requested, "recovered dispatch has no original invocation");
                 let exchange = super::super::exchange::hydrate::load_through(
-                    connection, scope.exchange_id.as_str(), Some(root), true, i64::MAX,
-                )?.context("recovered dispatch lost its exchange")?;
-                ensure!(exchange.session_id == owner.session_id().as_str(), "recovered dispatch crossed owners");
+                    connection,
+                    scope.exchange_id.as_str(),
+                    Some(root),
+                    true,
+                    i64::MAX,
+                )?
+                .context("recovered dispatch lost its exchange")?;
+                ensure!(
+                    exchange.session_id == owner.session_id().as_str(),
+                    "recovered dispatch crossed owners"
+                );
                 let prepared = exchange.prepare_recovered_dispatch(
-                    scope, id.as_str().to_owned(), SubmissionId::try_from(record.id.as_str())?,
-                    record.request.input.text(), now_ms,
+                    scope,
+                    id.as_str().to_owned(),
+                    SubmissionId::try_from(record.id.as_str())?,
+                    record.request.input.text(),
+                    now_ms,
                 )?;
                 if let Some(edit) = exchange.accepted_input_source_edit(&prepared) {
                     dispatch = Some(steering::dispatch_source(
-                        connection, &exchange, scope, edit, prepared.prompt(&exchange).follow_up_at_ms,
+                        connection,
+                        &exchange,
+                        scope,
+                        edit,
+                        prepared.prompt(&exchange).follow_up_at_ms,
                     )?);
                 }
             }
         }
-        Self::retain_event_prompt_acceptance_at(connection, scope, record, id, false, dispatch, now_ms)
+        Self::retain_event_prompt_acceptance_at(
+            connection, scope, record, id, false, dispatch, now_ms,
+        )
     }
 
     /// Recover this owner's queue without loading legacy snapshot or operation tables.
@@ -337,16 +439,30 @@ impl SqliteStore {
         submissions: &Arc<SubmissionStore>,
     ) -> Result<InputSnapshot> {
         let session_id = SessionId::from(session);
-        let queue = PromptQueue { connection, session_id: &session_id };
+        let queue = PromptQueue {
+            connection,
+            session_id: &session_id,
+        };
         queue.restore(
             submissions,
             owner_revision,
             |artifact_id, selection_id, name| {
-                editor_attachment(connection, &event_objects(root)?, artifact_id, selection_id, name)
+                editor_attachment(
+                    connection,
+                    &event_objects(root)?,
+                    artifact_id,
+                    selection_id,
+                    name,
+                )
             },
             |accepted| {
                 Self::settle_event_prompt_receipt(
-                    connection, Some(root), accepted.exchange_id, accepted.receipt, accepted.input_id, SystemClock.now_ms(),
+                    connection,
+                    Some(root),
+                    accepted.exchange_id,
+                    accepted.receipt,
+                    accepted.input_id,
+                    SystemClock.now_ms(),
                 )
             },
         )
@@ -361,18 +477,26 @@ impl SqliteStore {
     ) -> Result<InputMessage> {
         let prompt = super::by_id(connection, &InputId::new(id)?)?
             .context("replacement steer has no retained prompt")?;
-        ensure!(prompt.session_id.as_str() == session, "replacement steer crosses sessions");
+        ensure!(
+            prompt.session_id.as_str() == session,
+            "replacement steer crosses sessions"
+        );
         let objects = event_objects(root)?;
         let draft = super::queue::composer_draft(
             prompt.delivery_draft(connection)?,
-            |artifact, selection, name| editor_attachment(connection, &objects, artifact, selection, name),
+            |artifact, selection, name| {
+                editor_attachment(connection, &objects, artifact, selection, name)
+            },
         )?;
         Ok(InputMessage::queued(crate::input::InputDraft {
             id: id.to_owned(),
             text: draft.text,
             purpose: InputPurpose::User,
             intent: crate::input::InputIntent::Auto,
-            attachments: draft.attachments.into_iter().map(serde_json::to_value)
+            attachments: draft
+                .attachments
+                .into_iter()
+                .map(serde_json::to_value)
                 .collect::<serde_json::Result<_>>()?,
             config: None,
         }))
@@ -380,7 +504,10 @@ impl SqliteStore {
 
     /// Save a recoverable prompt before its live owner applies the ordered command.
     pub(crate) fn stage_event_prompt(
-        connection: &Connection, root: &Path, session: &str, message: &InputMessage,
+        connection: &Connection,
+        root: &Path,
+        session: &str,
+        message: &InputMessage,
     ) -> Result<bool> {
         if Self::event_prompt_is_replay(connection, root, session, message)? {
             return Ok(false);
@@ -388,14 +515,24 @@ impl SqliteStore {
         let ordinal: i64 = connection.query_row(
             "SELECT COALESCE(MAX(ordinal), -1) FROM prompt WHERE session_id = ?1
              AND state IN ('queued', 'sending', 'failed')",
-            [session], |row| row.get(0),
+            [session],
+            |row| row.get(0),
         )?;
-        let ordinal = u64::try_from(ordinal.checked_add(1).context("prompt queue ordinal exhausted")?)?;
+        let ordinal = u64::try_from(
+            ordinal
+                .checked_add(1)
+                .context("prompt queue ordinal exhausted")?,
+        )?;
         let session_id = SessionId::from(session);
-        let queue = PromptQueue { connection, session_id: &session_id };
-        Ok(queue.admit(message, message.authored_draft(), ordinal, |file| {
-            register_attachment(connection, root, file)
-        })? == AdmissionResult::Inserted)
+        let queue = PromptQueue {
+            connection,
+            session_id: &session_id,
+        };
+        Ok(
+            queue.admit(message, message.authored_draft(), ordinal, |file| {
+                register_attachment(connection, root, file)
+            })? == AdmissionResult::Inserted,
+        )
     }
 
     /// Persist the current authored entries and delivery changes inside the owner's transaction.
@@ -412,19 +549,30 @@ impl SqliteStore {
         removed: &HashSet<&str>,
     ) -> Result<()> {
         let session_id = SessionId::from(session);
-        let queue = PromptQueue { connection, session_id: &session_id };
-        let prompts: Vec<_> = snapshot.messages.iter()
+        let queue = PromptQueue {
+            connection,
+            session_id: &session_id,
+        };
+        let prompts: Vec<_> = snapshot
+            .messages
+            .iter()
             .filter(|message| matches!(message.purpose, InputPurpose::User))
             .collect();
         let retained: HashSet<_> = prompts.iter().map(|message| message.id.as_str()).collect();
         for (ordinal, message) in prompts.into_iter().enumerate() {
             let id = InputId::new(&message.id)?;
-            let key = PromptKey { session_id: &session_id, id: &id };
+            let key = PromptKey {
+                session_id: &session_id,
+                id: &id,
+            };
             let Some(saved) = key.get(connection)? else {
-                let draft = authored.filter(|(input, _)| *input == message.id.as_str()).map(|(_, draft)| draft);
+                let draft = authored
+                    .filter(|(input, _)| *input == message.id.as_str())
+                    .map(|(_, draft)| draft);
                 ensure!(
-                    queue.admit(message, draft, u64::try_from(ordinal)?, |file| register_attachment(connection, root, file))?
-                        == AdmissionResult::Inserted,
+                    queue.admit(message, draft, u64::try_from(ordinal)?, |file| {
+                        register_attachment(connection, root, file)
+                    })? == AdmissionResult::Inserted,
                     "prompt was concurrently admitted",
                 );
                 continue;
@@ -432,11 +580,13 @@ impl SqliteStore {
             if saved.state == State::Accepted && message.delivery() == InputDelivery::Accepted {
                 continue;
             }
-            ensure!(!matches!(saved.state, State::Removed | State::RecallOnly), "settled prompt cannot reenter the queue");
+            ensure!(
+                !matches!(saved.state, State::Removed | State::RecallOnly),
+                "settled prompt cannot reenter the queue"
+            );
             if edited_ids.contains(message.id.as_str()) {
                 queue.edit(message, |file| register_attachment(connection, root, file))?;
-            } else if message.delivery() == InputDelivery::Delivering
-                && saved.exchange_id.is_none()
+            } else if message.delivery() == InputDelivery::Delivering && saved.exchange_id.is_none()
             {
                 // Receipt preparation precedes the exchange opening and turn request.
                 if let Some(receipt) = message.submission_id() {
@@ -449,25 +599,52 @@ impl SqliteStore {
                         "prepared submission belongs to another prompt"
                     );
                     ensure!(
-                        matches!(record.delivery, SubmissionState::Prepared | SubmissionState::Cancelled),
+                        matches!(
+                            record.delivery,
+                            SubmissionState::Prepared | SubmissionState::Cancelled
+                        ),
                         "dispatched prompt requires an exchange"
                     );
                 }
             } else {
                 if message.delivery() == InputDelivery::Accepted {
-                    let receipt = SubmissionId::try_from(message.submission_id().context("accepted prompt has no receipt")?)?;
-                    let exchange_id = saved.exchange_id.as_ref().context("accepted prompt has no exchange")?;
+                    let receipt = SubmissionId::try_from(
+                        message
+                            .submission_id()
+                            .context("accepted prompt has no receipt")?,
+                    )?;
+                    let exchange_id = saved
+                        .exchange_id
+                        .as_ref()
+                        .context("accepted prompt has no exchange")?;
                     let record = Self::event_prompt_receipt(root, &receipt)?;
-                    if record.steering_target().is_some_and(|(_, delivery)| delivery == AcceptedInputDelivery::TurnPrompt)
-                        || !steering::accepted(connection, session, exchange_id.as_str(), id.as_str(), &receipt)?
+                    if record
+                        .steering_target()
+                        .is_some_and(|(_, delivery)| delivery == AcceptedInputDelivery::TurnPrompt)
+                        || !steering::accepted(
+                            connection,
+                            session,
+                            exchange_id.as_str(),
+                            id.as_str(),
+                            &receipt,
+                        )?
                     {
-                        Self::settle_event_prompt_receipt(connection, None, exchange_id, &record, &id, SystemClock.now_ms())?;
+                        Self::settle_event_prompt_receipt(
+                            connection,
+                            None,
+                            exchange_id,
+                            &record,
+                            &id,
+                            SystemClock.now_ms(),
+                        )?;
                         continue;
                     }
                 }
                 queue.record_delivery(message, saved.exchange_id.as_ref())?;
-                if matches!(message.delivery(), InputDelivery::Delivering | InputDelivery::Unknown)
-                    && message.route() == Some(crate::input::InputRoute::Turn)
+                if matches!(
+                    message.delivery(),
+                    InputDelivery::Delivering | InputDelivery::Unknown
+                ) && message.route() == Some(crate::input::InputRoute::Turn)
                     && let Some(receipt) = message.submission_id()
                     && let Some(exchange) = saved.exchange_id.as_ref()
                 {
@@ -482,18 +659,35 @@ impl SqliteStore {
         // Only a mutation that owned the entry can remove it.
         for id in removed.difference(&retained) {
             let id = InputId::new(*id)?;
-            let key = PromptKey { session_id: &session_id, id: &id };
-            let Some(saved) = key.get(connection)?
-                .filter(|saved| matches!(saved.state, State::Queued | State::Sending | State::Failed))
-            else {
+            let key = PromptKey {
+                session_id: &session_id,
+                id: &id,
+            };
+            let Some(saved) = key.get(connection)?.filter(|saved| {
+                matches!(saved.state, State::Queued | State::Sending | State::Failed)
+            }) else {
                 continue;
             };
-            let receipt = saved.delivery().and_then(|delivery| delivery.receipt.as_ref());
-            if saved.state == State::Sending && let Some(receipt) = receipt {
+            let receipt = saved
+                .delivery()
+                .and_then(|delivery| delivery.receipt.as_ref());
+            if saved.state == State::Sending
+                && let Some(receipt) = receipt
+            {
                 let record = Self::event_prompt_receipt(root, receipt)?;
                 if matches!(record.delivery, SubmissionState::Accepted { .. }) {
-                    let exchange = saved.exchange_id.as_ref().context("accepted prompt has no exchange")?;
-                    Self::settle_event_prompt_receipt(connection, None, exchange, &record, &id, SystemClock.now_ms())?;
+                    let exchange = saved
+                        .exchange_id
+                        .as_ref()
+                        .context("accepted prompt has no exchange")?;
+                    Self::settle_event_prompt_receipt(
+                        connection,
+                        None,
+                        exchange,
+                        &record,
+                        &id,
+                        SystemClock.now_ms(),
+                    )?;
                     continue;
                 }
             }
@@ -517,16 +711,22 @@ impl SqliteStore {
             saved.session_id.as_str() == session,
             crate::input::InputRejection::AlreadySubmitted,
         );
-        let content = super::queue::admission_content(message, message.authored_draft(), |selected| {
-            let attachment = selection_metadata(&event_objects(root)?, selected)
-                .map_err(|_| CommandFailure::AttachmentUnavailable)?;
-            Ok(attachment.object_id().to_owned())
-        })?;
+        let content =
+            super::queue::admission_content(message, message.authored_draft(), |selected| {
+                let attachment = selection_metadata(&event_objects(root)?, selected)
+                    .map_err(|_| CommandFailure::AttachmentUnavailable)?;
+                Ok(attachment.object_id().to_owned())
+            })?;
         let fingerprint = super::admission_fingerprint(
-            &content.draft, &message.intent, &content.submission, content.delivery_attachments.as_deref(),
+            &content.draft,
+            &message.intent,
+            &content.submission,
+            content.delivery_attachments.as_deref(),
         )?;
         ensure!(
-            saved.submission.is_some_and(|submission| submission.original_fingerprint == fingerprint),
+            saved
+                .submission
+                .is_some_and(|submission| submission.original_fingerprint == fingerprint),
             crate::input::InputRejection::AlreadySubmitted,
         );
         Ok(true)
@@ -540,9 +740,12 @@ impl SqliteStore {
     ) -> Result<bool> {
         let session_id = SessionId::from(session);
         let id = InputId::new(id)?;
-        Ok(PromptKey { session_id: &session_id, id: &id }
-            .get(connection)?
-            .is_some_and(|prompt| prompt.state == State::Removed))
+        Ok(PromptKey {
+            session_id: &session_id,
+            id: &id,
+        }
+        .get(connection)?
+        .is_some_and(|prompt| prompt.state == State::Removed))
     }
 
     /// Retain an authored draft that never enters the delivery queue.
@@ -553,11 +756,16 @@ impl SqliteStore {
     ) -> Result<()> {
         let session_id = SessionId::from(session);
         let input_id = InputId::new(uuid::Uuid::new_v4().to_string())?;
-        let transaction = self.connection
+        let transaction = self
+            .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        PromptQueue { connection: &transaction, session_id: &session_id }.remember(
-            &input_id, draft, |file| register_attachment_in(&transaction, &self.objects, file),
-        )?;
+        PromptQueue {
+            connection: &transaction,
+            session_id: &session_id,
+        }
+        .remember(&input_id, draft, |file| {
+            register_attachment_in(&transaction, &self.objects, file)
+        })?;
         Ok(transaction.commit()?)
     }
 
@@ -572,7 +780,10 @@ impl SqliteStore {
         &self,
         before: Option<i64>,
     ) -> Result<Option<(i64, PromptDraft)>> {
-        ensure!(self.uses_event_history(), "indexed prompt recall is unavailable");
+        ensure!(
+            self.uses_event_history(),
+            "indexed prompt recall is unavailable"
+        );
         self.read_snapshot(|| Ok(self.recall_event_prompts(before, 1)?.pop()))
     }
 
@@ -581,9 +792,14 @@ impl SqliteStore {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, PromptDraft)>> {
-        super::queue::recall(&self.connection, before, limit, |artifact, selection, name| {
-            editor_attachment(&self.connection, &self.objects, artifact, selection, name)
-        })
+        super::queue::recall(
+            &self.connection,
+            before,
+            limit,
+            |artifact, selection, name| {
+                editor_attachment(&self.connection, &self.objects, artifact, selection, name)
+            },
+        )
     }
 }
 
@@ -610,7 +826,11 @@ fn bind_opening_receipt(
     Ok(())
 }
 
-fn register_attachment(connection: &Connection, root: &Path, selected: &AttachmentSelection) -> Result<String> {
+fn register_attachment(
+    connection: &Connection,
+    root: &Path,
+    selected: &AttachmentSelection,
+) -> Result<String> {
     register_attachment_in(connection, &event_objects(root)?, selected)
 }
 
@@ -619,18 +839,23 @@ fn register_attachment_in(
     objects: &ObjectStore,
     selected: &AttachmentSelection,
 ) -> Result<String> {
-    let attachment = selection_metadata(objects, selected)
-        .map_err(|_| CommandFailure::AttachmentUnavailable)?;
+    let attachment =
+        selection_metadata(objects, selected).map_err(|_| CommandFailure::AttachmentUnavailable)?;
     let object_key = attachment.object_id();
-    let metadata = objects.path(object_key)?.metadata()
+    let metadata = objects
+        .path(object_key)?
+        .metadata()
         .map_err(|_| CommandFailure::AttachmentUnavailable)?;
     ensure!(metadata.is_file(), CommandFailure::AttachmentUnavailable);
-    artifact::artifact_insert(connection, &artifact::Artifact {
-        id: object_key.to_owned(),
-        storage_kind: artifact::StorageKind::Object,
-        object_key: object_key.to_owned(),
-        byte_length: metadata.len(),
-    })?;
+    artifact::artifact_insert(
+        connection,
+        &artifact::Artifact {
+            id: object_key.to_owned(),
+            storage_kind: artifact::StorageKind::Object,
+            object_key: object_key.to_owned(),
+            byte_length: metadata.len(),
+        },
+    )?;
     Ok(object_key.to_owned())
 }
 
@@ -665,10 +890,20 @@ pub(in crate::storage::event_store) fn adoption_attachments(
     }
     let root = root.context("adopted steering attachments require their history root")?;
     let objects = event_objects(root)?;
-    let draft = super::queue::composer_draft(super::Draft { text: String::new(), attachments: attachment }, |artifact_id, selection_id, name| {
-        editor_attachment(connection, &objects, artifact_id, selection_id, name)
-    })?;
-    crate::attachment::resolve_selections_in(root, super::super::schema::HISTORY_SCHEMA.version, draft.attachments)
+    let draft = super::queue::composer_draft(
+        super::Draft {
+            text: String::new(),
+            attachments: attachment,
+        },
+        |artifact_id, selection_id, name| {
+            editor_attachment(connection, &objects, artifact_id, selection_id, name)
+        },
+    )?;
+    crate::attachment::resolve_selections_in(
+        root,
+        super::super::schema::HISTORY_SCHEMA.version,
+        draft.attachments,
+    )
 }
 
 fn selection_metadata(objects: &ObjectStore, selected: &AttachmentSelection) -> Result<Attachment> {

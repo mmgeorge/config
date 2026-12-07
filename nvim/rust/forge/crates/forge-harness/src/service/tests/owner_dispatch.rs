@@ -404,17 +404,22 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
             Some("Second prompt")
         );
         // The next turn starts once Stop settles, without automatically replaying the draft.
-        let snapshot = fixture
-            .controller
-            .coordinator
-            .submissions
-            .snapshot()?;
-        let draft = snapshot.messages.iter().find(|message| message.text == "First prompt")
+        let snapshot = fixture.controller.coordinator.submissions.snapshot()?;
+        let draft = snapshot
+            .messages
+            .iter()
+            .find(|message| message.text == "First prompt")
             .context("Stop lost the opening draft of unknown delivery")?;
         assert_eq!(draft.delivery(), crate::input::InputDelivery::Failed);
-        assert!(draft.resend_receipt().is_some(), "unknown delivery lost its receipt");
+        assert!(
+            draft.resend_receipt().is_some(),
+            "unknown delivery lost its receipt"
+        );
         assert!(serde_json::to_value(draft)?["resend_unsettled"].is_null());
-        assert!(fixture.dispatches.try_recv().is_err(), "Stop automatically replayed the draft");
+        assert!(
+            fixture.dispatches.try_recv().is_err(),
+            "Stop automatically replayed the draft"
+        );
 
         let stored = crate::storage::HistoryReader::current(&fixture.controller.data_root)?;
         assert_eq!(

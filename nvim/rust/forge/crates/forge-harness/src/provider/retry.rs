@@ -663,7 +663,10 @@ mod tests {
             let owner = invocation.owner();
             let request = request();
             let mut store = SqliteStore::open(directory.path())?;
-            store.save_session(&test::session(owner.session_id().as_str(), &request.workspace))?;
+            store.save_session(&test::session(
+                owner.session_id().as_str(),
+                &request.workspace,
+            ))?;
             let mut exchange = test::running_exchange(invocation.exchange_id.as_str());
             exchange.session_id = owner.session_id().as_str().to_owned();
             exchange.agent_id = owner.agent_id().as_str().to_owned();

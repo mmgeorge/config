@@ -221,7 +221,9 @@ fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
         let mut rows = Vec::new();
         for entry in &controller.observer.snapshot()?.timeline {
             if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                rows.extend(crate::buffer::projection::tests::project_rows_expanded(entry)?);
+                rows.extend(crate::buffer::projection::tests::project_rows_expanded(
+                    entry,
+                )?);
             }
         }
         return Ok(rows);
@@ -241,21 +243,34 @@ fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
     let mut opened = std::collections::HashSet::new();
     let mut sequence = 0;
     loop {
-        let folded = snapshot.block.iter().filter_map(|block| block.metadata.node.as_ref())
+        let folded = snapshot
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| {
-                matches!(node.kind, NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool)
-                    && node.display != NodeDisplay::Full && opened.insert(node.id.0.clone())
+                matches!(
+                    node.kind,
+                    NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup | NodeKind::Tool
+                ) && node.display != NodeDisplay::Full
+                    && opened.insert(node.id.0.clone())
             });
         let Some(node) = folded else { break };
         sequence += 1;
-        presentation.dispatch(serde_json::from_value(json!({
-            "operation": "node", "document": document, "view": view, "sequence": sequence,
-            "node": node.id.0, "generation": node.generation, "action": "set_expansion",
-            "expanded": true, "rows": 64, "width": width,
-        }))?).with_context(|| format!("expand {:?} {:?}", node.kind, node.id))?;
+        presentation
+            .dispatch(serde_json::from_value(json!({
+                "operation": "node", "document": document, "view": view, "sequence": sequence,
+                "node": node.id.0, "generation": node.generation, "action": "set_expansion",
+                "expanded": true, "rows": 64, "width": width,
+            }))?)
+            .with_context(|| format!("expand {:?} {:?}", node.kind, node.id))?;
         snapshot = presentation.snapshot(&document)?;
     }
-    Ok(snapshot.block.iter().flat_map(|block| block.text.wire_rows()).map(str::to_owned).collect())
+    Ok(snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Run one scenario whose first turn asks for the gated command and ends with `first_outcome`.
@@ -449,15 +464,22 @@ const FOLLOW_UP: &str = "Follow-up written while the approval was pending";
 fn settlement_diagnostics(
     exchanges: &[crate::exchange::Exchange],
 ) -> Vec<impl std::fmt::Debug + '_> {
-    exchanges.iter().map(|exchange| {
-        (
-            exchange.ordinal,
-            exchange.state(),
-            exchange.finalization_error.as_deref(),
-            &exchange.tool_timeout,
-            exchange.turn.iter().map(|turn| (turn.state(), turn.errors())).collect::<Vec<_>>(),
-        )
-    }).collect()
+    exchanges
+        .iter()
+        .map(|exchange| {
+            (
+                exchange.ordinal,
+                exchange.state(),
+                exchange.finalization_error.as_deref(),
+                &exchange.tool_timeout,
+                exchange
+                    .turn
+                    .iter()
+                    .map(|turn| (turn.state(), turn.errors()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// Wait until no exchange is running or finalizing, then require the first exchange to have
@@ -791,7 +813,8 @@ async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
     }
     .await;
     finish_turn.notify_one();
-    let settled = require_settled_history(&controller, &[], crate::exchange::ExchangeState::Complete).await;
+    let settled =
+        require_settled_history(&controller, &[], crate::exchange::ExchangeState::Complete).await;
     let teardown = stop_controller(controller, provider, reader).await;
     scenario?;
     settled?;
@@ -1056,8 +1079,7 @@ async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Re
             "the stop reason repeated the tool's identifier: {rows:#?}"
         );
         ensure!(
-            rows
-                .iter()
+            rows.iter()
                 .any(|row| row.contains("Failed: timed out after 10m; execution stopped.")),
             "the tool row did not record its timeout: {rows:#?}"
         );

@@ -304,11 +304,12 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     let snapshot = broker.snapshot()?;
     assert!(matches!(snapshot.status, SessionPhase::Idle));
     let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
-    assert_eq!(exchanges.len(), 1, "accepted input must retain exactly one exchange");
     assert_eq!(
-        exchanges[0].state(),
-        crate::exchange::ExchangeState::Failed
+        exchanges.len(),
+        1,
+        "accepted input must retain exactly one exchange"
     );
+    assert_eq!(exchanges[0].state(), crate::exchange::ExchangeState::Failed);
     drop(broker);
     assert!(engine.active_invocation_snapshot()?.is_none());
     assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
@@ -521,7 +522,8 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     .await?;
     let store = SqliteStore::read_only(&controller.data_root)?;
     let thread_id = owner.thread_id();
-    let persisted = store.load_session_compaction(&session_id, thread_id.as_str(), "durable-observation")?
+    let persisted = store
+        .load_session_compaction(&session_id, thread_id.as_str(), "durable-observation")?
         .context("session observation was not persisted")?;
     let crate::timeline::SessionEventKind::Compaction { compaction } = persisted.detail else {
         anyhow::bail!("durable observation did not retain a compaction");
@@ -529,7 +531,11 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     assert_eq!(compaction.state, CompactionState::Completed);
     assert_eq!(compaction.result.context_tokens_before, Some(100));
     assert_eq!(compaction.result.context_tokens_after, Some(25));
-    assert!(store.load_session_compaction(&session_id, thread_id.as_str(), "late-turn-compaction")?.is_none());
+    assert!(
+        store
+            .load_session_compaction(&session_id, thread_id.as_str(), "late-turn-compaction")?
+            .is_none()
+    );
     let exchange = store
         .load_exchange(&exchange.id)?
         .context("compaction owner missing")?;
@@ -616,9 +622,9 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
         .await?;
     let bound = std::time::Duration::from_secs(2);
     let retains_terminal = |payload: &Value| {
-        payload["data"]["terminal"].as_array().is_some_and(|terminal| {
-            terminal.iter().any(|entry| entry["id"] == "held-terminal")
-        })
+        payload["data"]["terminal"]
+            .as_array()
+            .is_some_and(|terminal| terminal.iter().any(|entry| entry["id"] == "held-terminal"))
     };
     let inventory = tokio::time::timeout(bound, async {
         loop {
@@ -648,9 +654,16 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
     ));
     assert_eq!(provider.ready_binding(&owner).as_ref(), Some(&old_binding));
     let barrier = "Idle Stop kept the observation stream open";
-    native_events.send_wait(session_test_diagnostic(barrier)).await?;
+    native_events
+        .send_wait(session_test_diagnostic(barrier))
+        .await?;
     tokio::time::timeout(bound, async {
-        while !delivered.lock().unwrap().iter().any(|payload| payload["text"] == barrier) {
+        while !delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|payload| payload["text"] == barrier)
+        {
             tokio::task::yield_now().await;
         }
     })

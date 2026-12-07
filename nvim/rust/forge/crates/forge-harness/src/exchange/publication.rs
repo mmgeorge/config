@@ -254,7 +254,11 @@ struct PublicationBarrier {
 impl SessionPublications {
     /// Open session publication storage without changing a live owner's delivery evidence.
     pub(crate) fn open(root: &Path, session: &str) -> Result<Self, PublicationError> {
-        Self::open_with_queue(root, session, crate::storage::database::EVENT_HISTORY_ACTIVE)
+        Self::open_with_queue(
+            root,
+            session,
+            crate::storage::database::EVENT_HISTORY_ACTIVE,
+        )
     }
 
     fn open_with_queue(root: &Path, session: &str, live: bool) -> Result<Self, PublicationError> {
@@ -309,10 +313,15 @@ impl SessionPublications {
         event: &SessionEvent,
         origin: Option<&PublicationOrigin>,
     ) -> Result<(PublicationSequence, PublicationState), PublicationError> {
-        let replay = origin.filter(|origin| !matches!(origin, PublicationOrigin::OwnerUpdate(_)))
+        let replay = origin
+            .filter(|origin| !matches!(origin, PublicationOrigin::OwnerUpdate(_)))
             .map(|origin| -> Result<_, PublicationError> {
-                Ok((serde_json::to_string(origin)?, crate::plan::digest(&serde_json::to_vec(event)?)))
-            }).transpose()?;
+                Ok((
+                    serde_json::to_string(origin)?,
+                    crate::plan::digest(&serde_json::to_vec(event)?),
+                ))
+            })
+            .transpose()?;
         if let Some((origin, fingerprint)) = &replay
             && let Some(receipt) = queue.origins.get(origin)
         {
@@ -322,17 +331,31 @@ impl SessionPublications {
             return Ok((receipt.sequence, receipt.state));
         }
 
-        let next = self.live_sequence.load(Ordering::Acquire).checked_add(1)
+        let next = self
+            .live_sequence
+            .load(Ordering::Acquire)
+            .checked_add(1)
             .ok_or(PublicationError::SequenceExhausted)?;
         let sequence = PublicationSequence::try_from(next)?;
         let mut event = event.clone();
         self.stamp_live_event(&mut event, next);
         let origin = replay.map(|(origin, fingerprint)| {
-            queue.origins.insert(origin.clone(), LiveReceipt { sequence, fingerprint, state: PublicationState::Pending });
+            queue.origins.insert(
+                origin.clone(),
+                LiveReceipt {
+                    sequence,
+                    fingerprint,
+                    state: PublicationState::Pending,
+                },
+            );
             origin
         });
         queue.pending.push_back(LiveEntry {
-            publication: RetainedPublication { sequence, event, state: PublicationState::Pending },
+            publication: RetainedPublication {
+                sequence,
+                event,
+                state: PublicationState::Pending,
+            },
             origin,
         });
         self.live_sequence.store(next, Ordering::Release);
@@ -472,7 +495,9 @@ impl SessionPublications {
     pub(super) fn begin_reconciliation(
         self: &Arc<Self>,
     ) -> Result<PublicationLease, PublicationError> {
-        let connection = (!self.uses_live_queue()).then(|| self.history()).transpose()?;
+        let connection = (!self.uses_live_queue())
+            .then(|| self.history())
+            .transpose()?;
         let mut barrier = self
             .reconciliation
             .lock()
@@ -481,7 +506,11 @@ impl SessionPublications {
             return Err(PublicationError::DeliveryInProgress);
         }
         let offering = if let Some(queue) = &self.live_queue {
-            queue.lock().map_err(|_| PublicationError::Unavailable)?.offering.is_some()
+            queue
+                .lock()
+                .map_err(|_| PublicationError::Unavailable)?
+                .offering
+                .is_some()
         } else {
             connection.as_ref().expect("durable publication connection").query_row(
                 "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')='offering')",
@@ -699,9 +728,13 @@ impl SessionPublications {
                 self.validate(event)?;
             }
             let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
-            let count = u64::try_from(events.len()).map_err(|_| PublicationError::SequenceExhausted)?;
+            let count =
+                u64::try_from(events.len()).map_err(|_| PublicationError::SequenceExhausted)?;
             if count != 0 {
-                let last = self.live_sequence.load(Ordering::Acquire).checked_add(count)
+                let last = self
+                    .live_sequence
+                    .load(Ordering::Acquire)
+                    .checked_add(count)
                     .ok_or(PublicationError::SequenceExhausted)?;
                 PublicationSequence::try_from(last)?;
             }
@@ -796,10 +829,7 @@ impl SessionPublications {
         self.flush_wake(transport);
         let mut live = event.clone();
         self.stamp_live_offer(&mut live);
-        if transport
-            .try_send_publication(&live, sequence.0)
-            .is_err()
-        {
+        if transport.try_send_publication(&live, sequence.0).is_err() {
             self.mark_ready();
             return Ok((sequence, state));
         }
@@ -859,7 +889,8 @@ impl SessionPublications {
         session: &str,
         event: &SessionEvent,
         origin: Option<&PublicationOrigin>,
-    ) -> Result<(PublicationSequence, PublicationState, PublicationInsertion), PublicationError> {
+    ) -> Result<(PublicationSequence, PublicationState, PublicationInsertion), PublicationError>
+    {
         if event.session_id != session {
             return Err(PublicationError::SessionMismatch);
         }
@@ -912,7 +943,11 @@ impl SessionPublications {
                 params![session, origin, sequence.sql()],
             )?;
         }
-        Ok((sequence, PublicationState::Pending, PublicationInsertion::New))
+        Ok((
+            sequence,
+            PublicationState::Pending,
+            PublicationInsertion::New,
+        ))
     }
 
     /// Wait for retained content without making a producer wait for outbound transport capacity.
@@ -940,7 +975,10 @@ impl SessionPublications {
         drained: &mut bool,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
         if let Some(queue) = &self.live_queue {
-            let barrier = self.reconciliation.lock().map_err(|_| PublicationError::Unavailable)?;
+            let barrier = self
+                .reconciliation
+                .lock()
+                .map_err(|_| PublicationError::Unavailable)?;
             if barrier.is_some() {
                 return Ok(None);
             }
@@ -1005,7 +1043,11 @@ impl SessionPublications {
         if let Some(queue) = &self.live_queue {
             let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
             if queue.offering != Some(sequence)
-                || queue.pending.front().map(|first| first.publication.sequence) != Some(sequence)
+                || queue
+                    .pending
+                    .front()
+                    .map(|first| first.publication.sequence)
+                    != Some(sequence)
             {
                 return Err(PublicationError::Unavailable);
             }
@@ -1082,7 +1124,11 @@ impl SessionPublications {
             return Ok(PublicationSnapshot {
                 records: Vec::new(),
                 high_water: None,
-                receipt: PublicationReconciliation { session: self.session.clone(), after: None, through: None },
+                receipt: PublicationReconciliation {
+                    session: self.session.clone(),
+                    after: None,
+                    through: None,
+                },
             });
         }
         // Capture the high-water mark and page under one read transaction.
@@ -1480,13 +1526,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexed_owner_snapshot_covers_queued_events_without_replaying_them() -> Result<(), PublicationError> {
+    fn indexed_owner_snapshot_covers_queued_events_without_replaying_them()
+    -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let owner = Arc::new(SessionPublications::open_with_queue(root.path(), "session", true)?);
+        let owner = Arc::new(SessionPublications::open_with_queue(
+            root.path(),
+            "session",
+            true,
+        )?);
         owner.recover_interrupted_offers()?;
-        let first = owner.publish_once(PublicationOrigin::Questions(1), event("committed"), None)?.unwrap();
+        let first = owner
+            .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
+            .unwrap();
         let lease = owner.begin_reconciliation()?;
-        let (records, receipt) = owner.snapshot(None, NonZeroU16::new(1).unwrap())?.into_parts();
+        let (records, receipt) = owner
+            .snapshot(None, NonZeroU16::new(1).unwrap())?
+            .into_parts();
         assert!(records.is_empty());
         assert_eq!(owner.live_boundary().sequence, first.sequence().get());
         assert!(owner.begin_offer()?.is_none());
@@ -1494,17 +1549,30 @@ mod tests {
         drop(lease);
 
         let offered = owner.begin_offer()?.unwrap();
-        assert_eq!(offered.event().payload["_live_publication"]["sequence"], first.sequence().get());
-        assert!(matches!(owner.begin_reconciliation(), Err(PublicationError::DeliveryInProgress)));
+        assert_eq!(
+            offered.event().payload["_live_publication"]["sequence"],
+            first.sequence().get()
+        );
+        assert!(matches!(
+            owner.begin_reconciliation(),
+            Err(PublicationError::DeliveryInProgress)
+        ));
         owner.complete_offer(offered.sequence(), DeliveryOutcome::Uncertain)?;
-        let replay = owner.publish_once(PublicationOrigin::Questions(1), event("committed"), None)?.unwrap();
+        let replay = owner
+            .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
+            .unwrap();
         assert_eq!(replay.sequence(), first.sequence());
         assert_eq!(replay.state(), PublicationState::Uncertain);
-        assert!(matches!(owner.publish_once(PublicationOrigin::Questions(1), event("conflict"), None),
-            Err(PublicationError::IdentityConflict)));
+        assert!(matches!(
+            owner.publish_once(PublicationOrigin::Questions(1), event("conflict"), None),
+            Err(PublicationError::IdentityConflict)
+        ));
 
         let replacement = SessionPublications::open_with_queue(root.path(), "session", true)?;
-        assert_ne!(replacement.live_boundary().epoch, owner.live_boundary().epoch);
+        assert_ne!(
+            replacement.live_boundary().epoch,
+            owner.live_boundary().epoch
+        );
         assert_eq!(replacement.live_boundary().sequence, 0);
         assert!(replacement.begin_offer()?.is_none());
         Ok(())
@@ -1521,12 +1589,18 @@ mod tests {
         let frame = output.try_recv().unwrap();
         let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
         assert_eq!(sent.payload["_live_publication"]["sequence"], 1);
-        assert_eq!(sent.payload["_live_publication"]["epoch"], serde_json::json!(owner.live_boundary().epoch));
+        assert_eq!(
+            sent.payload["_live_publication"]["epoch"],
+            serde_json::json!(owner.live_boundary().epoch)
+        );
         let lease = owner.begin_reconciliation()?;
         let held = owner.publish(event("held"), Some(&transport))?.unwrap();
         assert!(delivery.update(&owner, Some(&transport))?.is_none());
         assert!(output.try_recv().is_err());
-        assert_eq!(owner.live_boundary().sequence, if owner.uses_live_queue() { 2 } else { 1 });
+        assert_eq!(
+            owner.live_boundary().sequence,
+            if owner.uses_live_queue() { 2 } else { 1 }
+        );
         drop(lease);
         admit_next(&mut delivery, &owner, &transport, held.sequence()).await?;
         let frame = output.try_recv().unwrap();
@@ -1535,7 +1609,10 @@ mod tests {
         assert_eq!(sent.payload["_live_publication"]["sequence"], 2);
 
         let replacement = SessionPublications::open(root.path(), "session")?;
-        assert_ne!(replacement.live_boundary().epoch, owner.live_boundary().epoch);
+        assert_ne!(
+            replacement.live_boundary().epoch,
+            owner.live_boundary().epoch
+        );
         assert_eq!(replacement.live_boundary().sequence, 0);
         Ok(())
     }
@@ -1709,7 +1786,9 @@ mod tests {
             assert_eq!(publication.sequence().get(), sequence);
             assert_eq!(publication.event().payload["text"], text);
         }
-        let replay = publications.publish_once(origin(), event("third"), None)?.unwrap();
+        let replay = publications
+            .publish_once(origin(), event("third"), None)?
+            .unwrap();
         assert_eq!(replay.sequence(), retained[2].sequence());
         assert_eq!(records(&publications).len(), 3);
         Ok(())
@@ -1766,7 +1845,9 @@ mod tests {
             delivery.update(&publications, Some(&sender))?;
             assert_eq!(received().unwrap().payload["revision"], 10);
         }
-        let second = publications.publish(event("second"), Some(&sender))?.unwrap();
+        let second = publications
+            .publish(event("second"), Some(&sender))?
+            .unwrap();
         assert_eq!(second.sequence().get(), 2);
         if publications.uses_live_queue() {
             admit_next(&mut delivery, &publications, &sender, second.sequence()).await?;
@@ -1785,7 +1866,9 @@ mod tests {
         let (sender, receiver) = forge_protocol::outbound::channel();
         let mut delivery = PublicationDelivery::default();
         let origin = || PublicationOrigin::Questions(1);
-        let first = publications.publish_once(origin(), event("uncertain"), None)?.unwrap();
+        let first = publications
+            .publish_once(origin(), event("uncertain"), None)?
+            .unwrap();
         assert!(matches!(delivery.update(publications, Some(&sender))?,
             Some(PublicationProgress::Offering(sequence)) if sequence == first.sequence()));
         drop(receiver);
@@ -1794,17 +1877,24 @@ mod tests {
             Some(PublicationProgress::Uncertain(sequence)) if sequence == first.sequence()));
 
         let (replacement, mut output) = forge_protocol::outbound::channel();
-        let replay = publications.publish_once(origin(), event("uncertain"), Some(&replacement))?.unwrap();
+        let replay = publications
+            .publish_once(origin(), event("uncertain"), Some(&replacement))?
+            .unwrap();
         assert_eq!(replay.sequence(), first.sequence());
         assert_eq!(replay.state(), PublicationState::Uncertain);
         assert!(delivery.update(publications, Some(&replacement))?.is_none());
         assert!(output.try_recv().is_err());
-        let later = publications.publish(event("after uncertainty"), None)?.unwrap();
+        let later = publications
+            .publish(event("after uncertainty"), None)?
+            .unwrap();
         admit_next(&mut delivery, publications, &replacement, later.sequence()).await?;
         let frame = output.try_recv().unwrap();
         let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
         assert_eq!(sent.payload["text"], "after uncertainty");
-        assert_eq!(sent.payload["_live_publication"]["sequence"], later.sequence().get());
+        assert_eq!(
+            sent.payload["_live_publication"]["sequence"],
+            later.sequence().get()
+        );
         assert!(output.try_recv().is_err());
         Ok(())
     }
@@ -1814,16 +1904,22 @@ mod tests {
     ) -> Result<(), PublicationError> {
         let mut foreign = event("second");
         foreign.session_id = "other-session".into();
-        assert!(matches!(publications.publish_batch(vec![event("first"), foreign]),
-            Err(PublicationError::SessionMismatch)));
+        assert!(matches!(
+            publications.publish_batch(vec![event("first"), foreign]),
+            Err(PublicationError::SessionMismatch)
+        ));
         assert_eq!(publications.live_boundary().sequence, 0);
         assert!(publications.begin_offer()?.is_none());
         assert!(!publications.has_recovery());
 
         publications.publish_batch(vec![event("first"), event("second")])?;
         let origin = || PublicationOrigin::Questions(2);
-        let later = publications.publish_once(origin(), event("third"), None)?.unwrap();
-        let replay = publications.publish_once(origin(), event("third"), None)?.unwrap();
+        let later = publications
+            .publish_once(origin(), event("third"), None)?
+            .unwrap();
+        let replay = publications
+            .publish_once(origin(), event("third"), None)?
+            .unwrap();
         assert_eq!(later.sequence(), replay.sequence());
         for (sequence, text) in [(1, "first"), (2, "second"), (3, "third")] {
             let offered = publications.begin_offer()?.unwrap();

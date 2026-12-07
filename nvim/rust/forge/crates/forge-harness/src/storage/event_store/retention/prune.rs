@@ -13,7 +13,11 @@ use crate::{plan::PlanFileStore, storage::SqliteStore};
 
 impl SqliteStore {
     /// Commit the deletion marker before any dependent work can be reclaimed.
-    pub(in crate::storage) fn mark_event_session_deleted(&self, session_id: &str, now_ms: i64) -> Result<()> {
+    pub(in crate::storage) fn mark_event_session_deleted(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
         super::super::session::mark_deleted(&self.connection, session_id, now_ms)?;
         Ok(())
     }
@@ -66,11 +70,18 @@ impl SqliteStore {
         }
         prune(&transaction, &retained)?;
         let pending = version_root.join(crate::storage::OBJECT_RECLAMATION_PENDING);
-        match OpenOptions::new().write(true).create_new(true).open(&pending) {
-            Ok(marker) => marker.sync_all().context("persist pending object reclamation")?,
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending)
+        {
+            Ok(marker) => marker
+                .sync_all()
+                .context("persist pending object reclamation")?,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 ensure!(
-                    pending.symlink_metadata()?.is_file() && !crate::storage::layout::is_link(&pending)?,
+                    pending.symlink_metadata()?.is_file()
+                        && !crate::storage::layout::is_link(&pending)?,
                     "object reclamation marker is not a plain file"
                 );
             }
@@ -133,7 +144,10 @@ pub(in crate::storage::event_store) fn prune_deleted_history(
 }
 
 fn prune(transaction: &Connection, retained: &Retained) -> Result<()> {
-    ensure!(!transaction.is_autocommit(), "history pruning requires a write transaction");
+    ensure!(
+        !transaction.is_autocommit(),
+        "history pruning requires a write transaction"
+    );
     let dead_sessions = candidates::<String>(
         transaction,
         "SELECT id FROM session WHERE deleted = 1",

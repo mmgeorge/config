@@ -266,7 +266,10 @@ impl BufferDocument {
         let mut remaining = block.into_iter();
         let mut consumed = 0;
         edits.extend(ranges.into_iter().map(|(range, incoming)| {
-            remaining.by_ref().take(incoming.start - consumed).for_each(drop);
+            remaining
+                .by_ref()
+                .take(incoming.start - consumed)
+                .for_each(drop);
             let block = remaining.by_ref().take(incoming.len()).collect();
             consumed = incoming.end;
             SequenceEdit { range, block }
@@ -460,14 +463,11 @@ impl BufferDocument {
             let mut start_row = first.start_row;
             let mut removed_rows = first.removed_rows;
             let mut adjacent = vec![first];
-            while pending
-                .peek()
-                .is_some_and(|edit| {
-                    edit.start_row + edit.removed_rows == start_row
-                        && (edit.start_row == start_row
-                            || (edit.append_column.is_none() && adjacent[0].append_column.is_none()))
-                })
-            {
+            while pending.peek().is_some_and(|edit| {
+                edit.start_row + edit.removed_rows == start_row
+                    && (edit.start_row == start_row
+                        || (edit.append_column.is_none() && adjacent[0].append_column.is_none()))
+            }) {
                 let lower = pending.next().expect("peeked edit");
                 start_row = lower.start_row;
                 removed_rows += lower.removed_rows;
@@ -478,13 +478,20 @@ impl BufferDocument {
             } else {
                 let text = if adjacent[0].append_column.is_some() {
                     // An insertion before the appended row shares its base coordinate.
-                    let (block, offset) = self.sequence.locate(start_row)
+                    let (block, offset) = self
+                        .sequence
+                        .locate(start_row)
                         .ok_or(ContractError("append row is outside the document"))?;
                     let first = adjacent[0].text.row(0).expect("append has a first row");
-                    let joined = format!("{}{first}", block.text.row(offset)
-                        .expect("append row exists"));
+                    let joined = format!(
+                        "{}{first}",
+                        block.text.row(offset).expect("append row exists")
+                    );
                     BufferText::from_rows(
-                        adjacent[1..].iter().rev().flat_map(|edit| edit.text.rows())
+                        adjacent[1..]
+                            .iter()
+                            .rev()
+                            .flat_map(|edit| edit.text.rows())
                             .chain(std::iter::once(joined.as_str()))
                             .chain(adjacent[0].text.rows().skip(1)),
                     )?
@@ -602,8 +609,14 @@ impl BufferDocument {
             self.sequence.position(&first.id).expect("indexed block")
         };
         let next = self.revision.next()?;
-        let old_row_count = old.iter().map(|block| block.text.row_count()).sum::<usize>();
-        let new_row_count = block.iter().map(|block| block.text.row_count()).sum::<usize>();
+        let old_row_count = old
+            .iter()
+            .map(|block| block.text.row_count())
+            .sum::<usize>();
+        let new_row_count = block
+            .iter()
+            .map(|block| block.text.row_count())
+            .sum::<usize>();
         let aligned =
             old.len() == block.len() && old.iter().zip(block).all(|(old, new)| old.id == new.id);
         let text_edit = if aligned {
@@ -628,11 +641,9 @@ impl BufferDocument {
         let metadata_edit = block
             .iter()
             .filter(|block| {
-                old_block
-                    .get(&block.id)
-                    .is_none_or(|old| {
-                        old.metadata != block.metadata || old.text.row_count() != block.text.row_count()
-                    })
+                old_block.get(&block.id).is_none_or(|old| {
+                    old.metadata != block.metadata || old.text.row_count() != block.text.row_count()
+                })
             })
             .map(|block| MetadataEdit {
                 block: block.id.clone(),

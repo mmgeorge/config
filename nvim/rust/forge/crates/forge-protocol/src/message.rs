@@ -276,9 +276,7 @@ impl<'input> de::Visitor<'input> for ResponseVisitor {
         }
         Ok(Response {
             id: id.ok_or_else(|| de::Error::missing_field("id"))?,
-            outcome: Arc::new(
-                outcome.ok_or_else(|| de::Error::custom("response has no outcome"))?,
-            ),
+            outcome: Arc::new(outcome.ok_or_else(|| de::Error::custom("response has no outcome"))?),
         })
     }
 }

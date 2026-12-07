@@ -186,7 +186,10 @@ fn idle(world: &World) -> bool {
             .requests
             .iter()
             .all(|request| request.answer.is_some())
-        && !world.queue.iter().any(|entry| entry.waits() && !entry.returned_by_stop)
+        && !world
+            .queue
+            .iter()
+            .any(|entry| entry.waits() && !entry.returned_by_stop)
         && (world.suspended
             || !world
                 .queue
@@ -277,7 +280,10 @@ fn accounting(editor: &Editor, world: &World) -> Vec<Violation> {
         }
         // An unconfirmed steer can retain history while Stop returns its text to the editor.
         let unconfirmed_steer = world.exchanges.iter().any(|exchange| {
-            exchange.unconfirmed_steers.iter().any(|steer| steer == text)
+            exchange
+                .unconfirmed_steers
+                .iter()
+                .any(|steer| steer == text)
         });
         if shown > 0
             && let Some(entry) = queued.iter().find(|entry| entry.waits())

@@ -4,40 +4,62 @@ use rusqlite::Connection;
 
 #[test]
 fn legacy_generated_continuation_recovers_through_its_original_receipt() -> anyhow::Result<()> {
-    use std::sync::Arc;
     use crate::input::{InputDelivery, InputDraft, InputMessage, InputPurpose};
     use crate::provider::submission::SubmissionStore;
     use crate::storage::SqliteStore;
+    use std::sync::Arc;
 
     let mut connection = database();
     let root = tempfile::tempdir()?;
     let submissions = SubmissionStore::open(
-        root.path(), Arc::new(crate::trace::TraceStore::open(root.path())?),
+        root.path(),
+        Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let message = InputMessage::queued(InputDraft {
         id: "workflow-reservation".into(),
         text: "Continue after question".into(),
-        purpose: InputPurpose::QuestionContinuation { exchange_id: "exchange".into() },
+        purpose: InputPurpose::QuestionContinuation {
+            exchange_id: "exchange".into(),
+        },
         attachments: Vec::new(),
         config: None,
         intent: InputIntent::Auto,
     });
     let transaction = connection.transaction()?;
     SqliteStore::save_event_generated_queue(
-        &transaction, root.path(), "root", false, std::slice::from_ref(&message), None, &Default::default(),
+        &transaction,
+        root.path(),
+        "root",
+        false,
+        std::slice::from_ref(&message),
+        None,
+        &Default::default(),
     )?;
     SqliteStore::save_event_generated_queue(
-        &transaction, root.path(), "root", false, &[], None, &Default::default(),
+        &transaction,
+        root.path(),
+        "root",
+        false,
+        &[],
+        None,
+        &Default::default(),
     )?;
     transaction.commit()?;
     let transaction = connection.transaction()?;
-    let restored = SqliteStore::restore_event_generated_queue(&transaction, "root", false, 71, &submissions)?;
+    let restored =
+        SqliteStore::restore_event_generated_queue(&transaction, "root", false, 71, &submissions)?;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].id, message.id);
     assert_eq!(restored[0].revision, 71);
     assert_eq!(restored[0].delivery(), InputDelivery::Queued);
-    assert!(SqliteStore::restore_event_generated_queue(&transaction, "root", true, 72, &submissions)?.is_empty());
-    assert!(SqliteStore::restore_event_generated_queue(&transaction, "fork", false, 73, &submissions)?.is_empty());
+    assert!(
+        SqliteStore::restore_event_generated_queue(&transaction, "root", true, 72, &submissions)?
+            .is_empty()
+    );
+    assert!(
+        SqliteStore::restore_event_generated_queue(&transaction, "fork", false, 73, &submissions)?
+            .is_empty()
+    );
     let receipt = submissions.prepare_input(
         &crate::provider::ProviderCatalogRequest {
             execution_owner: None,
@@ -53,17 +75,42 @@ fn legacy_generated_continuation_recovers_through_its_original_receipt() -> anyh
     )?;
     receipt.sending(None)?;
     let claimed = InputMessage::restore_prompt(
-        message.clone().into_draft(), 71, None, InputDelivery::Delivering, Some(InputRoute::Turn),
-        Some(receipt.receipt_id().clone()), None,
+        message.clone().into_draft(),
+        71,
+        None,
+        InputDelivery::Delivering,
+        Some(InputRoute::Turn),
+        Some(receipt.receipt_id().clone()),
+        None,
     )?;
-    SqliteStore::save_event_generated_queue(&transaction, root.path(), "root", false, &[claimed], None, &Default::default())?;
-    let uncertain = SqliteStore::restore_event_generated_queue(&transaction, "root", false, 73, &submissions)?;
+    SqliteStore::save_event_generated_queue(
+        &transaction,
+        root.path(),
+        "root",
+        false,
+        &[claimed],
+        None,
+        &Default::default(),
+    )?;
+    let uncertain =
+        SqliteStore::restore_event_generated_queue(&transaction, "root", false, 73, &submissions)?;
     assert_eq!(uncertain[0].delivery(), InputDelivery::Unknown);
     assert_eq!(uncertain[0].submission_id(), Some(receipt.id()));
     receipt.accepted(None)?;
-    assert!(SqliteStore::restore_event_generated_queue(&transaction, "root", false, 74, &submissions)?.is_empty());
-    assert!(SqliteStore::has_event_generated_acceptance(&transaction, "root", &message.id, receipt.receipt_id())?);
-    assert_eq!(SqliteStore::event_generated_admissions(&transaction, "root", false)?.len(), 1);
+    assert!(
+        SqliteStore::restore_event_generated_queue(&transaction, "root", false, 74, &submissions)?
+            .is_empty()
+    );
+    assert!(SqliteStore::has_event_generated_acceptance(
+        &transaction,
+        "root",
+        &message.id,
+        receipt.receipt_id()
+    )?);
+    assert_eq!(
+        SqliteStore::event_generated_admissions(&transaction, "root", false)?.len(),
+        1
+    );
     assert!(recall(&transaction, None, 10)?.is_empty());
     transaction.commit()?;
     Ok(())
@@ -71,15 +118,16 @@ fn legacy_generated_continuation_recovers_through_its_original_receipt() -> anyh
 
 #[test]
 fn retracted_copy_keeps_committed_source_and_only_original_is_recalled() -> anyhow::Result<()> {
-    use std::sync::Arc;
     use crate::input::{InputDelivery, InputDraft, InputMessage, InputPurpose, InputSnapshot};
     use crate::provider::submission::SubmissionStore;
     use crate::storage::SqliteStore;
+    use std::sync::Arc;
 
     let mut connection = database();
     let root = tempfile::tempdir()?;
     let submissions = SubmissionStore::open(
-        root.path(), Arc::new(crate::trace::TraceStore::open(root.path())?),
+        root.path(),
+        Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let message = InputMessage::queued(InputDraft {
         id: "authored".into(),
@@ -92,17 +140,35 @@ fn retracted_copy_keeps_committed_source_and_only_original_is_recalled() -> anyh
     let transaction = connection.transaction()?;
     for (entry, removed) in [
         (message.clone(), Default::default()),
-        (message.retracted_copy("retracted:copy".into()), [message.id.as_str()].into()),
+        (
+            message.retracted_copy("retracted:copy".into()),
+            [message.id.as_str()].into(),
+        ),
     ] {
-        let snapshot = InputSnapshot { messages: vec![entry], ..Default::default() };
-        SqliteStore::save_event_prompt_queue(&transaction, root.path(), "root", &snapshot, &Default::default(), None, &removed)?;
+        let snapshot = InputSnapshot {
+            messages: vec![entry],
+            ..Default::default()
+        };
+        SqliteStore::save_event_prompt_queue(
+            &transaction,
+            root.path(),
+            "root",
+            &snapshot,
+            &Default::default(),
+            None,
+            &removed,
+        )?;
     }
     transaction.commit()?;
     let transaction = connection.transaction()?;
-    let restored = SqliteStore::load_event_prompt_queue(&transaction, root.path(), "root", 91, &submissions)?;
+    let restored =
+        SqliteStore::load_event_prompt_queue(&transaction, root.path(), "root", 91, &submissions)?;
     assert!(restored.suspended);
     assert_eq!(restored.messages.len(), 1);
-    assert_eq!(restored.messages[0].source_prompt(), Some(message.id.as_str()));
+    assert_eq!(
+        restored.messages[0].source_prompt(),
+        Some(message.id.as_str())
+    );
     assert_eq!(restored.messages[0].delivery(), InputDelivery::Failed);
     let entries = recall(&transaction, None, 10)?;
     assert_eq!(entries.len(), 1);
@@ -112,7 +178,8 @@ fn retracted_copy_keeps_committed_source_and_only_original_is_recalled() -> anyh
 }
 
 #[test]
-fn event_attachment_round_trip_shares_bytes_and_recalls_without_opening_them() -> anyhow::Result<()> {
+fn event_attachment_round_trip_shares_bytes_and_recalls_without_opening_them() -> anyhow::Result<()>
+{
     use crate::attachment::{Attachment, PromptDraft};
     use crate::input::{InputDraft, InputMessage, InputPurpose, InputSnapshot};
     use crate::storage::SqliteStore;
@@ -144,40 +211,78 @@ fn event_attachment_round_trip_shares_bytes_and_recalls_without_opening_them() -
         attachments: vec![first_selection, second_selection],
     };
     let resolved = store.resolve_steering_attachments(draft.attachments.clone())?;
-    assert_eq!(resolved[0].prepare(ImageAttachmentDelivery::Inline)?.media_type, "image/png");
+    assert_eq!(
+        resolved[0]
+            .prepare(ImageAttachmentDelivery::Inline)?
+            .media_type,
+        "image/png"
+    );
     let message = InputMessage::queued(InputDraft {
         id: "stable-file-prompt".into(),
         text: draft.text.clone(),
         purpose: InputPurpose::User,
-        attachments: draft.attachments.iter().map(serde_json::to_value).collect::<serde_json::Result<_>>()?,
+        attachments: draft
+            .attachments
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
         config: None,
         intent: InputIntent::Auto,
     });
-    let snapshot = InputSnapshot { messages: vec![message.clone()], ..Default::default() };
+    let snapshot = InputSnapshot {
+        messages: vec![message.clone()],
+        ..Default::default()
+    };
     let transaction = store.connection.transaction()?;
-    SqliteStore::save_event_prompt_queue(&transaction, &root, "first", &snapshot, &Default::default(), None, &Default::default())?;
+    SqliteStore::save_event_prompt_queue(
+        &transaction,
+        &root,
+        "first",
+        &snapshot,
+        &Default::default(),
+        None,
+        &Default::default(),
+    )?;
     let counts: (i64, i64) = transaction.query_row(
         "SELECT (SELECT count(*) FROM artifact), (SELECT count(*) FROM artifact_reference)",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(counts, (1, 2));
     transaction.commit()?;
-    store.record_prompt_history("second", &PromptDraft { text: "/local".into(), attachments: Vec::new() }, 2)?;
+    store.record_prompt_history(
+        "second",
+        &PromptDraft {
+            text: "/local".into(),
+            attachments: Vec::new(),
+        },
+        2,
+    )?;
     std::fs::remove_file(objects.path(first.object_id())?)?;
     let recalled = store.list_prompt_history()?;
     assert_eq!(recalled[0].text, "/local");
     assert_eq!(recalled[1], draft);
-    assert!(SqliteStore::event_prompt_is_replay(&store.connection, &root, "first", &message)?);
-    assert!(resolved[0].prepare(ImageAttachmentDelivery::Inline).is_err());
+    assert!(SqliteStore::event_prompt_is_replay(
+        &store.connection,
+        &root,
+        "first",
+        &message
+    )?);
+    assert!(
+        resolved[0]
+            .prepare(ImageAttachmentDelivery::Inline)
+            .is_err()
+    );
     Ok(())
 }
 
 #[test]
-fn canonical_acceptance_waits_for_consumption_and_reuses_the_native_receipt() -> anyhow::Result<()> {
+fn canonical_acceptance_waits_for_consumption_and_reuses_the_native_receipt() -> anyhow::Result<()>
+{
     use std::sync::Arc;
 
-    use crate::provider::{ProviderCatalogRequest, ProviderInput, ThreadOwner};
     use crate::provider::submission::SubmissionStore;
+    use crate::provider::{ProviderCatalogRequest, ProviderInput, ThreadOwner};
     use crate::storage::SqliteStore;
     use crate::storage::event_store::turn::TurnOwner;
 
@@ -190,8 +295,10 @@ fn canonical_acceptance_waits_for_consumption_and_reuses_the_native_receipt() ->
     let session = SessionId::from("root");
     let exchange = ExchangeId::from("exchange");
     let id = InputId::new("confirmed-input")?;
-    let scope = forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
-    let wrong_turn = forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
+    let scope =
+        forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
+    let wrong_turn =
+        forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
     let receipt = submissions.prepare_input(
         &ProviderCatalogRequest {
             execution_owner: None,
@@ -210,36 +317,76 @@ fn canonical_acceptance_waits_for_consumption_and_reuses_the_native_receipt() ->
     receipt.accepted(None)?;
     let record = receipt.record()?;
     let transaction = connection.transaction()?;
-    let key = PromptKey { session_id: &session, id: &id };
-    let authored = Draft { text: "steering text".into(), attachments: Vec::new() };
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
+    let authored = Draft {
+        text: "steering text".into(),
+        attachments: Vec::new(),
+    };
     key.admit(
-        &transaction, &authored,
-        Some(Admission { intent: InputIntent::Auto, ordinal: 0, submission: &Submission::default(), delivery_attachments: None }),
+        &transaction,
+        &authored,
+        Some(Admission {
+            intent: InputIntent::Auto,
+            ordinal: 0,
+            submission: &Submission::default(),
+            delivery_attachments: None,
+        }),
     )?;
-    key.transition(&transaction, Transition::Send {
-        exchange_id: &exchange,
-        delivery: Delivery { route: InputRoute::Steering, receipt: Some(receipt.receipt_id().clone()) },
-    })?;
+    key.transition(
+        &transaction,
+        Transition::Send {
+            exchange_id: &exchange,
+            delivery: Delivery {
+                route: InputRoute::Steering,
+                receipt: Some(receipt.receipt_id().clone()),
+            },
+        },
+    )?;
     for invocation in [&scope, &wrong_turn] {
-        TurnOwner { session_id: session.as_str(), exchange_id: exchange.as_str(), turn_id: invocation.turn_id.as_str() }
-            .request(&transaction, 1)?;
+        TurnOwner {
+            session_id: session.as_str(),
+            exchange_id: exchange.as_str(),
+            turn_id: invocation.turn_id.as_str(),
+        }
+        .request(&transaction, 1)?;
     }
-    assert!(SqliteStore::retain_event_prompt_acceptance(
-        &transaction, &wrong_turn, &record, &id, true, 2,
-    ).is_err());
+    assert!(
+        SqliteStore::retain_event_prompt_acceptance(
+            &transaction,
+            &wrong_turn,
+            &record,
+            &id,
+            true,
+            2,
+        )
+        .is_err()
+    );
     assert_eq!(key.get(&transaction)?.unwrap().state, State::Sending);
     SqliteStore::retain_event_prompt_acceptance(&transaction, &scope, &record, &id, false, 3)?;
     assert!(SqliteStore::has_event_prompt_acceptance(
-        &transaction, session.as_str(), exchange.as_str(), id.as_str(), receipt.receipt_id(),
+        &transaction,
+        session.as_str(),
+        exchange.as_str(),
+        id.as_str(),
+        receipt.receipt_id(),
     )?);
     assert!(restore_queue(&transaction, &session)?.is_empty());
-    let confirmed_count = || transaction.query_row(
-        "SELECT count(*) FROM session_event WHERE kind = 'steering_confirmed'", [], |row| row.get::<_, i64>(0),
-    );
+    let confirmed_count = || {
+        transaction.query_row(
+            "SELECT count(*) FROM session_event WHERE kind = 'steering_confirmed'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
     assert_eq!(confirmed_count()?, 0);
     assert_eq!(
         SqliteStore::event_prompt_consumption(&transaction, &scope, &id, receipt.receipt_id())?,
-        Some(crate::exchange::InputConsumption::AwaitingConsumption { invocation: scope.clone() }),
+        Some(crate::exchange::InputConsumption::AwaitingConsumption {
+            invocation: scope.clone()
+        }),
     );
     SqliteStore::retain_event_prompt_acceptance(&transaction, &scope, &record, &id, true, 4)?;
     SqliteStore::retain_event_prompt_acceptance(&transaction, &scope, &record, &id, true, 5)?;
@@ -268,17 +415,30 @@ fn indexed_acceptance_commits_prompt_and_child_wait_release_together() -> anyhow
     exchange.commit_question_waits(
         &BTreeSet::from(["answer".into()]),
         50,
-        |staged, clock, previous, blockers| store.save_question_waits(staged, clock, previous, blockers),
+        |staged, clock, previous, blockers| {
+            store.save_question_waits(staged, clock, previous, blockers)
+        },
     )?;
     let prepared = exchange.prepare_accepted_input(
-        &address.scope, "steer".into(), receipt.receipt_id().clone(),
-        InputIntent::user_text("follow up".into()), "follow up".into(),
-        AcceptedInputDelivery::Steering, 60,
+        &address.scope,
+        "steer".into(),
+        receipt.receipt_id().clone(),
+        InputIntent::user_text("follow up".into()),
+        "follow up".into(),
+        AcceptedInputDelivery::Steering,
+        60,
     )?;
     let accept = |store: &mut SqliteStore| {
-        let edit = exchange.accepted_input_source_edit(&prepared).expect("addressed steering edit");
+        let edit = exchange
+            .accepted_input_source_edit(&prepared)
+            .expect("addressed steering edit");
         store.save_addressed_input_acceptance(
-            &exchange, &address.scope, receipt.receipt_id(), prepared.prompt(&exchange), edit, 60,
+            &exchange,
+            &address.scope,
+            receipt.receipt_id(),
+            prepared.prompt(&exchange),
+            edit,
+            60,
         )
     };
     let reopened = crate::storage::test::event_history(directory.path())?;
@@ -287,16 +447,23 @@ fn indexed_acceptance_commits_prompt_and_child_wait_release_together() -> anyhow
          WHEN NEW.kind = 'exchange_wait_changed' AND NEW.item_id = 'agent_wait'
          BEGIN SELECT RAISE(ABORT,'child wait release refused'); END;",
     )?;
-    let error = accept(&mut store).expect_err("a refused child wait release must reject acceptance");
+    let error =
+        accept(&mut store).expect_err("a refused child wait release must reject acceptance");
     assert!(format!("{error:#}").contains("child wait release refused"));
-    let before = reopened.load_exchange(&exchange.id)?.expect("exchange still waiting");
+    let before = reopened
+        .load_exchange(&exchange.id)?
+        .expect("exchange still waiting");
     assert!(before.metrics.waiting_for_agent());
     assert!(before.metrics.awaiting_answer());
     assert!(!reopened.has_durable_input_acceptance(&exchange, "steer", receipt.receipt_id())?);
 
-    store.connection().execute_batch("DROP TRIGGER refuse_child_wait_release")?;
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER refuse_child_wait_release")?;
     accept(&mut store)?;
-    let retained = reopened.load_exchange(&exchange.id)?.expect("exchange after acceptance");
+    let retained = reopened
+        .load_exchange(&exchange.id)?
+        .expect("exchange after acceptance");
     assert!(!retained.metrics.waiting_for_agent());
     assert!(retained.metrics.awaiting_answer());
     assert!(reopened.has_durable_input_acceptance(&exchange, "steer", receipt.receipt_id())?);
@@ -335,7 +502,10 @@ fn indexed_steering_echo_keeps_native_turn_evidence() -> anyhow::Result<()> {
         .expect("native echo reserves a source position");
     assert!(!exchange.displays_node(anchor));
     let reopened = crate::storage::test::event_history(directory.path())?;
-    let native_edit = observed.message.as_ref().zip(observed.native_input.as_ref());
+    let native_edit = observed
+        .message
+        .as_ref()
+        .zip(observed.native_input.as_ref());
     store.connection().execute_batch(
         "CREATE TEMP TRIGGER refuse_native_slot BEFORE INSERT ON session_event
          WHEN NEW.kind = 'steering_source_slot'
@@ -350,7 +520,9 @@ fn indexed_steering_echo_keeps_native_turn_evidence() -> anyhow::Result<()> {
         .expect("exchange before native evidence");
     assert!(unchanged.turn[0].provider_message(&item_id).is_none());
     assert_eq!(unchanged.source_node_count(), 0);
-    store.connection().execute_batch("DROP TRIGGER refuse_native_slot")?;
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER refuse_native_slot")?;
     assert!(store.save_addressed_native_input(&exchange, native_edit)?);
     let retained = reopened
         .load_exchange(&exchange.id)?
@@ -412,7 +584,10 @@ fn indexed_steering_echo_keeps_native_turn_evidence() -> anyhow::Result<()> {
         42,
         Vec::new(),
     )?;
-    let completion_edit = completed.message.as_ref().zip(completed.native_input.as_ref());
+    let completion_edit = completed
+        .message
+        .as_ref()
+        .zip(completed.native_input.as_ref());
     store.connection().execute_batch(
         "CREATE TEMP TRIGGER refuse_steering_confirmation BEFORE INSERT ON session_event
          WHEN NEW.kind = 'steering_confirmed'
@@ -431,7 +606,9 @@ fn indexed_steering_echo_keeps_native_turn_evidence() -> anyhow::Result<()> {
     assert_eq!(message.text(), "follow up λ");
     assert_ne!(message.state(), crate::turn::MessageState::Completed);
     assert!(!reopened.has_durable_input_acceptance(&exchange, "steer", receipt.receipt_id())?);
-    store.connection().execute_batch("DROP TRIGGER refuse_steering_confirmation")?;
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER refuse_steering_confirmation")?;
     assert!(store.save_addressed_native_input(&exchange, completion_edit)?);
     let retained = reopened
         .load_exchange(&exchange.id)?
@@ -457,7 +634,9 @@ fn indexed_steering_echo_keeps_native_turn_evidence() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn indexed_steering(root: &std::path::Path) -> anyhow::Result<(
+fn indexed_steering(
+    root: &std::path::Path,
+) -> anyhow::Result<(
     crate::storage::SqliteStore,
     crate::exchange::Exchange,
     crate::provider::TurnAddress,
@@ -481,8 +660,10 @@ fn indexed_steering(root: &std::path::Path) -> anyhow::Result<(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(30)),
     };
-    let start = exchange.observe_provider_evidence(&address.scope.clone().into(), &event, 30, Vec::new())?
-        .turn_start.expect("admitted native start");
+    let start = exchange
+        .observe_provider_evidence(&address.scope.clone().into(), &event, 30, Vec::new())?
+        .turn_start
+        .expect("admitted native start");
     assert!(store.save_native_turn_start(&exchange, &start)?);
 
     let submissions = SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))?;
@@ -501,16 +682,33 @@ fn indexed_steering(root: &std::path::Path) -> anyhow::Result<(
     )?;
     receipt.bind_steering_scope(receipt.record()?.attempt_id, address.scope.clone())?;
     let transaction = store.connection.transaction()?;
-    let key = PromptKey { session_id: &SessionId::from("session"), id: &InputId::new("steer")? };
+    let key = PromptKey {
+        session_id: &SessionId::from("session"),
+        id: &InputId::new("steer")?,
+    };
     key.admit(
         &transaction,
-        &Draft { text: "follow up".into(), attachments: Vec::new() },
-        Some(Admission { intent: InputIntent::Auto, ordinal: 0, submission: &Submission::default(), delivery_attachments: None }),
+        &Draft {
+            text: "follow up".into(),
+            attachments: Vec::new(),
+        },
+        Some(Admission {
+            intent: InputIntent::Auto,
+            ordinal: 0,
+            submission: &Submission::default(),
+            delivery_attachments: None,
+        }),
     )?;
-    key.transition(&transaction, Transition::Send {
-        exchange_id: &address.scope.exchange_id,
-        delivery: Delivery { route: InputRoute::Steering, receipt: Some(receipt.receipt_id().clone()) },
-    })?;
+    key.transition(
+        &transaction,
+        Transition::Send {
+            exchange_id: &address.scope.exchange_id,
+            delivery: Delivery {
+                route: InputRoute::Steering,
+                receipt: Some(receipt.receipt_id().clone()),
+            },
+        },
+    )?;
     transaction.commit()?;
     receipt.sending(None)?;
     receipt.accepted(None)?;
@@ -538,9 +736,15 @@ fn indexed_recovery_settles_steering_before_finalization() -> anyhow::Result<()>
             40,
         )?;
         store.save_indexed_input_acceptance(
-            &exchange, &address.scope, receipt.receipt_id(), prepared.prompt(&exchange), 40,
+            &exchange,
+            &address.scope,
+            receipt.receipt_id(),
+            prepared.prompt(&exchange),
+            40,
         )?;
-        let before = store.load_exchange(&exchange.id)?.expect("accepted steer owner");
+        let before = store
+            .load_exchange(&exchange.id)?
+            .expect("accepted steer owner");
         assert_eq!(before.awaiting_inputs().count(), 1);
         if waiting {
             let transaction = store.connection.transaction()?;
@@ -555,7 +759,10 @@ fn indexed_recovery_settles_steering_before_finalization() -> anyhow::Result<()>
                     requirement: QuestionRequirement::Required,
                     delivery: QuestionDelivery::Message,
                     content: QuestionContent {
-                        revision: 1, header: "Scope".into(), question: "Which part?".into(), options: Vec::new(),
+                        revision: 1,
+                        header: "Scope".into(),
+                        question: "Which part?".into(),
+                        options: Vec::new(),
                     },
                 },
                 41,
@@ -565,8 +772,14 @@ fn indexed_recovery_settles_steering_before_finalization() -> anyhow::Result<()>
 
         for _ in 0..2 {
             store.interrupt_detached_execution(&exchange.session_id)?;
-            let recovered = store.load_exchange(&exchange.id)?.expect("recovered steer owner");
-            let state = if waiting { ExchangeState::Running } else { ExchangeState::Finalizing };
+            let recovered = store
+                .load_exchange(&exchange.id)?
+                .expect("recovered steer owner");
+            let state = if waiting {
+                ExchangeState::Running
+            } else {
+                ExchangeState::Finalizing
+            };
             assert_eq!(recovered.state(), state);
             assert_eq!(recovered.awaiting_input(), waiting);
             assert_eq!(recovered.awaiting_inputs().count(), 0);
@@ -587,8 +800,8 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
     use std::sync::Arc;
 
     use crate::exchange::{ExchangeState, InputConsumption};
-    use crate::provider::{ProviderCatalogRequest, ProviderInput, ThreadOwner};
     use crate::provider::submission::SubmissionStore;
+    use crate::provider::{ProviderCatalogRequest, ProviderInput, ThreadOwner};
     use crate::storage::SqliteStore;
     use crate::storage::event_store::{
         exchange::{ExchangeOwner, Opening, OpeningInput, OpeningText, hydrate},
@@ -598,12 +811,14 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
 
     let root = tempfile::tempdir()?;
     let submissions = SubmissionStore::open(
-        root.path(), Arc::new(crate::trace::TraceStore::open(root.path())?),
+        root.path(),
+        Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let session = SessionId::from("root");
     let exchange = ExchangeId::from("accepted-work");
     let id = InputId::new("accepted-steer")?;
-    let scope = forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
+    let scope =
+        forge_provider_api::InvocationScope::new(ThreadOwner::root("root"), exchange.clone());
     let text = "Keep the steer the provider accepted";
     let receipt = submissions.prepare_input(
         &ProviderCatalogRequest {
@@ -621,56 +836,95 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
     receipt.bind_steering_scope(receipt.record()?.attempt_id, scope.clone())?;
     let mut connection = database();
     let transaction = connection.transaction()?;
-    let opening = ExchangeOwner { session_id: session.as_str(), exchange_id: exchange.as_str() }
-        .open_with_prompt(&transaction, 1, &Opening {
+    let opening = ExchangeOwner {
+        session_id: session.as_str(),
+        exchange_id: exchange.as_str(),
+    }
+    .open_with_prompt(
+        &transaction,
+        1,
+        &Opening {
             ordinal: 1,
             state: ExchangeState::Running,
             prompt_id: None,
             approval_mode: None,
             access_label: None,
             input: OpeningInput::UserText,
-        }, Some(OpeningText::Dispatched("Open the turn")))?;
+        },
+        Some(OpeningText::Dispatched("Open the turn")),
+    )?;
     let turn = TurnOwner {
         session_id: session.as_str(),
         exchange_id: exchange.as_str(),
         turn_id: scope.turn_id.as_str(),
     };
     turn.request(&transaction, 2)?;
-    turn.observe_timing(&transaction, 3, TurnTiming {
-        native_started_at_ms: Some(3),
-        observed_duration_ms: None,
-        access_label: None,
-    })?;
-    let key = PromptKey { session_id: &session, id: &id };
-    key.admit(
-        &transaction, &Draft { text: text.into(), attachments: Vec::new() },
-        Some(Admission { intent: InputIntent::Auto, ordinal: 0, submission: &Submission::default(), delivery_attachments: None }),
+    turn.observe_timing(
+        &transaction,
+        3,
+        TurnTiming {
+            native_started_at_ms: Some(3),
+            observed_duration_ms: None,
+            access_label: None,
+        },
     )?;
-    key.transition(&transaction, Transition::Send {
-        exchange_id: &exchange,
-        delivery: Delivery { route: InputRoute::Steering, receipt: Some(receipt.receipt_id().clone()) },
-    })?;
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
+    key.admit(
+        &transaction,
+        &Draft {
+            text: text.into(),
+            attachments: Vec::new(),
+        },
+        Some(Admission {
+            intent: InputIntent::Auto,
+            ordinal: 0,
+            submission: &Submission::default(),
+            delivery_attachments: None,
+        }),
+    )?;
+    key.transition(
+        &transaction,
+        Transition::Send {
+            exchange_id: &exchange,
+            delivery: Delivery {
+                route: InputRoute::Steering,
+                receipt: Some(receipt.receipt_id().clone()),
+            },
+        },
+    )?;
     transaction.commit()?;
     receipt.sending(None)?;
     receipt.accepted(None)?;
 
     let transaction = connection.transaction()?;
-    turn.finish(&transaction, 4, &TurnFinish {
-        outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
-        checkpoint_id: None,
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: Some(InterruptionCause::OwnerLost),
-    })?;
+    turn.finish(
+        &transaction,
+        4,
+        &TurnFinish {
+            outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
+            checkpoint_id: None,
+            observed_duration_ms: None,
+            reported_duration_ms: None,
+            cause: Some(InterruptionCause::OwnerLost),
+        },
+    )?;
     let restored = SqliteStore::load_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), 17, &submissions,
+        &transaction,
+        root.path(),
+        session.as_str(),
+        17,
+        &submissions,
     )?;
     assert!(restored.messages.is_empty());
     assert_eq!(key.get(&transaction)?.unwrap().state, State::Accepted);
     transaction.commit()?;
 
     let reopened = hydrate::load(&connection, exchange.as_str(), None, true)?.unwrap();
-    let steers: Vec<_> = reopened.input_nodes()
+    let steers: Vec<_> = reopened
+        .input_nodes()
         .filter(|input| input.submission_id.as_ref() == Some(receipt.receipt_id()))
         .collect();
     let [steer] = steers.as_slice() else {
@@ -685,17 +939,30 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
         anyhow::bail!("the indexed transcript should display one unconfirmed steer");
     };
     assert_eq!(visible.introduction.kind, EventKind::SteeringUnconfirmed);
-    assert_eq!(visible.introduction.stream_id.as_deref(),
-        Some(key.get(&connection)?.unwrap().body_stream_id.as_str()));
+    assert_eq!(
+        visible.introduction.stream_id.as_deref(),
+        Some(key.get(&connection)?.unwrap().body_stream_id.as_str())
+    );
     let visible_at = visible.introduction.event_id;
     let transaction = connection.transaction()?;
-    transaction.execute("UPDATE session SET fork_event_id = ?1 WHERE id = 'fork'", [visible_at])?;
+    transaction.execute(
+        "UPDATE session SET fork_event_id = ?1 WHERE id = 'fork'",
+        [visible_at],
+    )?;
     SqliteStore::retain_event_prompt_acceptance(
-        &transaction, &scope, &receipt.record()?, &id, true, 5,
+        &transaction,
+        &scope,
+        &receipt.record()?,
+        &id,
+        true,
+        5,
     )?;
     transaction.commit()?;
 
-    for (viewer, expected) in [("root", EventKind::SteeringConfirmed), ("fork", EventKind::SteeringUnconfirmed)] {
+    for (viewer, expected) in [
+        ("root", EventKind::SteeringConfirmed),
+        ("fork", EventKind::SteeringUnconfirmed),
+    ] {
         let page = transcript::exchange_page(&connection, viewer, opening, None, 5)?;
         let [visible] = page.display.entries.as_slice() else {
             anyhow::bail!("a viewer should display the receipt once");
@@ -707,10 +974,12 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
 
 #[test]
 fn prepared_prompt_receipt_keeps_the_prompt_queued_until_turn_admission() -> anyhow::Result<()> {
-    use std::sync::Arc;
-    use crate::input::{InputDelivery, InputDraft, InputMessage, InputPurpose, InputRoute, InputSnapshot};
+    use crate::input::{
+        InputDelivery, InputDraft, InputMessage, InputPurpose, InputRoute, InputSnapshot,
+    };
     use crate::provider::{ProviderCatalogRequest, ProviderInput, submission::SubmissionStore};
     use crate::storage::SqliteStore;
+    use std::sync::Arc;
 
     let root = tempfile::tempdir()?;
     let submissions = SubmissionStore::open(
@@ -747,16 +1016,36 @@ fn prepared_prompt_receipt_keeps_the_prompt_queued_until_turn_admission() -> any
         ..Default::default()
     };
     SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
+        &transaction,
+        root.path(),
+        session.as_str(),
+        &snapshot,
+        &Default::default(),
+        None,
+        &Default::default(),
     )?;
     snapshot.messages[0] = InputMessage::restore_prompt(
-        draft, 1, None, InputDelivery::Delivering, Some(InputRoute::Turn),
-        Some(receipt.receipt_id().clone()), None,
+        draft,
+        1,
+        None,
+        InputDelivery::Delivering,
+        Some(InputRoute::Turn),
+        Some(receipt.receipt_id().clone()),
+        None,
     )?;
     SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
+        &transaction,
+        root.path(),
+        session.as_str(),
+        &snapshot,
+        &Default::default(),
+        None,
+        &Default::default(),
     )?;
-    let key = PromptKey { session_id: &session, id: &id };
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
     let saved = key.get(&transaction)?.expect("authored prompt is retained");
     assert_eq!(saved.state, State::Queued);
     assert!(saved.exchange_id.is_none());
@@ -764,9 +1053,20 @@ fn prepared_prompt_receipt_keeps_the_prompt_queued_until_turn_admission() -> any
 
     receipt.sending(None)?;
     let error = SqliteStore::save_event_prompt_queue(
-        &transaction, root.path(), session.as_str(), &snapshot, &Default::default(), None, &Default::default(),
-    ).expect_err("a dispatched prompt requires an exchange");
-    assert!(error.to_string().contains("dispatched prompt requires an exchange"));
+        &transaction,
+        root.path(),
+        session.as_str(),
+        &snapshot,
+        &Default::default(),
+        None,
+        &Default::default(),
+    )
+    .expect_err("a dispatched prompt requires an exchange");
+    assert!(
+        error
+            .to_string()
+            .contains("dispatched prompt requires an exchange")
+    );
     transaction.commit()?;
     Ok(())
 }
@@ -787,19 +1087,56 @@ fn live_prompt_adapter_round_trips_queue_and_admission_on_event_schema() -> anyh
         config: None,
         intent: InputIntent::Auto,
     });
-    let mut snapshot = InputSnapshot { messages: vec![message.clone()], ..Default::default() };
+    let mut snapshot = InputSnapshot {
+        messages: vec![message.clone()],
+        ..Default::default()
+    };
     let root = std::path::Path::new(".");
     let transaction = connection.transaction()?;
-    assert!(!SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message)?);
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None, &Default::default())?;
-    assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message)?);
+    assert!(!SqliteStore::event_prompt_is_replay(
+        &transaction,
+        root,
+        "root",
+        &message
+    )?);
+    SqliteStore::save_event_prompt_queue(
+        &transaction,
+        root,
+        "root",
+        &snapshot,
+        &Default::default(),
+        None,
+        &Default::default(),
+    )?;
+    assert!(SqliteStore::event_prompt_is_replay(
+        &transaction,
+        root,
+        "root",
+        &message
+    )?);
     assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "fork", &message).is_err());
     message.text = "edited".into();
     snapshot.messages[0] = message.clone();
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &["live-prompt"].into_iter().collect(), None, &Default::default())?;
+    SqliteStore::save_event_prompt_queue(
+        &transaction,
+        root,
+        "root",
+        &snapshot,
+        &["live-prompt"].into_iter().collect(),
+        None,
+        &Default::default(),
+    )?;
     assert!(SqliteStore::event_prompt_is_replay(&transaction, root, "root", &message).is_err());
     snapshot.messages.clear();
-    SqliteStore::save_event_prompt_queue(&transaction, root, "root", &snapshot, &Default::default(), None, &["live-prompt"].into_iter().collect())?;
+    SqliteStore::save_event_prompt_queue(
+        &transaction,
+        root,
+        "root",
+        &snapshot,
+        &Default::default(),
+        None,
+        &["live-prompt"].into_iter().collect(),
+    )?;
     assert!(restore_queue(&transaction, &SessionId::from("root"))?.is_empty());
     let entries = recall(&transaction, None, 10)?;
     assert_eq!(entries[0].draft(&transaction)?.text, "original");
@@ -809,12 +1146,12 @@ fn live_prompt_adapter_round_trips_queue_and_admission_on_event_schema() -> anyh
 
 #[test]
 fn queue_bridge_restores_local_edits_and_fresh_owner_controls() -> anyhow::Result<()> {
-    use std::sync::Arc;
+    use super::queue::{AdmissionResult, PromptQueue};
     use crate::attachment::{AttachmentSelection, PromptDraft};
     use crate::input::{InputDelivery, InputDraft, InputMessage, InputPurpose};
     use crate::provider::submission::SubmissionStore;
     use crate::trace::TraceStore;
-    use super::queue::{AdmissionResult, PromptQueue};
+    use std::sync::Arc;
 
     let root = tempfile::tempdir()?;
     let submissions = SubmissionStore::open(root.path(), Arc::new(TraceStore::open(root.path())?))?;
@@ -846,16 +1183,32 @@ fn queue_bridge_restores_local_edits_and_fresh_owner_controls() -> anyhow::Resul
         Ok((selection.into(), "text/plain".into()))
     };
     let transaction = connection.transaction()?;
-    let queue = PromptQueue { connection: &transaction, session_id: &session };
-    let fork_queue = PromptQueue { connection: &transaction, session_id: &fork };
-    assert_eq!(queue.admit(&message, Some(&authored), 5, register)?, AdmissionResult::Inserted);
-    assert_eq!(queue.admit(&message, Some(&authored), 8, register)?, AdmissionResult::Existing);
+    let queue = PromptQueue {
+        connection: &transaction,
+        session_id: &session,
+    };
+    let fork_queue = PromptQueue {
+        connection: &transaction,
+        session_id: &fork,
+    };
+    assert_eq!(
+        queue.admit(&message, Some(&authored), 5, register)?,
+        AdmissionResult::Inserted
+    );
+    assert_eq!(
+        queue.admit(&message, Some(&authored), 8, register)?,
+        AdmissionResult::Existing
+    );
     message.text = "[file] edited".into();
     queue.edit(&message, register)?;
-    fork_queue.remember(&InputId::new("local-command")?, &PromptDraft {
-        text: "/local".into(),
-        attachments: Vec::new(),
-    }, register)?;
+    fork_queue.remember(
+        &InputId::new("local-command")?,
+        &PromptDraft {
+            text: "/local".into(),
+            attachments: Vec::new(),
+        },
+        register,
+    )?;
     let restored = queue.restore(&submissions, 42, project, |_| unreachable!())?;
     assert!(restored.suspended);
     assert_eq!(restored.control_revision, 42);
@@ -869,7 +1222,11 @@ fn queue_bridge_restores_local_edits_and_fresh_owner_controls() -> anyhow::Resul
     assert_eq!(restored.attachments, message.attachments);
     assert_eq!(restored.config, message.config);
     assert_eq!(restored.delivery(), InputDelivery::Queued);
-    assert!(!fork_queue.restore(&submissions, 70, project, |_| unreachable!())?.suspended);
+    assert!(
+        !fork_queue
+            .restore(&submissions, 70, project, |_| unreachable!())?
+            .suspended
+    );
     let drafts = queue::recall(&transaction, None, 10, project)?;
     assert_eq!(drafts[0].1.text, "/local");
     assert_eq!(drafts[1].1, authored);
@@ -893,15 +1250,27 @@ fn queue_bridge_restores_local_edits_and_fresh_owner_controls() -> anyhow::Resul
     let id = InputId::new(&message.id)?;
     let exchange_id = ExchangeId::from("exchange");
     let transaction = connection.transaction()?;
-    let key = PromptKey { session_id: &session, id: &id };
-    key.transition(&transaction, Transition::Send {
-        exchange_id: &exchange_id,
-        delivery: Delivery { route: InputRoute::Turn, receipt: Some(receipt.receipt_id().clone()) },
-    })?;
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
+    key.transition(
+        &transaction,
+        Transition::Send {
+            exchange_id: &exchange_id,
+            delivery: Delivery {
+                route: InputRoute::Turn,
+                receipt: Some(receipt.receipt_id().clone()),
+            },
+        },
+    )?;
     transaction.commit()?;
 
     let transaction = connection.transaction()?;
-    let queue = PromptQueue { connection: &transaction, session_id: &session };
+    let queue = PromptQueue {
+        connection: &transaction,
+        session_id: &session,
+    };
     let pending = queue.restore(&submissions, 43, project, |_| unreachable!())?;
     assert_eq!(pending.messages[0].delivery(), InputDelivery::Unknown);
     assert_eq!(pending.messages[0].submission_id(), Some(receipt.id()));
@@ -909,13 +1278,25 @@ fn queue_bridge_restores_local_edits_and_fresh_owner_controls() -> anyhow::Resul
 
     receipt.accepted(None)?;
     let transaction = connection.transaction()?;
-    let queue = PromptQueue { connection: &transaction, session_id: &session };
-    assert!(queue.restore(&submissions, 44, project, |_| anyhow::bail!("exchange write failed")).is_err());
+    let queue = PromptQueue {
+        connection: &transaction,
+        session_id: &session,
+    };
+    assert!(
+        queue
+            .restore(&submissions, 44, project, |_| anyhow::bail!(
+                "exchange write failed"
+            ))
+            .is_err()
+    );
     assert_eq!(key.get(&transaction)?.unwrap().state, State::Sending);
     transaction.rollback()?;
 
     let transaction = connection.transaction()?;
-    let queue = PromptQueue { connection: &transaction, session_id: &session };
+    let queue = PromptQueue {
+        connection: &transaction,
+        session_id: &session,
+    };
     let settled = queue.restore(&submissions, 45, project, |accepted| {
         assert_eq!(accepted.input_id, &id);
         assert_eq!(accepted.exchange_id, &exchange_id);
@@ -936,25 +1317,45 @@ fn exact_retry_reuses_the_prompt_after_edit_acceptance_and_removal() {
     let exchange = ExchangeId::from("exchange");
     let id = InputId::new("prompt").unwrap();
     let removed_id = InputId::new("removed").unwrap();
-    let key = PromptKey { session_id: &session, id: &id };
-    let removed = PromptKey { session_id: &session, id: &removed_id };
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
+    let removed = PromptKey {
+        session_id: &session,
+        id: &removed_id,
+    };
     let authored = draft("see [file]", "original");
     let edited = draft("try [file]", "replacement");
     let input = Submission::default();
-    let admission = || Some(Admission { intent: InputIntent::Auto, ordinal: 4, submission: &input, delivery_attachments: None });
+    let admission = || {
+        Some(Admission {
+            intent: InputIntent::Auto,
+            ordinal: 4,
+            submission: &input,
+            delivery_attachments: None,
+        })
+    };
 
     {
         let transaction = connection.transaction().unwrap();
         assert!(matches!(
             key.admit(&transaction, &authored, admission()).unwrap(),
-            AdmissionOutcome::Inserted(Prompt { state: State::Queued, .. })
+            AdmissionOutcome::Inserted(Prompt {
+                state: State::Queued,
+                ..
+            })
         ));
         assert!(matches!(
             key.admit(&transaction, &authored, admission()).unwrap(),
-            AdmissionOutcome::Replayed(Prompt { state: State::Queued, .. })
+            AdmissionOutcome::Replayed(Prompt {
+                state: State::Queued,
+                ..
+            })
         ));
         key.edit(&transaction, &edited, input.clone()).unwrap();
-        let AdmissionOutcome::Replayed(prompt) = key.admit(&transaction, &authored, admission()).unwrap()
+        let AdmissionOutcome::Replayed(prompt) =
+            key.admit(&transaction, &authored, admission()).unwrap()
         else {
             panic!("retry created a second prompt");
         };
@@ -967,26 +1368,45 @@ fn exact_retry_reuses_the_prompt_after_edit_acceptance_and_removal() {
             &transaction,
             Transition::Send {
                 exchange_id: &exchange,
-                delivery: Delivery { route: InputRoute::Turn, receipt: Some(receipt.clone()) },
+                delivery: Delivery {
+                    route: InputRoute::Turn,
+                    receipt: Some(receipt.clone()),
+                },
             },
-        ).unwrap();
+        )
+        .unwrap();
         key.transition(
             &transaction,
-            Transition::Accept { exchange_id: &exchange, route: InputRoute::Turn, receipt: receipt.clone() },
-        ).unwrap();
+            Transition::Accept {
+                exchange_id: &exchange,
+                route: InputRoute::Turn,
+                receipt: receipt.clone(),
+            },
+        )
+        .unwrap();
         key.transition(
             &transaction,
-            Transition::Accept { exchange_id: &exchange, route: InputRoute::Turn, receipt },
-        ).unwrap();
+            Transition::Accept {
+                exchange_id: &exchange,
+                route: InputRoute::Turn,
+                receipt,
+            },
+        )
+        .unwrap();
         removed.admit(&transaction, &authored, admission()).unwrap();
-        removed.transition(&transaction, Transition::Remove).unwrap();
-        removed.transition(&transaction, Transition::Remove).unwrap();
+        removed
+            .transition(&transaction, Transition::Remove)
+            .unwrap();
+        removed
+            .transition(&transaction, Transition::Remove)
+            .unwrap();
         transaction.commit().unwrap();
     }
 
     let transaction = connection.transaction().unwrap();
     for (key, expected) in [(key, State::Accepted), (removed, State::Removed)] {
-        let AdmissionOutcome::Replayed(prompt) = key.admit(&transaction, &authored, admission()).unwrap()
+        let AdmissionOutcome::Replayed(prompt) =
+            key.admit(&transaction, &authored, admission()).unwrap()
         else {
             panic!("settled prompt was admitted again");
         };
@@ -996,11 +1416,13 @@ fn exact_retry_reuses_the_prompt_after_edit_acceptance_and_removal() {
     }
     assert!(restore_queue(&transaction, &session).unwrap().is_empty());
     assert_eq!(recall(&transaction, None, 10).unwrap().len(), 2);
-    let refs = transaction.query_row(
-        "SELECT COUNT(*) FROM artifact_reference WHERE owner_kind = 'prompt'",
-        [],
-        |row| row.get::<_, i64>(0),
-    ).unwrap();
+    let refs = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM artifact_reference WHERE owner_kind = 'prompt'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     assert_eq!(refs, 3);
 }
 
@@ -1016,40 +1438,83 @@ fn restore_uses_session_and_queue_order_while_recall_uses_global_insertion_order
     let other = InputId::new("a-fork").unwrap();
     let local = InputId::new("local").unwrap();
     let input = Submission::default();
-    let admission = |ordinal| Some(Admission { intent: InputIntent::Queue, ordinal, submission: &input, delivery_attachments: None });
+    let admission = |ordinal| {
+        Some(Admission {
+            intent: InputIntent::Queue,
+            ordinal,
+            submission: &input,
+            delivery_attachments: None,
+        })
+    };
     let draft = draft("same [file]", "original");
-    let first_key = PromptKey { session_id: &root, id: &first };
-    let second_key = PromptKey { session_id: &root, id: &second };
-    let third_key = PromptKey { session_id: &root, id: &third };
-    let fork_key = PromptKey { session_id: &fork, id: &other };
-    let recall_key = PromptKey { session_id: &root, id: &local };
+    let first_key = PromptKey {
+        session_id: &root,
+        id: &first,
+    };
+    let second_key = PromptKey {
+        session_id: &root,
+        id: &second,
+    };
+    let third_key = PromptKey {
+        session_id: &root,
+        id: &third,
+    };
+    let fork_key = PromptKey {
+        session_id: &fork,
+        id: &other,
+    };
+    let recall_key = PromptKey {
+        session_id: &root,
+        id: &local,
+    };
     {
         let transaction = connection.transaction().unwrap();
         first_key.admit(&transaction, &draft, admission(0)).unwrap();
-        second_key.admit(&transaction, &draft, admission(1)).unwrap();
+        second_key
+            .admit(&transaction, &draft, admission(1))
+            .unwrap();
         third_key.admit(&transaction, &draft, admission(2)).unwrap();
         fork_key.admit(&transaction, &draft, admission(0)).unwrap();
         recall_key.admit(&transaction, &draft, None).unwrap();
         first_key.set_ordinal(&transaction, 3).unwrap();
-        second_key.transition(&transaction, Transition::Fail("delivery failed".into())).unwrap();
-        third_key.transition(
-            &transaction,
-            Transition::Send {
-                exchange_id: &exchange,
-                delivery: Delivery { route: InputRoute::Turn, receipt: None },
-            },
-        ).unwrap();
+        second_key
+            .transition(&transaction, Transition::Fail("delivery failed".into()))
+            .unwrap();
+        third_key
+            .transition(
+                &transaction,
+                Transition::Send {
+                    exchange_id: &exchange,
+                    delivery: Delivery {
+                        route: InputRoute::Turn,
+                        receipt: None,
+                    },
+                },
+            )
+            .unwrap();
         transaction.commit().unwrap();
     }
 
     let transaction = connection.transaction().unwrap();
-    let foreign = PromptKey { session_id: &fork, id: &first };
+    let foreign = PromptKey {
+        session_id: &fork,
+        id: &first,
+    };
     assert!(foreign.admit(&transaction, &draft, admission(3)).is_err());
     assert!(foreign.get(&transaction).unwrap().is_none());
     assert!(foreign.set_ordinal(&transaction, 7).is_err());
     let restored = restore_queue(&transaction, &root).unwrap();
-    assert_eq!(restored.iter().map(|prompt| (&prompt.id, prompt.state)).collect::<Vec<_>>(),
-        [(&second, State::Failed), (&third, State::Sending), (&first, State::Queued)]);
+    assert_eq!(
+        restored
+            .iter()
+            .map(|prompt| (&prompt.id, prompt.state))
+            .collect::<Vec<_>>(),
+        [
+            (&second, State::Failed),
+            (&third, State::Sending),
+            (&first, State::Queued)
+        ]
+    );
     assert_eq!(restored[0].failure(), Some("delivery failed"));
     assert_eq!(restored[1].exchange_id.as_ref(), Some(&exchange));
     assert_eq!(restored[1].delivery().unwrap().route, InputRoute::Turn);
@@ -1059,12 +1524,18 @@ fn restore_uses_session_and_queue_order_while_recall_uses_global_insertion_order
 
     let page = recall(&transaction, None, 2).unwrap();
     assert_eq!(page[0].id, local);
-    assert_eq!(recall_key.get(&transaction).unwrap().unwrap().state, State::RecallOnly);
+    assert_eq!(
+        recall_key.get(&transaction).unwrap().unwrap().state,
+        State::RecallOnly
+    );
     assert_eq!(page[0].draft(&transaction).unwrap(), draft);
     assert_eq!(page[1].id, other);
     assert_eq!(page[1].session_id, fork);
     let page = recall(&transaction, Some(page[1].recall_order), 10).unwrap();
-    assert_eq!(page.iter().map(|prompt| &prompt.id).collect::<Vec<_>>(), [&third, &second, &first]);
+    assert_eq!(
+        page.iter().map(|prompt| &prompt.id).collect::<Vec<_>>(),
+        [&third, &second, &first]
+    );
 }
 
 #[test]
@@ -1072,9 +1543,14 @@ fn failed_attachment_write_rolls_back_the_prompt_and_its_body() {
     let mut connection = database();
     let session = SessionId::from("root");
     let id = InputId::new("atomic").unwrap();
-    let key = PromptKey { session_id: &session, id: &id };
+    let key = PromptKey {
+        session_id: &session,
+        id: &id,
+    };
     let mut invalid = draft("save [file]", "original");
-    invalid.attachments.extend(draft("save [file]", "missing").attachments);
+    invalid
+        .attachments
+        .extend(draft("save [file]", "missing").attachments);
     assert!(key.admit(&connection, &invalid, None).is_err());
     assert!(key.get(&connection).unwrap().is_none());
     {
@@ -1087,21 +1563,31 @@ fn failed_attachment_write_rolls_back_the_prompt_and_its_body() {
     }
     let transaction = connection.transaction().unwrap();
     assert!(recall(&transaction, None, 10).unwrap().is_empty());
-    let count = transaction.query_row(
-        "SELECT (SELECT COUNT(*) FROM content_chunk) +
+    let count = transaction
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM content_chunk) +
                 (SELECT COUNT(*) FROM artifact_reference)",
-        [],
-        |row| row.get::<_, i64>(0),
-    ).unwrap();
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     assert_eq!(count, 0);
     let valid = draft("retry [file]", "original");
-    assert!(matches!(key.admit(&transaction, &valid, None).unwrap(), AdmissionOutcome::Inserted(_)));
-    assert!(matches!(key.admit(&transaction, &valid, None).unwrap(), AdmissionOutcome::Replayed(_)));
+    assert!(matches!(
+        key.admit(&transaction, &valid, None).unwrap(),
+        AdmissionOutcome::Inserted(_)
+    ));
+    assert!(matches!(
+        key.admit(&transaction, &valid, None).unwrap(),
+        AdmissionOutcome::Replayed(_)
+    ));
 }
 
 fn database() -> Connection {
     let mut connection = Connection::open_in_memory().unwrap();
-    connection.pragma_update(None, "foreign_keys", true).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
     schema::initialize(&mut connection, 1).unwrap();
     connection.execute_batch(
         "INSERT INTO session (

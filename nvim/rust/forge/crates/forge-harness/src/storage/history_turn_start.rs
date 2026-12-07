@@ -25,7 +25,8 @@ impl SqliteStore {
         exchange: &Exchange,
         start: &NativeTurnStart,
     ) -> Result<bool> {
-        self.commit_native_turn_start(exchange, start, false, None).map(|(saved, ..)| saved)
+        self.commit_native_turn_start(exchange, start, false, None)
+            .map(|(saved, ..)| saved)
     }
 
     /// Commit root start and its carried input rows before updating the live exchange.
@@ -35,16 +36,21 @@ impl SqliteStore {
         start: &NativeTurnStart,
         receipt: Option<&SubmissionId>,
     ) -> Result<(bool, bool)> {
-        let (saved, confirmed, dispatched) = self.commit_native_turn_start(exchange, start, true, receipt)?;
-        if !saved && !self.uses_event_history()
+        let (saved, confirmed, dispatched) =
+            self.commit_native_turn_start(exchange, start, true, receipt)?;
+        if !saved
+            && !self.uses_event_history()
             && let Some(receipt) = receipt
             && exchange.restarted_steering_inputs(receipt).next().is_some()
         {
             // The full exchange write also commits the native turn and its steer confirmation.
-            exchange.commit_restarted_steering(receipt, |updated| self.commit_exchange_history(updated))?;
+            exchange.commit_restarted_steering(receipt, |updated| {
+                self.commit_exchange_history(updated)
+            })?;
             return Ok((true, true));
         }
-        let changed = confirmed.is_some_and(|receipt| !exchange.confirm_restarted_steering(&receipt).is_empty());
+        let changed = confirmed
+            .is_some_and(|receipt| !exchange.confirm_restarted_steering(&receipt).is_empty());
         let added = dispatched.is_some();
         if let Some(dispatched) = dispatched {
             exchange.apply_prepared_input(dispatched);
@@ -70,7 +76,10 @@ impl SqliteStore {
         {
             return Ok((false, None, None));
         }
-        let (turn, preceding) = exchange.turn.split_last().context("native start lost its turn")?;
+        let (turn, preceding) = exchange
+            .turn
+            .split_last()
+            .context("native start lost its turn")?;
         ensure!(
             turn.provider() == &start.address
                 && turn.state() == TurnState::Running
@@ -90,16 +99,36 @@ impl SqliteStore {
             if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
                 return Err(failure.into());
             }
-            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            super::event_store::commit_native_start(&transaction, &exchange.session_id, start, turn.access_label())?;
-            Self::write_event_restart_access(&transaction, exchange, preceding.last(), turn, start.observation.started_at_ms)?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            super::event_store::commit_native_start(
+                &transaction,
+                &exchange.session_id,
+                start,
+                turn.access_label(),
+            )?;
+            Self::write_event_restart_access(
+                &transaction,
+                exchange,
+                preceding.last(),
+                turn,
+                start.observation.started_at_ms,
+            )?;
             // A dispatch can confirm and start after collection has already frozen its clock.
             if !collecting {
-                Self::write_event_exchange_clock(&transaction, exchange, start.observation.started_at_ms)?;
+                Self::write_event_exchange_clock(
+                    &transaction,
+                    exchange,
+                    start.observation.started_at_ms,
+                )?;
             }
             let (confirmed, dispatched) = if confirm_steering {
                 super::event_store::confirm_resumed_steering_at_start(
-                    &transaction, &self.data_root, exchange, &start.address.scope,
+                    &transaction,
+                    &self.data_root,
+                    exchange,
+                    &start.address.scope,
                     start.observation.started_at_ms,
                 )?
             } else {
@@ -109,18 +138,23 @@ impl SqliteStore {
             return Ok((true, confirmed, dispatched));
         }
         let ordinal = i64::try_from(preceding.len())?;
-        let source_tail = exchange.source_node_count().checked_sub(1)
+        let source_tail = exchange
+            .source_node_count()
+            .checked_sub(1)
             .and_then(|position| exchange.source_node(position))
             .map(ExchangeNode::id);
         let previous_clock = tool_output::encode_clock_with_cancellation(
-            exchange, start.previous_cancellation_requested,
+            exchange,
+            start.previous_cancellation_requested,
         )?;
 
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let compatible: bool = transaction.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM exchange_record AS exchange
@@ -192,7 +226,11 @@ impl SqliteStore {
         if start.previous_cancellation_requested {
             let changes = transaction.execute(
                 "UPDATE exchange_tool_timing SET clock=?2 WHERE exchange_id=?1 AND clock=?3",
-                params![exchange.id, tool_output::encode_clock_with_cancellation(exchange, false)?, previous_clock],
+                params![
+                    exchange.id,
+                    tool_output::encode_clock_with_cancellation(exchange, false)?,
+                    previous_clock
+                ],
             )?;
             ensure!(changes == 1, "accepted start lost its durable clock");
         }
@@ -229,14 +267,16 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(now_ms)),
         };
-        exchange.observe_provider_evidence(&address.scope.into(), &event, now_ms, Vec::new())?
-            .turn_start.context("admitted native start")
+        exchange
+            .observe_provider_evidence(&address.scope.into(), &event, now_ms, Vec::new())?
+            .turn_start
+            .context("admitted native start")
     }
 
     #[test]
     fn indexed_start_during_collection_preserves_the_frozen_clock() -> Result<()> {
-        use crate::exchange::ExchangeCollection;
         use super::super::test::{running_exchange, seed_event_turn_request, session};
+        use crate::exchange::ExchangeCollection;
 
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open_event_history(root.path())?;
@@ -253,7 +293,9 @@ mod tests {
         let start = observe_start(&mut exchange, "first", 30)?;
         exchange.cancellation_requested = start.previous_cancellation_requested;
         assert!(store.save_native_turn_start(&exchange, &start)?);
-        let saved = store.load_exchange(&exchange.id)?.context("collecting exchange missing")?;
+        let saved = store
+            .load_exchange(&exchange.id)?
+            .context("collecting exchange missing")?;
         assert_eq!(saved.turn[0].started_at_ms(), 30);
         assert_eq!(saved.collection, Some(ExchangeCollection::Pending));
         assert!(saved.cancellation_requested);
@@ -298,7 +340,9 @@ mod tests {
         })?;
         let failure = store.save_native_turn_start(&exchange, &start).unwrap_err();
         assert!(format!("{failure:#}").contains("stop clear refused"));
-        store.connection.execute_batch("DROP TRIGGER reject_stop_clear")?;
+        store
+            .connection
+            .execute_batch("DROP TRIGGER reject_stop_clear")?;
         assert!(!store.connection.query_row(
             if indexed {
                 "SELECT EXISTS(SELECT 1 FROM session_event WHERE exchange_id=?1
@@ -309,7 +353,9 @@ mod tests {
             [&exchange.id],
             |row| row.get::<_, bool>(0),
         )?);
-        let durable = store.load_exchange(&exchange.id)?.context("durable exchange")?;
+        let durable = store
+            .load_exchange(&exchange.id)?
+            .context("durable exchange")?;
         assert_eq!(durable.clock, clock);
         assert!(durable.turn.is_empty());
         assert!(durable.cancellation_requested);
@@ -320,7 +366,9 @@ mod tests {
 
         let start = observe_start(&mut exchange, "first", 40)?;
         assert!(store.save_native_turn_start(&exchange, &start)?);
-        let durable = store.load_exchange(&exchange.id)?.context("durable exchange")?;
+        let durable = store
+            .load_exchange(&exchange.id)?
+            .context("durable exchange")?;
         assert_eq!(durable.clock, clock);
         assert!(!durable.cancellation_requested && !durable.stop_unrecorded_provider_work);
         assert_eq!(durable.turn[0].provider(), &start.address);
@@ -347,15 +395,24 @@ mod tests {
             let result = forge_provider_api::TurnResult::new(
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                }, 45, None, Vec::new(), Vec::new(), None,
+                },
+                45,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
             )?;
-            let completed = crate::provider::test_support::completed_turn(first.address.scope.clone(), result)?;
-            let terminal = exchange.prepare_terminal_turn(&first.address, &completed, 45)?
+            let completed =
+                crate::provider::test_support::completed_turn(first.address.scope.clone(), result)?;
+            let terminal = exchange
+                .prepare_terminal_turn(&first.address, &completed, 45)?
                 .context("preceding terminal evidence")?;
             exchange.apply_terminal_turn(&terminal);
 
             let second = observe_start(&mut exchange, "second", 50)?;
-            let failure = store.save_native_turn_start(&exchange, &second).unwrap_err();
+            let failure = store
+                .save_native_turn_start(&exchange, &second)
+                .unwrap_err();
             assert!(format!("{failure:#}").contains("turn timing has no executing owner"));
             assert!(!store.event_native_start_replay(&exchange.session_id, &second.address, 50)?);
             exchange.restore_native_turn_start(&second);
@@ -381,7 +438,9 @@ mod tests {
         }
         let second = observe_start(&mut exchange, "second", 50)?;
         assert!(store.save_native_turn_start(&exchange, &second)?);
-        let durable = store.load_exchange(&exchange.id)?.context("durable exchange")?;
+        let durable = store
+            .load_exchange(&exchange.id)?
+            .context("durable exchange")?;
         assert_eq!(durable.turn.len(), 2);
         assert_eq!(durable.turn[0].provider(), &first.address);
         assert_eq!(durable.turn[1].provider(), &second.address);

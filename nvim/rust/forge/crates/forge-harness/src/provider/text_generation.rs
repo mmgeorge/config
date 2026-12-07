@@ -161,7 +161,10 @@ pub(crate) fn history(entries: &[TimelineEntry]) -> Result<String> {
     finish_history(parts)
 }
 
-pub(crate) fn indexed_history(store: &crate::storage::SqliteStore, session_id: &str) -> Result<String> {
+pub(crate) fn indexed_history(
+    store: &crate::storage::SqliteStore,
+    session_id: &str,
+) -> Result<String> {
     finish_history(store.indexed_conversation_lines(session_id)?)
 }
 

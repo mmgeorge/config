@@ -11,11 +11,19 @@ pub(in crate::storage::event_store) fn retain(
     exchange: &Exchange,
     occurred_at_ms: i64,
 ) -> Result<()> {
-    ensure!(!connection.is_autocommit(), "tool timeout requires a write transaction");
+    ensure!(
+        !connection.is_autocommit(),
+        "tool timeout requires a write transaction"
+    );
     for record in &exchange.tool_timeout {
-        let address = exchange.turn.iter().map(|turn| turn.provider()).find(|address| {
-            address.thread_id == record.thread_id && address.turn_id == record.turn_id
-        }).context("tool timeout has no original turn")?;
+        let address = exchange
+            .turn
+            .iter()
+            .map(|turn| turn.provider())
+            .find(|address| {
+                address.thread_id == record.thread_id && address.turn_id == record.turn_id
+            })
+            .context("tool timeout has no original turn")?;
         let turn = TurnOwner {
             session_id: &exchange.session_id,
             exchange_id: &exchange.id,
@@ -24,9 +32,15 @@ pub(in crate::storage::event_store) fn retain(
         let item = item::resolve(connection, turn, &record.item_id)?
             .filter(|item| item.class == item::Class::Tool)
             .context("tool timeout has no committed tool opening")?;
-        let owner = ExchangeOwner { session_id: turn.session_id, exchange_id: turn.exchange_id };
+        let owner = ExchangeOwner {
+            session_id: turn.session_id,
+            exchange_id: turn.exchange_id,
+        };
         if let Some(previous) = for_item(connection, owner, &item.id, i64::MAX)? {
-            ensure!(previous == *record, "tool timeout changed its retained receipt");
+            ensure!(
+                previous == *record,
+                "tool timeout changed its retained receipt"
+            );
             continue;
         }
         connection.execute(
@@ -46,13 +60,15 @@ pub(in crate::storage::event_store) fn for_item(
     item_id: &str,
     cutoff: i64,
 ) -> Result<Option<ToolTimeoutRecord>> {
-    let details: Option<String> = connection.query_row(
-        "SELECT details FROM session_event
+    let details: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND item_id = ?3
            AND kind = 'tool_timed_out' AND event_id <= ?4",
-        params![owner.session_id, owner.exchange_id, item_id, cutoff],
-        |row| row.get(0),
-    ).optional()?;
+            params![owner.session_id, owner.exchange_id, item_id, cutoff],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(details.as_deref().map(serde_json::from_str).transpose()?)
 }
 
@@ -66,8 +82,11 @@ pub(in crate::storage::event_store) fn restore(
         "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
            AND kind = 'tool_timed_out' AND event_id <= ?3 ORDER BY event_id",
     )?;
-    let details = statement.query_map(params![owner.session_id, owner.exchange_id, cutoff], |row| {
-        row.get::<_, String>(0)
-    })?;
-    details.map(|details| Ok(serde_json::from_str(&details?)?)).collect()
+    let details = statement.query_map(
+        params![owner.session_id, owner.exchange_id, cutoff],
+        |row| row.get::<_, String>(0),
+    )?;
+    details
+        .map(|details| Ok(serde_json::from_str(&details?)?))
+        .collect()
 }

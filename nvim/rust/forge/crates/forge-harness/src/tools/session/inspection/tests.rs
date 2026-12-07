@@ -296,7 +296,11 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
             .message
             .context("missing commentary source")?;
         assert!(store.save_addressed_item_admission(&running, Some(&commentary), None)?);
-        running.turn_by_address(&address).context("missing live turn")?.id().to_owned()
+        running
+            .turn_by_address(&address)
+            .context("missing live turn")?
+            .id()
+            .to_owned()
     } else {
         let mut running = TestTurn::new("turn".into(), address.clone(), 2).into_exchange();
         running.ordinal = 2;
@@ -396,14 +400,22 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
     }
     source.ordinal = 2;
     source.opening = ExchangeOpening::TaskStarted {
-        start: TaskStart { kind: crate::task::TaskKind::Goal, title: "Initial parity".into() },
+        start: TaskStart {
+            kind: crate::task::TaskKind::Goal,
+            title: "Initial parity".into(),
+        },
     };
     if indexed {
         store.save_event_exchange_opening(&source)?;
         crate::storage::test::seed_event_turn_request(&store, &initial.scope, 1)?;
         start_inspection_turn(&mut store, &mut source, &initial, 2)?;
     }
-    let record_turn = |store: &mut SqliteStore, source: &mut Exchange, address: &TurnAddress, name: &str, at| -> Result<()> {
+    let record_turn = |store: &mut SqliteStore,
+                       source: &mut Exchange,
+                       address: &TurnAddress,
+                       name: &str,
+                       at|
+     -> Result<()> {
         let output = format!("{name} parity output");
         let command = ItemStart::CommandExecution(ToolDescriptor {
             semantics: Default::default(),
@@ -413,23 +425,34 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
         });
         let reply = format!("{name} parity answer");
         if indexed {
-            return record_indexed_inspection_turn(store, source, address, command, &output, &reply, at);
+            return record_indexed_inspection_turn(
+                store, source, address, command, &output, &reply, at,
+            );
         }
         test_support::tool(
-            source, address, "tool",
+            source,
+            address,
+            "tool",
             command,
-            [ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(output)) }],
+            [ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append(output)),
+            }],
             at,
         )?;
         source.observe_event(
             &test_support::message(address, "answer", Some(AgentMessageRole::Response), &reply),
             at + 1,
         )?;
-        source.observe_event(&test_support::message_completed(address, "answer", &reply), at + 1)?;
+        source.observe_event(
+            &test_support::message_completed(address, "answer", &reply),
+            at + 1,
+        )?;
         source.observe_event(
             &test_support::completed_event(
                 address,
-                TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
                 at + 2,
             ),
             at + 2,
@@ -442,10 +465,17 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
         admit_indexed_inspection_follow_up(&fixture, &mut store, &mut source, &follow_up).await?
     } else {
         source.start_turn(follow_up.clone(), 10)?;
-        source.append_dispatched_input(
-            &follow_up.scope, Some("next".into()), Some(SubmissionId::try_from("next")?),
-            InputIntent::user_text("Next parity prompt".into()), "Next parity prompt".into(), 10,
-        )?.id.clone()
+        source
+            .append_dispatched_input(
+                &follow_up.scope,
+                Some("next".into()),
+                Some(SubmissionId::try_from("next")?),
+                InputIntent::user_text("Next parity prompt".into()),
+                "Next parity prompt".into(),
+                10,
+            )?
+            .id
+            .clone()
     };
     record_turn(&mut store, &mut source, &follow_up, "Second", 15)?;
     source.finish(ExchangeOutcome::Complete, 20)?;
@@ -462,31 +492,48 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[1]["exchange_id"], "split");
     assert_eq!(rows[2]["exchange_id"], follow_up_id);
-    assert_eq!(rows[1]["messages"], json!([
-        {"role":"harness","text":"Goal started: Initial parity"},
-        {"role":"assistant","text":"First parity answer"},
-    ]));
-    assert_eq!(rows[2]["messages"], json!([
-        {"role":"user","text":"Next parity prompt"},
-        {"role":"assistant","text":"Second parity answer"},
-    ]));
+    assert_eq!(
+        rows[1]["messages"],
+        json!([
+            {"role":"harness","text":"Goal started: Initial parity"},
+            {"role":"assistant","text":"First parity answer"},
+        ])
+    );
+    assert_eq!(
+        rows[2]["messages"],
+        json!([
+            {"role":"user","text":"Next parity prompt"},
+            {"role":"assistant","text":"Second parity answer"},
+        ])
+    );
     for row in &rows[1..] {
         let selected = fixture.invoke(
-            "harness_session_exchange", json!({"exchange_id":row["exchange_id"]}),
+            "harness_session_exchange",
+            json!({"exchange_id":row["exchange_id"]}),
         )?;
         assert_eq!(&selected["items"][0], row);
     }
 
-    let search = || fixture.invoke(
-        "harness_session_search", json!({"query":"parity","search_in":["messages","tool_outputs"]}),
-    );
+    let search = || {
+        fixture.invoke(
+            "harness_session_search",
+            json!({"query":"parity","search_in":["messages","tool_outputs"]}),
+        )
+    };
     let matches = search()?;
     let matches = matches["items"].as_array().context("search hits")?;
     assert_eq!(
-        matches.iter().map(|hit| hit["excerpt"].as_str().unwrap()).collect::<Vec<_>>(),
+        matches
+            .iter()
+            .map(|hit| hit["excerpt"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         [
-            "Goal started: Initial parity", "First parity answer", "First parity output",
-            "Next parity prompt", "Second parity answer", "Second parity output",
+            "Goal started: Initial parity",
+            "First parity answer",
+            "First parity output",
+            "Next parity prompt",
+            "Second parity answer",
+            "Second parity output",
         ],
     );
     for (hit, address, exchange_id) in [
@@ -501,7 +548,13 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
 
     let owner = store.acquire_session_lease(&fixture.scope.session.id, "inspection-fixture")?;
     store.record_rollback(&owner, std::slice::from_ref(&source.id))?;
-    assert_eq!(list()?["items"].as_array().context("current history")?.len(), 1);
+    assert_eq!(
+        list()?["items"]
+            .as_array()
+            .context("current history")?
+            .len(),
+        1
+    );
     let retired = search()?;
     let retired = retired["items"].as_array().context("retired search hits")?;
     assert_eq!(retired.len(), matches.len());
@@ -522,8 +575,10 @@ fn start_inspection_turn(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(at)),
     };
-    let start = source.observe_provider_evidence(&address.scope.clone().into(), &event, at, Vec::new())?
-        .turn_start.context("missing native inspection turn start")?;
+    let start = source
+        .observe_provider_evidence(&address.scope.clone().into(), &event, at, Vec::new())?
+        .turn_start
+        .context("missing native inspection turn start")?;
     assert!(store.save_native_turn_start(source, &start)?);
     Ok(())
 }
@@ -535,30 +590,45 @@ async fn admit_indexed_inspection_follow_up(
     address: &crate::provider::TurnAddress,
 ) -> Result<String> {
     use crate::{
-        input::{InputAction, InputDraft, InputMessage, InputOperation, InputPurpose, SessionInputQueue},
-        provider::{ProviderCatalogRequest, ProviderInput, session_execution::AcceptedInputDelivery, submission::SubmissionStore},
+        input::{
+            InputAction, InputDraft, InputMessage, InputOperation, InputPurpose, SessionInputQueue,
+        },
+        provider::{
+            ProviderCatalogRequest, ProviderInput, session_execution::AcceptedInputDelivery,
+            submission::SubmissionStore,
+        },
     };
 
     let root = fixture.root.path();
     let id = "next";
     let text = "Next parity prompt";
     let submissions = SubmissionStore::open(root, fixture.scope.trace.clone())?;
-    let queue = SessionInputQueue::open(root, &source.session_id, &submissions, &Default::default())?;
+    let queue =
+        SessionInputQueue::open(root, &source.session_id, &submissions, &Default::default())?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),
         control_revision: queue.snapshot()?.control_revision,
         after_control: None,
-        action: InputAction::Submit { message: Box::new(InputMessage::queued(InputDraft {
-            id: id.into(), text: text.into(), purpose: InputPurpose::User,
-            attachments: Vec::new(), config: None, intent: crate::input::InputIntent::Auto,
-        })) },
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: id.into(),
+                text: text.into(),
+                purpose: InputPurpose::User,
+                attachments: Vec::new(),
+                config: None,
+                intent: crate::input::InputIntent::Auto,
+            })),
+        },
     })?;
     assert!(admitted.error.is_none(), "{:?}", admitted.error);
     let receipt = submissions.prepare_input(
         &ProviderCatalogRequest {
-            execution_owner: None, harness_session_id: source.session_id.clone(),
-            workspace: fixture.workspace.path().to_string_lossy().into_owned(), provider_session_id: None,
-            access: Default::default(), approval_mode: crate::session::ApprovalMode::Ask,
+            execution_owner: None,
+            harness_session_id: source.session_id.clone(),
+            workspace: fixture.workspace.path().to_string_lossy().into_owned(),
+            provider_session_id: None,
+            access: Default::default(),
+            approval_mode: crate::session::ApprovalMode::Ask,
         },
         ProviderInput::from_user_text(text),
         forge_providers::registry::nonselectable_id().context("missing test provider")?,
@@ -566,16 +636,37 @@ async fn admit_indexed_inspection_follow_up(
     )?;
     let attempt_id = receipt.record()?.attempt_id;
     receipt.bind_steering_fallback(attempt_id.clone(), address.scope.clone())?;
-    SqliteStore::persist_provider_turn_request(root, address.scope.clone(), receipt.clone(), attempt_id, 9).await?;
+    SqliteStore::persist_provider_turn_request(
+        root,
+        address.scope.clone(),
+        receipt.clone(),
+        attempt_id,
+        9,
+    )
+    .await?;
     receipt.sending(None)?;
     receipt.accepted(None)?;
     start_inspection_turn(store, source, address, 10)?;
     let input = source.prepare_accepted_input(
-        &address.scope, id.into(), receipt.receipt_id().clone(),
-        InputIntent::user_text(text.into()), text.into(), AcceptedInputDelivery::TurnPrompt, 10,
+        &address.scope,
+        id.into(),
+        receipt.receipt_id().clone(),
+        InputIntent::user_text(text.into()),
+        text.into(),
+        AcceptedInputDelivery::TurnPrompt,
+        10,
     )?;
-    let edit = source.accepted_input_source_edit(&input).context("missing follow-up source position")?;
-    store.save_addressed_input_acceptance(source, &address.scope, receipt.receipt_id(), input.prompt(source), edit, 10)?;
+    let edit = source
+        .accepted_input_source_edit(&input)
+        .context("missing follow-up source position")?;
+    store.save_addressed_input_acceptance(
+        source,
+        &address.scope,
+        receipt.receipt_id(),
+        input.prompt(source),
+        edit,
+        10,
+    )?;
     source.apply_prepared_input(input);
     Ok(id.into())
 }
@@ -589,7 +680,10 @@ fn record_indexed_inspection_turn(
     reply: &str,
     at: i64,
 ) -> Result<()> {
-    use crate::{provider::events::HarnessEvent, turn::{TurnOutcome, test_support}};
+    use crate::{
+        provider::events::HarnessEvent,
+        turn::{TurnOutcome, test_support},
+    };
     use forge_provider_api::{
         AgentMessageRole, ItemEvent, ItemId, ProviderEvent, TextUpdate, ToolItemEvent, TurnResult,
         turn::TurnCompletionReason,
@@ -598,34 +692,67 @@ fn record_indexed_inspection_turn(
     let scope = address.scope.clone().into();
     let tool = ItemId::new("tool")?;
     let event = |event| ProviderEvent::Item {
-        thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(), item_id: tool.clone(), event,
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        item_id: tool.clone(),
+        event,
     };
-    let admitted = source.observe_provider_evidence(&scope, &event(ItemEvent::Started(command)), at, Vec::new())?;
+    let admitted = source.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Started(command)),
+        at,
+        Vec::new(),
+    )?;
     assert!(store.save_addressed_item_admission(source, None, admitted.tool_lifecycle.as_ref())?);
-    let output = source.observe_provider_evidence(&scope, &event(ItemEvent::Tool {
-        event: ToolItemEvent::Output(TextUpdate::Append(output.into())),
-    }), at, Vec::new())?;
-    store.save_tool_output_delta_behind(source, &output.tool_output.context("missing inspection tool output")?)?;
+    let output = source.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Tool {
+            event: ToolItemEvent::Output(TextUpdate::Append(output.into())),
+        }),
+        at,
+        Vec::new(),
+    )?;
+    store.save_tool_output_delta_behind(
+        source,
+        &output
+            .tool_output
+            .context("missing inspection tool output")?,
+    )?;
 
-    let response = test_support::message(address, "answer", Some(AgentMessageRole::Response), reply);
-    let HarnessEvent::Native { event: response, .. } = response else {
+    let response =
+        test_support::message(address, "answer", Some(AgentMessageRole::Response), reply);
+    let HarnessEvent::Native {
+        event: response, ..
+    } = response
+    else {
         unreachable!("fixture response is native");
     };
     let admitted = source.observe_provider_evidence(&scope, &response, at + 1, Vec::new())?;
     assert!(store.save_addressed_item_admission(source, admitted.message.as_ref(), None)?);
     let completed = test_support::message_completed(address, "answer", reply);
-    let HarnessEvent::Native { event: completed, .. } = completed else {
+    let HarnessEvent::Native {
+        event: completed, ..
+    } = completed
+    else {
         unreachable!("fixture completion is native");
     };
     let completed = source.observe_provider_evidence(&scope, &completed, at + 1, Vec::new())?;
     assert!(store.save_addressed_message_lifecycle(source, completed.message.as_ref())?);
 
     let result = TurnResult::new(
-        TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
-        at + 2, None, Vec::new(), Vec::new(), None,
+        TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        },
+        at + 2,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
     )?;
     let receipt = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
-    let terminal = source.prepare_terminal_turn(address, &receipt, at + 2)?.context("missing inspection turn result")?;
+    let terminal = source
+        .prepare_terminal_turn(address, &receipt, at + 2)?
+        .context("missing inspection turn result")?;
     store.save_terminal_turn(source, &terminal)?;
     source.apply_terminal_turn(&terminal);
     Ok(())

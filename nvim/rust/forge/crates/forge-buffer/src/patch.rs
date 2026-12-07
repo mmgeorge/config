@@ -86,7 +86,8 @@ impl BufferPatch {
         let mut next_rows = self.base_rows;
         for edit in &self.text_edit {
             if let Some(column) = edit.append_column
-                && (edit.removed_rows != 1 || edit.text.row_count() == 0
+                && (edit.removed_rows != 1
+                    || edit.text.row_count() == 0
                     || column > crate::MAX_COUNTER as usize)
             {
                 return Err(ContractError("row append must extend one existing row"));

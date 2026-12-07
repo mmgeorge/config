@@ -187,7 +187,10 @@ impl InputMessage {
     }
 
     /// Attach the original composer draft to a new user input request.
-    pub(crate) fn with_authored_draft(mut self, draft: Option<crate::attachment::PromptDraft>) -> Self {
+    pub(crate) fn with_authored_draft(
+        mut self,
+        draft: Option<crate::attachment::PromptDraft>,
+    ) -> Self {
         self.authored = draft;
         self
     }
@@ -245,7 +248,10 @@ impl InputMessage {
             self.config = config;
         }
         if let Some(prompt) = prior.prompt {
-            self.turn.as_mut().expect("retained edited turn").map_user_input(|_| prompt);
+            self.turn
+                .as_mut()
+                .expect("retained edited turn")
+                .map_user_input(|_| prompt);
         }
     }
 
@@ -292,8 +298,10 @@ impl InputMessage {
 
     /// Classify input that can target an invocation independently of queued follow-ups.
     pub(crate) fn steering_kind(&self) -> Option<SteeringInputKind> {
-        if self.intent != InputIntent::Auto || self.config.is_some()
-            || self.text.trim().is_empty() || self.text == "/compact"
+        if self.intent != InputIntent::Auto
+            || self.config.is_some()
+            || self.text.trim().is_empty()
+            || self.text == "/compact"
         {
             return None;
         }
@@ -336,7 +344,10 @@ impl InputMessage {
     /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
     /// instead of steering active work, and a newer prompt must not wait behind it.
     pub(crate) fn retracted_copy(&self, id: String) -> Self {
-        self.recoverable_copy(id, "Interrupted before the model replied. Retry to send it again.")
+        self.recoverable_copy(
+            id,
+            "Interrupted before the model replied. Retry to send it again.",
+        )
     }
 
     pub(super) fn recoverable_copy(&self, id: String, reason: &str) -> Self {
@@ -577,7 +588,9 @@ impl InputMessage {
             DeliveryState::Queued { reservation: None }
         } else {
             let submission = match submission {
-                Some(id) => Some(SubmissionId::try_from(id).map_err(|_| InputMessageError::InvalidReceipt)?),
+                Some(id) => Some(
+                    SubmissionId::try_from(id).map_err(|_| InputMessageError::InvalidReceipt)?,
+                ),
                 None => self.submission().cloned(),
             };
             DeliveryState::validate(
@@ -595,9 +608,11 @@ impl InputMessage {
 /// Identify literal authored text that a steering interrupt can carry.
 pub(crate) fn is_user_steering_text(text: &str) -> bool {
     let text = text.trim();
-    !text.is_empty() && text != "/compact"
+    !text.is_empty()
+        && text != "/compact"
         && (!text.starts_with('/')
-            || crate::task::command::SessionCommand::parse_text(text, None).is_ok_and(|command| command.is_none()))
+            || crate::task::command::SessionCommand::parse_text(text, None)
+                .is_ok_and(|command| command.is_none()))
 }
 
 impl TryFrom<InputRecord> for InputMessage {
@@ -625,7 +640,9 @@ impl TryFrom<InputRecord> for InputMessage {
         if reservation.as_ref().is_some_and(String::is_empty) {
             return Err(InputMessageError::InvalidReservation);
         }
-        if authored.is_some() && (!matches!(purpose, InputPurpose::User) || delivery != InputDelivery::Queued) {
+        if authored.is_some()
+            && (!matches!(purpose, InputPurpose::User) || delivery != InputDelivery::Queued)
+        {
             return Err(InputMessageError::InvalidAuthoredDraft);
         }
         let submission = submission_id

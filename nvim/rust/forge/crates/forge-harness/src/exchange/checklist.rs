@@ -35,8 +35,14 @@ impl ChecklistSnapshot {
             (Some(previous), Some(next)) => {
                 previous.heading_name() == next.heading_name()
                     && previous.superseded.len() == next.superseded.len()
-                    && previous.current.iter().map(|item| (&item.id, item.title.trim(), item.status))
-                        .eq(next.current.iter().map(|item| (&item.id, item.title.trim(), item.status)))
+                    && previous
+                        .current
+                        .iter()
+                        .map(|item| (&item.id, item.title.trim(), item.status))
+                        .eq(next
+                            .current
+                            .iter()
+                            .map(|item| (&item.id, item.title.trim(), item.status)))
             }
             (None, None) => true,
             _ => false,
@@ -44,7 +50,10 @@ impl ChecklistSnapshot {
     }
 
     pub(crate) fn heading_name(&self) -> Option<&str> {
-        self.name.as_deref().map(str::trim).filter(|name| !name.is_empty())
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
     }
 }
 

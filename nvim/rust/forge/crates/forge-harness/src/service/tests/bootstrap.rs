@@ -7,7 +7,9 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// Install the managed profile used by provider-driven delegation fixtures.
-pub(in crate::service) fn install_worker_profile(workspace: &std::path::Path) -> anyhow::Result<()> {
+pub(in crate::service) fn install_worker_profile(
+    workspace: &std::path::Path,
+) -> anyhow::Result<()> {
     let profiles = workspace.join(".rulesync/subagents");
     std::fs::create_dir_all(&profiles)?;
     std::fs::write(

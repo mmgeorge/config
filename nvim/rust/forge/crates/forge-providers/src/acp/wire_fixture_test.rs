@@ -255,7 +255,11 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                     }})
                 };
                 if let Some(primary) = held_prompt.take() {
-                    let reason = if mode == "steer_echo" { "end_turn" } else { "cancelled" };
+                    let reason = if mode == "steer_echo" {
+                        "end_turn"
+                    } else {
+                        "cancelled"
+                    };
                     outgoing.push(json!({"id":request_id,"result":{"stopReason":reason}}));
                     outgoing.push(original_chunk(" answer"));
                     outgoing.push(json!({"id":primary,"result":{"stopReason":"end_turn"}}));
@@ -477,9 +481,9 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             path: fixture._directory.path().join("image.png"),
             label: "image.png".into(),
             media_type: "image/png".into(),
-            contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
-                vec![1_u8, 2, 3],
-            )),
+            contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(vec![
+                1_u8, 2, 3,
+            ])),
             context: "image context".into(),
         };
         let prompt = super::attachments::input("prompt".into(), &[image], true).unwrap();
@@ -1425,7 +1429,8 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
                         vec![1_u8],
                     )),
                     context: "image context".into(),
-                }].into(),
+                }]
+                .into(),
             },
         )
         .await;

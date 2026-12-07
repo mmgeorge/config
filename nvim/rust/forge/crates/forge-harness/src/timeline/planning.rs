@@ -23,7 +23,10 @@ pub(super) fn attach(
         };
         let created_at_ms = record.created_at_ms;
         if let Some((exchange_id, event)) = lifecycle_event(record, &plan.title) {
-            pending.entry(exchange_id).or_default().push((created_at_ms, event));
+            pending
+                .entry(exchange_id)
+                .or_default()
+                .push((created_at_ms, event));
         }
     }
     for execution in executions {
@@ -93,7 +96,9 @@ pub(crate) fn execution_event(
             id: format!("{execution_id}:lifecycle:{}", record.sequence),
             node_count: anchor.node_count,
             occurred_at_ms: Some(record.occurred_at_ms),
-            content: PlanEventContent::Execution { event: record.event },
+            content: PlanEventContent::Execution {
+                event: record.event,
+            },
         },
     ))
 }
@@ -104,14 +109,21 @@ pub(crate) fn lifecycle_event(
     plan_title: &str,
 ) -> Option<(String, ExchangePlanEvent)> {
     let anchor = record.anchor.as_ref()?;
-    let title = if record.title.is_empty() { plan_title.to_owned() } else { record.title.clone() };
+    let title = if record.title.is_empty() {
+        plan_title.to_owned()
+    } else {
+        record.title.clone()
+    };
     Some((
         anchor.exchange_id.clone(),
         ExchangePlanEvent {
             id: record.id.clone(),
             node_count: anchor.node_count,
             occurred_at_ms: Some(record.created_at_ms),
-            content: PlanEventContent::Lifecycle { title, lifecycle: record },
+            content: PlanEventContent::Lifecycle {
+                title,
+                lifecycle: record,
+            },
         },
     ))
 }

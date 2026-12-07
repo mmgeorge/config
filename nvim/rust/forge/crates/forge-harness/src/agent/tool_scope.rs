@@ -76,7 +76,11 @@ impl AgentToolScope {
         self.coordinator.profile_schema()
     }
 
-    pub async fn invoke(&self, name: &str, arguments: impl std::borrow::Borrow<Value>) -> Result<String> {
+    pub async fn invoke(
+        &self,
+        name: &str,
+        arguments: impl std::borrow::Borrow<Value>,
+    ) -> Result<String> {
         let arguments = arguments.borrow();
         if let Some(authority) = self
             .task

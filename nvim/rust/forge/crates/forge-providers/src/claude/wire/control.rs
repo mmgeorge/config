@@ -71,12 +71,18 @@ impl InboundControlRequest {
             }
             Some("hook_callback") => InboundControl::HookCallback {
                 callback_id: take_text(&mut request, "callback_id").unwrap_or_default(),
-                input: request.get_mut("input").map(Value::take).unwrap_or_default(),
+                input: request
+                    .get_mut("input")
+                    .map(Value::take)
+                    .unwrap_or_default(),
             },
             Some("mcp_message") => InboundControl::McpMessage {
                 server_name: take_text(&mut request, "server_name")
                     .ok_or_else(|| serde_json::Error::custom("mcp_message has no server"))?,
-                message: request.get_mut("message").map(Value::take).unwrap_or_default(),
+                message: request
+                    .get_mut("message")
+                    .map(Value::take)
+                    .unwrap_or_default(),
             },
             _ => InboundControl::Other {
                 subtype: take_text(&mut request, "subtype").unwrap_or_default(),
@@ -318,8 +324,14 @@ pub(crate) fn response_frame(
     #[derive(Serialize)]
     #[serde(tag = "subtype", rename_all = "snake_case")]
     enum Response<'a> {
-        Success { request_id: &'a str, response: Value },
-        Error { request_id: &'a str, error: String },
+        Success {
+            request_id: &'a str,
+            response: Value,
+        },
+        Error {
+            request_id: &'a str,
+            error: String,
+        },
     }
 
     #[derive(Serialize)]
@@ -332,7 +344,10 @@ pub(crate) fn response_frame(
     ResponseFrame {
         kind: "control_response",
         response: match outcome {
-            Ok(response) => Response::Success { request_id, response },
+            Ok(response) => Response::Success {
+                request_id,
+                response,
+            },
             Err(error) => Response::Error { request_id, error },
         },
     }
@@ -439,7 +454,10 @@ mod tests {
                 "response": {"subtype":"success", "request_id":"three", "response":null}
             })
         );
-        assert_eq!(ControlResponse::from_value(encoded).unwrap().outcome, Ok(Value::Null));
+        assert_eq!(
+            ControlResponse::from_value(encoded).unwrap().outcome,
+            Ok(Value::Null)
+        );
         let omitted = ControlResponse::from_value(json!({
             "response": {"subtype":"success", "request_id":"four"}
         }))

@@ -61,7 +61,10 @@ impl HarnessBroker {
     }
 
     /// Capture unreported task revisions the root may still receive while running `exchange_id`.
-    pub(super) fn deliverable_child_results(&self, exchange_id: &str) -> Result<Vec<Arc<AgentTask>>> {
+    pub(super) fn deliverable_child_results(
+        &self,
+        exchange_id: &str,
+    ) -> Result<Vec<Arc<AgentTask>>> {
         let mut deliverable = Vec::new();
         for task in self.agent_coordinator.unreported_results(|_| true) {
             if self.child_result_is_deliverable(exchange_id, &task)? {
@@ -95,7 +98,9 @@ impl HarnessBroker {
 
     /// Read the original parent's terminal state without hydrating its exchange.
     pub(super) fn child_result_parent_stopped(&self, task: &AgentTask) -> Result<bool> {
-        let state = self.store.continuation_parent_state(&self.session.id, &task.parent_exchange_id)?;
+        let state = self
+            .store
+            .continuation_parent_state(&self.session.id, &task.parent_exchange_id)?;
         Ok(matches!(
             state,
             Some(ExchangeState::Cancelled | ExchangeState::Failed | ExchangeState::Interrupted)
@@ -107,7 +112,11 @@ impl HarnessBroker {
     /// A child cancelled through Harness is not such a stop: the cancel was its requester's
     /// decision about that child alone, so its siblings' results still continue the parent.
     pub(super) fn requires_explicit_continuation(&self, exchange: &Exchange) -> Result<bool> {
-        if exchange.turn.last().is_some_and(|turn| turn.requires_explicit_continuation()) {
+        if exchange
+            .turn
+            .last()
+            .is_some_and(|turn| turn.requires_explicit_continuation())
+        {
             return Ok(true);
         }
         self.store.read_snapshot(|| {
@@ -118,7 +127,11 @@ impl HarnessBroker {
                 observed: HashMap::new(),
             };
             for child in &heads {
-                history.observed.entry(child.parent_scope()).or_default().push(child);
+                history
+                    .observed
+                    .entry(child.parent_scope())
+                    .or_default()
+                    .push(child);
             }
             history.blocked(
                 &exchange.id,
@@ -153,12 +166,26 @@ impl ContinuationHistory<'_> {
             ) {
                 return Ok(true);
             }
-            for task in self.store.continuation_tasks(self.session_id, exchange_id)? {
-                if matches!(task.state, ExchangeState::Interrupted | ExchangeState::Failed) {
+            for task in self
+                .store
+                .continuation_tasks(self.session_id, exchange_id)?
+            {
+                if matches!(
+                    task.state,
+                    ExchangeState::Interrupted | ExchangeState::Failed
+                ) {
                     return Ok(true);
                 }
-                if let Some(child) = self.store.managed_continuation_exchange(self.session_id, &task)?
-                    && self.blocked(&child.id, child.last_turn, child.invocations.iter(), None, ancestors)?
+                if let Some(child) = self
+                    .store
+                    .managed_continuation_exchange(self.session_id, &task)?
+                    && self.blocked(
+                        &child.id,
+                        child.last_turn,
+                        child.invocations.iter(),
+                        None,
+                        ancestors,
+                    )?
                 {
                     return Ok(true);
                 }
@@ -210,7 +237,8 @@ mod tests {
     use crate::broker::test::{completed_interaction, planning_question_broker, repository};
 
     #[test]
-    fn continuation_follows_unreported_managed_turns_without_loading_source_history() -> Result<()> {
+    fn continuation_follows_unreported_managed_turns_without_loading_source_history() -> Result<()>
+    {
         let workspace = repository();
         let data = tempfile::tempdir()?;
         let mut broker = planning_question_broker(workspace.path(), data.path(), false);
@@ -231,7 +259,9 @@ mod tests {
             exchange.start_turn(address.clone(), 1)?;
             exchange.observe_event(
                 &crate::turn::test_support::completed_event(
-                    &address, TurnOutcome::Completed { stop_reason }, 2,
+                    &address,
+                    TurnOutcome::Completed { stop_reason },
+                    2,
                 ),
                 2,
             )?;
@@ -259,8 +289,18 @@ mod tests {
             Ok::<_, anyhow::Error>(task)
         };
         use forge_provider_api::turn::TurnCompletionReason;
-        save_child(&mut broker, "middle", &parent.id, TurnCompletionReason::Normal)?;
-        let mut leaf = save_child(&mut broker, "leaf", "middle", TurnCompletionReason::TokenLimit)?;
+        save_child(
+            &mut broker,
+            "middle",
+            &parent.id,
+            TurnCompletionReason::Normal,
+        )?;
+        let mut leaf = save_child(
+            &mut broker,
+            "leaf",
+            "middle",
+            TurnCompletionReason::TokenLimit,
+        )?;
         let database = crate::storage::test::raw_connection(data.path())?;
         database.execute(
             "DELETE FROM exchange_source_order WHERE exchange_id IN ('middle','leaf')",
@@ -275,7 +315,10 @@ mod tests {
         Ok(())
     }
 
-    fn indexed_managed_continuation(broker: &mut HarnessBroker, data: &std::path::Path) -> Result<()> {
+    fn indexed_managed_continuation(
+        broker: &mut HarnessBroker,
+        data: &std::path::Path,
+    ) -> Result<()> {
         use crate::{agent::Agent, exchange::ExchangeOutcome, storage::test};
         use anyhow::Context;
         use forge_provider_api::turn::{TurnCompletionReason, TurnStarted};
@@ -287,7 +330,10 @@ mod tests {
         broker.store.save_event_exchange_opening(&parent)?;
         broker.store.save_event_exchange_opening(&sibling)?;
         let mut agent = Agent::pending(&broker.session.id, "review", "Inspect", 3);
-        agent.selection = Some(test::managed_child_selection(&broker.session, &agent.definition)?);
+        agent.selection = Some(test::managed_child_selection(
+            &broker.session,
+            &agent.definition,
+        )?);
         let mut task = AgentTask {
             id: "managed-child-exchange".into(),
             session_id: broker.session.id.clone(),
@@ -307,30 +353,45 @@ mod tests {
             completed_at_ms: None,
         };
         parent.append_agent_task(&task)?;
-        broker.store.admit_agent_task(&agent, &task, &parent, None)?;
+        broker
+            .store
+            .admit_agent_task(&agent, &task, &parent, None)?;
         broker.store.start_agent_inbox_task(&agent, &task.id, &[])?;
-        let mut child = broker.store.load_exchange(&task.id)?.context("missing indexed assignment")?;
+        let mut child = broker
+            .store
+            .load_exchange(&task.id)?
+            .context("missing indexed assignment")?;
         let address = crate::turn::test_support::address(&child, "token-limited-turn");
         test::seed_event_turn_request(&broker.store, &address.scope, 4)?;
-        let start = child.observe_provider_evidence(
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(5)),
-            },
-            5,
-            Vec::new(),
-        )?.turn_start.context("missing indexed native start")?;
+        let start = child
+            .observe_provider_evidence(
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(5)),
+                },
+                5,
+                Vec::new(),
+            )?
+            .turn_start
+            .context("missing indexed native start")?;
         assert!(broker.store.save_native_turn_start(&child, &start)?);
         let completed = crate::provider::test_support::completed_turn(
             address.scope.clone(),
             TurnResult::new(
-                TurnOutcome::Completed { stop_reason: TurnCompletionReason::TokenLimit },
-                6, None, Vec::new(), Vec::new(), None,
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::TokenLimit,
+                },
+                6,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
             )?,
         )?;
-        let terminal = child.prepare_terminal_turn(&address, &completed, 6)?
+        let terminal = child
+            .prepare_terminal_turn(&address, &completed, 6)?
             .context("missing indexed native terminal evidence")?;
         broker.store.save_terminal_turn(&child, &terminal)?;
         child.apply_terminal_turn(&terminal);
@@ -362,16 +423,19 @@ mod tests {
         use crate::provider::{EventScope, ThreadOwner, events::NativeEventSource};
         use forge_provider_api::agent::{AgentDelegation, AgentDescription, AgentId};
         use forge_provider_api::{
-            AgentMessageStart, EventSequence, ItemEvent, ItemId, ItemStart,
-            MessageClassification, ProviderEvent, TurnEvent, turn::TurnStarted,
+            AgentMessageStart, EventSequence, ItemEvent, ItemId, ItemStart, MessageClassification,
+            ProviderEvent, TurnEvent, turn::TurnStarted,
         };
 
         let workspace = repository();
         let data = tempfile::tempdir()?;
         let mut broker = planning_question_broker(workspace.path(), data.path(), false);
         let root = |invocation: &InvocationScope| -> Result<Exchange> {
-            let mut exchange =
-                completed_interaction(invocation.exchange_id.as_str(), &broker.session.id, Vec::new());
+            let mut exchange = completed_interaction(
+                invocation.exchange_id.as_str(),
+                &broker.session.id,
+                Vec::new(),
+            );
             exchange.phase = crate::exchange::ExchangePhase::Running;
             exchange.start_turn(crate::provider::test_support::address(invocation), 1)?;
             Ok(exchange)
@@ -383,7 +447,12 @@ mod tests {
         let foreign_exchange = root(&foreign_parent)?;
         if broker.store.uses_event_history() {
             // Indexed continuation has no provider-native observation authority.
-            assert!(broker.store.list_observed_agent_heads(&broker.session.id)?.is_empty());
+            assert!(
+                broker
+                    .store
+                    .list_observed_agent_heads(&broker.session.id)?
+                    .is_empty()
+            );
             assert!(!broker.requires_explicit_continuation(&exchange)?);
             assert!(!broker.requires_explicit_continuation(&foreign_exchange)?);
             return Ok(());
@@ -396,57 +465,95 @@ mod tests {
         );
         let address = crate::provider::test_support::address(&invocation);
         let scope = EventScope::from(invocation);
-        let admit = |store: &mut SqliteStore, binding: BindingId, parent: InvocationScope, stop: bool| {
-            let description = AgentDescription {
-                parent_agent_id: Some(parent.owner().agent_id().clone()),
-                delegation: Some(AgentDelegation {
-                    parent_thread_id: parent.owner().thread_id(),
-                    parent_turn_id: parent.turn_id()?,
-                    parent_item_id: None,
-                }),
-                thread_id: Some(address.thread_id.clone()),
-                definition: None,
-                nickname: None,
-                task: None,
-            };
-            let association = crate::provider::test_support::observed_agent_fixture(
-                binding.clone(), parent,
-                vec![(child.clone(), description, Some(address.clone()))],
-                child.clone(), Some(address.turn_id.clone()),
-            )?;
-            let mut apply = |sequence, event| store.observe_addressed_native_agent_event(
-                &association,
-                &NativeEventSource { binding_id: binding.clone(), sequence: EventSequence::new(sequence) },
-                &scope, &event, i64::try_from(sequence)?,
-            );
-            apply(1, ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(1)),
-            })?;
-            apply(2, ProviderEvent::Item {
-                thread_id: address.thread_id.clone(), turn_id: address.turn_id.clone(),
-                item_id: ItemId::new("body")?,
-                event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    classification: MessageClassification::Unclassified,
-                    text: "retained body".to_owned().into(),
-                })),
-            })?;
-            if stop {
-                let crate::provider::events::HarnessEvent::Native { event, .. } =
-                    crate::turn::test_support::completed_event(&address, TurnOutcome::Interrupted, 3)
-                else {
-                    anyhow::bail!("expected native completion");
+        let admit =
+            |store: &mut SqliteStore, binding: BindingId, parent: InvocationScope, stop: bool| {
+                let description = AgentDescription {
+                    parent_agent_id: Some(parent.owner().agent_id().clone()),
+                    delegation: Some(AgentDelegation {
+                        parent_thread_id: parent.owner().thread_id(),
+                        parent_turn_id: parent.turn_id()?,
+                        parent_item_id: None,
+                    }),
+                    thread_id: Some(address.thread_id.clone()),
+                    definition: None,
+                    nickname: None,
+                    task: None,
                 };
-                apply(3, *event)?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        admit(&mut broker.store, BindingId::new("current-child")?, parent, false)?;
-        admit(&mut broker.store, BindingId::new("foreign-child")?, foreign_parent, true)?;
+                let association = crate::provider::test_support::observed_agent_fixture(
+                    binding.clone(),
+                    parent,
+                    vec![(child.clone(), description, Some(address.clone()))],
+                    child.clone(),
+                    Some(address.turn_id.clone()),
+                )?;
+                let mut apply = |sequence, event| {
+                    store.observe_addressed_native_agent_event(
+                        &association,
+                        &NativeEventSource {
+                            binding_id: binding.clone(),
+                            sequence: EventSequence::new(sequence),
+                        },
+                        &scope,
+                        &event,
+                        i64::try_from(sequence)?,
+                    )
+                };
+                apply(
+                    1,
+                    ProviderEvent::Turn {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        event: TurnEvent::Started(TurnStarted::new(1)),
+                    },
+                )?;
+                apply(
+                    2,
+                    ProviderEvent::Item {
+                        thread_id: address.thread_id.clone(),
+                        turn_id: address.turn_id.clone(),
+                        item_id: ItemId::new("body")?,
+                        event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                            classification: MessageClassification::Unclassified,
+                            text: "retained body".to_owned().into(),
+                        })),
+                    },
+                )?;
+                if stop {
+                    let crate::provider::events::HarnessEvent::Native { event, .. } =
+                        crate::turn::test_support::completed_event(
+                            &address,
+                            TurnOutcome::Interrupted,
+                            3,
+                        )
+                    else {
+                        anyhow::bail!("expected native completion");
+                    };
+                    apply(3, *event)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+        admit(
+            &mut broker.store,
+            BindingId::new("current-child")?,
+            parent,
+            false,
+        )?;
+        admit(
+            &mut broker.store,
+            BindingId::new("foreign-child")?,
+            foreign_parent,
+            true,
+        )?;
         let database = crate::storage::test::raw_connection(data.path())?;
-        let removed = database.execute("DELETE FROM observed_item_chunk WHERE item_id='body'", [])?;
+        let removed =
+            database.execute("DELETE FROM observed_item_chunk WHERE item_id='body'", [])?;
         assert_eq!(removed, 2);
-        assert!(broker.store.list_observed_agents(&broker.session.id).is_err());
+        assert!(
+            broker
+                .store
+                .list_observed_agents(&broker.session.id)
+                .is_err()
+        );
         assert!(!broker.requires_explicit_continuation(&exchange)?);
         assert!(broker.requires_explicit_continuation(&foreign_exchange)?);
         Ok(())

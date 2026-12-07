@@ -460,7 +460,8 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         .await?;
     assert!(reopened.error().is_none(), "{:?}", reopened.error());
     let store = SqliteStore::open(data.path())?;
-    let restored = store.load_exchange("host-interrupted")?
+    let restored = store
+        .load_exchange("host-interrupted")?
         .context("the interrupted exchange is missing")?;
     assert_eq!(
         restored.state(),
@@ -475,10 +476,17 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         let before = manifest(restored.checkpoint_before.as_deref())?;
         let after = manifest(restored.checkpoint_after.as_deref())?;
         crate::checkpoint::checkpoint_diff(
-            &store.objects, &restarted.repositories.reads, &restarted.diff, &before, &after,
-        ).await?
+            &store.objects,
+            &restarted.repositories.reads,
+            &restarted.diff,
+            &before,
+            &after,
+        )
+        .await?
     } else {
-        restored.checkpoint_diff_text.context("closing comparison is missing")?
+        restored
+            .checkpoint_diff_text
+            .context("closing comparison is missing")?
     };
     assert!(
         comparison.contains("edited before the stop"),

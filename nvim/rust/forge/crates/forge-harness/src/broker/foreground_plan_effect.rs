@@ -201,7 +201,9 @@ impl PlanSubmissionJob {
                 if let Some(design) = &mut document.design {
                     *design = deadline
                         .wait(design.validated_with_preferences(
-                            &workspace, &document.title, Some(store.settings_root()),
+                            &workspace,
+                            &document.title,
+                            Some(store.settings_root()),
                         ))
                         .await?
                         .into_design();
@@ -688,7 +690,11 @@ impl HarnessBroker {
                     interaction.set_awaiting_input(output.awaiting_input);
                 }
                 Ok(CommittedPlanSubmission {
-                    events: if output.publication_drained { Vec::new() } else { output.events },
+                    events: if output.publication_drained {
+                        Vec::new()
+                    } else {
+                        output.events
+                    },
                     projection: None,
                 })
             }
@@ -747,7 +753,10 @@ impl HarnessBroker {
                 let now_ms = self.clock.now_ms();
                 let source_start = interaction.source_node_count();
                 let resolution = if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
-                    self.store.list_plan_lifecycle(&self.session.id)?.into_iter().rev()
+                    self.store
+                        .list_plan_lifecycle(&self.session.id)?
+                        .into_iter()
+                        .rev()
                         .find(|item| {
                             item.plan_id == plan.id
                                 && item.kind == PlanLifecycleKind::ChangesRequested
@@ -827,7 +836,11 @@ impl HarnessBroker {
                 let event = self.event(if lifecycle_kind == PlanLifecycleKind::Created { "plan_created" } else { "plan_revision_created" },
                     json!({"plan":plan,"lifecycle":lifecycle,"document":document,"content":rendered.markdown,"navigation":rendered.navigation}))?;
                 guard.commit_output(HostEffectOutput {
-                    nodes: interaction.node_list.range(node_start..interaction.node_list.len()).cloned().collect(),
+                    nodes: interaction
+                        .node_list
+                        .range(node_start..interaction.node_list.len())
+                        .cloned()
+                        .collect(),
                     events: vec![event.clone()],
                     elicitation: interaction.elicitation().cloned(),
                     awaiting_input: interaction.awaiting_input(),
@@ -843,7 +856,10 @@ impl HarnessBroker {
                 *current = plan;
                 Ok(CommittedPlanSubmission {
                     events: vec![event],
-                    projection: Some(PlanSubmissionProjection { source_start, lifecycle }),
+                    projection: Some(PlanSubmissionProjection {
+                        source_start,
+                        lifecycle,
+                    }),
                 })
             }
         }

@@ -327,16 +327,24 @@ fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() 
     for table in ["content_chunk", "exchange_summary"] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let connection = HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach)?;
+        let connection =
+            HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach)?;
         connection.execute_batch(&format!("DROP TABLE {table}"))?;
-        for replacement in [String::new(), format!("CREATE TABLE {table} (incomplete TEXT)")] {
+        for replacement in [
+            String::new(),
+            format!("CREATE TABLE {table} (incomplete TEXT)"),
+        ] {
             connection.execute_batch(&replacement)?;
             for open in [
                 HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach),
                 HistoryConnection::read_only_schema(root, HISTORY_SCHEMA),
             ] {
                 let error = open.err().context("incompatible history was admitted")?;
-                assert!(error.to_string().contains(&format!("Required table {table}")));
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("Required table {table}"))
+                );
             }
         }
     }

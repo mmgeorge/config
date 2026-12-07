@@ -138,7 +138,6 @@ impl Exchange {
             )
         })
     }
-
 }
 
 impl<'source> ConversationSection<'source> {
@@ -155,7 +154,9 @@ impl<'source> ConversationSection<'source> {
         &self,
         includes: impl FnMut(&ExchangeNode) -> bool,
     ) -> Option<(&'source ExchangeNode, &'source Message)> {
-        let node = self.exchange.section_response_node(self.range(), includes)?;
+        let node = self
+            .exchange
+            .section_response_node(self.range(), includes)?;
         let message = self.exchange.message_for_node(node)?;
         (!self.awaits_check_result(node, message)).then_some((node, message))
     }
@@ -165,7 +166,9 @@ impl<'source> ConversationSection<'source> {
             return self.exchange.awaits_check_result(node, message);
         }
         message.pending_check_results.iter().any(|run| {
-            !self.exchange.check_result_in_section(run, self.range(), node)
+            !self
+                .exchange
+                .check_result_in_section(run, self.range(), node)
         })
     }
 
@@ -177,12 +180,13 @@ impl<'source> ConversationSection<'source> {
             return false;
         };
         self.exchange.input_after(position).is_some_and(|prompt| {
-            self.contains_node(&prompt.id) && matches!(
-                &prompt.intent,
-                super::InputIntent::User {
-                    content: crate::input::UserInputContent::CheckResult { .. }
-                }
-            )
+            self.contains_node(&prompt.id)
+                && matches!(
+                    &prompt.intent,
+                    super::InputIntent::User {
+                        content: crate::input::UserInputContent::CheckResult { .. }
+                    }
+                )
         })
     }
 
@@ -214,7 +218,11 @@ impl<'source> ConversationSection<'source> {
                 ExchangeNode::AgentReference { agent } => {
                     delegating_turns.extend(agent.parent_turn_id.as_deref());
                 }
-                ExchangeNode::TurnContent { turn_id, item: TurnItem::Tool { id }, .. } => {
+                ExchangeNode::TurnContent {
+                    turn_id,
+                    item: TurnItem::Tool { id },
+                    ..
+                } => {
                     let Some((key, entry, order, tool)) = exchange.tool_content(turn_id, id) else {
                         continue;
                     };
@@ -225,10 +233,16 @@ impl<'source> ConversationSection<'source> {
                         inherited.insert(key, entry);
                     }
                     if visible.contains_key(node.id()) {
-                        let turn = exchange.turn_by_id(turn_id).context("tool references a missing turn")?;
+                        let turn = exchange
+                            .turn_by_id(turn_id)
+                            .context("tool references a missing turn")?;
                         visible_tools.entry(entry.id()).or_default().push((
                             order,
-                            ThoughtCall { id: node.id(), turn, tool },
+                            ThoughtCall {
+                                id: node.id(),
+                                turn,
+                                tool,
+                            },
                         ));
                     }
                 }
@@ -244,18 +258,34 @@ impl<'source> ConversationSection<'source> {
                 }));
             }
             entries.extend(inherited.into_values().map(|entry| (entry, true)));
-            if let Some((first, last)) = exchange.node_list.handle_at(range.start)
-                .zip(range.end.checked_sub(1).and_then(|last| exchange.node_list.handle_at(last)))
+            if let Some((first, last)) = exchange
+                .node_list
+                .handle_at(range.start)
+                .zip(
+                    range
+                        .end
+                        .checked_sub(1)
+                        .and_then(|last| exchange.node_list.handle_at(last)),
+                )
                 .filter(|_| !range.is_empty())
             {
-                entries.extend(exchange.entry.in_source_range(
-                    exchange.node_list.position(first).order,
-                    exchange.node_list.position(last).order,
-                ).map(|(_, entry)| (entry, false)));
+                entries.extend(
+                    exchange
+                        .entry
+                        .in_source_range(
+                            exchange.node_list.position(first).order,
+                            exchange.node_list.position(last).order,
+                        )
+                        .map(|(_, entry)| (entry, false)),
+                );
             }
             entries
         } else {
-            exchange.entry.iter().map(|entry| (entry, false)).collect::<Vec<_>>()
+            exchange
+                .entry
+                .iter()
+                .map(|entry| (entry, false))
+                .collect::<Vec<_>>()
         };
         let active = entries.iter().copied()
             .rev()
@@ -302,10 +332,13 @@ impl<'source> ConversationSection<'source> {
             };
             let (turn, message) = match (&commentary.source, inherited) {
                 (_, true) | (CommentarySource::Initial { .. }, false) => (None, None),
-                (CommentarySource::Provider {
-                    turn_id,
-                    message_id,
-                }, false) => {
+                (
+                    CommentarySource::Provider {
+                        turn_id,
+                        message_id,
+                    },
+                    false,
+                ) => {
                     let turn = exchange
                         .turn_by_id(turn_id)
                         .context("commentary references a missing turn")?;
@@ -335,7 +368,15 @@ impl<'source> ConversationSection<'source> {
                 turn,
                 message,
                 initial_heading: false,
-                checks: if inherited { Vec::new() } else { commentary.check.iter().map(std::sync::Arc::as_ref).collect() },
+                checks: if inherited {
+                    Vec::new()
+                } else {
+                    commentary
+                        .check
+                        .iter()
+                        .map(std::sync::Arc::as_ref)
+                        .collect()
+                },
                 tools: ThoughtGroup {
                     call: Vec::new(),
                     live,
@@ -354,7 +395,8 @@ impl<'source> ConversationSection<'source> {
                     if tool.state() == ToolState::Completed && !tool.failed {
                         let title = tool.title.split('(').next().unwrap_or_default().trim();
                         if (has_question && title.ends_with("question_ask"))
-                            || (delegating_turns.contains(turn.id()) && title.ends_with("agent_spawn"))
+                            || (delegating_turns.contains(turn.id())
+                                && title.ends_with("agent_spawn"))
                         {
                             continue;
                         }

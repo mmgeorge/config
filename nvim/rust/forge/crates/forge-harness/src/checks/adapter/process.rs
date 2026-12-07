@@ -101,11 +101,16 @@ impl AdapterProcesses {
     }
 
     /// Collect the path and length of structured stdout without rereading its contents.
-    pub(in crate::checks) async fn structured_log(&self) -> Result<Option<(PathBuf, u64)>, AdapterError> {
+    pub(in crate::checks) async fn structured_log(
+        &self,
+    ) -> Result<Option<(PathBuf, u64)>, AdapterError> {
         let Some(path) = self.structured_log.get() else {
             return Ok(None);
         };
-        let bytes = tokio::fs::metadata(path).await.map_err(AdapterError::Storage)?.len();
+        let bytes = tokio::fs::metadata(path)
+            .await
+            .map_err(AdapterError::Storage)?
+            .len();
         Ok((bytes > 0).then(|| (path.clone(), bytes)))
     }
 
@@ -151,7 +156,9 @@ impl AdapterProcesses {
                     .await
                     .map_err(AdapterError::Storage)?;
                 if self.structured_log.get_or_init(|| path.clone()) != &path {
-                    return Err(AdapterError::Protocol("conflicting stdout formats for a check log".into()));
+                    return Err(AdapterError::Protocol(
+                        "conflicting stdout formats for a check log".into(),
+                    ));
                 }
                 Some(tokio::io::BufWriter::new(file))
             }

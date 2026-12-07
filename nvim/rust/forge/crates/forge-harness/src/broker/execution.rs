@@ -733,7 +733,8 @@ impl HarnessBroker {
                     pending.report,
                     current_interaction,
                     Some(&workspace),
-                ).map(|committed| committed.value)
+                )
+                .map(|committed| committed.value)
             }
             ExecutionControlStage::Report(job) => {
                 let captured = job.run().await?;
@@ -750,7 +751,8 @@ impl HarnessBroker {
                     Some(captured.report),
                     current_interaction,
                     Some(&workspace),
-                ).map(|committed| committed.value)
+                )
+                .map(|committed| committed.value)
             }
         }
     }
@@ -886,7 +888,10 @@ impl HarnessBroker {
                 )?;
                 nodes.push(ExchangeNode::ArtifactChange {
                     change: crate::exchange::ArtifactChange {
-                        id: format!("{}:artifact:{}", current_interaction.id, plan.model_revision),
+                        id: format!(
+                            "{}:artifact:{}",
+                            current_interaction.id, plan.model_revision
+                        ),
                         path: plan.working_path.clone(),
                         diff_text: delta.files,
                         declaration: Some(crate::exchange::DeclarationRevision {
@@ -1175,44 +1180,53 @@ impl HarnessBroker {
             .transpose()?;
         let proposal_scope = &exchange.scope;
         let has_report = report.is_some();
-        let execution = current_interaction.commit_execution_content(nodes, report, |exchange| {
-            let kind = if phase_completion {
-                let report = if has_report {
-                    Some(exchange.source_node_count().checked_sub(1)
-                        .and_then(|position| exchange.source_node(position))
-                        .filter(|node| matches!(node, ExchangeNode::ImplementationReport { .. }))
-                        .context("phase settlement has no staged implementation report")?)
+        let execution =
+            current_interaction.commit_execution_content(nodes, report, |exchange| {
+                let kind = if phase_completion {
+                    let report = if has_report {
+                        Some(
+                            exchange
+                                .source_node_count()
+                                .checked_sub(1)
+                                .and_then(|position| exchange.source_node(position))
+                                .filter(|node| {
+                                    matches!(node, ExchangeNode::ImplementationReport { .. })
+                                })
+                                .context("phase settlement has no staged implementation report")?,
+                        )
+                    } else {
+                        None
+                    };
+                    crate::task::ExecutionSettlementKind::PhaseFinished {
+                        turn_id: proposal_scope.turn_id.as_str(),
+                        report,
+                    }
                 } else {
-                    None
+                    let Some(ExchangeNode::ArtifactChange { change }) =
+                        exchange.source_node(source_start)
+                    else {
+                        anyhow::bail!("amendment settlement has no staged artifact");
+                    };
+                    crate::task::ExecutionSettlementKind::RevisionSubmitted {
+                        manual_verification: revised_manual,
+                        turn_id: proposal_scope.turn_id.as_str(),
+                        artifact: change,
+                    }
                 };
-                crate::task::ExecutionSettlementKind::PhaseFinished {
-                    turn_id: proposal_scope.turn_id.as_str(),
-                    report,
-                }
-            } else {
-                let Some(ExchangeNode::ArtifactChange { change }) = exchange.source_node(source_start) else {
-                    anyhow::bail!("amendment settlement has no staged artifact");
-                };
-                crate::task::ExecutionSettlementKind::RevisionSubmitted {
-                    manual_verification: revised_manual,
-                    turn_id: proposal_scope.turn_id.as_str(),
-                    artifact: change,
-                }
-            };
-            self.task_controller.settle_execution(
-                &mut self.store,
-                &permit,
-                crate::task::ExecutionSettlement {
-                    record: execution,
-                    plan,
-                    exchange,
-                    kind,
-                    title,
-                    terminal_request: phase_completion.then(|| request_id.clone()),
-                },
-                now_ms,
-            )
-        })?;
+                self.task_controller.settle_execution(
+                    &mut self.store,
+                    &permit,
+                    crate::task::ExecutionSettlement {
+                        record: execution,
+                        plan,
+                        exchange,
+                        kind,
+                        title,
+                        terminal_request: phase_completion.then(|| request_id.clone()),
+                    },
+                    now_ms,
+                )
+            })?;
         if phase_completion {
             let task = self.task_controller.current()?;
             self.trace.record_info(&self.session.id, "execution.phase_committed", &json!({
@@ -1226,19 +1240,24 @@ impl HarnessBroker {
         let projection = if phase_completion {
             None
         } else {
-            execution.lifecycle.last().cloned().map(|lifecycle| ExecutionReviewProjection {
-                execution_id: execution_id.clone(),
-                source_start,
-                lifecycle,
-            })
+            execution
+                .lifecycle
+                .last()
+                .cloned()
+                .map(|lifecycle| ExecutionReviewProjection {
+                    execution_id: execution_id.clone(),
+                    source_start,
+                    lifecycle,
+                })
         };
-        let value = if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
-            self.revision_review_response(&execution_id)?
-        } else {
-            let mut response = execution.response();
-            response["result"] = json!("completed");
-            response
-        };
+        let value =
+            if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
+                self.revision_review_response(&execution_id)?
+            } else {
+                let mut response = execution.response();
+                response["result"] = json!("completed");
+                response
+            };
         Ok(CommittedExecutionControl { value, projection })
     }
 
@@ -1249,7 +1268,10 @@ impl HarnessBroker {
         projection: ExecutionReviewProjection,
     ) -> Result<Option<TimelinePatch>> {
         let status = self.live_interaction_status(Some(exchange))?;
-        let status_thoughts = self.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed);
+        let status_thoughts = self
+            .observer
+            .status_thoughts
+            .load(std::sync::atomic::Ordering::Relaxed);
         self.presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?

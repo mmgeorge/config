@@ -4,16 +4,22 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::sync::Arc;
 
 use crate::{
-    exchange::{Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn, command::InputId},
+    exchange::{
+        Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn, command::InputId,
+    },
     input::InputRoute,
-    provider::{ScopeOwner, submission::{Submission, SubmissionState}},
+    provider::{
+        ScopeOwner,
+        submission::{Submission, SubmissionState},
+    },
     storage::{SqliteStore, writer::HistoryWriter},
     turn::{MessageDelivery, MessageState, TurnState},
 };
 
 use super::{
-    compaction, item, lineage, prompt,
+    compaction, item, lineage,
     message::{BodyVersion, MessageOwner, NativeEchoOpening, Opening, Placement},
+    prompt,
     tool::{ToolFinish, ToolOwner},
     turn::{TurnFinish, TurnOwner, TurnTiming},
     usage,
@@ -206,14 +212,21 @@ pub(in crate::storage) fn commit_terminal(
     commit_collection(connection, owner, terminal)?;
     super::exchange::runtime::release_turn_tools(
         connection,
-        super::exchange::ExchangeOwner { session_id, exchange_id: owner.exchange_id },
+        super::exchange::ExchangeOwner {
+            session_id,
+            exchange_id: owner.exchange_id,
+        },
         terminal,
         completed_at_ms,
     )?;
     owner.finish(connection, completed_at_ms, &finish)
 }
 
-fn commit_collection(connection: &Connection, owner: TurnOwner<'_>, terminal: &TerminalTurn) -> Result<()> {
+fn commit_collection(
+    connection: &Connection,
+    owner: TurnOwner<'_>,
+    terminal: &TerminalTurn,
+) -> Result<()> {
     let turn = &terminal.turn;
     let completed_at_ms = turn.completed.result().completed_at_ms();
     for (_, _, report) in terminal.usage.records() {
@@ -300,31 +313,51 @@ impl SqliteStore {
         use crate::storage::SettledTerminal;
 
         let owner = super::turn::addressed_owner(session_id, &terminal.turn.address)?;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(finish) = owner.retained_finish(&transaction)? else {
             return Ok(SettledTerminal::Unresolved);
         };
         if let Some(previous) = owner.collection(&transaction)? {
-            ensure!(previous == terminal.turn.completed, "collected turn result cannot change");
+            ensure!(
+                previous == terminal.turn.completed,
+                "collected turn result cannot change"
+            );
             return Ok(SettledTerminal::Duplicate);
         }
         let result = terminal.turn.completed.result();
-        ensure!(finish.outcome == result.outcome(), "late collection changed the turn outcome");
-        ensure!(finish.checkpoint_id.as_ref().is_none_or(|checkpoint| result.checkpoint_id() == Some(checkpoint)),
-            "late collection changed the retained fork checkpoint");
-        ensure!(terminal.turn.streaming_messages().next().is_none() && terminal.compactions.is_empty(),
-            "settled turn retains unresolved message or compaction work");
+        ensure!(
+            finish.outcome == result.outcome(),
+            "late collection changed the turn outcome"
+        );
+        ensure!(
+            finish
+                .checkpoint_id
+                .as_ref()
+                .is_none_or(|checkpoint| result.checkpoint_id() == Some(checkpoint)),
+            "late collection changed the retained fork checkpoint"
+        );
+        ensure!(
+            terminal.turn.streaming_messages().next().is_none() && terminal.compactions.is_empty(),
+            "settled turn retains unresolved message or compaction work"
+        );
         commit_collection(&transaction, owner, terminal)?;
         if !terminal.tool_finishes.is_empty() {
             super::exchange_summary::refresh_closed(
                 &transaction,
-                super::exchange::ExchangeOwner { session_id, exchange_id: owner.exchange_id },
+                super::exchange::ExchangeOwner {
+                    session_id,
+                    exchange_id: owner.exchange_id,
+                },
             )?;
         } else if terminal.usage.records().next().is_some() {
             super::exchange_summary::refresh_parent(&transaction, owner.exchange_id)?;
         }
         transaction.commit()?;
-        Ok(SettledTerminal::Committed { exchange_id: owner.exchange_id.to_owned() })
+        Ok(SettledTerminal::Committed {
+            exchange_id: owner.exchange_id.to_owned(),
+        })
     }
 
     /// Commit an accepted message transition on the owning history connection.
@@ -336,8 +369,15 @@ impl SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        commit_message(&transaction, exchange, crate::provider::retry::now_ms(), update)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        commit_message(
+            &transaction,
+            exchange,
+            crate::provider::retry::now_ms(),
+            update,
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -354,45 +394,64 @@ impl SqliteStore {
             return Ok(());
         }
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || HistoryWriter::for_root(&root)?.commit(move |transaction| {
-            let owner = scope.owner();
-            let session_id = owner.session_id();
-            let record = submission.record()?;
-            ensure!(
-                record.request.owner()? == owner && record.attempt_id == attempt_id
-                    && matches!(record.delivery, SubmissionState::Prepared),
-                "turn dispatch has no prepared receipt for this owner"
-            );
-            let turn = TurnOwner {
-                session_id: session_id.as_str(),
-                exchange_id: scope.exchange_id.as_str(),
-                turn_id: scope.turn_id.as_str(),
-            };
-            turn.request(transaction, occurred_at_ms)?;
-            super::exchange::resume::bind_dispatch(transaction, turn, &record, occurred_at_ms)?;
-            if let Some(input_id) = record.input_message_id.as_deref()
-                .filter(|_| record.is_user_input() && record.task_receipt.is_none())
-            {
-                let input_id = InputId::new(input_id)?;
-                let key = prompt::PromptKey { session_id, id: &input_id };
-                if let Some(retained) = key.get(transaction)? {
-                    let route = retained.delivery().map_or(InputRoute::Turn, |delivery| delivery.route);
-                    key.transition(transaction, prompt::Transition::Send {
-                        exchange_id: &scope.exchange_id,
-                        delivery: prompt::Delivery {
-                            route,
-                            receipt: Some(submission.receipt_id().clone()),
-                        },
-                    })?;
-                } else {
-                    ensure!(
-                        Self::bind_event_generated_dispatch(transaction, &scope, &record, input_id.as_str())?,
-                        "turn dispatch has no saved input"
-                    );
+        tokio::task::spawn_blocking(move || {
+            HistoryWriter::for_root(&root)?.commit(move |transaction| {
+                let owner = scope.owner();
+                let session_id = owner.session_id();
+                let record = submission.record()?;
+                ensure!(
+                    record.request.owner()? == owner
+                        && record.attempt_id == attempt_id
+                        && matches!(record.delivery, SubmissionState::Prepared),
+                    "turn dispatch has no prepared receipt for this owner"
+                );
+                let turn = TurnOwner {
+                    session_id: session_id.as_str(),
+                    exchange_id: scope.exchange_id.as_str(),
+                    turn_id: scope.turn_id.as_str(),
+                };
+                turn.request(transaction, occurred_at_ms)?;
+                super::exchange::resume::bind_dispatch(transaction, turn, &record, occurred_at_ms)?;
+                if let Some(input_id) = record
+                    .input_message_id
+                    .as_deref()
+                    .filter(|_| record.is_user_input() && record.task_receipt.is_none())
+                {
+                    let input_id = InputId::new(input_id)?;
+                    let key = prompt::PromptKey {
+                        session_id,
+                        id: &input_id,
+                    };
+                    if let Some(retained) = key.get(transaction)? {
+                        let route = retained
+                            .delivery()
+                            .map_or(InputRoute::Turn, |delivery| delivery.route);
+                        key.transition(
+                            transaction,
+                            prompt::Transition::Send {
+                                exchange_id: &scope.exchange_id,
+                                delivery: prompt::Delivery {
+                                    route,
+                                    receipt: Some(submission.receipt_id().clone()),
+                                },
+                            },
+                        )?;
+                    } else {
+                        ensure!(
+                            Self::bind_event_generated_dispatch(
+                                transaction,
+                                &scope,
+                                &record,
+                                input_id.as_str()
+                            )?,
+                            "turn dispatch has no saved input"
+                        );
+                    }
                 }
-            }
-            Ok(())
-        })).await?
+                Ok(())
+            })
+        })
+        .await?
     }
 
     /// Settle a dispatched request for which the adapter proved non-consumption and collection.
@@ -416,26 +475,33 @@ impl SqliteStore {
                 };
                 if let Some(finish) = lineage::turn_finish(transaction, turn.turn_id)? {
                     ensure!(
-                        finish.session_id == turn.session_id && finish.exchange_id == turn.exchange_id,
+                        finish.session_id == turn.session_id
+                            && finish.exchange_id == turn.exchange_id,
                         "non-consumption evidence belongs to a different turn owner"
                     );
                     return Ok(());
                 }
-                let observed_duration_ms = turn.timing(transaction)?
+                let observed_duration_ms = turn
+                    .timing(transaction)?
                     .and_then(|(_, timing)| timing.observed_duration_ms);
-                turn.finish(transaction, occurred_at_ms, &TurnFinish {
-                    outcome: forge_provider_api::turn::TurnOutcome::Failed {
-                        error: failure,
-                        retry: forge_provider_api::turn::RetryDecision::NotAllowed,
+                turn.finish(
+                    transaction,
+                    occurred_at_ms,
+                    &TurnFinish {
+                        outcome: forge_provider_api::turn::TurnOutcome::Failed {
+                            error: failure,
+                            retry: forge_provider_api::turn::RetryDecision::NotAllowed,
+                        },
+                        checkpoint_id: None,
+                        observed_duration_ms,
+                        reported_duration_ms: None,
+                        cause: None,
                     },
-                    checkpoint_id: None,
-                    observed_duration_ms,
-                    reported_duration_ms: None,
-                    cause: None,
-                })?;
+                )?;
                 Ok(())
             })
-        }).await?
+        })
+        .await?
     }
 }
 
@@ -452,11 +518,13 @@ pub(in crate::storage) fn commit_message_append(
         exchange_id: scope.exchange_id.as_str(),
         turn_id: scope.turn_id.as_str(),
     };
-    MessageOwner { turn, item_id: &append.message_id }
-        .append(connection, occurred_at_ms, append.offset, &append.text)?;
+    MessageOwner {
+        turn,
+        item_id: &append.message_id,
+    }
+    .append(connection, occurred_at_ms, append.offset, &append.text)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests;
-

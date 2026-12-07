@@ -3,15 +3,18 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    plan::{PlanAudit, PlanDeviation, PlanElicitation, PlanExecutionRecord, PlanFileStore, PlanGeneration,
-        PlanLifecycleRecord, PlanQuestionLedger, PlanRecord, PlanResolutionRecord, PlanReview, PlanViolation},
+    plan::{
+        PlanAudit, PlanDeviation, PlanElicitation, PlanExecutionRecord, PlanFileStore,
+        PlanGeneration, PlanLifecycleRecord, PlanQuestionLedger, PlanRecord, PlanResolutionRecord,
+        PlanReview, PlanViolation,
+    },
     storage::SqliteStore,
     task::{Task, WorkflowSnapshot},
     timeline::{SessionEventKind, SessionEventRecord},
 };
 
-use super::{PlanRow, frozen_version, get, list, write};
 use super::super::{configuration, exchange::ExchangeOwner, exchange_summary, session};
+use super::{PlanRow, frozen_version, get, list, write};
 
 /// Retain the review and recovery facts that the indexed plan row does not own.
 #[derive(Deserialize, Serialize)]
@@ -92,12 +95,18 @@ impl SqliteStore {
     }
 
     /// Read the task slot without losing the exact stored predecessor used by the task fence.
-    pub(in crate::storage) fn event_task_payload(connection: &Connection, id: &str) -> Result<Option<String>> {
-        connection.query_row(
-            "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-            [id],
-            |row| row.get(0),
-        ).optional()?.context("task session is unavailable")
+    pub(in crate::storage) fn event_task_payload(
+        connection: &Connection,
+        id: &str,
+    ) -> Result<Option<String>> {
+        connection
+            .query_row(
+                "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("task session is unavailable")
     }
 
     /// Validate and write the task slot in the transaction holding its dependent effects.
@@ -111,8 +120,12 @@ impl SqliteStore {
         if let Some(task) = active {
             let owner = match &task.workflow {
                 WorkflowSnapshot::Goal { .. } => None,
-                WorkflowSnapshot::Plan { plan } => Some((&plan.artifact.session_id, &plan.artifact.id)),
-                WorkflowSnapshot::Implement { execution } => Some((&execution.record.session_id, &execution.record.plan_id)),
+                WorkflowSnapshot::Plan { plan } => {
+                    Some((&plan.artifact.session_id, &plan.artifact.id))
+                }
+                WorkflowSnapshot::Implement { execution } => {
+                    Some((&execution.record.session_id, &execution.record.plan_id))
+                }
             };
             if let Some((owner, id)) = owner {
                 ensure!(
@@ -133,7 +146,9 @@ impl SqliteStore {
         request: &crate::exchange::command::WorkflowContinuationRequest,
         task: Option<&Task>,
     ) -> Result<()> {
-        use crate::exchange::command::{QuestionWorkflow, TaskCommandFailure, WorkflowContinuationTarget};
+        use crate::exchange::command::{
+            QuestionWorkflow, TaskCommandFailure, WorkflowContinuationTarget,
+        };
 
         let load_exchange = |id: &str| -> Result<crate::exchange::Exchange> {
             let latest: Option<String> = connection.query_row(
@@ -143,7 +158,10 @@ impl SqliteStore {
                  ORDER BY event_id DESC LIMIT 1",
                 [session_id], |row| row.get(0),
             ).optional()?;
-            ensure!(latest.as_deref() == Some(id), "continuation source is no longer current");
+            ensure!(
+                latest.as_deref() == Some(id),
+                "continuation source is no longer current"
+            );
             super::super::exchange::hydrate::load(connection, id, None, false)?
                 .context("continuation exchange is unavailable")
         };
@@ -161,18 +179,29 @@ impl SqliteStore {
                 QuestionWorkflow::Exchange(source) => {
                     let exchange = load_exchange(source.id().as_str())?;
                     source.validate(&exchange, task)?;
-                    selection.questions.validate(exchange.elicitation().ok_or(TaskCommandFailure::Changed)?)?;
+                    selection
+                        .questions
+                        .validate(exchange.elicitation().ok_or(TaskCommandFailure::Changed)?)?;
                 }
                 QuestionWorkflow::PlanReview(source) => {
                     source.validate_target(task)?;
                     let plan = plan(source.source().id().as_str())?;
-                    selection.questions.validate(&plan.review.ok_or(TaskCommandFailure::Changed)?.elicitation)?;
+                    selection
+                        .questions
+                        .validate(&plan.review.ok_or(TaskCommandFailure::Changed)?.elicitation)?;
                 }
-                QuestionWorkflow::Plan { source, task: selected } => {
+                QuestionWorkflow::Plan {
+                    source,
+                    task: selected,
+                } => {
                     selected.validate(task)?;
                     let plan = plan(source.id().as_str())?;
                     source.validate(&plan)?;
-                    selection.questions.validate(plan.elicitation.as_ref().ok_or(TaskCommandFailure::Changed)?)?;
+                    selection.questions.validate(
+                        plan.elicitation
+                            .as_ref()
+                            .ok_or(TaskCommandFailure::Changed)?,
+                    )?;
                 }
             },
         }
@@ -192,11 +221,23 @@ impl SqliteStore {
             preserve_review_state(
                 &mut record,
                 previous.state,
-                latest(connection, &previous.session_id, &previous.id, "plan_runtime_changed")?,
+                latest(
+                    connection,
+                    &previous.session_id,
+                    &previous.id,
+                    "plan_runtime_changed",
+                )?,
             );
         }
         write(connection, files, expected.as_ref(), &record, lifecycle)?;
-        retain_latest(connection, &record.session_id, &record.id, "plan_runtime_changed", record.updated_at_ms, &PlanRuntime::from(&record))?;
+        retain_latest(
+            connection,
+            &record.session_id,
+            &record.id,
+            "plan_runtime_changed",
+            record.updated_at_ms,
+            &PlanRuntime::from(&record),
+        )?;
         Ok(record)
     }
 
@@ -206,7 +247,9 @@ impl SqliteStore {
         files: &PlanFileStore,
         id: &str,
     ) -> Result<Option<PlanRecord>> {
-        get(connection, id)?.map(|row| project(connection, files, row)).transpose()
+        get(connection, id)?
+            .map(|row| project(connection, files, row))
+            .transpose()
     }
 
     /// Load one indexed plan for existing review and execution APIs.
@@ -230,17 +273,24 @@ impl SqliteStore {
 
     /// Retract an unused plan while keeping active task authority intact.
     pub(in crate::storage) fn event_plan_delete(&mut self, id: &str) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(row) = get(&transaction, id)? else {
             return Ok(());
         };
         let task: Option<Task> = Self::event_task_payload(&transaction, &row.session_id)?
-            .as_deref().map(crate::codec::from_str).transpose()?;
-        ensure!(!task.as_ref().is_some_and(|task| match &task.workflow {
-            WorkflowSnapshot::Goal { .. } => false,
-            WorkflowSnapshot::Plan { plan } => plan.artifact.id == id,
-            WorkflowSnapshot::Implement { execution } => execution.record.plan_id == id,
-        }), "cannot retract the active task's plan");
+            .as_deref()
+            .map(crate::codec::from_str)
+            .transpose()?;
+        ensure!(
+            !task.as_ref().is_some_and(|task| match &task.workflow {
+                WorkflowSnapshot::Goal { .. } => false,
+                WorkflowSnapshot::Plan { plan } => plan.artifact.id == id,
+                WorkflowSnapshot::Implement { execution } => execution.record.plan_id == id,
+            }),
+            "cannot retract the active task's plan"
+        );
         transaction.execute("DELETE FROM plan WHERE id = ?1", [id])?;
         transaction.commit()?;
         self.publish_admission(&row.session_id)
@@ -251,7 +301,9 @@ impl SqliteStore {
         let files = self.event_plan_files()?;
         let claimed = files.claim_plan_artifacts(record)?;
         let saved = (|| -> Result<()> {
-            let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::event_plan_write(&transaction, &files, record, &[])?;
             transaction.commit()?;
             Ok(())
@@ -264,16 +316,25 @@ impl SqliteStore {
     }
 
     /// Append an independently recorded plan lifecycle operation.
-    pub(in crate::storage) fn event_plan_save_lifecycle(&mut self, record: &PlanLifecycleRecord) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub(in crate::storage) fn event_plan_save_lifecycle(
+        &mut self,
+        record: &PlanLifecycleRecord,
+    ) -> Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::event_plan_append_lifecycle(&transaction, record)?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Append lifecycle evidence in the caller's plan or task transaction.
-    pub(in crate::storage) fn event_plan_append_lifecycle(connection: &Connection, record: &PlanLifecycleRecord) -> Result<()> {
-        let plan = get(connection, &record.plan_id)?.context("plan lifecycle has no retained plan")?;
+    pub(in crate::storage) fn event_plan_append_lifecycle(
+        connection: &Connection,
+        record: &PlanLifecycleRecord,
+    ) -> Result<()> {
+        let plan =
+            get(connection, &record.plan_id)?.context("plan lifecycle has no retained plan")?;
         super::append_lifecycle(connection, &plan, record)
     }
 
@@ -281,7 +342,8 @@ impl SqliteStore {
         connection: &Connection,
         submission: &crate::storage::PlanSubmissionHistory<'_>,
     ) -> Result<()> {
-        let plan = get(connection, &submission.lifecycle.plan_id)?.context("plan submission has no retained plan")?;
+        let plan = get(connection, &submission.lifecycle.plan_id)?
+            .context("plan submission has no retained plan")?;
         super::append_submission(connection, &plan, submission)
     }
 
@@ -291,8 +353,10 @@ impl SqliteStore {
         session_id: &str,
         selection: &crate::exchange::command::PlanSelection,
     ) -> Result<Option<crate::timeline::TimelineOwner>> {
-        let anchor: Option<String> = self.connection.prepare_cached(
-            "SELECT CASE history.kind WHEN 'plan_lifecycle'
+        let anchor: Option<String> = self
+            .connection
+            .prepare_cached(
+                "SELECT CASE history.kind WHEN 'plan_lifecycle'
                        THEN json_extract(history.details, '$.anchor')
                        ELSE json_extract(history.details, '$.lifecycle.anchor') END
              FROM session_event AS history
@@ -306,18 +370,26 @@ impl SqliteStore {
                    WHERE retired.exchange_id = history.exchange_id
                      AND retired.kind IN ('exchange_rolled_back', 'exchange_retracted'))
              ORDER BY history.event_id DESC LIMIT 1",
-        )?.query_row(
-            params![session_id, selection.id().as_str(), selection.model_revision()],
-            |row| row.get(0),
-        ).optional()?;
-        anchor.map(|anchor| {
-            let anchor: crate::plan::ExchangeAnchor = crate::codec::from_str(&anchor)?;
-            Ok(crate::timeline::TimelineOwner::Exchange {
-                session_id: session_id.to_owned(),
-                exchange_id: anchor.exchange_id,
-                node_count: anchor.node_count,
+            )?
+            .query_row(
+                params![
+                    session_id,
+                    selection.id().as_str(),
+                    selection.model_revision()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anchor
+            .map(|anchor| {
+                let anchor: crate::plan::ExchangeAnchor = crate::codec::from_str(&anchor)?;
+                Ok(crate::timeline::TimelineOwner::Exchange {
+                    session_id: session_id.to_owned(),
+                    exchange_id: anchor.exchange_id,
+                    node_count: anchor.node_count,
+                })
             })
-        }).transpose()
+            .transpose()
     }
 
     pub(in crate::storage) fn event_plan_append_amendment(
@@ -325,12 +397,16 @@ impl SqliteStore {
         execution: &PlanExecutionRecord,
         amendment: &crate::storage::PlanAmendmentHistory<'_>,
     ) -> Result<()> {
-        let plan = get(connection, &execution.plan_id)?.context("plan amendment has no retained plan")?;
+        let plan =
+            get(connection, &execution.plan_id)?.context("plan amendment has no retained plan")?;
         super::append_amendment(connection, &plan, execution, amendment)
     }
 
     /// Read plan lifecycle operations in their committed order.
-    pub(in crate::storage) fn event_plan_lifecycle(&self, session_id: &str) -> Result<Vec<PlanLifecycleRecord>> {
+    pub(in crate::storage) fn event_plan_lifecycle(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PlanLifecycleRecord>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT decision.details, anchor.details
              FROM session_event AS decision
@@ -341,16 +417,19 @@ impl SqliteStore {
              WHERE decision.session_id = ?1 AND decision.kind = 'plan_lifecycle'
              ORDER BY decision.event_id",
         )?;
-        statement.query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?.map(|row| {
-            let (details, anchor) = row?;
-            let mut decision: PlanLifecycleRecord = crate::codec::from_str(&details)?;
-            if let Some(anchor) = anchor {
-                decision.anchor = Some(crate::codec::from_str(&anchor)?);
-            }
-            Ok(decision)
-        }).collect()
+        statement
+            .query_map([session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .map(|row| {
+                let (details, anchor) = row?;
+                let mut decision: PlanLifecycleRecord = crate::codec::from_str(&details)?;
+                if let Some(anchor) = anchor {
+                    decision.anchor = Some(crate::codec::from_str(&anchor)?);
+                }
+                Ok(decision)
+            })
+            .collect()
     }
 
     /// Bind an unanchored review decision to the exchange admitted in this transaction.
@@ -375,13 +454,23 @@ impl SqliteStore {
                )",
             params![exchange.session_id, decision, exchange.id, exchange.created_at_ms, crate::codec::to_string(&anchor)?],
         )?;
-        ensure!(written == 1, "revision request no longer awaits an exchange");
+        ensure!(
+            written == 1,
+            "revision request no longer awaits an exchange"
+        );
         Ok(())
     }
 
     /// Find the current plan revision request before it receives an exchange anchor.
-    pub(in crate::storage) fn event_unanchored_revision(&self, session_id: &str, id: &str) -> Result<Option<String>> {
-        let Some(record) = self.event_plan_load(id)?.filter(|record| record.session_id == session_id) else {
+    pub(in crate::storage) fn event_unanchored_revision(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let Some(record) = self
+            .event_plan_load(id)?
+            .filter(|record| record.session_id == session_id)
+        else {
             return Ok(None);
         };
         Ok(self.connection.query_row(
@@ -402,21 +491,37 @@ impl SqliteStore {
     }
 
     /// Commit task-owned timeline evidence with the task slot that produced it.
-    pub(in crate::storage) fn event_task_timeline(connection: &Connection, event: &SessionEventRecord) -> Result<()> {
-        ensure!(event.owner.session_id() == event.session_id, "task event crosses session ownership");
-        ensure!(matches!(event.detail,
-            SessionEventKind::TaskStarted { .. } | SessionEventKind::TaskFinished { .. }
-            | SessionEventKind::TaskAdvancement { .. }
-        ), "task transaction has a non-task timeline event");
+    pub(in crate::storage) fn event_task_timeline(
+        connection: &Connection,
+        event: &SessionEventRecord,
+    ) -> Result<()> {
+        ensure!(
+            event.owner.session_id() == event.session_id,
+            "task event crosses session ownership"
+        );
+        ensure!(
+            matches!(
+                event.detail,
+                SessionEventKind::TaskStarted { .. }
+                    | SessionEventKind::TaskFinished { .. }
+                    | SessionEventKind::TaskAdvancement { .. }
+            ),
+            "task transaction has a non-task timeline event"
+        );
         let details = crate::codec::to_string(event)?;
-        let previous: Option<String> = connection.query_row(
-            "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2
+        let previous: Option<String> = connection
+            .query_row(
+                "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2
              AND kind = 'task_timeline' ORDER BY event_id DESC LIMIT 1",
-            params![event.session_id, event.id],
-            |row| row.get(0),
-        ).optional()?;
+                params![event.session_id, event.id],
+                |row| row.get(0),
+            )
+            .optional()?;
         if let Some(previous) = previous {
-            ensure!(previous == details, "task event disagrees with its committed identity");
+            ensure!(
+                previous == details,
+                "task event disagrees with its committed identity"
+            );
         } else {
             connection.execute(
                 "INSERT INTO session_event (session_id, exchange_id, kind, item_id, occurred_at_ms, details)
@@ -424,10 +529,13 @@ impl SqliteStore {
                 params![event.session_id, event.owner.exchange_id(), event.id, event.created_at_ms, details],
             )?;
             if let Some(exchange_id) = event.owner.exchange_id() {
-                exchange_summary::refresh_closed(connection, ExchangeOwner {
-                    session_id: &event.session_id,
-                    exchange_id,
-                })?;
+                exchange_summary::refresh_closed(
+                    connection,
+                    ExchangeOwner {
+                        session_id: &event.session_id,
+                        exchange_id,
+                    },
+                )?;
             }
         }
         Ok(())
@@ -440,16 +548,22 @@ impl SqliteStore {
         request_id: &str,
     ) -> Result<()> {
         let item_id = format!("{session_id}:terminal:{request_id}");
-        let exchange_id: Option<String> = connection.prepare_cached(
-            "SELECT exchange_id FROM session_event
+        let exchange_id: Option<String> = connection
+            .prepare_cached(
+                "SELECT exchange_id FROM session_event
              WHERE session_id = ?1 AND item_id = ?2 AND kind = 'task_timeline'
                AND exchange_id IS NOT NULL",
-        )?.query_row(params![session_id, item_id], |row| row.get(0)).optional()?;
+            )?
+            .query_row(params![session_id, item_id], |row| row.get(0))
+            .optional()?;
         if let Some(exchange_id) = exchange_id {
-            exchange_summary::refresh_closed(connection, ExchangeOwner {
-                session_id,
-                exchange_id: &exchange_id,
-            })?;
+            exchange_summary::refresh_closed(
+                connection,
+                ExchangeOwner {
+                    session_id,
+                    exchange_id: &exchange_id,
+                },
+            )?;
         }
         Ok(())
     }
@@ -473,14 +587,20 @@ impl SqliteStore {
     }
 
     /// Rehydrate task timeline records without replaying their mutations.
-    pub(in crate::storage) fn event_task_timeline_list(&self, session_id: &str) -> Result<Vec<SessionEventRecord>> {
-        let events: Vec<SessionEventRecord> = read_events(&self.connection, session_id, "task_timeline")?;
+    pub(in crate::storage) fn event_task_timeline_list(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionEventRecord>> {
+        let events: Vec<SessionEventRecord> =
+            read_events(&self.connection, session_id, "task_timeline")?;
         let mut projected = Vec::with_capacity(events.len());
         for mut event in events {
             project_task_timeline_owner(&self.connection, &mut event)?;
             if let Some(id) = super::super::transcript::task_terminal_id(session_id, &event.id) {
                 let disposition = self.terminal_disposition(session_id, id)?;
-                let Some(detail) = task_notice_detail(event.detail, id, disposition) else { continue; };
+                let Some(detail) = task_notice_detail(event.detail, id, disposition) else {
+                    continue;
+                };
                 event.detail = detail;
             }
             projected.push(event);
@@ -490,12 +610,17 @@ impl SqliteStore {
 
     /// Separate already committed history from notices published by this owner.
     pub(crate) fn task_notice_frontier(&self, session: &str) -> Result<i64> {
-        Ok(self.connection.query_row(
-            "SELECT event_id FROM session_event WHERE session_id = ?1
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT event_id FROM session_event WHERE session_id = ?1
              AND kind IN ('task_timeline', 'task_timeline_retired', 'task_terminal_disposition')
              ORDER BY event_id DESC LIMIT 1",
-            [session], |row| row.get(0),
-        ).optional()?.unwrap_or_default())
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// Read live task notices and stable IDs that became invisible during this owner lifetime.
@@ -570,7 +695,11 @@ impl SqliteStore {
     }
 
     /// Read one committed task event by its stable session-scoped identity.
-    pub(in crate::storage) fn event_task_timeline_get(&self, session_id: &str, id: &str) -> Result<Option<SessionEventRecord>> {
+    pub(in crate::storage) fn event_task_timeline_get(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<SessionEventRecord>> {
         let mut event = latest(&self.connection, session_id, id, "task_timeline")?;
         if let Some(event) = &mut event {
             project_task_timeline_owner(&self.connection, event)?;
@@ -590,16 +719,31 @@ impl SqliteStore {
     }
 
     /// Persist a task-owned execution projection with the same ownership as its plan.
-    pub(in crate::storage) fn event_plan_execution_write(connection: &Connection, record: &PlanExecutionRecord, now_ms: i64) -> Result<()> {
+    pub(in crate::storage) fn event_plan_execution_write(
+        connection: &Connection,
+        record: &PlanExecutionRecord,
+        now_ms: i64,
+    ) -> Result<()> {
         ensure!(
-            get(connection, &record.plan_id)?.is_some_and(|plan| plan.session_id == record.session_id),
+            get(connection, &record.plan_id)?
+                .is_some_and(|plan| plan.session_id == record.session_id),
             "plan execution has no owned plan"
         );
-        retain_latest(connection, &record.session_id, &record.id, "plan_execution_state", now_ms, record)
+        retain_latest(
+            connection,
+            &record.session_id,
+            &record.id,
+            "plan_execution_state",
+            now_ms,
+            record,
+        )
     }
 
     /// Read the latest execution projection for a stable execution identity.
-    pub(in crate::storage) fn event_plan_execution_load(&self, id: &str) -> Result<Option<PlanExecutionRecord>> {
+    pub(in crate::storage) fn event_plan_execution_load(
+        &self,
+        id: &str,
+    ) -> Result<Option<PlanExecutionRecord>> {
         let details: Option<String> = self.connection.query_row(
             "SELECT details FROM session_event WHERE item_id = ?1 AND kind = 'plan_execution_state'
              ORDER BY event_id DESC LIMIT 1",
@@ -609,29 +753,46 @@ impl SqliteStore {
     }
 
     /// List the most recent projection of each execution in creation order.
-    pub(in crate::storage) fn event_plan_execution_list(&self, session_id: &str) -> Result<Vec<PlanExecutionRecord>> {
+    pub(in crate::storage) fn event_plan_execution_list(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PlanExecutionRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT state.details FROM session_event AS state
              JOIN (SELECT min(event_id) AS first, max(event_id) AS last FROM session_event
                    WHERE session_id = ?1 AND kind = 'plan_execution_state' GROUP BY item_id)
                  ON state.event_id = last ORDER BY first",
         )?;
-        statement.query_map([session_id], |row| row.get::<_, String>(0))?
-            .map(|row| Ok(crate::codec::from_str(&row?)?)).collect()
+        statement
+            .query_map([session_id], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(crate::codec::from_str(&row?)?))
+            .collect()
     }
 
     /// Retain the deviation and its latest disposition under its original plan.
-    pub(in crate::storage) fn event_plan_deviation_save(&mut self, session: &str, record: &PlanDeviation) -> Result<()> {
+    pub(in crate::storage) fn event_plan_deviation_save(
+        &mut self,
+        session: &str,
+        record: &PlanDeviation,
+    ) -> Result<()> {
         self.event_plan_evidence_save(session, PlanEvidence::from(record))
     }
 
     /// Commit an approved deviation with the execution revision it permits.
-    pub(in crate::storage) fn event_plan_transition_save(&mut self, deviation: &PlanDeviation, execution: &PlanExecutionRecord) -> Result<()> {
-        ensure!(deviation.plan_id == execution.plan_id && deviation.execution_id == execution.id,
-            "plan deviation does not own the selected execution");
+    pub(in crate::storage) fn event_plan_transition_save(
+        &mut self,
+        deviation: &PlanDeviation,
+        execution: &PlanExecutionRecord,
+    ) -> Result<()> {
+        ensure!(
+            deviation.plan_id == execution.plan_id && deviation.execution_id == execution.id,
+            "plan deviation does not own the selected execution"
+        );
         let evidence = PlanEvidence::from(deviation);
         let now_ms = evidence.occurred_at_ms;
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_evidence(&transaction, &execution.session_id, evidence)?;
         Self::event_plan_execution_write(&transaction, execution, now_ms)?;
         transaction.commit()?;
@@ -639,46 +800,74 @@ impl SqliteStore {
     }
 
     /// List the latest deviation records in their original admission order.
-    pub(in crate::storage) fn event_plan_deviation_list(&self, session: &str) -> Result<Vec<PlanDeviation>> {
+    pub(in crate::storage) fn event_plan_deviation_list(
+        &self,
+        session: &str,
+    ) -> Result<Vec<PlanDeviation>> {
         self.event_plan_evidence_list(session, DEVIATION)
     }
 
     /// Retain the final audit under the owning plan and execution.
-    pub(in crate::storage) fn event_plan_audit_save(&mut self, session: &str, record: &PlanAudit) -> Result<()> {
-        self.event_plan_evidence_save(session, PlanEvidence {
-            kind: AUDIT,
-            id: &record.id,
-            plan_id: &record.plan_id,
-            execution_id: &record.execution_id,
-            occurred_at_ms: record.created_at_ms,
-            record,
-        })
+    pub(in crate::storage) fn event_plan_audit_save(
+        &mut self,
+        session: &str,
+        record: &PlanAudit,
+    ) -> Result<()> {
+        self.event_plan_evidence_save(
+            session,
+            PlanEvidence {
+                kind: AUDIT,
+                id: &record.id,
+                plan_id: &record.plan_id,
+                execution_id: &record.execution_id,
+                occurred_at_ms: record.created_at_ms,
+                record,
+            },
+        )
     }
 
     /// List the latest audit records in their original admission order.
-    pub(in crate::storage) fn event_plan_audit_list(&self, session: &str) -> Result<Vec<PlanAudit>> {
+    pub(in crate::storage) fn event_plan_audit_list(
+        &self,
+        session: &str,
+    ) -> Result<Vec<PlanAudit>> {
         self.event_plan_evidence_list(session, AUDIT)
     }
 
     /// Retain terminal resolution evidence under the owning plan and execution.
-    pub(in crate::storage) fn event_plan_resolution_save(&mut self, record: &PlanResolutionRecord) -> Result<()> {
-        self.event_plan_evidence_save(&record.session_id, PlanEvidence {
-            kind: RESOLUTION,
-            id: &record.id,
-            plan_id: &record.plan_id,
-            execution_id: &record.execution_id,
-            occurred_at_ms: record.resolved_at_ms,
-            record,
-        })
+    pub(in crate::storage) fn event_plan_resolution_save(
+        &mut self,
+        record: &PlanResolutionRecord,
+    ) -> Result<()> {
+        self.event_plan_evidence_save(
+            &record.session_id,
+            PlanEvidence {
+                kind: RESOLUTION,
+                id: &record.id,
+                plan_id: &record.plan_id,
+                execution_id: &record.execution_id,
+                occurred_at_ms: record.resolved_at_ms,
+                record,
+            },
+        )
     }
 
     /// List the latest resolution records in their original admission order.
-    pub(in crate::storage) fn event_plan_resolution_list(&self, session: &str) -> Result<Vec<PlanResolutionRecord>> {
+    pub(in crate::storage) fn event_plan_resolution_list(
+        &self,
+        session: &str,
+    ) -> Result<Vec<PlanResolutionRecord>> {
         self.event_plan_evidence_list(session, RESOLUTION)
     }
 
-    fn event_plan_evidence_save(&mut self, session: &str, evidence: PlanEvidence<'_, impl Serialize>) -> Result<()> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    fn event_plan_evidence_save(
+        &mut self,
+        session: &str,
+        evidence: PlanEvidence<'_, impl Serialize>,
+    ) -> Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_evidence(&transaction, session, evidence)?;
         Ok(transaction.commit()?)
     }
@@ -694,7 +883,8 @@ impl SqliteStore {
                    WHERE session_id = ?1 AND kind = ?2 GROUP BY item_id)
                  ON current.event_id = last ORDER BY first",
         )?;
-        statement.query_map(params![session, kind], |row| row.get::<_, String>(0))?
+        statement
+            .query_map(params![session, kind], |row| row.get::<_, String>(0))?
             .map(|row| Ok(crate::codec::from_str(&row?)?))
             .collect()
     }
@@ -707,7 +897,14 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<()> {
         let id = super::super::artifact::checkpoint_put(connection, objects, checkpoint)?;
-        retain_latest(connection, &checkpoint.session_id, &id, "task_checkpoint", now_ms, &id)
+        retain_latest(
+            connection,
+            &checkpoint.session_id,
+            &id,
+            "task_checkpoint",
+            now_ms,
+            &id,
+        )
     }
 }
 
@@ -726,18 +923,26 @@ pub(in crate::storage::event_store) fn task_notice_detail(
             }
             "Approved plan entered execution".into()
         }
-        Some(TerminalDisposition::Rejected { reason }) => format!("Execution did not start: {reason}"),
+        Some(TerminalDisposition::Rejected { reason }) => {
+            format!("Execution did not start: {reason}")
+        }
         Some(TerminalDisposition::Pending) | None => return Some(original),
     };
     Some(SessionEventKind::TaskAdvancement { message })
 }
 
-fn project_task_timeline_owner(connection: &Connection, event: &mut SessionEventRecord) -> Result<()> {
-    let rolled_back: Option<String> = connection.query_row(
-        "SELECT exchange_id FROM session_event WHERE session_id = ?1 AND item_id = ?2
+fn project_task_timeline_owner(
+    connection: &Connection,
+    event: &mut SessionEventRecord,
+) -> Result<()> {
+    let rolled_back: Option<String> = connection
+        .query_row(
+            "SELECT exchange_id FROM session_event WHERE session_id = ?1 AND item_id = ?2
            AND kind = 'task_timeline_retired' ORDER BY event_id LIMIT 1",
-        params![event.session_id, event.id], |row| row.get(0),
-    ).optional()?;
+            params![event.session_id, event.id],
+            |row| row.get(0),
+        )
+        .optional()?;
     if let Some(exchange_id) = rolled_back {
         event.owner = crate::timeline::TimelineOwner::Exchange {
             session_id: event.session_id.clone(),
@@ -748,7 +953,11 @@ fn project_task_timeline_owner(connection: &Connection, event: &mut SessionEvent
     Ok(())
 }
 
-fn write_evidence(connection: &Connection, session: &str, evidence: PlanEvidence<'_, impl Serialize>) -> Result<()> {
+fn write_evidence(
+    connection: &Connection,
+    session: &str,
+    evidence: PlanEvidence<'_, impl Serialize>,
+) -> Result<()> {
     ensure!(
         get(connection, evidence.plan_id)?.is_some_and(|plan| plan.session_id == session),
         "plan evidence has no owned plan"
@@ -765,17 +974,33 @@ fn write_evidence(connection: &Connection, session: &str, evidence: PlanEvidence
             "plan evidence cannot change its owning session, plan, or execution"
         );
     }
-    retain_latest(connection, session, evidence.id, evidence.kind, evidence.occurred_at_ms, evidence.record)
+    retain_latest(
+        connection,
+        session,
+        evidence.id,
+        evidence.kind,
+        evidence.occurred_at_ms,
+        evidence.record,
+    )
 }
 
-fn preserve_review_state(record: &mut PlanRecord, previous_state: crate::plan::PlanState, previous: Option<PlanRuntime>) {
+fn preserve_review_state(
+    record: &mut PlanRecord,
+    previous_state: crate::plan::PlanState,
+    previous: Option<PlanRuntime>,
+) {
     let Some(previous) = previous else { return };
-    let withdrawals: Vec<_> = previous.question_ledger.resolution.into_iter()
+    let withdrawals: Vec<_> = previous
+        .question_ledger
+        .resolution
+        .into_iter()
         .filter(|resolution| resolution.kind == crate::plan::PlanQuestionResolutionKind::Withdrawn)
         .collect();
     let retired = |elicitation: &PlanElicitation| {
         elicitation.question_set.questions.iter().any(|question| {
-            withdrawals.iter().any(|resolution| resolution.question_id == question.id)
+            withdrawals
+                .iter()
+                .any(|resolution| resolution.question_id == question.id)
         })
     };
     if record.elicitation.as_ref().is_some_and(retired) {
@@ -786,7 +1011,11 @@ fn preserve_review_state(record: &mut PlanRecord, previous_state: crate::plan::P
     } else {
         preserve_answers(record.elicitation.as_mut(), previous.elicitation);
     }
-    if record.review.as_ref().is_some_and(|review| retired(&review.elicitation)) {
+    if record
+        .review
+        .as_ref()
+        .is_some_and(|review| retired(&review.elicitation))
+    {
         record.review = None;
     } else {
         preserve_answers(
@@ -795,7 +1024,10 @@ fn preserve_review_state(record: &mut PlanRecord, previous_state: crate::plan::P
         );
     }
     for resolution in withdrawals {
-        if let Some(incoming) = record.question_ledger.resolution.iter_mut()
+        if let Some(incoming) = record
+            .question_ledger
+            .resolution
+            .iter_mut()
             .find(|incoming| incoming.question_id == resolution.question_id)
         {
             *incoming = resolution;
@@ -816,13 +1048,21 @@ fn preserve_answers(current: Option<&mut PlanElicitation>, previous: Option<Plan
 }
 
 fn project(connection: &Connection, files: &PlanFileStore, row: PlanRow) -> Result<PlanRecord> {
-    let runtime = latest::<PlanRuntime>(connection, &row.session_id, &row.id, "plan_runtime_changed")?
-        .context("plan review state is missing")?;
-    let submitted_version = row.submitted_revision
-        .map(|revision| frozen_version(connection, &row, revision)?.context("submitted plan has no frozen revision"))
+    let runtime =
+        latest::<PlanRuntime>(connection, &row.session_id, &row.id, "plan_runtime_changed")?
+            .context("plan review state is missing")?;
+    let submitted_version = row
+        .submitted_revision
+        .map(|revision| {
+            frozen_version(connection, &row, revision)?
+                .context("submitted plan has no frozen revision")
+        })
         .transpose()?;
     Ok(PlanRecord {
-        working_path: files.working_path(&row.session_id, &row.id).to_string_lossy().into_owned(),
+        working_path: files
+            .working_path(&row.session_id, &row.id)
+            .to_string_lossy()
+            .into_owned(),
         id: row.id,
         session_id: row.session_id,
         title: row.title,
@@ -856,12 +1096,14 @@ fn retain_latest(
     value: &impl Serialize,
 ) -> Result<()> {
     let details = crate::codec::to_string(value)?;
-    let previous: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
+    let previous: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
          ORDER BY event_id DESC LIMIT 1",
-        params![session, id, kind],
-        |row| row.get(0),
-    ).optional()?;
+            params![session, id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
     if previous.as_deref() != Some(details.as_str()) {
         connection.execute(
             "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details)
@@ -872,21 +1114,33 @@ fn retain_latest(
     Ok(())
 }
 
-fn latest<T: serde::de::DeserializeOwned>(connection: &Connection, session: &str, id: &str, kind: &str) -> Result<Option<T>> {
-    let details: Option<String> = connection.query_row(
-        "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
+fn latest<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    session: &str,
+    id: &str,
+    kind: &str,
+) -> Result<Option<T>> {
+    let details: Option<String> = connection
+        .query_row(
+            "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = ?3
          ORDER BY event_id DESC LIMIT 1",
-        params![session, id, kind],
-        |row| row.get(0),
-    ).optional()?;
+            params![session, id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(details.as_deref().map(crate::codec::from_str).transpose()?)
 }
 
-fn read_events<T: serde::de::DeserializeOwned>(connection: &Connection, session: &str, kind: &str) -> Result<Vec<T>> {
+fn read_events<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    session: &str,
+    kind: &str,
+) -> Result<Vec<T>> {
     let mut statement = connection.prepare_cached(
         "SELECT details FROM session_event WHERE session_id = ?1 AND kind = ?2 ORDER BY event_id",
     )?;
-    statement.query_map(params![session, kind], |row| row.get::<_, String>(0))?
+    statement
+        .query_map(params![session, kind], |row| row.get::<_, String>(0))?
         .map(|row| Ok(crate::codec::from_str(&row?)?))
         .collect()
 }

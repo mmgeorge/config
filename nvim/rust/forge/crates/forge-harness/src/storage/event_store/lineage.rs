@@ -319,11 +319,17 @@ pub(super) fn visible_exchange(
 }
 
 /// Check retraction through the same boundary that admitted the exchange opening.
-pub(super) fn exchange_retracted(connection: &Connection, exchange_id: &str, cutoff: i64) -> Result<bool> {
-    Ok(connection.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM session_event
+pub(super) fn exchange_retracted(
+    connection: &Connection,
+    exchange_id: &str,
+    cutoff: i64,
+) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_event
          WHERE exchange_id = ?1 AND kind = 'exchange_retracted' AND event_id <= ?2)",
-    )?.query_row(params![exchange_id, cutoff], |row| row.get(0))?)
+        )?
+        .query_row(params![exchange_id, cutoff], |row| row.get(0))?)
 }
 
 fn latest_in_ranges<T>(

@@ -1,4 +1,7 @@
-use std::{ops::{Index, IndexMut, Range}, sync::Arc};
+use std::{
+    ops::{Index, IndexMut, Range},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -60,7 +63,10 @@ impl SourceSequence {
 
     /// Get the current placement of a retained node.
     pub(super) fn position(&self, handle: SourceHandle) -> SourcePosition {
-        SourcePosition { order: self.slot(handle.0).order.clone(), handle }
+        SourcePosition {
+            order: self.slot(handle.0).order.clone(),
+            handle,
+        }
     }
 
     /// Get the current ordinal of a retained node.
@@ -189,7 +195,9 @@ impl SourceSequence {
         SourceIter {
             source: self,
             front: (remaining > 0).then(|| self.select(range.start)).flatten(),
-            back: (remaining > 0).then(|| self.select(range.end - 1)).flatten(),
+            back: (remaining > 0)
+                .then(|| self.select(range.end - 1))
+                .flatten(),
             remaining,
         }
     }
@@ -225,7 +233,10 @@ impl SourceSequence {
     /// Remove a node from its current ordinal.
     pub fn remove(&mut self, position: usize) -> ExchangeNode {
         let handle = self.detach(position);
-        let node = self.slots[handle].take().expect("detached source node").node;
+        let node = self.slots[handle]
+            .take()
+            .expect("detached source node")
+            .node;
         self.free.push(handle);
         node
     }
@@ -247,7 +258,9 @@ impl SourceSequence {
 
     /// Remove the nodes rejected by the predicate.
     pub fn retain(&mut self, mut keep: impl FnMut(&ExchangeNode) -> bool) {
-        let removed: Vec<_> = self.iter().enumerate()
+        let removed: Vec<_> = self
+            .iter()
+            .enumerate()
             .filter_map(|(position, node)| (!keep(node)).then_some(position))
             .collect();
         for position in removed.into_iter().rev() {
@@ -311,7 +324,9 @@ impl SourceSequence {
     }
 
     fn insert_handle(&mut self, position: usize, handle: usize) {
-        let lower = position.checked_sub(1).and_then(|position| self.select(position));
+        let lower = position
+            .checked_sub(1)
+            .and_then(|position| self.select(position));
         let upper = self.select(position);
         let order = SourceOrder::between(
             lower.map(|handle| &self.slot(handle).order),
@@ -363,7 +378,8 @@ impl SourceSequence {
             self.set_children(root, child, right);
             (Some(self.balance(root)), removed)
         } else if position > before {
-            let (child, removed) = self.remove_at(right.expect("right subtree"), position - before - 1);
+            let (child, removed) =
+                self.remove_at(right.expect("right subtree"), position - before - 1);
             self.set_children(root, left, child);
             (Some(self.balance(root)), removed)
         } else {
@@ -379,7 +395,8 @@ impl SourceSequence {
     fn set_children(&mut self, handle: usize, left: Link, right: Link) {
         let height = self.height(left).max(self.height(right)) + 1;
         let count = self.count(left) + self.count(right) + 1;
-        let source_count = self.count_source(left) + self.count_source(right)
+        let source_count = self.count_source(left)
+            + self.count_source(right)
             + usize::from(!self.slot(handle).node.is_derived());
         let slot = self.slot_mut(handle);
         slot.left = left;
@@ -416,7 +433,10 @@ impl SourceSequence {
     }
 
     fn rotate_left(&mut self, root: usize) -> usize {
-        let (left, right) = (self.slot(root).left, self.slot(root).right.expect("right child"));
+        let (left, right) = (
+            self.slot(root).left,
+            self.slot(root).right.expect("right child"),
+        );
         let (middle, far) = (self.slot(right).left, self.slot(right).right);
         self.set_children(root, left, middle);
         self.set_children(right, Some(root), far);
@@ -424,7 +444,10 @@ impl SourceSequence {
     }
 
     fn rotate_right(&mut self, root: usize) -> usize {
-        let (left, right) = (self.slot(root).left.expect("left child"), self.slot(root).right);
+        let (left, right) = (
+            self.slot(root).left.expect("left child"),
+            self.slot(root).right,
+        );
         let (far, middle) = (self.slot(left).left, self.slot(left).right);
         self.set_children(root, middle, right);
         self.set_children(left, far, Some(root));
@@ -446,14 +469,28 @@ impl SourceSequence {
 impl Slot {
     fn new(node: ExchangeNode) -> Self {
         let source_count = usize::from(!node.is_derived());
-        Self { node, parent: None, left: None, right: None, height: 1, count: 1, source_count,
-            order: SourceOrder { first: 1, suffix: None } }
+        Self {
+            node,
+            parent: None,
+            left: None,
+            right: None,
+            height: 1,
+            count: 1,
+            source_count,
+            order: SourceOrder {
+                first: 1,
+                suffix: None,
+            },
+        }
     }
 }
 
 impl SourceOrder {
     pub(super) fn initial(position: usize) -> Self {
-        Self { first: u64::try_from(position).expect("source ordinal") + 1, suffix: None }
+        Self {
+            first: u64::try_from(position).expect("source ordinal") + 1,
+            suffix: None,
+        }
     }
 
     fn digit(&self, place: usize) -> Option<u64> {
@@ -474,12 +511,22 @@ impl SourceOrder {
             let right = upper.and_then(|key| key.digit(place)).unwrap_or(u64::MAX);
             let gap = right - left;
             if gap > 1 {
-                let digit = if upper.is_none() { left + 1 } else { left + gap / 2 };
+                let digit = if upper.is_none() {
+                    left + 1
+                } else {
+                    left + gap / 2
+                };
                 if place == 0 {
-                    return Self { first: digit, suffix: None };
+                    return Self {
+                        first: digit,
+                        suffix: None,
+                    };
                 }
                 prefix.push(digit);
-                return Self { first: prefix[0], suffix: Some(Arc::from(&prefix[1..])) };
+                return Self {
+                    first: prefix[0],
+                    suffix: Some(Arc::from(&prefix[1..])),
+                };
             }
             prefix.push(left);
             if gap == 1 {
@@ -522,11 +569,15 @@ impl From<Vec<ExchangeNode>> for SourceSequence {
     fn from(nodes: Vec<ExchangeNode>) -> Self {
         let mut sequence = Self {
             root: None,
-            slots: nodes.into_iter().enumerate().map(|(position, node)| {
-                let mut slot = Slot::new(node);
-                slot.order = SourceOrder::initial(position);
-                Some(slot)
-            }).collect(),
+            slots: nodes
+                .into_iter()
+                .enumerate()
+                .map(|(position, node)| {
+                    let mut slot = Slot::new(node);
+                    slot.order = SourceOrder::initial(position);
+                    Some(slot)
+                })
+                .collect(),
             free: Vec::new(),
         };
         sequence.root = sequence.build(0..sequence.slots.len());
@@ -551,9 +602,11 @@ impl IntoIterator for SourceSequence {
             current = self.adjacent(handle, false);
             order.push(handle);
         }
-        order.into_iter()
+        order
+            .into_iter()
             .map(|handle| self.slots[handle].take().expect("ordered source slot").node)
-            .collect::<Vec<_>>().into_iter()
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 }
 
@@ -626,7 +679,11 @@ mod tests {
         let restored: SourceSequence = serde_json::from_value(value.clone())?;
         assert_eq!(serde_json::to_value(&restored)?, value);
         assert_eq!(
-            restored.range(2..6).rev().map(ExchangeNode::id).collect::<Vec<_>>(),
+            restored
+                .range(2..6)
+                .rev()
+                .map(ExchangeNode::id)
+                .collect::<Vec<_>>(),
             ["6", "5", "4", "2"],
         );
         Ok(())
@@ -635,9 +692,8 @@ mod tests {
     #[test]
     fn repeated_gap_insertions_preserve_unrelated_placements() {
         let mut sequence: SourceSequence = (0..3).map(node).collect();
-        let [first, second, third] = [0, 1, 2].map(|rank| {
-            sequence.position(sequence.handle_at(rank).unwrap())
-        });
+        let [first, second, third] =
+            [0, 1, 2].map(|rank| sequence.position(sequence.handle_at(rank).unwrap()));
         for id in 3..259 {
             sequence.insert(1, node(id));
         }
@@ -646,10 +702,18 @@ mod tests {
         assert_eq!(sequence.position(third.handle), third);
         assert_eq!(sequence.rank(second.handle), 257);
         assert_eq!(sequence.rank(third.handle), 258);
-        let positions: Vec<_> = sequence.placements().map(|(position, _)| position).collect();
+        let positions: Vec<_> = sequence
+            .placements()
+            .map(|(position, _)| position)
+            .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         let expected = std::iter::once(0).chain((3..259).rev()).chain([1, 2]);
-        assert!(sequence.iter().map(ExchangeNode::id).eq(expected.map(|id| id.to_string())));
+        assert!(
+            sequence
+                .iter()
+                .map(ExchangeNode::id)
+                .eq(expected.map(|id| id.to_string()))
+        );
     }
 
     #[test]
@@ -670,13 +734,39 @@ mod tests {
                 let moved = order.remove(position);
                 order.push(moved);
             }
-            assert!(sequence.iter().map(ExchangeNode::id).eq(order.iter().map(String::as_str)));
-            assert!(sequence.iter().rev().map(ExchangeNode::id).eq(order.iter().rev().map(String::as_str)));
-            assert!(order.iter().enumerate().all(|(position, id)| sequence[position].id() == id));
+            assert!(
+                sequence
+                    .iter()
+                    .map(ExchangeNode::id)
+                    .eq(order.iter().map(String::as_str))
+            );
+            assert!(
+                sequence
+                    .iter()
+                    .rev()
+                    .map(ExchangeNode::id)
+                    .eq(order.iter().rev().map(String::as_str))
+            );
+            assert!(
+                order
+                    .iter()
+                    .enumerate()
+                    .all(|(position, id)| sequence[position].id() == id)
+            );
             for slot in sequence.slots.iter().flatten() {
-                assert!(sequence.height(slot.left).abs_diff(sequence.height(slot.right)) <= 1);
+                assert!(
+                    sequence
+                        .height(slot.left)
+                        .abs_diff(sequence.height(slot.right))
+                        <= 1
+                );
             }
         }
-        assert!(sequence.into_iter().map(|node| node.id().to_owned()).eq(order));
+        assert!(
+            sequence
+                .into_iter()
+                .map(|node| node.id().to_owned())
+                .eq(order)
+        );
     }
 }

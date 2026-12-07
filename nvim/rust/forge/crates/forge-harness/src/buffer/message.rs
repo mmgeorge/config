@@ -206,10 +206,16 @@ pub(super) fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<(
         let rows = block.text.row_count();
         block.metadata.fold.push(FoldRange {
             id: node.id.clone(),
-            start: TextPosition { row: rows - 1, column: block.text.row(rows - 1).unwrap_or_default().len() },
+            start: TextPosition {
+                row: rows - 1,
+                column: block.text.row(rows - 1).unwrap_or_default().len(),
+            },
             end: BlockAnchor {
                 block: block.id.clone(),
-                position: TextPosition { row: rows, column: 0 },
+                position: TextPosition {
+                    row: rows,
+                    column: 0,
+                },
             },
             closed: node.default_display == NodeDisplay::Preview,
             heading_start: Some(BlockAnchor {

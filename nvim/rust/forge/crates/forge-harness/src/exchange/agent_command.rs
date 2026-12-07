@@ -571,13 +571,24 @@ mod tests {
     #[test]
     fn command_requests_keep_the_exact_validated_journal_shape() -> anyhow::Result<()> {
         let start = r#"{"profile":null,"text":"inspect"}"#;
-        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(start)?)?, start);
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(start)?)?,
+            start
+        );
         let read = r#"{"profile":"review","access":"read","text":"inspect"}"#;
-        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(read)?)?, read);
-        assert!(serde_json::from_str::<AgentStartRequest>(r#"{"profile":null,"text":" "}"#).is_err());
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<AgentStartRequest>(read)?)?,
+            read
+        );
+        assert!(
+            serde_json::from_str::<AgentStartRequest>(r#"{"profile":null,"text":" "}"#).is_err()
+        );
 
         let message = r#"{"target":{"agent_id":"child","task_id":"task"},"selector":"/root/child","text":"retain this"}"#;
-        assert_eq!(serde_json::to_string(&serde_json::from_str::<AgentMessage>(message)?)?, message);
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<AgentMessage>(message)?)?,
+            message
+        );
         assert!(serde_json::from_str::<AgentMessage>(
             r#"{"target":{"agent_id":"child","task_id":"task"},"selector":"","text":"retain this"}"#,
         ).is_err());

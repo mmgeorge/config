@@ -175,7 +175,9 @@ impl Task {
     /// Check whether this task has progress to settle at the exchange's close.
     pub(crate) fn owns_exchange_progress(&self, exchange_id: &str) -> bool {
         let task = self.lifecycle.snapshot();
-        task.exchange_progress.as_ref().is_some_and(|progress| progress.belongs_to(task, exchange_id))
+        task.exchange_progress
+            .as_ref()
+            .is_some_and(|progress| progress.belongs_to(task, exchange_id))
     }
 
     /// Move an owned task into its editable snapshot.

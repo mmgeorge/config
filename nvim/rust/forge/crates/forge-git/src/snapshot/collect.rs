@@ -83,6 +83,7 @@ pub struct ObservedPath {
     pub worktree: WorktreeStamp,
     pub origin: Option<WorktreeStamp>,
     pub analysis: [Option<super::PreparedAnalysis>; 2],
+    pub worktree_count: Option<super::WorktreeLineCount>,
 }
 
 impl PartialEq for ObservedPath {
@@ -199,6 +200,7 @@ fn collect_with(
             change,
             worktree: stamp.worktree,
             origin: stamp.origin,
+            worktree_count: None,
         });
     }
     let initial_metadata_ms = phase_started.elapsed().as_millis();

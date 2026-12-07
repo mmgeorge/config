@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use crate::buffer::projection::{ProjectedEntry, RetainedFileChange};
 use crate::buffer::tool_outcome;
 use crate::buffer::transcript::TranscriptRenderer;
+use crate::storage::SqliteStore;
 use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineEntry, TimelineOwner};
 use crate::turn::{MessageKind, ToolState};
-use crate::storage::SqliteStore;
 
-use super::{check, content, exchange, exchange_summary, message, question, tool, transcript, turn};
+use super::{
+    check, content, exchange, exchange_summary, message, question, tool, transcript, turn,
+};
 
 mod managed;
 mod summary;
@@ -23,8 +25,10 @@ mod summary_check;
 mod summary_host_change;
 mod summary_plan;
 mod summary_terminal;
+pub(super) use summary::{
+    ExchangeSummary, refresh_exchange_summary, summarize_exchange, summarize_live_exchange,
+};
 pub(crate) use summary_plan::IndexedPlanPatch;
-pub(super) use summary::{ExchangeSummary, refresh_exchange_summary, summarize_exchange, summarize_live_exchange};
 
 /// Local entries and source location for an indexed history document.
 pub(crate) struct DocumentPage {
@@ -68,8 +72,11 @@ impl DocumentTextBody {
     fn preview(connection: &Connection, body: Body<'_>, role: DocumentTextRole) -> Result<Self> {
         let page = body.read(connection, 0, crate::buffer::sections::PAGE_BYTES)?;
         Ok(Self {
-            stream_id: body.stream_id.to_owned(), byte_end: page.total, bytes: page.content,
-            role, access_label: None,
+            stream_id: body.stream_id.to_owned(),
+            byte_end: page.total,
+            bytes: page.content,
+            role,
+            access_label: None,
         })
     }
 
@@ -107,17 +114,28 @@ impl DocumentTextBody {
     /// Read the next byte range without reselecting the stream.
     pub(crate) fn load_more(&self, root: &Path) -> Result<Self> {
         let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root, super::HISTORY_SCHEMA,
+            root,
+            super::HISTORY_SCHEMA,
         )?;
         let snapshot = connection.unchecked_transaction()?;
-        let source = Body { stream_id: &self.stream_id, byte_end: Some(self.byte_end) };
-        let page = source.read(&snapshot, self.bytes.len(), crate::buffer::sections::PAGE_BYTES)?;
+        let source = Body {
+            stream_id: &self.stream_id,
+            byte_end: Some(self.byte_end),
+        };
+        let page = source.read(
+            &snapshot,
+            self.bytes.len(),
+            crate::buffer::sections::PAGE_BYTES,
+        )?;
         snapshot.commit()?;
         let mut bytes = self.bytes.clone();
         bytes.extend_from_slice(&page.content);
         Ok(Self {
-            stream_id: self.stream_id.clone(), byte_end: self.byte_end,
-            role: self.role, access_label: self.access_label.clone(), bytes,
+            stream_id: self.stream_id.clone(),
+            byte_end: self.byte_end,
+            role: self.role,
+            access_label: self.access_label.clone(),
+            bytes,
         })
     }
 }
@@ -145,7 +163,9 @@ impl DocumentTextRole {
         access_label: Option<&str>,
     ) -> Result<TextBlock> {
         Ok(match self {
-            Self::Prompt => TextBlock::Prompt(renderer.prompt_with_access(id, text, access_label)?),
+            Self::Prompt => {
+                TextBlock::Prompt(renderer.prompt_with_access(id, text, access_label)?)
+            }
             Self::UnconfirmedPrompt => TextBlock::Prompt(renderer.unconfirmed_prompt(id, text)?),
             Self::Response | Self::Commentary => TextBlock::Prose,
         })
@@ -178,9 +198,7 @@ impl SqliteStore {
         if !self.uses_event_history() {
             return Ok(None);
         }
-        self.read_snapshot(|| {
-            self.collapsed_document(session_id, width, None).map(Some)
-        })
+        self.read_snapshot(|| self.collapsed_document(session_id, width, None).map(Some))
     }
 
     /// Project a standalone compaction under the same identity as in the collapsed transcript.
@@ -194,11 +212,13 @@ impl SqliteStore {
             return Ok(None);
         }
         self.read_snapshot(|| {
-            let Some(entry) = transcript::local_compaction(&self.connection, session_id, item_id)? else {
+            let Some(entry) = transcript::local_compaction(&self.connection, session_id, item_id)?
+            else {
                 return Ok(None);
             };
             let has_summary = Body::from_entry(&entry).is_some();
-            let notice = project_notice(session_id.to_owned(), &entry)?.context("compaction has no projection")?;
+            let notice = project_notice(session_id.to_owned(), &entry)?
+                .context("compaction has no projection")?;
             project_document_notice(&notice, has_summary, width, true).map(Some)
         })
     }
@@ -214,11 +234,17 @@ impl SqliteStore {
             return Ok(None);
         }
         self.read_snapshot(|| {
-            let Some(saved) = exchange_summary::read_one(&self.connection, session_id, exchange_id)? else {
+            let Some(saved) =
+                exchange_summary::read_one(&self.connection, session_id, exchange_id)?
+            else {
                 return Ok(None);
             };
-            let mut entry = saved.summary.render(&self.connection, width, session_id, exchange_id)?;
-            if transcript::has_preceding_root(&self.connection, session_id, saved.opening_event_id)? {
+            let mut entry =
+                saved
+                    .summary
+                    .render(&self.connection, width, session_id, exchange_id)?;
+            if transcript::has_preceding_root(&self.connection, session_id, saved.opening_event_id)?
+            {
                 prepend_exchange_separator(width, &mut entry)?;
             }
             Ok(Some(entry))
@@ -249,14 +275,22 @@ impl SqliteStore {
             return Ok(None);
         }
         self.read_snapshot(|| {
-            let Some(saved) = exchange_summary::read_one(&self.connection, session_id, exchange_id)? else {
+            let Some(saved) =
+                exchange_summary::read_one(&self.connection, session_id, exchange_id)?
+            else {
                 return Ok(None);
             };
             let mut entry = saved.summary.expand(
-                &self.connection, &self.data_root, session_id, exchange_id, width,
-                saved.opening_event_id, DetailScope { expanded, latest },
+                &self.connection,
+                &self.data_root,
+                session_id,
+                exchange_id,
+                width,
+                saved.opening_event_id,
+                DetailScope { expanded, latest },
             )?;
-            if transcript::has_preceding_root(&self.connection, session_id, saved.opening_event_id)? {
+            if transcript::has_preceding_root(&self.connection, session_id, saved.opening_event_id)?
+            {
                 prepend_exchange_separator(width, &mut entry)?;
             }
             Ok(Some(entry))
@@ -274,7 +308,9 @@ impl SqliteStore {
             return Ok(aliases);
         }
         self.read_snapshot(|| {
-            let Some(saved) = exchange_summary::read_one(&self.connection, &exchange.session_id, &exchange.id)? else {
+            let Some(saved) =
+                exchange_summary::read_one(&self.connection, &exchange.session_id, &exchange.id)?
+            else {
                 return Ok(aliases);
             };
             let mut commentary = self.connection.prepare_cached(
@@ -284,11 +320,17 @@ impl SqliteStore {
             )?;
             for fold in chosen {
                 if fold.0 == format!("{}:initial", exchange.id) {
-                    aliases.insert(FoldId(format!("history-thought:{}", saved.opening_event_id)));
+                    aliases.insert(FoldId(format!(
+                        "history-thought:{}",
+                        saved.opening_event_id
+                    )));
                     continue;
                 }
                 let Some((turn, item)) = exchange.turn.iter().find_map(|turn| {
-                    fold.0.strip_prefix(turn.id())?.strip_prefix(":content:").map(|item| (turn, item))
+                    fold.0
+                        .strip_prefix(turn.id())?
+                        .strip_prefix(":content:")
+                        .map(|item| (turn, item))
                 }) else {
                     continue;
                 };
@@ -301,21 +343,38 @@ impl SqliteStore {
                 };
                 let position: Option<i64> = if native_tool {
                     native_tool_opening(
-                        &self.connection, &exchange.session_id, &exchange.id,
-                        turn.provider().scope.turn_id.as_str(), item,
+                        &self.connection,
+                        &exchange.session_id,
+                        &exchange.id,
+                        turn.provider().scope.turn_id.as_str(),
+                        item,
                     )?
                 } else {
-                    commentary.query_row(
-                        params![exchange.session_id, exchange.id, turn.provider().scope.turn_id.as_str(), item],
-                        |row| row.get(0),
-                    ).optional()?
+                    commentary
+                        .query_row(
+                            params![
+                                exchange.session_id,
+                                exchange.id,
+                                turn.provider().scope.turn_id.as_str(),
+                                item
+                            ],
+                            |row| row.get(0),
+                        )
+                        .optional()?
                 };
-                let Some(position) = position else { continue; };
+                let Some(position) = position else {
+                    continue;
+                };
                 let group = if native_tool {
                     transcript::grouping_boundary(
-                        &self.connection, saved.opening_event_id, transcript::SourcePosition::at(position), i64::MAX,
-                    )?.map(|event| event.position()).transpose()?
-                        .map_or(saved.opening_event_id, |position| position.event_id)
+                        &self.connection,
+                        saved.opening_event_id,
+                        transcript::SourcePosition::at(position),
+                        i64::MAX,
+                    )?
+                    .map(|event| event.position())
+                    .transpose()?
+                    .map_or(saved.opening_event_id, |position| position.event_id)
                 } else {
                     position
                 };
@@ -336,7 +395,8 @@ impl SqliteStore {
         limit: u64,
     ) -> Result<IndexedToolOutput> {
         let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root, super::HISTORY_SCHEMA,
+            root,
+            super::HISTORY_SCHEMA,
         )?;
         let transaction = connection.unchecked_transaction()?;
         let entry = transcript::entry(&transaction, session_id, event_id)?
@@ -371,8 +431,11 @@ impl SqliteStore {
         }
         let scope = &address.turn.scope;
         native_tool_opening(
-            &self.connection, session_id, scope.exchange_id.as_str(),
-            scope.turn_id.as_str(), address.item_id.as_str(),
+            &self.connection,
+            session_id,
+            scope.exchange_id.as_str(),
+            scope.turn_id.as_str(),
+            address.item_id.as_str(),
         )
     }
 
@@ -384,12 +447,16 @@ impl SqliteStore {
         limit: u64,
     ) -> Result<(Vec<u8>, u64)> {
         let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root, super::HISTORY_SCHEMA,
+            root,
+            super::HISTORY_SCHEMA,
         )
         .with_context(|| format!("read indexed tool output stream {stream_id}"))?;
         let transaction = connection.unchecked_transaction()?;
         let page = content::read_bytes(
-            &transaction, stream_id, usize::try_from(offset)?, usize::try_from(limit)?,
+            &transaction,
+            stream_id,
+            usize::try_from(offset)?,
+            usize::try_from(limit)?,
         )?;
         transaction.commit()?;
         Ok((page.content, u64::try_from(page.total)?))
@@ -411,9 +478,15 @@ impl SqliteStore {
         }
         self.read_snapshot(|| {
             document_page(
-                &self.connection, &self.data_root, session_id, cursor, limit, width,
+                &self.connection,
+                &self.data_root,
+                session_id,
+                cursor,
+                limit,
+                width,
                 HistoryPresentation::Transcript,
-            ).map(Some)
+            )
+            .map(Some)
         })
     }
 
@@ -432,7 +505,10 @@ impl SqliteStore {
         } else {
             HistoryPresentation::DetachedPreview
         };
-        self.read_snapshot(|| self.collapsed_document(session_id, width, Some((limit, presentation))).map(Some))
+        self.read_snapshot(|| {
+            self.collapsed_document(session_id, width, Some((limit, presentation)))
+                .map(Some)
+        })
     }
 
     fn collapsed_document(
@@ -445,32 +521,60 @@ impl SqliteStore {
         let summaries = exchange_summary::read_local(&self.connection, session_id)?;
         let skip = preview.map_or(0, |(limit, _)| summaries.len().saturating_sub(limit));
         for saved in summaries.into_iter().skip(skip) {
-            let entry = saved.summary.render(&self.connection, width, session_id, &saved.exchange_id)?;
+            let entry =
+                saved
+                    .summary
+                    .render(&self.connection, width, session_id, &saved.exchange_id)?;
             ordered.push((saved.opening_event_id, entry, true));
         }
         for entry in transcript::local_notices(&self.connection, session_id)? {
             let position = entry.introduction.event_id;
             let has_summary = Body::from_entry(&entry).is_some();
             if let Some(notice) = project_notice(session_id.to_owned(), &entry)? {
-                ordered.push((position, project_document_notice(&notice, has_summary, width, true)?, false));
+                ordered.push((
+                    position,
+                    project_document_notice(&notice, has_summary, width, true)?,
+                    false,
+                ));
             }
         }
         if let Some((_, presentation)) = preview
-            && let Some(opening) = transcript::local_unfinished_opening(&self.connection, session_id)?
+            && let Some(opening) =
+                transcript::local_unfinished_opening(&self.connection, session_id)?
             && let Some((root, page)) = transcript::local_activity(
-                &self.connection, session_id, opening, transcript::SourcePosition::at(opening), None, |_| Ok(true),
+                &self.connection,
+                session_id,
+                opening,
+                transcript::SourcePosition::at(opening),
+                None,
+                |_| Ok(true),
             )?
         {
             let page = project_exchange(&self.connection, opening, page)?;
             let source = SessionPage {
-                entries: vec![SessionEntry::Exchange { root, continued: false, page }],
+                entries: vec![SessionEntry::Exchange {
+                    root,
+                    continued: false,
+                    page,
+                }],
                 #[cfg(test)]
                 next: None,
             };
             let projected = project_document(
-                &self.connection, &self.data_root, session_id, source, width, presentation, None,
+                &self.connection,
+                &self.data_root,
+                session_id,
+                source,
+                width,
+                presentation,
+                None,
             )?;
-            ordered.extend(projected.entries.into_iter().map(|entry| (opening, entry, true)));
+            ordered.extend(
+                projected
+                    .entries
+                    .into_iter()
+                    .map(|entry| (opening, entry, true)),
+            );
         }
         ordered.sort_unstable_by_key(|(event_id, ..)| *event_id);
         let skip = preview.map_or(0, |(limit, _)| ordered.len().saturating_sub(limit));
@@ -504,47 +608,70 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Option<DocumentBodyPage>> {
         let event = block.0.strip_prefix("history-event:").or_else(|| {
-            block.0.strip_prefix("display:indexed:")?.strip_suffix(":tool")
+            block
+                .0
+                .strip_prefix("display:indexed:")?
+                .strip_suffix(":tool")
         });
         let report = event.and_then(|event| event.strip_suffix(":implementation-report"));
         let event_id = report.or(event).and_then(|event| event.parse::<i64>().ok());
-        let opening_owner = block.0.strip_suffix(":start")
+        let opening_owner = block
+            .0
+            .strip_suffix(":start")
             .or_else(|| block.0.strip_suffix(":origin"))
             .or_else(|| block.0.strip_suffix(":prompt"));
         if event_id.is_none() && opening_owner.is_none() {
             return Ok(None);
         }
         let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root, super::HISTORY_SCHEMA,
+            root,
+            super::HISTORY_SCHEMA,
         )?;
         let snapshot = connection.unchecked_transaction()?;
         let event_id = if let Some(event_id) = event_id {
             event_id
         } else {
-            let opening = snapshot.prepare_cached(
-                "SELECT event_id, details FROM session_event
+            let opening = snapshot
+                .prepare_cached(
+                    "SELECT event_id, details FROM session_event
                  WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_opened'",
-            )?.query_row(params![session_id, opening_owner], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-            }).optional()?;
-            let Some((event_id, details)) = opening else { return Ok(None); };
+                )?
+                .query_row(params![session_id, opening_owner], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?;
+            let Some((event_id, details)) = opening else {
+                return Ok(None);
+            };
             if block.0.ends_with(":prompt")
                 && let Some(details) = details
-                && let exchange::OpeningInput::Generated { content: crate::input::UserInputContent::QuestionResponse { responses } }
-                    = serde_json::from_str::<exchange::Opening>(&details)?.input
+                && let exchange::OpeningInput::Generated {
+                    content: crate::input::UserInputContent::QuestionResponse { responses },
+                } = serde_json::from_str::<exchange::Opening>(&details)?.input
             {
                 let body = answered_opening_markdown(&responses);
                 snapshot.commit()?;
-                return Ok(Some(windowed_document_body(body.into_bytes(), offset, limit)));
+                return Ok(Some(windowed_document_body(
+                    body.into_bytes(),
+                    offset,
+                    limit,
+                )));
             }
             event_id
         };
         if report.is_some() {
             let objects = crate::storage::objects::ObjectStore::open_version(
-                root, super::HISTORY_SCHEMA.version,
+                root,
+                super::HISTORY_SCHEMA.version,
             )?;
-            let page = exchange::report::body(&snapshot, &objects, session_id, event_id)?
-                .map(|report| windowed_document_body(implementation_report_markdown(&report).into_bytes(), offset, limit));
+            let page =
+                exchange::report::body(&snapshot, &objects, session_id, event_id)?.map(|report| {
+                    windowed_document_body(
+                        implementation_report_markdown(&report).into_bytes(),
+                        offset,
+                        limit,
+                    )
+                });
             snapshot.commit()?;
             return Ok(page);
         }
@@ -572,15 +699,28 @@ fn windowed_document_body(bytes: Vec<u8>, offset: usize, limit: usize) -> Docume
 
 fn answered_opening_markdown(responses: &[crate::input::QuestionReplyContent]) -> String {
     use crate::plan::PlanQuestionResponse;
-    responses.iter().map(|response| {
-        let answer = match &response.value {
-            PlanQuestionResponse::Selected { option, feedback: Some(feedback) } => format!("{option} · {feedback}"),
-            PlanQuestionResponse::Selected { option, feedback: None } => option.clone(),
-            PlanQuestionResponse::Other { text } => text.clone(),
-            PlanQuestionResponse::Skipped => "Skipped".into(),
-        };
-        format!("### {}\n\n{}\n\nYou answered: {answer}", response.question.header, response.question.question)
-    }).collect::<Vec<_>>().join("\n\n")
+    responses
+        .iter()
+        .map(|response| {
+            let answer = match &response.value {
+                PlanQuestionResponse::Selected {
+                    option,
+                    feedback: Some(feedback),
+                } => format!("{option} · {feedback}"),
+                PlanQuestionResponse::Selected {
+                    option,
+                    feedback: None,
+                } => option.clone(),
+                PlanQuestionResponse::Other { text } => text.clone(),
+                PlanQuestionResponse::Skipped => "Skipped".into(),
+            };
+            format!(
+                "### {}\n\n{}\n\nYou answered: {answer}",
+                response.question.header, response.question.question
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 struct RetainedFollowUp {
@@ -607,7 +747,15 @@ fn document_page(
     presentation: HistoryPresentation,
 ) -> Result<DocumentPage> {
     let page = session_page(connection, session_id, cursor.map(|cursor| cursor.0), limit)?;
-    project_document(connection, history_root, session_id, page, width, presentation, None)
+    project_document(
+        connection,
+        history_root,
+        session_id,
+        page,
+        width,
+        presentation,
+        None,
+    )
 }
 
 fn project_document(
@@ -621,9 +769,9 @@ fn project_document(
 ) -> Result<DocumentPage> {
     use std::collections::HashMap;
 
-    use forge_buffer::node::NodeKind;
     use crate::buffer::identity::DisplayRegistry;
     use crate::buffer::projection;
+    use forge_buffer::node::NodeKind;
     use transcript::EventKind;
 
     let expanded = detail.map(|detail| detail.expanded);
@@ -631,44 +779,81 @@ fn project_document(
     let mut entries = Vec::new();
     let mut display = DisplayRegistry::default();
     for entry in page.entries {
-        let prompt = entry.prompt()
+        let prompt = entry
+            .prompt()
             .map(|body| DocumentTextBody::preview(connection, body, DocumentTextRole::Prompt))
             .transpose()?;
         match entry {
-            SessionEntry::Notice { notice, has_summary } => {
-                entries.push(project_document_notice(&notice, has_summary, width, !entries.is_empty())?);
+            SessionEntry::Notice {
+                notice,
+                has_summary,
+            } => {
+                entries.push(project_document_notice(
+                    &notice,
+                    has_summary,
+                    width,
+                    !entries.is_empty(),
+                )?);
             }
-            SessionEntry::Exchange { root, page, continued } => {
-                let exchange_id = root.exchange_id.as_deref().context("exchange page has no owning exchange")?;
-                let owner = exchange::ExchangeOwner { session_id: &root.owner, exchange_id };
+            SessionEntry::Exchange {
+                root,
+                page,
+                continued,
+            } => {
+                let exchange_id = root
+                    .exchange_id
+                    .as_deref()
+                    .context("exchange page has no owning exchange")?;
+                let owner = exchange::ExchangeOwner {
+                    session_id: &root.owner,
+                    exchange_id,
+                };
                 let managed_positions = if continued {
                     let mut positions = page.rows.iter().filter_map(|row| {
                         let event = &row.entry.introduction;
                         (event.kind == EventKind::Delegation).then_some(event.event_id)
                     });
-                    positions.next().map(|first| first..=positions.last().unwrap_or(first))
+                    positions
+                        .next()
+                        .map(|first| first..=positions.last().unwrap_or(first))
                 } else {
                     Some(i64::MIN..=root.cutoff)
                 };
-                let managed = managed_positions.map(|positions| {
-                    managed::ManagedSection::read(connection, owner, root.cutoff, positions)
-                }).transpose()?;
+                let managed = managed_positions
+                    .map(|positions| {
+                        managed::ManagedSection::read(connection, owner, root.cutoff, positions)
+                    })
+                    .transpose()?;
                 let approvals = exchange::wait::approval_decisions(connection, owner, root.cutoff)?;
                 let thread = crate::provider::ThreadOwner::root(&root.owner).thread_id();
                 let opening = block_id(root.event.event_id);
                 let has_prompt = prompt.is_some();
-                let mut follow_up_time = page.rows.iter().map(|row| {
-                    Ok(row.entry.introduction.follow_up()?.map(|(_, at)| at))
-                }).collect::<Result<Vec<_>>>()?.into_iter().flatten()
+                let mut follow_up_time = page
+                    .rows
+                    .iter()
+                    .map(|row| Ok(row.entry.introduction.follow_up()?.map(|(_, at)| at)))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
                     .chain(page.following_follow_up_at_ms);
                 let mut next_at = follow_up_time.next();
                 let split = page.preceding_follow_up.is_some() || next_at.is_some();
-                let initial_next_at = page.preceding_follow_up.as_ref().map(transcript::Event::follow_up)
-                    .transpose()?.flatten().map(|(_, at)| at).or(next_at);
+                let initial_next_at = page
+                    .preceding_follow_up
+                    .as_ref()
+                    .map(transcript::Event::follow_up)
+                    .transpose()?
+                    .flatten()
+                    .map(|(_, at)| at)
+                    .or(next_at);
                 let mut exchange = match prompt {
                     Some(mut prompt) => {
                         prompt.access_label = turn::opening_access(
-                            connection, &root.owner, exchange_id, root.cutoff, root.event.details.as_deref(),
+                            connection,
+                            &root.owner,
+                            exchange_id,
+                            root.cutoff,
+                            root.event.details.as_deref(),
                         )?;
                         retained_text(prompt, &renderer, opening, exchange_id, width)?
                     }
@@ -685,12 +870,30 @@ fn project_document(
                         fold_start = exchange.entry.block.len();
                     }
                     exchange.retain_rows([retained_exchange_heading(
-                        connection, &root, exchange_id, width, presentation, initial_next_at,
+                        connection,
+                        &root,
+                        exchange_id,
+                        width,
+                        presentation,
+                        initial_next_at,
                     )?]);
                 }
-                let mut follow_up = page.preceding_follow_up.as_ref().map(|event| {
-                    retain_follow_up_opening(connection, &root, event, next_at, &renderer, width, presentation, &mut exchange)
-                }).transpose()?;
+                let mut follow_up = page
+                    .preceding_follow_up
+                    .as_ref()
+                    .map(|event| {
+                        retain_follow_up_opening(
+                            connection,
+                            &root,
+                            event,
+                            next_at,
+                            &renderer,
+                            width,
+                            presentation,
+                            &mut exchange,
+                        )
+                    })
+                    .transpose()?;
                 let mut first_activity_end = None;
                 let mut response_tail = None;
                 let mut last_response = None;
@@ -703,16 +906,32 @@ fn project_document(
                 while let Some(row) = rows.next() {
                     let event = &row.entry.introduction;
                     if event.follow_up()?.is_some() {
-                        retain_group(&mut exchange, entries.drain(row_start..), std::mem::take(&mut file_changes), thought, width, exchange_id, detail)?;
+                        retain_group(
+                            &mut exchange,
+                            entries.drain(row_start..),
+                            std::mem::take(&mut file_changes),
+                            thought,
+                            width,
+                            exchange_id,
+                            detail,
+                        )?;
                         exchange.retain_rows(read_siblings.drain(..));
                         if let Some(section) = follow_up.take() {
                             finish_follow_up(&mut exchange, section, response_tail.take())?;
                         } else {
-                            first_activity_end = Some(response_tail.take().unwrap_or(exchange.entry.block.len()));
+                            first_activity_end =
+                                Some(response_tail.take().unwrap_or(exchange.entry.block.len()));
                         }
                         next_at = follow_up_time.next();
                         follow_up = Some(retain_follow_up_opening(
-                            connection, &root, event, next_at, &renderer, width, presentation, &mut exchange,
+                            connection,
+                            &root,
+                            event,
+                            next_at,
+                            &renderer,
+                            width,
+                            presentation,
+                            &mut exchange,
                         )?);
                         row_start = entries.len();
                         thought = None;
@@ -727,72 +946,119 @@ fn project_document(
                         && matches!(row.text_role, Some(DocumentTextRole::Response));
                     let group = match event.kind {
                         EventKind::CommentaryOpened => Some(event.event_id),
-                        EventKind::ToolOpened => Some(row.group_event_id.unwrap_or(root.event.event_id)),
+                        EventKind::ToolOpened => {
+                            Some(row.group_event_id.unwrap_or(root.event.event_id))
+                        }
                         EventKind::InstructionRead | EventKind::SkillRead => row.group_event_id,
-                        EventKind::SteeringConfirmed | EventKind::QuestionOpened | EventKind::QuestionPositioned
-                        | EventKind::PlanLifecycle | EventKind::PlanAmendment
+                        EventKind::SteeringConfirmed
+                        | EventKind::QuestionOpened
+                        | EventKind::QuestionPositioned
+                        | EventKind::PlanLifecycle
+                        | EventKind::PlanAmendment
                         | EventKind::Delegation
                         | EventKind::ImplementationReport => None,
                         EventKind::MessageOpened if response => None,
                         _ => thought,
                     };
                     if group != thought {
-                        retain_group(&mut exchange, entries.drain(row_start..), std::mem::take(&mut file_changes), thought, width, exchange_id, detail)?;
+                        retain_group(
+                            &mut exchange,
+                            entries.drain(row_start..),
+                            std::mem::take(&mut file_changes),
+                            thought,
+                            width,
+                            exchange_id,
+                            detail,
+                        )?;
                         exchange.retain_rows(read_siblings.drain(..));
                         row_start = entries.len();
                         thought = group;
                         deferred_tools = false;
                         if let Some(group) = group {
-                            let label = if event.kind != EventKind::CommentaryOpened && row.commentary_event_id.is_none() {
+                            let label = if event.kind != EventKind::CommentaryOpened
+                                && row.commentary_event_id.is_none()
+                            {
                                 "Considering initial steps"
                             } else {
                                 "Thought"
                             };
-                            let mut header = renderer.literal(BlockId(format!("history-thought:{group}")), label, 0)?;
+                            let mut header = renderer.literal(
+                                BlockId(format!("history-thought:{group}")),
+                                label,
+                                0,
+                            )?;
                             header.metadata.transcript_exchange = Some(exchange_id.to_owned());
                             let mut heading = ProjectedEntry::retained_block(header, width, false)?;
-                            if expanded.is_some_and(|expanded| !group_expanded(expanded, "thought", group)) {
+                            if expanded
+                                .is_some_and(|expanded| !group_expanded(expanded, "thought", group))
+                            {
                                 let id = heading.entry.block[0].id.clone();
-                                heading.entry.block.push(summary::deferred_block(&id, exchange_id));
+                                heading
+                                    .entry
+                                    .block
+                                    .push(summary::deferred_block(&id, exchange_id));
                             }
                             entries.push(heading);
                         }
                     }
                     if response && response_tail.is_none() {
-                        response_tail = Some(exchange.entry.block.len() + entries.len() - row_start);
+                        response_tail =
+                            Some(exchange.entry.block.len() + entries.len() - row_start);
                     } else if !response {
                         response_tail = None;
                     }
                     if let Some(expanded) = expanded
                         && let Some(group) = thought
-                        && !matches!(event.kind, EventKind::InstructionRead | EventKind::SkillRead)
+                        && !matches!(
+                            event.kind,
+                            EventKind::InstructionRead | EventKind::SkillRead
+                        )
                         && !group_expanded(expanded, "thought", group)
                     {
                         continue;
                     }
                     let is_tool = event.kind == EventKind::ToolOpened;
-                    let file_change = detail.is_some() && is_tool
+                    let file_change = detail.is_some()
+                        && is_tool
                         && retained_tool_kind(event)? == crate::turn::ToolKind::FileChange;
                     if let (Some(expanded), Some(group)) = (expanded, thought)
-                        && is_tool && !file_change && !group_expanded(expanded, "tools", group)
+                        && is_tool
+                        && !file_change
+                        && !group_expanded(expanded, "tools", group)
                     {
                         if !deferred_tools {
                             let id = BlockId(format!("history-tools:{group}"));
                             let placeholder = ProjectedEntry::retained_block(
-                                summary::deferred_block(&id, exchange_id), width, false,
+                                summary::deferred_block(&id, exchange_id),
+                                width,
+                                false,
                             )?;
-                            entries.push(ProjectedEntry::retained_tool_group(width, exchange_id, group, [placeholder])?);
+                            entries.push(ProjectedEntry::retained_tool_group(
+                                width,
+                                exchange_id,
+                                group,
+                                [placeholder],
+                            )?);
                             deferred_tools = true;
                         }
                         continue;
                     }
                     let (mut block, prompt) = match row.entry.introduction.kind {
                         EventKind::ToolOpened => {
-                            let call_id = crate::buffer::identity::DisplayId::indexed(row.entry.introduction.event_id);
+                            let call_id = crate::buffer::identity::DisplayId::indexed(
+                                row.entry.introduction.event_id,
+                            );
                             let opening = decode::<tool::ToolOpening>(event)?;
-                            let turn_id = event.turn_id.as_deref().context("tool event has no turn ID")?;
-                            let item_id = event.item_id.as_deref().context("tool event has no item ID")?;
-                            let timeout = tool::timeout::for_item(connection, owner, item_id, root.cutoff)?;
+                            let turn_id = event
+                                .turn_id
+                                .as_deref()
+                                .context("tool event has no turn ID")?;
+                            let item_id = event
+                                .item_id
+                                .as_deref()
+                                .context("tool event has no item ID")?;
+                            let timeout =
+                                tool::timeout::for_item(connection, owner, item_id, root.cutoff)?;
                             let native_turn = if approvals.is_empty() {
                                 None
                             } else {
@@ -805,7 +1071,10 @@ fn project_document(
                             };
                             let approvals = approvals.iter().filter(|approval| {
                                 tool_outcome::matches_item(
-                                    approval, &thread, native_turn.as_deref().unwrap_or(turn_id), opening.native_item_id.as_str(),
+                                    approval,
+                                    &thread,
+                                    native_turn.as_deref().unwrap_or(turn_id),
+                                    opening.native_item_id.as_str(),
                                 )
                             });
                             let denied = approvals.clone().any(|approval| {
@@ -825,17 +1094,32 @@ fn project_document(
                                 && call.state() == ToolState::Completed
                             {
                                 let tool = tool::ToolOwner {
-                                    turn: turn::TurnOwner { session_id: &root.owner, exchange_id, turn_id },
+                                    turn: turn::TurnOwner {
+                                        session_id: &root.owner,
+                                        exchange_id,
+                                        turn_id,
+                                    },
                                     item_id,
                                 };
                                 if let Some((summary, source)) = tool::changes::display(
-                                    connection, tool, session_id, event.event_id,
+                                    connection,
+                                    tool,
+                                    session_id,
+                                    event.event_id,
                                 )? {
                                     let entry = ProjectedEntry::retained_file_changes(
-                                        width, exchange_id, call_id, summary, source,
+                                        width,
+                                        exchange_id,
+                                        call_id,
+                                        summary,
+                                        source,
                                     )?;
                                     if file_change {
-                                        file_changes.push(RetainedFileChange { entry, state: call.state(), failed: call.failed });
+                                        file_changes.push(RetainedFileChange {
+                                            entry,
+                                            state: call.state(),
+                                            failed: call.failed,
+                                        });
                                     } else {
                                         entries.push(entry);
                                     }
@@ -844,36 +1128,65 @@ fn project_document(
                             }
                             let output = match call.state() {
                                 ToolState::Denied => crate::buffer::tool::ToolOutputView::new(
-                                    call_id, outcome.as_deref().unwrap_or("Permission denied"),
+                                    call_id,
+                                    outcome.as_deref().unwrap_or("Permission denied"),
                                 ),
                                 _ => crate::buffer::tool::ToolOutputView::indexed(
-                                    history_root, session_id, event.event_id,
+                                    history_root,
+                                    session_id,
+                                    event.event_id,
                                 ),
                             };
                             let entry = ProjectedEntry::retained_tool(
-                                width, exchange_id, call_id, &call, output, outcome,
+                                width,
+                                exchange_id,
+                                call_id,
+                                &call,
+                                output,
+                                outcome,
                             )?;
                             if file_change {
-                                file_changes.push(RetainedFileChange { entry, state: call.state(), failed: call.failed });
+                                file_changes.push(RetainedFileChange {
+                                    entry,
+                                    state: call.state(),
+                                    failed: call.failed,
+                                });
                             } else {
                                 entries.push(entry);
                             }
-                            if let Some(timeout) = timeout && detail.is_none() {
+                            if let Some(timeout) = timeout
+                                && detail.is_none()
+                            {
                                 entries.push(tool_notice(
-                                    &renderer, width, exchange_id,
+                                    &renderer,
+                                    width,
+                                    exchange_id,
                                     BlockId(format!("history-tool-timeout:{}", event.event_id)),
                                     &tool_outcome::timeout_notice_for(Some(&call), &timeout),
                                 )?);
                             }
                             for approval in approvals {
-                                use crate::provider::{PermissionApprovalEvent, PermissionDecision};
-                                let PermissionApprovalEvent::Resolved(approval) = approval else { continue };
-                                if !approval.targets.iter().any(|target| matches!(target.decision, PermissionDecision::TimedOut)) {
+                                use crate::provider::{
+                                    PermissionApprovalEvent, PermissionDecision,
+                                };
+                                let PermissionApprovalEvent::Resolved(approval) = approval else {
+                                    continue;
+                                };
+                                if !approval.targets.iter().any(|target| {
+                                    matches!(target.decision, PermissionDecision::TimedOut)
+                                }) {
                                     continue;
                                 }
-                                let action = opening.runtime.as_ref().map(|runtime| {
-                                    crate::provider::approval_timeout::execution_display(&runtime.execution)
-                                }).transpose()?.unwrap_or_default();
+                                let action = opening
+                                    .runtime
+                                    .as_ref()
+                                    .map(|runtime| {
+                                        crate::provider::approval_timeout::execution_display(
+                                            &runtime.execution,
+                                        )
+                                    })
+                                    .transpose()?
+                                    .unwrap_or_default();
                                 entries.push(tool_notice(
                                     &renderer, width, exchange_id,
                                     BlockId(format!("history-approval-timeout:{}", approval.request_id.as_str())),
@@ -895,18 +1208,26 @@ fn project_document(
                             continue;
                         }
                         EventKind::Delegation => {
-                            let section = managed.as_ref().context("indexed spawn has no assignment section")?;
+                            let section = managed
+                                .as_ref()
+                                .context("indexed spawn has no assignment section")?;
                             entries.push(section.spawn(event.event_id, width, &mut display)?);
                             continue;
                         }
-                        EventKind::MessageOpened | EventKind::CommentaryOpened
-                        | EventKind::SteeringConfirmed | EventKind::SteeringUnconfirmed | EventKind::SteeringAdopted => {
+                        EventKind::MessageOpened
+                        | EventKind::CommentaryOpened
+                        | EventKind::SteeringConfirmed
+                        | EventKind::SteeringUnconfirmed
+                        | EventKind::SteeringAdopted => {
                             let Some(body) = row.body() else {
                                 continue;
                             };
                             let role = row.text_role()?;
                             let body = match detail.and_then(|scope| scope.latest) {
-                                Some(latest) if latest.id == exchange_id && latest.session_id == root.owner => {
+                                Some(latest)
+                                    if latest.id == exchange_id
+                                        && latest.session_id == root.owner =>
+                                {
                                     row.preview_resident(connection, body, role, latest)?
                                 }
                                 _ => DocumentTextBody::preview(connection, body, role)?,
@@ -925,9 +1246,14 @@ fn project_document(
                             if detail.is_some() && !first.answers.is_empty() {
                                 let position = event.position()?;
                                 let mut answers = first.answers;
-                                while let Some(next) = rows.peek().map(|row| &row.entry.introduction)
-                                    && matches!(next.kind, EventKind::QuestionOpened | EventKind::QuestionPositioned)
-                                    && (next.kind == EventKind::QuestionOpened && event.kind == EventKind::QuestionOpened
+                                while let Some(next) =
+                                    rows.peek().map(|row| &row.entry.introduction)
+                                    && matches!(
+                                        next.kind,
+                                        EventKind::QuestionOpened | EventKind::QuestionPositioned
+                                    )
+                                    && (next.kind == EventKind::QuestionOpened
+                                        && event.kind == EventKind::QuestionOpened
                                         || next.position()?.event_id == position.event_id)
                                 {
                                     let next = retained_question(connection, &root, next)?;
@@ -937,7 +1263,12 @@ fn project_document(
                                     answers.extend(next.answers);
                                     rows.next();
                                 }
-                                entries.push(ProjectedEntry::retained_answered_questions(width, exchange_id, identity, &answers)?);
+                                entries.push(ProjectedEntry::retained_answered_questions(
+                                    width,
+                                    exchange_id,
+                                    identity,
+                                    &answers,
+                                )?);
                                 continue;
                             }
                             entries.push(projection::project(
@@ -947,13 +1278,18 @@ fn project_document(
                                     question: &first.question,
                                     answer: first.answer.as_deref(),
                                 },
-                                width, 0, !entries.is_empty(), &HashMap::new(),
-                                &HashMap::new(), &mut display,
+                                width,
+                                0,
+                                !entries.is_empty(),
+                                &HashMap::new(),
+                                &HashMap::new(),
+                                &mut display,
                             )?);
                             continue;
                         }
                         EventKind::PlanLifecycle | EventKind::PlanAmendment => {
-                            let (plan_event, nodes) = retained_plan_submission(connection, exchange_id, event)?;
+                            let (plan_event, nodes) =
+                                retained_plan_submission(connection, exchange_id, event)?;
                             entries.push(projection::project(
                                 projection::ProjectionSource::RetainedPlanSubmission {
                                     exchange_id,
@@ -961,20 +1297,34 @@ fn project_document(
                                     artifact: Some(&nodes.artifact),
                                     event: &plan_event,
                                 },
-                                width, 0, false, &HashMap::new(), &HashMap::new(), &mut display,
+                                width,
+                                0,
+                                false,
+                                &HashMap::new(),
+                                &HashMap::new(),
+                                &mut display,
                             )?);
                             continue;
                         }
                         EventKind::CheckStarted | EventKind::CheckFinished => (
-                            retained_check(connection, &renderer, &root.owner, exchange_id, &row.entry.introduction)?,
+                            retained_check(
+                                connection,
+                                &renderer,
+                                &root.owner,
+                                exchange_id,
+                                &row.entry.introduction,
+                            )?,
                             false,
                         ),
                         EventKind::ImplementationReport => {
                             let reference: crate::plan::implementation_report::ImplementationReportRef =
                                 decode(event)?;
-                            let id = format!("history-event:{}:implementation-report", event.event_id);
+                            let id =
+                                format!("history-event:{}:implementation-report", event.event_id);
                             let mut block = renderer.literal(
-                                BlockId(id.clone()), &format!("▸ {}", reference.summary()), 0,
+                                BlockId(id.clone()),
+                                &format!("▸ {}", reference.summary()),
+                                0,
                             )?;
                             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
                             let mut entry = ProjectedEntry::retained_block(block, width, false)?;
@@ -982,18 +1332,29 @@ fn project_document(
                             entries.push(entry);
                             continue;
                         }
-                        EventKind::CompactionStarted | EventKind::CompactionFinished | EventKind::TaskTimeline => {
+                        EventKind::CompactionStarted
+                        | EventKind::CompactionFinished
+                        | EventKind::TaskTimeline => {
                             if let Some(notice) = project_notice(root.owner.clone(), &row.entry)? {
                                 let mut projected = projection::project(
-                                    &notice, width, 0, false, &HashMap::new(), &HashMap::new(), &mut display,
+                                    &notice,
+                                    width,
+                                    0,
+                                    false,
+                                    &HashMap::new(),
+                                    &HashMap::new(),
+                                    &mut display,
                                 )?;
-                                if matches!(event.kind, EventKind::CompactionStarted | EventKind::CompactionFinished)
-                                    && row.body().is_some()
+                                if matches!(
+                                    event.kind,
+                                    EventKind::CompactionStarted | EventKind::CompactionFinished
+                                ) && row.body().is_some()
                                 {
                                     retain_indexed_summary(&mut projected, &notice.id())?;
                                 }
                                 for block in &mut projected.entry.block {
-                                    block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                                    block.metadata.transcript_exchange =
+                                        Some(exchange_id.to_owned());
                                 }
                                 entries.push(projected);
                             }
@@ -1004,44 +1365,91 @@ fn project_document(
                     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
                     entries.push(ProjectedEntry::retained_block(block, width, prompt)?);
                 }
-                retain_group(&mut exchange, entries.drain(row_start..), file_changes, thought, width, exchange_id, detail)?;
+                retain_group(
+                    &mut exchange,
+                    entries.drain(row_start..),
+                    file_changes,
+                    thought,
+                    width,
+                    exchange_id,
+                    detail,
+                )?;
                 exchange.retain_rows(read_siblings);
-                if !continued && let Some(checklist) = super::checklist::visible(connection, owner, root.cutoff)? {
-                    let section = follow_up.as_ref().map_or(exchange_id, |section| section.id.as_str());
+                if !continued
+                    && let Some(checklist) =
+                        super::checklist::visible(connection, owner, root.cutoff)?
+                {
+                    let section = follow_up
+                        .as_ref()
+                        .map_or(exchange_id, |section| section.id.as_str());
                     let finished = match follow_up.as_ref() {
                         Some(section) => section.finished,
-                        None => retained_section_phase(connection, &root, exchange_id, presentation, None, None)?
-                            .0.completed_at_ms().is_some(),
+                        None => retained_section_phase(
+                            connection,
+                            &root,
+                            exchange_id,
+                            presentation,
+                            None,
+                            None,
+                        )?
+                        .0
+                        .completed_at_ms()
+                        .is_some(),
                     };
                     let blocks = &mut exchange.entry.block;
-                    let order = last_response.as_ref().and_then(|id| blocks.iter().position(|block| &block.id == id))
+                    let order = last_response
+                        .as_ref()
+                        .and_then(|id| blocks.iter().position(|block| &block.id == id))
                         .unwrap_or(blocks.len());
-                    let checklist = projection::retained_checklist_blocks(&checklist, section, finished, order, width)?;
+                    let checklist = projection::retained_checklist_blocks(
+                        &checklist, section, finished, order, width,
+                    )?;
                     if let Some(tail) = response_tail.as_mut().filter(|tail| order <= **tail) {
                         *tail += checklist.len();
                     }
                     blocks.splice(order..order, checklist);
                 }
-                if !continued && let Some(section) = &managed
-                    && let Some(summary) = section.summary(connection, owner, &root, width, &mut display)?
+                if !continued
+                    && let Some(section) = &managed
+                    && let Some(summary) =
+                        section.summary(connection, owner, &root, width, &mut display)?
                 {
                     exchange.retain_rows([summary]);
                 }
-                if !continued && let Some((summary, source)) = super::checkpoint::visible_edits(connection, owner, root.cutoff)? {
+                if !continued
+                    && let Some((summary, source)) =
+                        super::checkpoint::visible_edits(connection, owner, root.cutoff)?
+                {
                     use super::checkpoint::EditsSummary;
                     match summary {
                         EditsSummary::Compared { files: 0, .. } => {}
-                        EditsSummary::Compared { files, additions, deletions } => {
-                            let stats = forge_diff::patch::PatchStats { file_count: files, additions, deletions };
-                            exchange.retain_rows([ProjectedEntry::retained_edits(width, exchange_id, stats, source)?]);
+                        EditsSummary::Compared {
+                            files,
+                            additions,
+                            deletions,
+                        } => {
+                            let stats = forge_diff::patch::PatchStats {
+                                file_count: files,
+                                additions,
+                                deletions,
+                            };
+                            exchange.retain_rows([ProjectedEntry::retained_edits(
+                                width,
+                                exchange_id,
+                                stats,
+                                source,
+                            )?]);
                         }
                         EditsSummary::Unavailable { reason } => {
                             let mut block = renderer.literal(
                                 BlockId(format!("{exchange_id}:results:changes")),
-                                &format!("◇ Edits unavailable: {reason}"), 0,
+                                &format!("◇ Edits unavailable: {reason}"),
+                                0,
                             )?;
                             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-                            exchange.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
+                            exchange.retain_rows([ProjectedEntry::retained_block(
+                                block, width, false,
+                            )?]);
                         }
                     }
                 }
@@ -1049,11 +1457,15 @@ fn project_document(
                     first_activity_end.get_or_insert(section.first);
                     finish_follow_up(&mut exchange, section, response_tail)?;
                 } else {
-                    first_activity_end.get_or_insert(response_tail.unwrap_or(exchange.entry.block.len()));
+                    first_activity_end
+                        .get_or_insert(response_tail.unwrap_or(exchange.entry.block.len()));
                 }
                 if split {
                     for block in &mut exchange.entry.block {
-                        block.metadata.transcript_exchange.get_or_insert_with(|| exchange_id.to_owned());
+                        block
+                            .metadata
+                            .transcript_exchange
+                            .get_or_insert_with(|| exchange_id.to_owned());
                     }
                 }
                 if continued {
@@ -1063,7 +1475,11 @@ fn project_document(
                     }
                 } else {
                     if let Some(end) = first_activity_end.filter(|end| *end > fold_start + 1) {
-                        ProjectedEntry::retained_fold(&mut exchange.entry.block[..end], fold_start, NodeKind::Exchange)?;
+                        ProjectedEntry::retained_fold(
+                            &mut exchange.entry.block[..end],
+                            fold_start,
+                            NodeKind::Exchange,
+                        )?;
                     }
                     if root.event.details.is_some() && initial_next_at.is_some() {
                         finish_activity_heading(&mut exchange.entry.block[fold_start], true);
@@ -1096,8 +1512,11 @@ fn retained_tool_kind(event: &transcript::Event) -> Result<crate::turn::ToolKind
 }
 
 fn prepend_exchange_separator(width: &WidthProfile, entry: &mut ProjectedEntry) -> Result<()> {
-    let separator = TranscriptRenderer::new(width)?
-        .literal(BlockId(format!("{}:separator", entry.entry.id)), "", 0)?;
+    let separator = TranscriptRenderer::new(width)?.literal(
+        BlockId(format!("{}:separator", entry.entry.id)),
+        "",
+        0,
+    )?;
     entry.entry.block.insert(0, separator);
     Ok(())
 }
@@ -1109,14 +1528,21 @@ fn native_tool_opening(
     turn_id: &str,
     native_item: &str,
 ) -> Result<Option<i64>> {
-    let source: Option<(i64, String)> = connection.prepare_cached(
-        "SELECT event_id, kind FROM session_event
+    let source: Option<(i64, String)> = connection
+        .prepare_cached(
+            "SELECT event_id, kind FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
            AND json_extract(details, '$.native_item_id') = ?4
            AND kind IN ('message_opened', 'commentary_opened', 'tool_opened')",
-    )?.query_row(params![session_id, exchange_id, turn_id, native_item], |row| Ok((row.get(0)?, row.get(1)?)))
+        )?
+        .query_row(
+            params![session_id, exchange_id, turn_id, native_item],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()?;
-    Ok(source.filter(|(_, kind)| kind == "tool_opened").map(|(event_id, _)| event_id))
+    Ok(source
+        .filter(|(_, kind)| kind == "tool_opened")
+        .map(|(event_id, _)| event_id))
 }
 
 fn tool_notice(
@@ -1140,15 +1566,36 @@ fn retained_read(
     use crate::buffer::projection::{self, ProjectionSource, ReadRow};
     use std::collections::HashMap;
 
-    let id = event.item_id.as_deref().context("indexed read has no source identity")?;
-    let details = event.details.as_deref().context("indexed read has no file metadata")?;
-    let mut project = |read| projection::project(
-        ProjectionSource::RetainedRead { exchange_id, id, read }, width, 0, false,
-        &HashMap::new(), &HashMap::new(), display,
-    );
+    let id = event
+        .item_id
+        .as_deref()
+        .context("indexed read has no source identity")?;
+    let details = event
+        .details
+        .as_deref()
+        .context("indexed read has no file metadata")?;
+    let mut project = |read| {
+        projection::project(
+            ProjectionSource::RetainedRead {
+                exchange_id,
+                id,
+                read,
+            },
+            width,
+            0,
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+            display,
+        )
+    };
     match event.kind {
-        transcript::EventKind::InstructionRead => project(ReadRow::Instruction(&crate::codec::from_str(details)?)),
-        transcript::EventKind::SkillRead => project(ReadRow::Skill(&crate::codec::from_str(details)?)),
+        transcript::EventKind::InstructionRead => {
+            project(ReadRow::Instruction(&crate::codec::from_str(details)?))
+        }
+        transcript::EventKind::SkillRead => {
+            project(ReadRow::Skill(&crate::codec::from_str(details)?))
+        }
         _ => anyhow::bail!("invalid indexed read introduction"),
     }
 }
@@ -1160,23 +1607,28 @@ fn retained_text(
     exchange_id: &str,
     width: &WidthProfile,
 ) -> Result<ProjectedEntry> {
+    use crate::buffer::projection::MarkdownRole;
     use forge_buffer::identity::FoldId;
     use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
-    use crate::buffer::projection::MarkdownRole;
 
     let text = body.text()?;
     let mut entry = match body.role {
         DocumentTextRole::Response | DocumentTextRole::Commentary => {
             let response = matches!(body.role, DocumentTextRole::Response);
             let node = (response || body.has_more()).then(|| {
-                let mut node = NodeState::new(FoldId(id.0.clone()), NodeKind::Message, NodeDisplay::Full);
+                let mut node =
+                    NodeState::new(FoldId(id.0.clone()), NodeKind::Message, NodeDisplay::Full);
                 node.more = body.has_more();
                 if response {
                     node.lifecycle = NodeLifecycle::Live;
                 }
                 node
             });
-            let role = if response { MarkdownRole::Response } else { MarkdownRole::Commentary };
+            let role = if response {
+                MarkdownRole::Response
+            } else {
+                MarkdownRole::Commentary
+            };
             ProjectedEntry::retained_prose(id.clone(), text, role, node, exchange_id, width)?
         }
         DocumentTextRole::Prompt | DocumentTextRole::UnconfirmedPrompt => {
@@ -1186,7 +1638,11 @@ fn retained_text(
                 renderer.prompt_with_access(id.clone(), text, body.access_label.as_deref())?
             };
             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-            let node = block.metadata.node.as_mut().context("retained prompt has no message node")?;
+            let node = block
+                .metadata
+                .node
+                .as_mut()
+                .context("retained prompt has no message node")?;
             node.more = body.has_more();
             ProjectedEntry::retained_block(block, width, true)?
         }
@@ -1196,14 +1652,23 @@ fn retained_text(
 }
 
 fn retain_indexed_summary(entry: &mut ProjectedEntry, identity: &str) -> Result<()> {
-    let Some(heading) = entry.entry.block.iter().position(|block| block.id.0 == identity) else {
+    let Some(heading) = entry
+        .entry
+        .block
+        .iter()
+        .position(|block| block.id.0 == identity)
+    else {
         return Ok(());
     };
     entry.entry.block.push(BufferBlock {
         id: BlockId(format!("{identity}:summary")),
         text: Default::default(),
         metadata: BlockMetadata {
-            layout: Some(ContentLayout { indent: 4, marker: None, source_indent: 0 }),
+            layout: Some(ContentLayout {
+                indent: 4,
+                marker: None,
+                source_indent: 0,
+            }),
             ..Default::default()
         },
     });
@@ -1213,7 +1678,11 @@ fn retain_indexed_summary(entry: &mut ProjectedEntry, identity: &str) -> Result<
         forge_buffer::node::NodeKind::Group,
     )?;
     entry.entry.block[heading]
-        .metadata.node.as_mut().context("retained summary fold has no node")?.more = true;
+        .metadata
+        .node
+        .as_mut()
+        .context("retained summary fold has no node")?
+        .more = true;
     Ok(())
 }
 
@@ -1227,7 +1696,11 @@ fn implementation_report_markdown(
         report.original_revision, report.accepted_revision,
     );
     for revision in &report.revisions {
-        let _ = writeln!(text, "- Revision {} ({}): {}", revision.revision, revision.approval, revision.reason);
+        let _ = writeln!(
+            text,
+            "- Revision {} ({}): {}",
+            revision.revision, revision.approval, revision.reason
+        );
     }
     for file in &report.file {
         let _ = writeln!(text, "\n### {}", file.path);
@@ -1248,8 +1721,14 @@ fn retained_plan_submission(
     connection: &Connection,
     exchange_id: &str,
     event: &transcript::Event,
-) -> Result<(crate::plan::ExchangePlanEvent, crate::exchange::PlanSubmissionNodes)> {
-    let stream = event.stream_id.as_deref().context("plan submission has no node stream")?;
+) -> Result<(
+    crate::plan::ExchangePlanEvent,
+    crate::exchange::PlanSubmissionNodes,
+)> {
+    let stream = event
+        .stream_id
+        .as_deref()
+        .context("plan submission has no node stream")?;
     let (anchored, nodes) = if event.kind == transcript::EventKind::PlanAmendment {
         let details: super::plan::AmendmentEvent = decode(event)?;
         (
@@ -1265,8 +1744,12 @@ fn retained_plan_submission(
             super::plan::read_submission_nodes(connection, stream)?,
         )
     };
-    let (anchored_exchange, plan_event) = anchored.context("plan submission has no exchange anchor")?;
-    ensure!(anchored_exchange == exchange_id, "plan submission has a mismatched exchange anchor");
+    let (anchored_exchange, plan_event) =
+        anchored.context("plan submission has no exchange anchor")?;
+    ensure!(
+        anchored_exchange == exchange_id,
+        "plan submission has a mismatched exchange anchor"
+    );
     Ok((plan_event, nodes))
 }
 
@@ -1279,10 +1762,16 @@ fn retained_exchange_heading(
     next_at_ms: Option<i64>,
 ) -> Result<ProjectedEntry> {
     let (phase, elapsed) = retained_section_phase(
-        connection, root, exchange_id, presentation, None, next_at_ms,
+        connection,
+        root,
+        exchange_id,
+        presentation,
+        None,
+        next_at_ms,
     )?;
     let id = BlockId(format!("history-event:{}:activity", root.event.event_id));
-    let mut heading = crate::buffer::projection::retained_exchange_heading(width, id, &phase, elapsed, None)?;
+    let mut heading =
+        crate::buffer::projection::retained_exchange_heading(width, id, &phase, elapsed, None)?;
     heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
     ProjectedEntry::retained_block(heading, width, false)
 }
@@ -1298,17 +1787,35 @@ fn retain_follow_up_opening(
     presentation: HistoryPresentation,
     exchange: &mut ProjectedEntry,
 ) -> Result<RetainedFollowUp> {
-    let exchange_id = root.exchange_id.as_deref().context("follow-up has no owning exchange")?;
-    let (prompt_id, at_ms) = event.follow_up()?.context("follow-up opening has no accepted prompt")?;
+    let exchange_id = root
+        .exchange_id
+        .as_deref()
+        .context("follow-up has no owning exchange")?;
+    let (prompt_id, at_ms) = event
+        .follow_up()?
+        .context("follow-up opening has no accepted prompt")?;
     let id = format!("{exchange_id}:follow-up:{prompt_id}");
     let first = exchange.entry.block.len();
-    let stream_id = event.stream_id.as_deref().context("follow-up has no authored stream")?;
+    let stream_id = event
+        .stream_id
+        .as_deref()
+        .context("follow-up has no authored stream")?;
     let mut body = DocumentTextBody::preview(
-        connection, Body { stream_id, byte_end: None }, DocumentTextRole::Prompt,
+        connection,
+        Body {
+            stream_id,
+            byte_end: None,
+        },
+        DocumentTextRole::Prompt,
     )?;
     if let Some(turn_id) = event.turn_id.as_deref() {
-        let turn = turn::TurnOwner { session_id: &root.owner, exchange_id, turn_id };
-        body.access_label = turn.timing_through(connection, root.cutoff)?
+        let turn = turn::TurnOwner {
+            session_id: &root.owner,
+            exchange_id,
+            turn_id,
+        };
+        body.access_label = turn
+            .timing_through(connection, root.cutoff)?
             .and_then(|(_, timing)| timing.access_label);
     }
     let mut prompt = retained_text(body, renderer, BlockId(format!("{id}:prompt")), &id, width)?;
@@ -1317,14 +1824,28 @@ fn retain_follow_up_opening(
 
     let activity = exchange.entry.block.len();
     let (phase, elapsed) = retained_section_phase(
-        connection, root, exchange_id, presentation, Some(at_ms), next_at_ms,
+        connection,
+        root,
+        exchange_id,
+        presentation,
+        Some(at_ms),
+        next_at_ms,
     )?;
     let finished = phase.completed_at_ms().is_some();
     let heading = crate::buffer::projection::retained_exchange_heading(
-        width, BlockId(format!("{id}:exchange")), &phase, elapsed, None,
+        width,
+        BlockId(format!("{id}:exchange")),
+        &phase,
+        elapsed,
+        None,
     )?;
     exchange.retain_rows([ProjectedEntry::retained_block(heading, width, false)?]);
-    Ok(RetainedFollowUp { id, first, activity, finished })
+    Ok(RetainedFollowUp {
+        id,
+        first,
+        activity,
+        finished,
+    })
 }
 
 fn finish_follow_up(
@@ -1340,17 +1861,28 @@ fn finish_follow_up(
     }
     let end = response_tail.unwrap_or(blocks.len());
     if end > section.activity + 1 {
-        ProjectedEntry::retained_fold(&mut blocks[section.first..end], section.activity - section.first, NodeKind::Exchange)?;
+        ProjectedEntry::retained_fold(
+            &mut blocks[section.first..end],
+            section.activity - section.first,
+            NodeKind::Exchange,
+        )?;
     }
     finish_activity_heading(&mut blocks[section.activity], section.finished);
     Ok(())
 }
 
 fn finish_activity_heading(heading: &mut BufferBlock, finished: bool) {
-    use forge_buffer::{identity::FoldId, node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState}};
+    use forge_buffer::{
+        identity::FoldId,
+        node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState},
+    };
 
     let node = heading.metadata.node.get_or_insert_with(|| {
-        NodeState::new(FoldId(heading.id.0.clone()), NodeKind::Exchange, NodeDisplay::Full)
+        NodeState::new(
+            FoldId(heading.id.0.clone()),
+            NodeKind::Exchange,
+            NodeDisplay::Full,
+        )
     });
     if finished {
         node.lifecycle = NodeLifecycle::Settled;
@@ -1374,7 +1906,10 @@ fn retained_section_phase(
 ) -> Result<(crate::exchange::ExchangePhase, Option<u64>)> {
     use crate::exchange::{ExchangeOutcome, ExchangeState};
 
-    let owner = exchange::ExchangeOwner { session_id: &root.owner, exchange_id };
+    let owner = exchange::ExchangeOwner {
+        session_id: &root.owner,
+        exchange_id,
+    };
     let opening: exchange::Opening = decode(&root.event)?;
     let mut phase = owner.phase_through(connection, root.cutoff, &opening)?;
     let clock = exchange::runtime::clock_observation(connection, owner, root.cutoff)?;
@@ -1387,13 +1922,22 @@ fn retained_section_phase(
         match phase.state() {
             ExchangeState::Running
                 if check::outstanding(connection, owner)?.is_empty()
-                    && !exchange::hydrate::has_required_question(connection, owner, root.cutoff)? =>
+                    && !exchange::hydrate::has_required_question(
+                        connection,
+                        owner,
+                        root.cutoff,
+                    )? =>
             {
-                Some(if clock.as_ref().is_some_and(|clock| clock.cancellation_requested) {
-                    ExchangeOutcome::Cancelled
-                } else {
-                    ExchangeOutcome::Interrupted
-                })
+                Some(
+                    if clock
+                        .as_ref()
+                        .is_some_and(|clock| clock.cancellation_requested)
+                    {
+                        ExchangeOutcome::Cancelled
+                    } else {
+                        ExchangeOutcome::Interrupted
+                    },
+                )
             }
             ExchangeState::Finalizing => phase.outcome(),
             _ => None,
@@ -1406,7 +1950,8 @@ fn retained_section_phase(
     }
     let elapsed = if opened_at_ms.is_some() || next_at_ms.is_some() {
         phase.completed_at_ms().and_then(|end| {
-            u64::try_from(end.saturating_sub(opened_at_ms.unwrap_or(root.event.occurred_at_ms))).ok()
+            u64::try_from(end.saturating_sub(opened_at_ms.unwrap_or(root.event.occurred_at_ms)))
+                .ok()
         })
     } else if preview_outcome.is_some() {
         clock.map(|clock| clock.observed_elapsed_ms())
@@ -1433,18 +1978,30 @@ fn retain_group(
             let end = rows.iter().rposition(is_tool).unwrap_or(first) + 1;
             group.retain_rows(rows.drain(..first));
             group.retain_rows([ProjectedEntry::retained_tool_group(
-                width, exchange_id, thought, rows.drain(..end - first),
+                width,
+                exchange_id,
+                thought,
+                rows.drain(..end - first),
             )?]);
         }
         group.retain_rows(rows);
         if !file_changes.is_empty() {
-            group.retain_rows([ProjectedEntry::retained_file_change_group(width, exchange_id, thought, file_changes)?]);
+            group.retain_rows([ProjectedEntry::retained_file_change_group(
+                width,
+                exchange_id,
+                thought,
+                file_changes,
+            )?]);
         }
         if group.entry.block.len() > 1 {
             if detail.is_some() {
                 group.nest_retained(1)?;
             }
-            ProjectedEntry::retained_fold(&mut group.entry.block, 0, forge_buffer::node::NodeKind::Thought)?;
+            ProjectedEntry::retained_fold(
+                &mut group.entry.block,
+                0,
+                forge_buffer::node::NodeKind::Thought,
+            )?;
         }
         exchange.retain_rows([group]);
     } else {
@@ -1468,7 +2025,10 @@ fn retained_question(
     use crate::question::{QuestionAnswer, QuestionResolution};
 
     let id = crate::question::QuestionId::try_from(
-        event.item_id.clone().context("question event has no item identity")?,
+        event
+            .item_id
+            .clone()
+            .context("question event has no item identity")?,
     )?;
     let current = question::get(connection, &root.owner, &id, root.cutoff)?
         .context("question opening has no visible question")?;
@@ -1477,31 +2037,65 @@ fn retained_question(
             true,
             answer_opens_another_exchange(connection, root, &current, message_id)?,
         ),
-        QuestionResolution::Pending | QuestionResolution::Dismissed
-        | QuestionResolution::Withdrawn { .. } | QuestionResolution::Retired { .. } => (false, false),
+        QuestionResolution::Pending
+        | QuestionResolution::Dismissed
+        | QuestionResolution::Withdrawn { .. }
+        | QuestionResolution::Retired { .. } => (false, false),
     };
     let answer = match current.resolution {
         QuestionResolution::Pending => None,
-        QuestionResolution::Answered { answer: QuestionAnswer::Other { text }, .. } => Some(text),
-        QuestionResolution::Answered { answer: QuestionAnswer::Selected { option_id, feedback }, .. } => {
-            current.content.options.iter().find(|option| option.id == option_id)
-                .map(|option| match feedback {
-                    Some(feedback) => format!("{}: {feedback}", option.label),
-                    None => option.label.clone(),
-                })
-        }
+        QuestionResolution::Answered {
+            answer: QuestionAnswer::Other { text },
+            ..
+        } => Some(text),
+        QuestionResolution::Answered {
+            answer:
+                QuestionAnswer::Selected {
+                    option_id,
+                    feedback,
+                },
+            ..
+        } => current
+            .content
+            .options
+            .iter()
+            .find(|option| option.id == option_id)
+            .map(|option| match feedback {
+                Some(feedback) => format!("{}: {feedback}", option.label),
+                None => option.label.clone(),
+            }),
         QuestionResolution::Dismissed => Some("Dismissed".into()),
-        QuestionResolution::Withdrawn { reason } | QuestionResolution::Retired { reason } => Some(reason),
-    }.filter(|_| !has_own_opening);
-    if let Some(elicitation) = question::interaction::visible(connection, &root.owner, &id, root.cutoff)? {
-        let answers = elicitation.question_set.questions.iter().filter(|_| !has_own_opening).filter_map(|question| {
-            let answer = elicitation.answer.iter().find(|answer| answer.question_id == question.id)?;
-            Some(crate::buffer::projection::RetainedQuestionAnswer {
-                question_set: elicitation.question_set.id.clone(), question: question.clone(),
-                answer: plan_question_answer(&answer.response),
+        QuestionResolution::Withdrawn { reason } | QuestionResolution::Retired { reason } => {
+            Some(reason)
+        }
+    }
+    .filter(|_| !has_own_opening);
+    if let Some(elicitation) =
+        question::interaction::visible(connection, &root.owner, &id, root.cutoff)?
+    {
+        let answers = elicitation
+            .question_set
+            .questions
+            .iter()
+            .filter(|_| !has_own_opening)
+            .filter_map(|question| {
+                let answer = elicitation
+                    .answer
+                    .iter()
+                    .find(|answer| answer.question_id == question.id)?;
+                Some(crate::buffer::projection::RetainedQuestionAnswer {
+                    question_set: elicitation.question_set.id.clone(),
+                    question: question.clone(),
+                    answer: plan_question_answer(&answer.response),
+                })
             })
-        }).collect();
-        return Ok(RetainedQuestion { opening: current.opening_event_id, question: elicitation.question_set, answer, answers });
+            .collect();
+        return Ok(RetainedQuestion {
+            opening: current.opening_event_id,
+            question: elicitation.question_set,
+            answer,
+            answers,
+        });
     }
     let id = String::from(id);
     let question = crate::plan::PlanQuestionSet {
@@ -1510,18 +2104,35 @@ fn retained_question(
             id,
             header: current.content.header,
             question: current.content.question,
-            options: current.content.options.into_iter().map(|option| crate::plan::PlanQuestionOption {
-                recommended: option.recommended,
-                label: option.label,
-                description: option.description,
-            }).collect(),
+            options: current
+                .content
+                .options
+                .into_iter()
+                .map(|option| crate::plan::PlanQuestionOption {
+                    recommended: option.recommended,
+                    label: option.label,
+                    description: option.description,
+                })
+                .collect(),
             allow_freeform: true,
         }],
     };
-    let answers = answer.as_ref().filter(|_| answered).map(|answer| crate::buffer::projection::RetainedQuestionAnswer {
-        question_set: question.id.clone(), question: question.questions[0].clone(), answer: answer.clone(),
-    }).into_iter().collect();
-    Ok(RetainedQuestion { opening: current.opening_event_id, question, answer, answers })
+    let answers = answer
+        .as_ref()
+        .filter(|_| answered)
+        .map(|answer| crate::buffer::projection::RetainedQuestionAnswer {
+            question_set: question.id.clone(),
+            question: question.questions[0].clone(),
+            answer: answer.clone(),
+        })
+        .into_iter()
+        .collect();
+    Ok(RetainedQuestion {
+        opening: current.opening_event_id,
+        question,
+        answer,
+        answers,
+    })
 }
 
 fn answer_opens_another_exchange(
@@ -1532,8 +2143,9 @@ fn answer_opens_another_exchange(
 ) -> Result<bool> {
     // A recovered answer uses its original message ID. A grouped delivery has
     // its own ID in the prepared outbox entry from the answer's transaction.
-    let grouped_delivery: Option<String> = connection.prepare_cached(
-        "SELECT json_extract(prepared.details, '$.delivery.id')
+    let grouped_delivery: Option<String> = connection
+        .prepare_cached(
+            "SELECT json_extract(prepared.details, '$.delivery.id')
          FROM session_event AS answered
          JOIN session_event AS prepared ON prepared.event_id > answered.event_id
            AND prepared.event_id < (
@@ -1555,10 +2167,18 @@ fn answer_opens_another_exchange(
                  AND json_extract(reply.value, '$.message_id') = ?5
              )
            )",
-    )?.query_row(
-        params![root.owner, question.latest_event_id, root.cutoff, question.id.as_str(), message_id],
-        |row| row.get(0),
-    ).optional()?;
+        )?
+        .query_row(
+            params![
+                root.owner,
+                question.latest_event_id,
+                root.cutoff,
+                question.id.as_str(),
+                message_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(connection.prepare_cached(
         "SELECT EXISTS (
            SELECT 1 FROM session_event AS attached
@@ -1593,8 +2213,14 @@ fn answer_opens_another_exchange(
 fn plan_question_answer(response: &crate::plan::PlanQuestionResponse) -> String {
     use crate::plan::PlanQuestionResponse;
     match response {
-        PlanQuestionResponse::Selected { option, feedback: Some(feedback) } => format!("{option} — {feedback}"),
-        PlanQuestionResponse::Selected { option, feedback: None } => option.clone(),
+        PlanQuestionResponse::Selected {
+            option,
+            feedback: Some(feedback),
+        } => format!("{option} — {feedback}"),
+        PlanQuestionResponse::Selected {
+            option,
+            feedback: None,
+        } => option.clone(),
         PlanQuestionResponse::Other { text } => text.clone(),
         PlanQuestionResponse::Skipped => "Skipped".into(),
     }
@@ -1608,10 +2234,18 @@ fn retained_check(
     event: &transcript::Event,
 ) -> Result<BufferBlock> {
     let run = check::CheckOwner {
-        exchange: exchange::ExchangeOwner { session_id: owner, exchange_id },
-        check_id: event.item_id.as_deref().context("check event has no item identity")?,
+        exchange: exchange::ExchangeOwner {
+            session_id: owner,
+            exchange_id,
+        },
+        check_id: event
+            .item_id
+            .as_deref()
+            .context("check event has no item identity")?,
     };
-    let record = run.current(connection)?.context("check event has no admitted run")?;
+    let record = run
+        .current(connection)?
+        .context("check event has no admitted run")?;
     let label = if event.kind == transcript::EventKind::CheckFinished {
         let finish: check::CheckFinish = decode(event)?;
         format!("Check {} · {}", record.name, check_outcome(finish.outcome))
@@ -1771,9 +2405,12 @@ impl Body<'_> {
 impl<'entry> Body<'entry> {
     fn from_entry(entry: &'entry transcript::DisplayEntry) -> Option<Self> {
         let introduction = &entry.introduction;
-        if matches!(introduction.kind, transcript::EventKind::PlanLifecycle
-            | transcript::EventKind::PlanAmendment | transcript::EventKind::Delegation)
-        {
+        if matches!(
+            introduction.kind,
+            transcript::EventKind::PlanLifecycle
+                | transcript::EventKind::PlanAmendment
+                | transcript::EventKind::Delegation
+        ) {
             return None;
         }
         let (stream_id, byte_end) = if introduction.kind == transcript::EventKind::ToolOpened {
@@ -1831,7 +2468,8 @@ impl Row {
             return Ok(DocumentTextBody {
                 stream_id: source.stream_id.to_owned(),
                 byte_end,
-                bytes: message.text.as_bytes()[..byte_end.min(crate::buffer::sections::PAGE_BYTES)].to_vec(),
+                bytes: message.text.as_bytes()[..byte_end.min(crate::buffer::sections::PAGE_BYTES)]
+                    .to_vec(),
                 role,
                 access_label: None,
             });
@@ -1840,7 +2478,12 @@ impl Row {
     }
 
     fn text_role(&self) -> Result<DocumentTextRole> {
-        self.text_role.with_context(|| format!("{:?} has no authored text renderer", self.entry.introduction.kind))
+        self.text_role.with_context(|| {
+            format!(
+                "{:?} has no authored text renderer",
+                self.entry.introduction.kind
+            )
+        })
     }
 
     fn resolve_text_role(
@@ -1852,7 +2495,9 @@ impl Row {
         let role = match entry.introduction.kind {
             EventKind::SteeringConfirmed => DocumentTextRole::Prompt,
             EventKind::SteeringUnconfirmed | EventKind::SteeringAdopted => {
-                let consumed = entry.revision.as_ref()
+                let consumed = entry
+                    .revision
+                    .as_ref()
                     .is_some_and(|event| event.kind == EventKind::SteeringRestartConsumed);
                 if consumed {
                     DocumentTextRole::Prompt
@@ -1868,7 +2513,12 @@ impl Row {
                     .filter(|event| event.kind == EventKind::MessageClassified)
                     .map(decode::<message::Classification>)
                     .transpose()?
-                    .map(|classification| (MessageClassification::Known(classification.role), classification.pending_check_ids))
+                    .map(|classification| {
+                        (
+                            MessageClassification::Known(classification.role),
+                            classification.pending_check_ids,
+                        )
+                    })
                     .unwrap_or((opened.classification, opened.pending_check_ids));
                 match (opened.kind, classification) {
                     (MessageKind::User, _) => DocumentTextRole::Prompt,
@@ -1921,29 +2571,52 @@ impl Row {
                         ToolState::Failed,
                         Some(format!("Failed: {}", diagnostic.message.as_str())),
                     ),
-                    ToolOutcome::Denied { reason } => (ToolState::Denied, Some(reason.as_str().to_owned())),
+                    ToolOutcome::Denied { reason } => {
+                        (ToolState::Denied, Some(reason.as_str().to_owned()))
+                    }
                     ToolOutcome::Cancelled => (ToolState::Cancelled, Some("Cancelled".into())),
-                    ToolOutcome::Interrupted => (ToolState::Interrupted, Some("Interrupted before it finished.".into())),
+                    ToolOutcome::Interrupted => (
+                        ToolState::Interrupted,
+                        Some("Interrupted before it finished.".into()),
+                    ),
                 };
                 (state, finish.observed_duration_ms, outcome)
             }
             _ => (ToolState::Running, None, None),
         };
         let duration = elapsed_ms.map(i64::try_from).transpose()?;
-        let completed_at = duration.and_then(|_| self.entry.tool_lifecycle.as_ref())
+        let completed_at = duration
+            .and_then(|_| self.entry.tool_lifecycle.as_ref())
             .map(|event| event.occurred_at_ms);
-        let started_at = completed_at.zip(duration).and_then(|(end, duration)| end.checked_sub(duration));
+        let started_at = completed_at
+            .zip(duration)
+            .and_then(|(end, duration)| end.checked_sub(duration));
         let shell = shell.map(str::to_owned);
         let mut call = crate::turn::ToolCall::projection(
-            introduction.item_id.clone().context("tool event has no item ID")?,
+            introduction
+                .item_id
+                .clone()
+                .context("tool event has no item ID")?,
             opening.kind.label().to_owned(),
             descriptor.title,
-            if timeout.is_some() { ToolState::Failed } else if denied { ToolState::Denied } else { state },
+            if timeout.is_some() {
+                ToolState::Failed
+            } else if denied {
+                ToolState::Denied
+            } else {
+                state
+            },
             started_at,
             completed_at,
         );
         call.command_shell = shell;
-        Ok((call, timeout.map(tool_outcome::timeout_line).or(approval).or(outcome)))
+        Ok((
+            call,
+            timeout
+                .map(tool_outcome::timeout_line)
+                .or(approval)
+                .or(outcome),
+        ))
     }
 }
 
@@ -2037,12 +2710,15 @@ fn project_session(
             transcript::SessionEntry::Notice { owner, entry } => {
                 let has_summary = matches!(
                     entry.introduction.kind,
-                    transcript::EventKind::CompactionStarted | transcript::EventKind::CompactionFinished
+                    transcript::EventKind::CompactionStarted
+                        | transcript::EventKind::CompactionFinished
                 ) && Body::from_entry(&entry).is_some();
-                Ok(project_notice(owner, &entry)?.map(|notice| SessionEntry::Notice {
-                    notice,
-                    has_summary,
-                }))
+                Ok(
+                    project_notice(owner, &entry)?.map(|notice| SessionEntry::Notice {
+                        notice,
+                        has_summary,
+                    }),
+                )
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2057,8 +2733,12 @@ fn project_exchange(
     opening_event_id: i64,
     page: transcript::ExchangePage,
 ) -> Result<ExchangePage> {
-    let mut section_start = page.preceding_follow_up.as_ref().map(transcript::Event::position)
-        .transpose()?.map_or(opening_event_id, |position| position.event_id);
+    let mut section_start = page
+        .preceding_follow_up
+        .as_ref()
+        .map(transcript::Event::position)
+        .transpose()?
+        .map_or(opening_event_id, |position| position.event_id);
     let mut earlier_tool = connection.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM session_event
          WHERE exchange_id = (SELECT exchange_id FROM session_event WHERE event_id = ?1)
@@ -2072,7 +2752,10 @@ fn project_exchange(
         .map(|entry| {
             use transcript::EventKind;
 
-            let read = matches!(entry.introduction.kind, EventKind::InstructionRead | EventKind::SkillRead);
+            let read = matches!(
+                entry.introduction.kind,
+                EventKind::InstructionRead | EventKind::SkillRead
+            );
             let position = entry.introduction.position()?;
             if entry.introduction.follow_up()?.is_some() {
                 section_start = position.event_id;
@@ -2080,7 +2763,12 @@ fn project_exchange(
             let text_role = if Body::from_entry(&entry).is_some() {
                 Row::resolve_text_role(&entry, |run| {
                     check::result::precedes_response(
-                        connection, opening_event_id, run, section_start, position.event_id, page.cutoff,
+                        connection,
+                        opening_event_id,
+                        run,
+                        section_start,
+                        position.event_id,
+                        page.cutoff,
                     )
                 })?
             } else {
@@ -2088,23 +2776,35 @@ fn project_exchange(
             };
             let mut group = if read || entry.introduction.kind == EventKind::ToolOpened {
                 transcript::grouping_boundary(connection, opening_event_id, position, page.cutoff)?
-                    .map(|event| -> Result<_> { Ok((event.position()?, event.kind == EventKind::CommentaryOpened)) })
+                    .map(|event| -> Result<_> {
+                        Ok((event.position()?, event.kind == EventKind::CommentaryOpened))
+                    })
                     .transpose()?
             } else {
                 None
             };
             if read && !group.is_some_and(|(_, commentary)| commentary) {
-                let start = group.map_or_else(|| transcript::SourcePosition::at(opening_event_id), |(start, _)| start);
+                let start = group.map_or_else(
+                    || transcript::SourcePosition::at(opening_event_id),
+                    |(start, _)| start,
+                );
                 // A read beside an initial tool group follows it only if a tool already exists.
                 let has_group: bool = earlier_tool.query_row(
-                    params![opening_event_id, start.event_id, position.event_id, start.relative],
+                    params![
+                        opening_event_id,
+                        start.event_id,
+                        position.event_id,
+                        start.relative
+                    ],
                     |row| row.get(0),
                 )?;
                 group = has_group.then_some((start, false));
             }
             Ok(Row {
                 entry,
-                commentary_event_id: group.filter(|(_, commentary)| *commentary).map(|(position, _)| position.event_id),
+                commentary_event_id: group
+                    .filter(|(_, commentary)| *commentary)
+                    .map(|(position, _)| position.event_id),
                 group_event_id: group.map(|(position, _)| position.event_id),
                 text_role,
             })
@@ -2119,7 +2819,10 @@ fn project_exchange(
     })
 }
 
-fn project_notice(owner: String, entry: &transcript::DisplayEntry) -> Result<Option<TimelineEntry>> {
+fn project_notice(
+    owner: String,
+    entry: &transcript::DisplayEntry,
+) -> Result<Option<TimelineEntry>> {
     use transcript::EventKind;
 
     let event = &entry.introduction;
@@ -2132,19 +2835,23 @@ fn project_notice(owner: String, entry: &transcript::DisplayEntry) -> Result<Opt
         EventKind::TaskTimeline => {
             let mut notice: SessionEventRecord = decode(event)?;
             ensure!(
-                notice.session_id == owner && notice.owner.session_id() == owner
+                notice.session_id == owner
+                    && notice.owner.session_id() == owner
                     && event.item_id.as_deref() == Some(notice.id.as_str()),
                 "task notice differs from its durable owner or identity"
             );
             if let Some(id) = transcript::task_terminal_id(&owner, &notice.id) {
                 let disposition = entry.revision.as_ref().map(decode).transpose()?;
-                let Some(detail) = super::plan::task_notice_detail(notice.detail, id, disposition) else {
+                let Some(detail) = super::plan::task_notice_detail(notice.detail, id, disposition)
+                else {
                     return Ok(None);
                 };
                 notice.detail = detail;
             }
             return Ok(Some(TimelineEntry::SessionEvent {
-                id: notice.id.clone(), created_at_ms: event.occurred_at_ms, event: notice,
+                id: notice.id.clone(),
+                created_at_ms: event.occurred_at_ms,
+                event: notice,
             }));
         }
         ref kind => anyhow::bail!("{kind:?} is not a session notice"),
@@ -2157,15 +2864,26 @@ fn project_notice(owner: String, entry: &transcript::DisplayEntry) -> Result<Opt
     )))
 }
 
-fn fork_origin(connection: &Connection, session_id: &str, width: &WidthProfile) -> Result<Option<ProjectedEntry>> {
-    let Some((source_session_id, source_session_name)) = connection.prepare_cached(
-        "SELECT child.parent_id, parent.name FROM session AS child
+fn fork_origin(
+    connection: &Connection,
+    session_id: &str,
+    width: &WidthProfile,
+) -> Result<Option<ProjectedEntry>> {
+    let Some((source_session_id, source_session_name)) = connection
+        .prepare_cached(
+            "SELECT child.parent_id, parent.name FROM session AS child
          JOIN session AS parent ON parent.id = child.parent_id
          WHERE child.id = ?1 AND child.deleted = 0",
-    )?.query_row([session_id], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))).optional()? else {
+        )?
+        .query_row([session_id], |row| {
+            Ok((row.get(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?
+    else {
         return Ok(None);
     };
-    ProjectedEntry::retained_fork_origin(width, session_id, source_session_id, &source_session_name).map(Some)
+    ProjectedEntry::retained_fork_origin(width, session_id, source_session_id, &source_session_name)
+        .map(Some)
 }
 
 fn project_document_notice(
@@ -2174,11 +2892,17 @@ fn project_document_notice(
     width: &WidthProfile,
     separated: bool,
 ) -> Result<ProjectedEntry> {
-    use std::collections::HashMap;
     use crate::buffer::{identity::DisplayRegistry, projection};
+    use std::collections::HashMap;
 
     let mut entry = projection::project(
-        notice, width, 0, separated, &HashMap::new(), &HashMap::new(), &mut DisplayRegistry::default(),
+        notice,
+        width,
+        0,
+        separated,
+        &HashMap::new(),
+        &HashMap::new(),
+        &mut DisplayRegistry::default(),
     )?;
     if has_summary {
         retain_indexed_summary(&mut entry, &notice.id())?;
@@ -2211,8 +2935,10 @@ fn block_id(event_id: i64) -> BlockId {
 }
 
 fn authored_message_id(event: &transcript::Event) -> BlockId {
-    if matches!(event.kind, transcript::EventKind::MessageOpened | transcript::EventKind::CommentaryOpened)
-        && let Some(item) = event.item_id.as_deref()
+    if matches!(
+        event.kind,
+        transcript::EventKind::MessageOpened | transcript::EventKind::CommentaryOpened
+    ) && let Some(item) = event.item_id.as_deref()
         && let Some((turn, ordinal)) = item.rsplit_once(":message:")
         && ordinal.parse::<usize>().is_ok_and(|ordinal| ordinal > 0)
     {

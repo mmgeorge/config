@@ -127,7 +127,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(start.elapsed(), Duration::from_secs(3));
-        let text = crate::tools::control_tool_failure_text("plan_submit", error.as_ref(), None, None);
+        let text =
+            crate::tools::control_tool_failure_text("plan_submit", error.as_ref(), None, None);
         assert_eq!(
             text,
             format!("plan_submit: error[harness_plan_resolution_timeout]: {ResolutionTimeout}")

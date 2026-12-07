@@ -45,7 +45,9 @@ impl ProviderChangeSet {
 impl Default for ProviderChangeSet {
     /// Create a change set with no native file observations.
     fn default() -> Self {
-        Self { file: empty_files() }
+        Self {
+            file: empty_files(),
+        }
     }
 }
 

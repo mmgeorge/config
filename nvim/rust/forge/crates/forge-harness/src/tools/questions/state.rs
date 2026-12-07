@@ -18,7 +18,11 @@ pub(super) fn tool_call(
         .call_id
         .clone()
         .context("question tool has no authenticated call identity")?;
-    Ok(Some(crate::exchange::QuestionToolCall::new(scope, call_id, invocation.item_id.clone())))
+    Ok(Some(crate::exchange::QuestionToolCall::new(
+        scope,
+        call_id,
+        invocation.item_id.clone(),
+    )))
 }
 /// Resolve and validate the task retained by this question's originating turn.
 pub(super) fn current_task(runtime: &ControlToolRuntime) -> Result<Option<crate::task::Task>> {

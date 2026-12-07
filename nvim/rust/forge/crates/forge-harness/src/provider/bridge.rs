@@ -21,7 +21,6 @@ use super::{
     ProviderInput, ProviderRequest, approval::PermissionCoordinator, operation::OperationControl,
 };
 
-
 mod history_operation;
 
 #[cfg(test)]
@@ -885,7 +884,9 @@ impl ProviderBridge {
             submission,
             request.attempt_id.clone(),
             super::retry::now_ms(),
-        ).await.map_err(|error| {
+        )
+        .await
+        .map_err(|error| {
             ProviderError::PreparationFailed(Box::new(super::submission::journal_failure(error)))
         })?;
         let result = super::operation::observe(
@@ -931,7 +932,9 @@ impl ProviderBridge {
                             native_scope,
                             failure,
                             super::retry::now_ms(),
-                        ).await.map_err(super::submission::journal_failure)
+                        )
+                        .await
+                        .map_err(super::submission::journal_failure)
                     }
                     Err(error) => Err(error),
                 };
@@ -2114,7 +2117,10 @@ impl ProviderBridge {
         let (binding, _observation) = self.observe_binding(operation, owner).await?;
         let context = OperationControl::fresh(operation)?.context();
         self.register_binding_operation(&context, &binding).await?;
-        let present = self.native.thread_contains_checkpoint(context, &binding, history, checkpoint).await?;
+        let present = self
+            .native
+            .thread_contains_checkpoint(context, &binding, history, checkpoint)
+            .await?;
         Ok(present.then_some(binding))
     }
 
@@ -2341,10 +2347,20 @@ impl ProviderBridge {
         let _admission = self.admission.read().await;
         self.ensure_admission(ProviderOperation::ThreadRewind)?;
         if self.binding_source_status(&binding, &owner, None)? != NativeBindingStatus::Active {
-            return Err(failure(ProviderOperation::ThreadRewind, ProviderFailureKind::BindingClosed));
+            return Err(failure(
+                ProviderOperation::ThreadRewind,
+                ProviderFailureKind::BindingClosed,
+            ));
         }
-        let after = after.map(forge_provider_api::CheckpointId::new).transpose()
-            .map_err(|_| failure(ProviderOperation::ThreadRewind, ProviderFailureKind::Rejected))?;
+        let after = after
+            .map(forge_provider_api::CheckpointId::new)
+            .transpose()
+            .map_err(|_| {
+                failure(
+                    ProviderOperation::ThreadRewind,
+                    ProviderFailureKind::Rejected,
+                )
+            })?;
         self.rewind_at_binding(owner, binding, after).await
     }
 
@@ -2695,7 +2711,10 @@ impl ProviderBridge {
     }
 
     /// Collect the exact opening of a fenced owner whose orderly retirement failed.
-    pub(crate) async fn collect_retired_opening(&self, owner: &ThreadOwner) -> Result<bool, ProviderError> {
+    pub(crate) async fn collect_retired_opening(
+        &self,
+        owner: &ThreadOwner,
+    ) -> Result<bool, ProviderError> {
         let _admission = self.admission.write().await;
         let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
             return Ok(false);
@@ -2709,25 +2728,35 @@ impl ProviderBridge {
         self.terminate_opening(owner, &host).await
     }
 
-    async fn terminate_opening(&self, owner: &ThreadOwner, host: &HostSession) -> Result<bool, ProviderError> {
+    async fn terminate_opening(
+        &self,
+        owner: &ThreadOwner,
+        host: &HostSession,
+    ) -> Result<bool, ProviderError> {
         let processes = host.process_scope.as_ref().map(|scope| scope.stop());
         let native = async {
             let Some(opening) = host.open_operation.pending_id() else {
                 return Ok(false);
             };
             let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-            if self.native.thread_terminate_opening(context, &owner.thread_id(), &opening).await? {
+            if self
+                .native
+                .thread_terminate_opening(context, &owner.thread_id(), &opening)
+                .await?
+            {
                 host.open_operation.release_stopped(&opening);
                 return Ok(true);
             }
             Ok::<_, ProviderError>(false)
-        }.await;
+        }
+        .await;
         let (collected, failure) = match native {
             Ok(collected) => (collected, None),
             Err(error) => (false, Some(error)),
         };
         combined(
-            failure.into_iter()
+            failure
+                .into_iter()
                 .chain(processes.and_then(Result::err).map(process_scope_failure))
                 .collect(),
         )?;
@@ -3590,9 +3619,14 @@ impl ProviderBridge {
                 })?;
                 match request.checkpoint_binding {
                     Some(binding) => forge_provider_api::ForkSource::BindingCheckpoint {
-                        binding, provider_session_id, checkpoint,
+                        binding,
+                        provider_session_id,
+                        checkpoint,
                     },
-                    None => forge_provider_api::ForkSource::Checkpoint { provider_session_id, checkpoint },
+                    None => forge_provider_api::ForkSource::Checkpoint {
+                        provider_session_id,
+                        checkpoint,
+                    },
                 }
             }
             None => {
@@ -3933,7 +3967,8 @@ async fn relay_events(
             }
             Ok(Some(observation)) if observation.binding_id == binding => {
                 if is_native_child_observation(&owner, &observation.event) {
-                    let mut state = host.observation
+                    let mut state = host
+                        .observation
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let predecessor = state.published;

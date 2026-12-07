@@ -761,15 +761,25 @@ impl super::SqliteStore {
             return Err(failure.into());
         }
         if self.uses_event_history() {
-            return self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms);
+            return self.save_event_retained_read_rows(
+                session_id,
+                address,
+                evidence,
+                settled_only,
+                now_ms,
+            );
         }
-        let transaction = self.connection
+        let transaction = self
+            .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(owner) = super::history_turn_metadata::load_owner(&transaction, session_id, address)?
+        let Some(owner) =
+            super::history_turn_metadata::load_owner(&transaction, session_id, address)?
         else {
             return Ok(RetainedRead::Unchanged);
         };
-        if owner.exchange_id != address.scope.exchange_id.as_str() || (settled_only && !owner.settled) {
+        if owner.exchange_id != address.scope.exchange_id.as_str()
+            || (settled_only && !owner.settled)
+        {
             return Ok(RetainedRead::Unresolved);
         }
         let instruction = matches!(&evidence, ReadEvidence::Instruction(_));
@@ -781,11 +791,17 @@ impl super::SqliteStore {
                     params![owner.exchange_id, owner.turn_id],
                     |row| row.get(0),
                 )?;
-                ensure!(!native_completed, "completed turn rejects instruction reads");
+                ensure!(
+                    !native_completed,
+                    "completed turn rejects instruction reads"
+                );
                 vec![ExchangeNode::instruction_read(&owner.turn_id, read.clone())]
             }
-            ReadEvidence::Skills(reads) => reads.iter().cloned()
-                .map(|read| ExchangeNode::skill_read(&owner.turn_id, read)).collect(),
+            ReadEvidence::Skills(reads) => reads
+                .iter()
+                .cloned()
+                .map(|read| ExchangeNode::skill_read(&owner.turn_id, read))
+                .collect(),
         };
         let (_, predecessor) = ends(&transaction, &owner.exchange_id)?;
         let mut rows: Vec<ExchangeNode> = Vec::new();
@@ -816,7 +832,8 @@ impl super::SqliteStore {
         if instruction && rows.is_empty() {
             return Ok(RetainedRead::Unchanged);
         }
-        let clock: ToolClock = super::decode(owner.clock.as_deref().context("read owner has no clock")?)?;
+        let clock: ToolClock =
+            super::decode(owner.clock.as_deref().context("read owner has no clock")?)?;
         let elapsed_ms = clock.elapsed(now_ms);
         advance_observed_elapsed(&transaction, &owner.exchange_id, elapsed_ms)?;
         transaction.commit()?;
@@ -838,19 +855,23 @@ impl super::SqliteStore {
         address: &crate::provider::TurnAddress,
         source_start: usize,
     ) -> Result<bool> {
-        let turn = exchange.turn_by_address(address).context("accepted read has no original turn")?;
+        let turn = exchange
+            .turn_by_address(address)
+            .context("accepted read has no original turn")?;
         let source_end = exchange.source_node_count();
         if source_start > source_end {
             return Ok(false);
         }
-        let predecessor = source_start.checked_sub(1)
+        let predecessor = source_start
+            .checked_sub(1)
             .and_then(|position| exchange.source_node(position));
         let rows = (source_start..source_end)
             .map(|position| exchange.source_node(position).expect("indexed read row"));
-        if rows.clone().any(|node| !matches!(node,
+        if rows.clone().any(|node| {
+            !matches!(node,
             ExchangeNode::InstructionRead { turn_id, .. } | ExchangeNode::SkillRead { turn_id, .. }
-                if turn_id == turn.id()))
-        {
+                if turn_id == turn.id())
+        }) {
             return Ok(false);
         }
         if self.uses_event_history() {
@@ -881,13 +902,18 @@ impl super::SqliteStore {
             ],
             |row| row.get(0),
         ).context("accepted read has no durable turn owner")?;
-        ensure!(tail.as_deref() == previous, "read append disagrees with the durable source tail");
+        ensure!(
+            tail.as_deref() == previous,
+            "read append disagrees with the durable source tail"
+        );
         for node in rows {
             append_exchange_source(&transaction, exchange, node, previous)?;
             previous = Some(node.id());
         }
         advance_observed_elapsed(
-            &transaction, &exchange.id, exchange.metrics.observed_elapsed_ms,
+            &transaction,
+            &exchange.id,
+            exchange.metrics.observed_elapsed_ms,
         )?;
         transaction.commit()?;
         Ok(true)
@@ -910,7 +936,10 @@ impl super::SqliteStore {
         tool: &crate::exchange::ToolLifecycleUpdate,
         attribution: &crate::exchange::ChecklistAttribution,
     ) -> Result<bool> {
-        ensure!(tool.call == attribution.call, "checklist attribution changed tool owner");
+        ensure!(
+            tool.call == attribution.call,
+            "checklist attribution changed tool owner"
+        );
         self.save_item_admission(exchange, None, Some(tool), Some(attribution))
     }
 
@@ -983,14 +1012,18 @@ impl super::SqliteStore {
         };
 
         self.settle_write_behind();
-        if self.uses_event_history() && let Some(message) = message {
+        if self.uses_event_history()
+            && let Some(message) = message
+        {
             self.event_save_message(exchange, message)?;
             return Ok(true);
         }
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        if self.uses_event_history() && let Some(tool) = tool {
+        if self.uses_event_history()
+            && let Some(tool) = tool
+        {
             self.event_admit_tool(exchange, &tool.call, checklist)?;
             return Ok(true);
         }
@@ -1167,7 +1200,9 @@ mod tests {
             let address = crate::turn::test_support::address(&exchange, "reads");
             exchange.start_turn(address.clone(), 40)?;
             store.save_exchange(&exchange)?;
-            let scope = EventScope::Invocation { invocation: address.scope.clone() };
+            let scope = EventScope::Invocation {
+                invocation: address.scope.clone(),
+            };
             let item = ItemId::new("commentary")?;
             let with_item = |event| ProviderEvent::Item {
                 thread_id: address.thread_id.clone(),
@@ -1177,17 +1212,25 @@ mod tests {
             };
             let admitted = exchange.observe_provider_evidence(
                 &scope,
-                &with_item(ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                    text: "Read".to_owned().into(),
-                    classification: MessageClassification::Known(AgentMessageRole::Commentary),
-                }))),
+                &with_item(ItemEvent::Started(ItemStart::AgentMessage(
+                    AgentMessageStart {
+                        text: "Read".to_owned().into(),
+                        classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                    },
+                ))),
                 41,
                 Vec::new(),
             )?;
-            assert!(store.save_addressed_item_admission(&exchange, admitted.message.as_ref(), None)?);
+            assert!(store.save_addressed_item_admission(
+                &exchange,
+                admitted.message.as_ref(),
+                None
+            )?);
             let appended = exchange.observe_provider_evidence(
                 &scope,
-                &with_item(ItemEvent::Message { event: MessageItemEvent::Delta(" first".into()) }),
+                &with_item(ItemEvent::Message {
+                    event: MessageItemEvent::Delta(" first".into()),
+                }),
                 42,
                 Vec::new(),
             )?;
@@ -1228,27 +1271,56 @@ mod tests {
                  CREATE TEMP TRIGGER refuse_read_timing BEFORE UPDATE ON exchange_tool_timing
                  BEGIN SELECT RAISE(ABORT,'read timing unavailable'); END;",
             )?;
-            assert!(store.save_addressed_read_rows(&exchange, &address, source_start).is_err());
-            let rolled_back = store.load_exchange(&exchange.id)?.context("retained read owner")?;
+            assert!(
+                store
+                    .save_addressed_read_rows(&exchange, &address, source_start)
+                    .is_err()
+            );
+            let rolled_back = store
+                .load_exchange(&exchange.id)?
+                .context("retained read owner")?;
             assert_eq!(rolled_back.source_node_count(), source_start);
             assert_eq!(rolled_back.metrics.observed_elapsed_ms, previous_elapsed);
-            assert_eq!(rolled_back.turn[0].provider_message(&item).unwrap().text(), "Read first");
+            assert_eq!(
+                rolled_back.turn[0].provider_message(&item).unwrap().text(),
+                "Read first"
+            );
 
-            store.connection().execute_batch("DROP TRIGGER refuse_read_timing")?;
+            store
+                .connection()
+                .execute_batch("DROP TRIGGER refuse_read_timing")?;
             let foreign = crate::turn::test_support::address(&exchange, "another-turn");
-            assert!(store.save_addressed_read_rows(&exchange, &foreign, source_start).is_err());
+            assert!(
+                store
+                    .save_addressed_read_rows(&exchange, &foreign, source_start)
+                    .is_err()
+            );
             assert!(store.save_addressed_read_rows(&exchange, &address, source_start)?);
-            let stale = store.save_addressed_read_rows(&exchange, &address, source_start)
-                .err().context("stale read predecessor was accepted")?;
-            assert!(stale.to_string().contains("read append disagrees with the durable source tail"));
+            let stale = store
+                .save_addressed_read_rows(&exchange, &address, source_start)
+                .err()
+                .context("stale read predecessor was accepted")?;
+            assert!(
+                stale
+                    .to_string()
+                    .contains("read append disagrees with the durable source tail")
+            );
 
             let duplicate_start = exchange.source_node_count();
             assert!(exchange.observe_host_event(&scope, &read_event, 60)?);
             assert_eq!(exchange.source_node_count(), duplicate_start);
             assert!(store.save_addressed_read_rows(&exchange, &address, duplicate_start)?);
-            let restored = store.load_exchange(&exchange.id)?.context("retained read owner")?;
-            assert_eq!(restored.metrics.observed_elapsed_ms, exchange.metrics.observed_elapsed_ms);
-            assert_eq!(crate::codec::to_value(&restored)?, crate::codec::to_value(&exchange)?);
+            let restored = store
+                .load_exchange(&exchange.id)?
+                .context("retained read owner")?;
+            assert_eq!(
+                restored.metrics.observed_elapsed_ms,
+                exchange.metrics.observed_elapsed_ms
+            );
+            assert_eq!(
+                crate::codec::to_value(&restored)?,
+                crate::codec::to_value(&exchange)?
+            );
         }
         Ok(())
     }
@@ -1294,7 +1366,9 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT,'admission rewrote exchange history'); END;",
             )?;
         }
-        let owner = store.load_session(&session.id)?.context("rollback session is unavailable")?;
+        let owner = store
+            .load_session(&session.id)?
+            .context("rollback session is unavailable")?;
         let rollback = store.prepare_rollback(&owner, &[])?;
         let apply = |exchange: &mut Exchange, item: &ItemId, event| {
             exchange.observe_provider_evidence(
@@ -1375,7 +1449,10 @@ mod tests {
         let error = store
             .save_addressed_item_admission(&exchange, None, tool_open.tool_lifecycle.as_ref())
             .unwrap_err();
-        assert!(format!("{error:#}").contains("tool stream unavailable"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("tool stream unavailable"),
+            "{error:#}"
+        );
         let loaded = store
             .load_exchange(&exchange.id)?
             .context("committed comment")?;
@@ -1431,7 +1508,9 @@ mod tests {
         assert_eq!(addressed.id, exchange.id);
         let loaded = if indexed {
             // Address resolution keeps history bodies out of the live metadata read.
-            store.load_exchange(&addressed.id)?.context("durable transcript")?
+            store
+                .load_exchange(&addressed.id)?
+                .context("durable transcript")?
         } else {
             addressed
         };

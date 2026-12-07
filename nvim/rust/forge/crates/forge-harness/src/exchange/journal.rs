@@ -143,7 +143,9 @@ impl CommandRecords {
                 if matches!(input.target, InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. }))
         {
             match record.state {
-                CommandState::Queued { .. } => { self.pending_prompts.insert(record.sequence, id.clone()); }
+                CommandState::Queued { .. } => {
+                    self.pending_prompts.insert(record.sequence, id.clone());
+                }
                 CommandState::Finished { .. } => {
                     self.pending_prompts.remove(&record.sequence);
                     self.staged_prompt_commands.remove(&id);
@@ -176,9 +178,15 @@ impl CommandJournal {
     fn open_epoch(root: &Path, session: &str, replace: bool) -> Result<Self, CommandJournalError> {
         let mut journal = Self::open_metadata(root, session)?;
         let key = journal.key.clone();
-        let mut owners = owners().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owners = owners()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         owners.retain(|_, records| records.strong_count() != 0);
-        let records = if replace { None } else { owners.get(&key).and_then(Weak::upgrade) };
+        let records = if replace {
+            None
+        } else {
+            owners.get(&key).and_then(Weak::upgrade)
+        };
         let records = records.unwrap_or_else(|| {
             let records = OwnerRecords::default();
             owners.insert(key, Arc::downgrade(&records));
@@ -189,7 +197,9 @@ impl CommandJournal {
     }
 
     fn records(&self) -> Result<&Mutex<CommandRecords>, CommandJournalError> {
-        self.records.as_deref().ok_or(CommandJournalError::NotActive)
+        self.records
+            .as_deref()
+            .ok_or(CommandJournalError::NotActive)
     }
 
     /// Borrow the history writer's connection for one journal operation.
@@ -200,7 +210,9 @@ impl CommandJournal {
             .map_err(crate::storage::database::DatabaseError::Initialization)?)
     }
 
-    fn core_history(&self) -> Result<Option<crate::storage::writer::ConnectionLease>, CommandJournalError> {
+    fn core_history(
+        &self,
+    ) -> Result<Option<crate::storage::writer::ConnectionLease>, CommandJournalError> {
         if EVENT_HISTORY_ACTIVE {
             return Ok(None);
         }
@@ -214,11 +226,18 @@ impl CommandJournal {
         }
         let writer = crate::storage::writer::HistoryWriter::for_root(root)
             .map_err(crate::storage::database::DatabaseError::Initialization)?;
-        Ok(Self { writer, key: owner_key(root, session)?, records: None })
+        Ok(Self {
+            writer,
+            key: owner_key(root, session)?,
+            records: None,
+        })
     }
 
     /// Record owner diagnostics using the active history format's evidence sink.
-    pub(crate) fn append_core(&mut self, record: CoreRecord) -> Result<Option<u64>, CommandJournalError> {
+    pub(crate) fn append_core(
+        &mut self,
+        record: CoreRecord,
+    ) -> Result<Option<u64>, CommandJournalError> {
         let session = self.key.1.clone();
         if EVENT_HISTORY_ACTIVE {
             record.trace(&session);
@@ -227,7 +246,9 @@ impl CommandJournal {
         // The record joins whatever batch the writer commits next, so a burst of lifecycle
         // events shares one sync. The caller still waits for that commit.
         self.writer
-            .commit(move |transaction| Ok(append_core_record(Some(transaction), &session, &record)?))
+            .commit(move |transaction| {
+                Ok(append_core_record(Some(transaction), &session, &record)?)
+            })
             .map_err(|error| {
                 error
                     .downcast::<CommandJournalError>()
@@ -246,30 +267,50 @@ impl CommandJournal {
     }
 
     /// Read progress retained by this owner.
-    pub(crate) fn lookup(&self, id: &CommandId) -> Result<Option<CommandRecord>, CommandJournalError> {
+    pub(crate) fn lookup(
+        &self,
+        id: &CommandId,
+    ) -> Result<Option<CommandRecord>, CommandJournalError> {
         let records = self.records.clone().or_else(|| owner_records(&self.key));
         let Some(records) = records else {
             return Ok(None);
         };
-        Ok(records.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .records.get(id).cloned())
+        Ok(records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .get(id)
+            .cloned())
     }
 
     pub(super) fn admitted_prompts(&self) -> Result<Vec<AdmittedPrompt>, CommandJournalError> {
-        let records = self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(records.pending_prompts.values().map(|id| {
-            let Command::Input(InputCommand::Submit(input)) = &records.records[id].request.command else {
-                unreachable!("pending prompt index contains a submit")
-            };
-            AdmittedPrompt {
-                id: input.id.as_str().to_owned(),
-                text: input.authored.as_ref().map_or(&input.text, |draft| &draft.text).clone(),
-                intent: input.intent.clone(),
-                can_steer: input.intent == crate::input::InputIntent::Auto
-                    && input.config.is_none()
-                    && crate::input::is_user_steering_text(&input.text),
-            }
-        }).collect())
+        let records = self
+            .records()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(records
+            .pending_prompts
+            .values()
+            .map(|id| {
+                let Command::Input(InputCommand::Submit(input)) =
+                    &records.records[id].request.command
+                else {
+                    unreachable!("pending prompt index contains a submit")
+                };
+                AdmittedPrompt {
+                    id: input.id.as_str().to_owned(),
+                    text: input
+                        .authored
+                        .as_ref()
+                        .map_or(&input.text, |draft| &draft.text)
+                        .clone(),
+                    intent: input.intent.clone(),
+                    can_steer: input.intent == crate::input::InputIntent::Auto
+                        && input.config.is_none()
+                        && crate::input::is_user_steering_text(&input.text),
+                }
+            })
+            .collect())
     }
 
     /// Commit a FIFO admission or certify an identical already-admitted request.
@@ -277,11 +318,16 @@ impl CommandJournal {
         &mut self,
         request: &CommandRequest,
     ) -> Result<CommandAdmissionReceipt, CommandJournalError> {
-        let stage = EVENT_HISTORY_ACTIVE && matches!(&request.command,
+        let stage = EVENT_HISTORY_ACTIVE
+            && matches!(&request.command,
             Command::Input(InputCommand::Submit(input))
                 if matches!(input.target, InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. }));
         // Take the write transaction before the command lock, as queue completion does.
-        let mut connection = if stage { Some(self.history()?) } else { self.core_history()? };
+        let mut connection = if stage {
+            Some(self.history()?)
+        } else {
+            self.core_history()?
+        };
         let transaction = connection
             .as_mut()
             .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
@@ -294,7 +340,10 @@ impl CommandJournal {
                 kind: CoreCommandKind::from(&request.command),
             },
         )?;
-        let mut records = self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut records = self
+            .records()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = records.records.get(&request.id) {
             if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
                 append_core_record(
@@ -316,8 +365,14 @@ impl CommandJournal {
                 completed: matches!(previous.state, CommandState::Finished { .. }),
             });
         }
-        let sequence = records.sequence.checked_add(1).ok_or(CommandJournalError::RevisionExhausted)?;
-        let receipt = CommandAdmissionReceipt { sequence, completed: false };
+        let sequence = records
+            .sequence
+            .checked_add(1)
+            .ok_or(CommandJournalError::RevisionExhausted)?;
+        let receipt = CommandAdmissionReceipt {
+            sequence,
+            completed: false,
+        };
         let state = CommandState::Queued { revision: 1 };
         let mut staged = false;
         if stage {
@@ -326,17 +381,26 @@ impl CommandJournal {
                 unreachable!("only submitted prompts are staged");
             };
             if message.text.trim().is_empty() && message.config.is_none() {
-                return Err(CommandJournalError::InvalidPrompt(crate::input::InputRejection::MissingContent.into()));
+                return Err(CommandJournalError::InvalidPrompt(
+                    crate::input::InputRejection::MissingContent.into(),
+                ));
             }
             staged = crate::storage::SqliteStore::stage_event_prompt(
-                transaction.as_deref().expect("prompt intake owns its write transaction"),
-                &self.key.0, &self.key.1, &message,
-            ).map_err(|error| match error.downcast::<crate::input::InputRejection>() {
-                Ok(rejection) => CommandJournalError::InvalidPrompt(rejection.into()),
-                Err(error) => match error.downcast::<CommandFailure>() {
-                    Ok(rejection) => CommandJournalError::InvalidPrompt(rejection),
-                    Err(error) => CommandJournalError::PromptIntake(error),
-                },
+                transaction
+                    .as_deref()
+                    .expect("prompt intake owns its write transaction"),
+                &self.key.0,
+                &self.key.1,
+                &message,
+            )
+            .map_err(|error| {
+                match error.downcast::<crate::input::InputRejection>() {
+                    Ok(rejection) => CommandJournalError::InvalidPrompt(rejection.into()),
+                    Err(error) => match error.downcast::<CommandFailure>() {
+                        Ok(rejection) => CommandJournalError::InvalidPrompt(rejection),
+                        Err(error) => CommandJournalError::PromptIntake(error),
+                    },
+                }
             })?;
         }
         append_core_record(
@@ -352,7 +416,11 @@ impl CommandJournal {
             records.staged_prompt_commands.insert(request.id.clone());
         }
         records.sequence = sequence;
-        records.retain(CommandRecord { request: request.clone(), sequence, state });
+        records.retain(CommandRecord {
+            request: request.clone(),
+            sequence,
+            state,
+        });
         Ok(receipt)
     }
 
@@ -367,10 +435,7 @@ impl CommandJournal {
 
     /// Commit active status before launching the command's first effect.
     /// Keep the queued record intact if persistence fails.
-    pub(super) fn start(
-        &mut self,
-        record: &mut CommandRecord,
-    ) -> Result<(), CommandJournalError> {
+    pub(super) fn start(&mut self, record: &mut CommandRecord) -> Result<(), CommandJournalError> {
         let mut connection = self.core_history()?;
         if !matches!(record.state, CommandState::Queued { .. }) {
             return Err(CommandJournalError::NotActive);
@@ -398,7 +463,9 @@ impl CommandJournal {
         )?;
         transaction.map(rusqlite::Transaction::commit).transpose()?;
         record.state = state;
-        self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.records()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(record.clone());
         Ok(())
     }
@@ -414,14 +481,15 @@ impl CommandJournal {
             .as_mut()
             .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
             .transpose()?;
-        let mut record = self.lookup(id)?
-            .ok_or(CommandJournalError::NotActive)?;
+        let mut record = self.lookup(id)?.ok_or(CommandJournalError::NotActive)?;
         if record.completion().is_some() {
             return Ok(record);
         }
         finish_record(transaction.as_deref(), &self.key.1, &mut record, outcome)?;
         transaction.map(rusqlite::Transaction::commit).transpose()?;
-        self.records()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.records()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(record.clone());
         Ok(record)
     }
@@ -466,7 +534,9 @@ pub(crate) struct PendingCommandState {
 impl PendingCommandState {
     /// Make the committed revision visible to lookups and waiting observers.
     pub(crate) fn publish(self) {
-        self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(self.record);
     }
 }
@@ -488,25 +558,49 @@ fn live_records(root: &Path, session: &str) -> Result<Option<OwnerRecords>, Comm
 
 /// Identify a persisted intake row that this exact live command still needs to apply.
 pub(crate) fn prompt_intake_is_pending(
-    root: &Path, session: &str, operation: &str, input: &str,
+    root: &Path,
+    session: &str,
+    operation: &str,
+    input: &str,
 ) -> Result<bool, CommandJournalError> {
-    let Some(owner) = live_records(root, session)? else { return Ok(false) };
+    let Some(owner) = live_records(root, session)? else {
+        return Ok(false);
+    };
     let operation = CommandId::new(operation).map_err(|_| CommandJournalError::IdentityConflict)?;
-    let records = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let records = owner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(records.staged_prompt_commands.contains(&operation)
         && matches!(&records.records[&operation].request.command,
             Command::Input(InputCommand::Submit(prompt)) if prompt.id.as_str() == input))
 }
 
 fn owner_records(key: &OwnerKey) -> Option<OwnerRecords> {
-    owners().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(key).and_then(Weak::upgrade)
+    owners()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .and_then(Weak::upgrade)
 }
 
-fn active_record(owner: &OwnerRecords, id: &CommandId) -> Result<CommandRecord, CommandJournalError> {
-    let records = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let record = records.records.get(id).ok_or(CommandJournalError::NotActive)?;
-    if !matches!(record.state, CommandState::Active { task_commit: None, .. }) {
+fn active_record(
+    owner: &OwnerRecords,
+    id: &CommandId,
+) -> Result<CommandRecord, CommandJournalError> {
+    let records = owner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let record = records
+        .records
+        .get(id)
+        .ok_or(CommandJournalError::NotActive)?;
+    if !matches!(
+        record.state,
+        CommandState::Active {
+            task_commit: None,
+            ..
+        }
+    ) {
         return Err(CommandJournalError::NotActive);
     }
     Ok(record.clone())
@@ -529,7 +623,12 @@ pub(crate) fn commit_task_command(
     };
     let mut record = active_record(&owner, id)?;
     match commit {
-        TaskCommandCommit::WorkflowInput { task, input, question, .. } => {
+        TaskCommandCommit::WorkflowInput {
+            task,
+            input,
+            question,
+            ..
+        } => {
             if !matches!(record.request.command, Command::ContinueWorkflow(_)) {
                 return Err(CommandJournalError::IdentityConflict);
             }
@@ -537,33 +636,67 @@ pub(crate) fn commit_task_command(
                 if task.is_some() || question.id != input {
                     return Err(CommandJournalError::IdentityConflict);
                 }
-                crate::question::QuestionController::reserve_explicit_continuation(transaction, session, *question)
-                    .map_err(|_| CommandJournalError::InputCommit)?;
+                crate::question::QuestionController::reserve_explicit_continuation(
+                    transaction,
+                    session,
+                    *question,
+                )
+                .map_err(|_| CommandJournalError::InputCommit)?;
             } else if task.is_none() {
                 return Err(CommandJournalError::IdentityConflict);
             }
-            checkpoint_task_command(transaction, session, &mut record, TaskCommandCheckpoint::WorkflowInputPending { task, input })?;
+            checkpoint_task_command(
+                transaction,
+                session,
+                &mut record,
+                TaskCommandCheckpoint::WorkflowInputPending { task, input },
+            )?;
         }
         TaskCommandCommit::Attachment { task, source, .. } => {
-            if !matches!(&record.request.command, Command::Task(TaskCommand::AttachPlan(expected)) if expected == &source) {
+            if !matches!(&record.request.command, Command::Task(TaskCommand::AttachPlan(expected)) if expected == &source)
+            {
                 return Err(CommandJournalError::IdentityConflict);
             }
-            let outcome = TaskCommandOutcome::Attached { task, plan: source.id().clone() };
-            finish_record(core_transaction(transaction), session, &mut record, Ok(CommandOutcome::Task(outcome)))?;
+            let outcome = TaskCommandOutcome::Attached {
+                task,
+                plan: source.id().clone(),
+            };
+            finish_record(
+                core_transaction(transaction),
+                session,
+                &mut record,
+                Ok(CommandOutcome::Task(outcome)),
+            )?;
         }
-        TaskCommandCommit::AwaitInput { task, input, kind, source, .. } => {
+        TaskCommandCommit::AwaitInput {
+            task,
+            input,
+            kind,
+            source,
+            ..
+        } => {
             let accepted = match &record.request.command {
                 Command::Task(intent) => intent.accepts_installation(kind, source.as_ref()),
-                Command::ContinueWorkflow(request) => request.execution().is_some_and(|selection| {
-                    matches!(kind, crate::task::TaskKind::Plan | crate::task::TaskKind::Implement)
-                        && source.as_ref() == Some(&PlanSourceGuard::Working(selection.source().clone()))
-                }),
+                Command::ContinueWorkflow(request) => {
+                    request.execution().is_some_and(|selection| {
+                        matches!(
+                            kind,
+                            crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
+                        ) && source.as_ref()
+                            == Some(&PlanSourceGuard::Working(selection.source().clone()))
+                    })
+                }
                 _ => false,
             };
             if !accepted {
                 return Err(CommandJournalError::IdentityConflict);
             }
-            checkpoint_task_command(transaction, session, &mut record, TaskCommandCheckpoint::InputPending { task, input })?;
+            checkpoint_task_command(
+                transaction,
+                session,
+                &mut record,
+                TaskCommandCheckpoint::InputPending { task, input },
+            )?;
         }
         TaskCommandCommit::Complete { outcome, .. } => {
             let accepted = match &record.request.command {
@@ -571,7 +704,8 @@ pub(crate) fn commit_task_command(
                 Command::ContinueWorkflow(request) => match &outcome {
                     TaskCommandOutcome::AwaitingInput { source, .. }
                     | TaskCommandOutcome::ExecutionUpdated { source, .. } => request
-                        .execution().is_some_and(|selection| selection.source().id() == source.id()),
+                        .execution()
+                        .is_some_and(|selection| selection.source().id() == source.id()),
                     TaskCommandOutcome::Continued { .. }
                     | TaskCommandOutcome::ContinuationReserved { .. }
                     | TaskCommandOutcome::WorkflowAwaitingInput { .. } => true,
@@ -582,7 +716,12 @@ pub(crate) fn commit_task_command(
             if !accepted {
                 return Err(CommandJournalError::IdentityConflict);
             }
-            finish_record(core_transaction(transaction), session, &mut record, Ok(CommandOutcome::Task(outcome)))?;
+            finish_record(
+                core_transaction(transaction),
+                session,
+                &mut record,
+                Ok(CommandOutcome::Task(outcome)),
+            )?;
         }
     }
     Ok(PendingCommandState { owner, record })
@@ -594,7 +733,10 @@ fn checkpoint_task_command(
     record: &mut CommandRecord,
     checkpoint: super::command::TaskCommandCheckpoint,
 ) -> Result<(), CommandJournalError> {
-    let revision = record.state.revision().checked_add(1)
+    let revision = record
+        .state
+        .revision()
+        .checked_add(1)
         .ok_or(CommandJournalError::RevisionExhausted)?;
     append_core_record(
         core_transaction(transaction),
@@ -606,7 +748,10 @@ fn checkpoint_task_command(
             outcome: CoreOutcome::Pending,
         },
     )?;
-    record.state = CommandState::Active { revision, task_commit: Some(checkpoint) };
+    record.state = CommandState::Active {
+        revision,
+        task_commit: Some(checkpoint),
+    };
     Ok(())
 }
 
@@ -618,11 +763,17 @@ pub(crate) fn commit_input_command(
     id: &str,
     update: &crate::input::InputUpdate,
 ) -> Result<Option<PendingCommandState>, CommandJournalError> {
-    let Some(owner) = live_records(root, session)? else { return Ok(None) };
+    let Some(owner) = live_records(root, session)? else {
+        return Ok(None);
+    };
     let id = CommandId::new(id.to_owned()).map_err(|_| CommandJournalError::IdentityConflict)?;
     let mut record = {
-        let records = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = records.records.get(&id) else { return Ok(None) };
+        let records = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = records.records.get(&id) else {
+            return Ok(None);
+        };
         record.clone()
     };
     if !matches!(record.state, CommandState::Active { .. }) {
@@ -672,12 +823,19 @@ pub(crate) fn input_outcome(
     };
     let change = match command {
         InputCommand::Submit(input) => {
-            let input = if update.upsert.is_empty() && let Some(snapshot) = &update.snapshot {
+            let input = if update.upsert.is_empty()
+                && let Some(snapshot) = &update.snapshot
+            {
                 // A replay observes the committed admission at the current queue revision.
-                let revision = snapshot.messages.iter()
+                let revision = snapshot
+                    .messages
+                    .iter()
                     .find(|message| message.id == input.id.as_str())
                     .map_or(snapshot.revision, |message| message.revision);
-                InputRevision { id: input.id.clone(), revision }
+                InputRevision {
+                    id: input.id.clone(),
+                    revision,
+                }
             } else {
                 changed(&input.id)
             };
@@ -792,7 +950,9 @@ fn append_core_record(
         "INSERT INTO owner_core_log(session_id,sequence,record) VALUES(?1,?2,?3)",
         params![session, sequence, encoded],
     )?;
-    u64::try_from(sequence).map(Some).map_err(|_| CommandJournalError::RevisionExhausted)
+    u64::try_from(sequence)
+        .map(Some)
+        .map_err(|_| CommandJournalError::RevisionExhausted)
 }
 
 #[cfg(test)]
@@ -848,7 +1008,10 @@ mod tests {
             .history()?
             .execute_batch("DROP TRIGGER reject_core")?;
         journal.start(&mut queued)?;
-        assert!(matches!(queued.state, CommandState::Active { revision: 2, .. }));
+        assert!(matches!(
+            queued.state,
+            CommandState::Active { revision: 2, .. }
+        ));
         journal.history()?.execute_batch(reject)?;
         assert!(
             journal
@@ -960,11 +1123,19 @@ mod tests {
             let reopened = input_queue(root.path())?.snapshot()?;
             assert!(reopened.suspended);
             assert_eq!(reopened.messages.len(), 2);
-            let queued = reopened.messages.iter().find(|message| message.id == "input").unwrap();
+            let queued = reopened
+                .messages
+                .iter()
+                .find(|message| message.id == "input")
+                .unwrap();
             assert_eq!(queued.text, "retained input");
             assert_eq!(queued.intent, InputIntent::Queue);
             assert_eq!(queued.attachments, [serde_json::to_value(&attachment)?]);
-            let steer = reopened.messages.iter().find(|message| message.id == "steer").unwrap();
+            let steer = reopened
+                .messages
+                .iter()
+                .find(|message| message.id == "steer")
+                .unwrap();
             assert_eq!(steer.text, "new detail");
             assert_eq!(steer.intent, InputIntent::Auto);
         }
@@ -1004,7 +1175,9 @@ mod tests {
             "CREATE TRIGGER refuse_input_commit BEFORE INSERT ON input_operation WHEN NEW.id = 'submit-command'
              BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
         })?;
-        let error = input.apply(operation.clone()).expect_err("input commit should be refused");
+        let error = input
+            .apply(operation.clone())
+            .expect_err("input commit should be refused");
         assert!(format!("{error:#}").contains("fixture input commit refused"));
         assert!(matches!(
             journal.lookup(&request.id)?.unwrap().state,
@@ -1067,7 +1240,13 @@ mod tests {
         let mut admitted = previous.lookup(&request.id)?.unwrap();
         previous.start(&mut admitted)?;
         input.apply(operation.clone())?;
-        assert!(previous.lookup(&request.id)?.unwrap().completion().is_some());
+        assert!(
+            previous
+                .lookup(&request.id)?
+                .unwrap()
+                .completion()
+                .is_some()
+        );
         drop(input);
         drop(previous);
 

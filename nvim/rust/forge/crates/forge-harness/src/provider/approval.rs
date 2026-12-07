@@ -64,12 +64,14 @@ pub(crate) struct CancelledApproval {
 
 impl PendingApproval {
     fn cancellation(&self, reason: ApprovalCancellationReason) -> Result<PermissionApprovalEvent> {
-        Ok(PermissionApprovalEvent::Cancelled(PermissionApprovalCancellation {
-            request_id: self.presentation.request_id.clone(),
-            scope: self.presentation.scope.clone(),
-            reason,
-            cancelled_at_ms: now_ms()?,
-        }))
+        Ok(PermissionApprovalEvent::Cancelled(
+            PermissionApprovalCancellation {
+                request_id: self.presentation.request_id.clone(),
+                scope: self.presentation.scope.clone(),
+                reason,
+                cancelled_at_ms: now_ms()?,
+            },
+        ))
     }
 
     fn cancellation_receipt(
@@ -1620,14 +1622,18 @@ impl PermissionCoordinator {
                     sink.send_host(HostEvent::PermissionApproval {
                         execution_kind: pending.execution_kind,
                         event: receipt.event.clone(),
-                    }).await?;
+                    })
+                    .await?;
                 }
                 Ok(receipt)
-            }.await;
+            }
+            .await;
             let _ = pending.response.send(ApprovalResolution::Cancel);
             match result {
                 Ok(receipt) => cancelled.push(receipt),
-                Err(error) => { first_error.get_or_insert(error); }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         match first_error {
@@ -1647,12 +1653,15 @@ impl PermissionCoordinator {
         let mut first_error = None;
         for pending in pending_list {
             let receipt = pending.cancellation_receipt(
-                pending.resolution_sink.as_ref(), ApprovalCancellationReason::TurnInterrupted,
+                pending.resolution_sink.as_ref(),
+                ApprovalCancellationReason::TurnInterrupted,
             );
             let _ = pending.response.send(ApprovalResolution::Cancel);
             match receipt {
                 Ok(receipt) => cancelled.push(receipt),
-                Err(error) => { first_error.get_or_insert(error); }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         match first_error {
@@ -2695,31 +2704,65 @@ mod test {
         let coordinator =
             PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
         let owner = crate::provider::ThreadOwner::root("write-scope-session");
-        let child = owner.thread_id().child(&forge_provider_api::AgentId::new("retained")?)?;
+        let child = owner
+            .thread_id()
+            .child(&forge_provider_api::AgentId::new("retained")?)?;
         let scope = InvocationScope::new(child.clone(), "child-input");
         let address = TurnAddress {
             thread_id: child,
             turn_id: scope.turn_id()?,
             scope: scope.clone(),
         };
-        let _lease = coordinator.inherit(&scope, &PermissionInheritance {
-            directory: Some(Arc::new(DirectoryPolicy {
-                access: AccessPolicy { write_access: WriteScope::Full, ..Default::default() },
-                root_write_scope: Some(coordinator.root_write_scope(owner.session_id().as_str())),
-                workspace,
-                session_id: owner.session_id().as_str().into(),
-                settings_root: None,
-            })),
-            skills: None,
-        })?;
-        let write = || normalized_permission("same-write", vec![PermissionTarget::Write {
-            path: root.path().join("outside.txt").to_string_lossy().into_owned(),
-        }]);
-        assert_eq!(coordinator.authorize(ApprovalMode::Deny, write(), Some(address.clone()), None).await?, ApprovalResolution::AllowOnce);
+        let _lease = coordinator.inherit(
+            &scope,
+            &PermissionInheritance {
+                directory: Some(Arc::new(DirectoryPolicy {
+                    access: AccessPolicy {
+                        write_access: WriteScope::Full,
+                        ..Default::default()
+                    },
+                    root_write_scope: Some(
+                        coordinator.root_write_scope(owner.session_id().as_str()),
+                    ),
+                    workspace,
+                    session_id: owner.session_id().as_str().into(),
+                    settings_root: None,
+                })),
+                skills: None,
+            },
+        )?;
+        let write = || {
+            normalized_permission(
+                "same-write",
+                vec![PermissionTarget::Write {
+                    path: root
+                        .path()
+                        .join("outside.txt")
+                        .to_string_lossy()
+                        .into_owned(),
+                }],
+            )
+        };
+        assert_eq!(
+            coordinator
+                .authorize(ApprovalMode::Deny, write(), Some(address.clone()), None)
+                .await?,
+            ApprovalResolution::AllowOnce
+        );
         coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Workspace);
-        assert_eq!(coordinator.authorize(ApprovalMode::Deny, write(), Some(address.clone()), None).await?, ApprovalResolution::DenyMode);
+        assert_eq!(
+            coordinator
+                .authorize(ApprovalMode::Deny, write(), Some(address.clone()), None)
+                .await?,
+            ApprovalResolution::DenyMode
+        );
         coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Off);
-        assert_eq!(coordinator.authorize(ApprovalMode::Allow, write(), Some(address), None).await?, ApprovalResolution::DenyPolicy);
+        assert_eq!(
+            coordinator
+                .authorize(ApprovalMode::Allow, write(), Some(address), None)
+                .await?,
+            ApprovalResolution::DenyPolicy
+        );
         Ok(())
     }
 

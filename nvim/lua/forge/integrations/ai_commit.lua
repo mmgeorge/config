@@ -334,8 +334,9 @@ function M.populate_commit_buffer_when_ready(buf, cwd, regenerate, comparison)
     cleanup()
     if state.state ~= "ready" or not state.message then restore_subject() return end
     local message_lines = text_to_lines(state.message)
-    if regenerate and replace_end < #lines then message_lines[#message_lines + 1] = "" end
-    replace(0, replace_end == 0 and displayed and 1 or replace_end, message_lines)
+    local last = replace_end == 0 and displayed and 1 or replace_end
+    if (lines[last + 1] or ""):match("^#") then message_lines[#message_lines + 1] = "" end
+    replace(0, last, message_lines)
     vim.b[buf].forge_ai_commit_populated = true
   end
   local ref = comparison or (regenerate and "staged" or "HEAD")
