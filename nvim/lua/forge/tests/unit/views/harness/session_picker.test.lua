@@ -530,10 +530,11 @@ T["enter_on_another_provider_session_switches_provider"] = function()
 
   -- A switch that cannot start, such as one blocked by pending work, leaves the picker open.
   eq(fixture.spec().on_confirm({ option = fixture.option("other") }), false)
-  eq(switch_request, {
-    provider = "fixture_beta",
-    destination = { kind = "resume", session_id = "other", persist_default = false, open_mode = "current" },
-  }, { fail_reason = "Enter on another provider's session must resume it through the provider switch" })
+  eq(switch_request.provider, "fixture_beta")
+  eq(switch_request.destination.kind, "resume")
+  eq(switch_request.destination.session_id, "other")
+  eq(switch_request.destination.persist_default, false)
+  eq(switch_request.destination.open_mode, "current")
   eq(fixture.is_open(), true, { fail_reason = "a switch that did not start must keep the picker open" })
 
   switch_starts = true
@@ -541,11 +542,11 @@ T["enter_on_another_provider_session_switches_provider"] = function()
     return action.command == "select_tab"
   end))
   select_tab.callback({ option = fixture.option("other") })
-  eq(switch_request.destination, { kind = "resume", session_id = "other", persist_default = false, open_mode = "tab" })
-  eq(fixture.is_open(), false, { fail_reason = "a started switch must close the picker" })
+  eq(switch_request.destination.open_mode, "tab")
+  eq(fixture.is_open(), false, { fail_reason = "a switch to a new tab closes the picker when it starts" })
   eq(require("forge.views.harness.session_picker")._state_for_test(), nil)
   eq(vim.tbl_filter(function(request) return request.spec.method == "session.resume" end, fixture.requests), {},
-    { fail_reason = "the running host serves one provider and cannot resume another provider's session" })
+    { fail_reason = "the provider switch owns the resume request" })
   eq(warnings:messages(), {})
 end
 
@@ -723,16 +724,14 @@ T["archive_toggles_between_exclusive_session_lists"] = function()
 end
 
 
--- A tab whose host now serves another provider still shows its session, which the host has not
--- loaded; the row says so instead of reading as a closed session.
-T["a_session_shown_in_a_tab_the_host_no_longer_serves_is_marked_disconnected"] = function()
+T["a_session_shown_in_a_tab_after_host_loss_is_marked_disconnected"] = function()
   local workspace = vim.fn.getcwd()
   local session = require("forge.session")
   local diagnostic = require("forge.views.harness.diagnostic")
   local detached = session.new_harness_state()
   detached.session = { id = "detached", provider = "fixture_alpha", workspace = workspace }
   detached.transcript_win = vim.api.nvim_get_current_win()
-  diagnostic.set(detached, "host_error", "Harness now serves Fixture 2.", { category = "host", recovery = "reconnect" })
+  diagnostic.set(detached, "host_error", "Forge host stopped", { category = "host", recovery = "reconnect" })
   session.register_harness("detached", detached)
   local fixture = open_session_picker(
     { id = "current", provider = "fixture_beta", workspace = workspace },

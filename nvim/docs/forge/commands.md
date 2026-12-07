@@ -920,7 +920,8 @@ and retains its unsent composer draft for when you reopen it. Harness has no
 default close key; set `keymaps.harness.close = "q"` to bind one.
 
 `/clear` replaces the session in the current Harness tab after creation succeeds.
-`/new` opens a fresh session in a new tab. Both leave the composer in Normal mode when you
+`/new` opens a fresh session in a new tab using the source chat's provider. Forks and asides
+also use their source chat's provider. Both `/clear` and `/new` leave the composer in Normal mode when you
 submit them; a mode you enter while the host creates the session is kept. The new tab's
 composer takes your keys at once, and a submit before the session exists keeps the draft
 and reports that Harness is still initializing. A creation the host refuses closes the new
@@ -978,31 +979,9 @@ open until that session has rendered, then the session replaces it in one step.
 If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
 and the provider switch's **Resume session…** use the same picker and shortcuts.
 On first launch, recovery opens the session in the new tab already waiting for it.
-The destination composer takes the mode yours had when you opened the picker. A session of
-another provider opens through the same provider switch as `/provider`: Forge restarts
-its host on that session's provider, so the switch requires that no Harness tab has
-running, queued, or unsent work, and that no other tab is itself switching. A switch that
-cannot start reports why, naming the tab and the work, such as "Cannot switch providers
-yet: tab 2 (Fix tax rate) has a running turn. Finish or cancel it first.", or "has a turn
-waiting for an approval" when that turn stopped at an approval request, and leaves the
-picker open. While the switch runs, the status rows read **Switching Harness to** the
-provider, and a submit there keeps its draft and says that the switch is still running. The
-session you chose opens in the requested tab and takes focus if you are still in the
-source tab. The switch waits only for the session to open: the provider's model list loads afterwards, so
-a provider that is slow to list its models does not fail or delay it. A switch that fails
-returns the tab to its own session, and the tab's status rows keep saying why, for example
-"Switching to Copilot CLI failed: … Harness still serves Codex CLI.", until the next switch. Unlike
-`/provider`, opening a session this way leaves the saved default
-provider unchanged, so the next editor start still opens the default provider's session.
-Every other Harness tab then says in its status rows which provider the host now serves,
-for example "Harness now serves Codex CLI. Submit or run :ForgeHarness to return to
-Copilot CLI." Submitting from that tab, or running `:ForgeHarness` in it, switches the host
-back to the tab's provider under the same rule, without changing the default; the tab
-stays open and keeps its draft for you to submit. Every such submit or `:ForgeHarness`
-either starts that switch or shows why it cannot start, also after an earlier attempt was
-refused, and `:ForgeHarness` brings back the tab it runs in, even when the switch that
-detached it finished while you were in that tab. Until then `/sessions` lists that tab's
-session under **Inactive** marked `(open, disconnected)`.
+The destination composer takes the mode yours had when you opened the picker. Forge resumes
+the chat with its saved provider in the running host. Other tabs can keep working, and later
+editor starts still use the saved default provider.
 A session of another worktree is history-only; open Harness from that worktree to
 resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
@@ -1378,9 +1357,8 @@ session, select it in `/sessions` and press `Enter`, even when it is the session
 are viewing. Harness stops the failed session, rebuilds its own provider connection,
 and loads it again from storage; the transcript and the queue survive, and the queue
 stays paused until you send or resume. Choosing a working session only focuses it.
-A reopen cannot revive a provider process that Harness shares between sessions; when
-that process itself cannot start, switch the provider with `/provider`, which restarts
-Harness.
+A reopen rebuilds the session's connection. If the shared provider runtime remains
+unavailable, you can use `/provider` to open a chat with another provider.
 A prompt Harness refuses before it reaches the provider, such as a bare `/read` or a
 typed answer while a question needs its own reply, stays in the queue marked failed with
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
@@ -1547,8 +1525,15 @@ choices are global and do not reconfigure the current chat. Speed choices follow
 selected provider and model; Main and Commit keep Speed visible when only the default
 tier is available. Main and Background each start with a **Provider** field that decides
 which models the section lists. Activating
-Main's Provider switches the chat's provider by starting a new chat or resuming one, the
-same flow as `/provider`. Background's Provider cycles with Left/Right among providers that
+Main's Provider opens the same picker as `/provider`. Choose a provider, then start a new
+chat or choose **Resume session…**. Finish or cancel running or queued work and submit
+or clear any unsent draft in the current tab before switching. Other tabs
+can keep working. The current tab shows the destination once its provider opens, and
+Forge saves that provider as the default for later editor starts. If opening fails, Forge
+reports the reason and keeps your current chat and saved default. Forge also reports
+a failure to save the default if the chat opens successfully.
+
+Background's Provider cycles with Left/Right among providers that
 support Background sessions and leaves the chat unchanged. **Main model → Context window**
 shows the provider's context size when known. Use Left/Right to choose a tier on
 models that offer multiple windows, such as supported Copilot CLI models. A tier

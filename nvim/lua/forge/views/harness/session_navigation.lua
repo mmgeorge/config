@@ -267,7 +267,7 @@ local function complete_switch(switch)
   end
   -- The switch usually completes inside a host reply, which `forge.client` delivers with the
   -- replying session's view active; only the recorded selection says where the user is.
-  local selected = session.selected_harness() == source
+  local selected = session.selected_harness() == source and vim.api.nvim_get_current_tabpage() == tab
   if not release_presentation(source) then abandon_switch(switch) return end
   local workspace = require("forge.views.harness.workspace")
   workspace.release(source)

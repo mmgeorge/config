@@ -45,7 +45,9 @@ pub(super) async fn interrupted_fork(
     source_is_executing: bool,
     params: serde_json::Value,
 ) -> Result<(Arc<SessionController>, String)> {
-    let provider = registry.runtime.provider_handle();
+    let provider = registry
+        .runtime
+        .provider_handle(registry.initialize.provider.kind.as_str())?;
     let capability = &provider.descriptor().capability;
     let root = std::path::Path::new(&registry.initialize.data_root);
     let preparation = if crate::storage::database::EVENT_HISTORY_ACTIVE {

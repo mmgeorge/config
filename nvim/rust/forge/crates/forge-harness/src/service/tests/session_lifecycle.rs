@@ -1,11 +1,10 @@
-//! Session lifecycle failures must leave every session reachable: a failed deletion, a fork whose
-//! announcement fails, a fork interrupted before its task ran, and full initialization after
-//! services-only initialization.
+//! Session opens preserve running roots, and lifecycle failures leave sessions reachable.
 
 use super::super::{prepare_new_session, start_session_fork};
 use super::bootstrap::{initialize, service};
-use super::owner_transition::finish_first_exchange;
+use super::owner_transition::{finish_first_exchange, settle_exchanges, submit_input};
 use super::response_for;
+use crate::provider::mock_response::MockResponseCommand;
 use crate::session::{ProviderForkState, SessionStore};
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
@@ -13,6 +12,187 @@ use forge_protocol::message::Request;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// Create and resume another provider's roots while the first provider owns a live turn.
+#[tokio::test]
+async fn cross_provider_root_open_preserves_running_turn() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let host = service();
+    host.open_session(1, initialize(&fixture, "mock")).await?;
+    let registry = host.registry().await?;
+    let source = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&source).await?;
+    let execution = controller.broker.lock().await.execution_registry();
+    let owner = execution
+        .owner(crate::provider::ThreadOwner::root(&source))
+        .await?;
+    let mock = controller.provider_handle();
+    let script = mock
+        .mock_response_control()
+        .context("mock controls missing")?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+
+    let alternate = forge_providers::registry::select("claude")?;
+    let descriptor = forge_providers::registry::descriptor(&alternate)?;
+    let opening = Arc::new(Semaphore::new(0));
+    let allow_open = Arc::new(Semaphore::new(0));
+    let alternate_prompt = Arc::new(Semaphore::new(0));
+    let native = crate::provider::test_support::EventFixtureProvider::new(descriptor.clone(), {
+        let alternate_prompt = alternate_prompt.clone();
+        move |request, _, start, _| {
+            let alternate_prompt = alternate_prompt.clone();
+            async move {
+                start.observed(1).await?;
+                alternate_prompt.add_permits(1);
+                Ok(crate::provider::test_support::native_result(
+                    &request,
+                    forge_provider_api::turn::TurnOutcome::Completed {
+                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    },
+                ))
+            }
+        }
+    })
+    .with_session_open({
+        let opening = opening.clone();
+        let allow_open = allow_open.clone();
+        move |_| {
+            let opening = opening.clone();
+            let allow_open = allow_open.clone();
+            async move {
+                opening.add_permits(1);
+                allow_open.acquire().await.unwrap().forget();
+                Ok(())
+            }
+        }
+    });
+    native.with_models(vec![serde_json::from_value(json!({
+        "id":"alternate-model", "reasoning":[], "context_window":[],
+        "vision":false, "is_default":true,
+    }))?]);
+    crate::broker::test::install_root_provider_fixture(&registry.runtime, native.registration());
+
+    let data_root = std::path::Path::new(&registry.initialize.data_root);
+    let mut saved = prepare_new_session(
+        data_root,
+        &registry.initialize.client_id,
+        "mock",
+        false,
+        &source,
+        &json!({"name": "saved alternate provider"}),
+        0,
+    )?;
+    saved.provider = alternate.to_string();
+    saved.provider_label = descriptor.label;
+    SqliteStore::open(data_root)?.save_session(&saved)?;
+
+    let hold = script
+        .dispatch(
+            &source,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let hold_id = hold["id"].as_str().context("hold id missing")?.to_owned();
+    controller.start_provider(&sink).await;
+    controller.attach_input(&sink).await?;
+    Box::pin(submit_input(
+        &host,
+        &controller,
+        &source,
+        2,
+        "held-input",
+        "Keep running",
+        &sink,
+    ))
+    .await?;
+    script
+        .dispatch(
+            &source,
+            MockResponseCommand::Wait {
+                id: hold_id.clone(),
+            },
+        )
+        .await?;
+
+    for (id, method, params) in [
+        (
+            3,
+            "session.new",
+            json!({"source_session_id": source, "provider": alternate, "wait_for_provider": true}),
+        ),
+        (
+            4,
+            "session.resume",
+            json!({"session_id": saved.id, "wait_for_provider": true}),
+        ),
+    ] {
+        let mut dispatch = Box::pin(host.dispatch(
+            Some(source.clone()),
+            Request {
+                id,
+                method: method.into(),
+                params,
+            },
+            &sink,
+        ));
+        tokio::select! {
+            started = opening.acquire() => started?.forget(),
+            completed = &mut dispatch => {
+                completed?;
+                let response = response_for(&mut output, id).await?;
+                anyhow::bail!("{method} answered before opening the alternate provider: {response}");
+            }
+        }
+        let mut response = std::pin::pin!(response_for(&mut output, id));
+        assert!(futures_util::poll!(response.as_mut()).is_pending());
+        allow_open.add_permits(1);
+        dispatch.await?;
+        let response = response.await?;
+        let session = &response["result"]["session"];
+        assert_eq!(session["provider"], alternate.as_str(), "{response}");
+        let alternate_session = session["id"].as_str().context("alternate ID missing")?;
+        let alternate_controller = registry.resolve(alternate_session).await?;
+        let catalog = alternate_controller.catalog_request.read().await.clone();
+        assert!(matches!(
+            alternate_controller
+                .provider_handle()
+                .query_context(&catalog)
+                .await?,
+            forge_provider_api::QueryContext::Binding(_)
+        ));
+        if method == "session.resume" {
+            assert_eq!(session["id"], saved.id, "{response}");
+        } else {
+            alternate_controller.attach_input(&sink).await?;
+            Box::pin(submit_input(
+                &host,
+                &alternate_controller,
+                alternate_session,
+                5,
+                "alternate-input",
+                "Use the alternate provider",
+                &sink,
+            ))
+            .await?;
+            alternate_prompt.acquire().await?.forget();
+            settle_exchanges(&alternate_controller, alternate_session, 1).await?;
+        }
+        assert!(Arc::ptr_eq(&mock, &controller.provider_handle()));
+        assert!(owner.active_invocation_snapshot()?.is_some());
+    }
+
+    script
+        .dispatch(&source, MockResponseCommand::Release { id: hold_id })
+        .await?;
+    settle_exchanges(&controller, &source, 1).await?;
+    host.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
 
 /// Distinguish loaded sessions from saved history without treating a preview as activation.
 #[tokio::test]
@@ -457,13 +637,14 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         )
         .await?;
     let response = response_for(&mut output, 2).await?;
-    let lines = response["result"]["lines"]
-        .as_array()
-        .context("saved preview missing before session startup")?;
+    let preview: forge_buffer::patch::BufferSnapshot =
+        serde_json::from_value(response["result"].clone())
+            .with_context(|| format!("saved preview missing before session startup: {response}"))?;
     assert!(
-        lines
+        preview
+            .block
             .iter()
-            .filter_map(serde_json::Value::as_str)
+            .flat_map(|block| block.text.rows())
             .any(|line| line.contains("Interrupted"))
     );
     let registry = restarted.registry().await?;

@@ -7,13 +7,10 @@ local diagnostic = require("forge.views.harness.diagnostic")
 ---@field failed boolean?
 ---@field waiting boolean?
 ---@field hint string?
----@field outlives_host boolean? The notice explains a view whose host is stopped, switching, or
----  serving another provider, so the status rows show it although that view's presentation is no
----  longer live.
+---@field outlives_host boolean? Show the notice even when the view has no live host presentation.
 ---@param state table
 ---@return HarnessStatusNotice?
 function M.notice(state)
-  -- A switch stops the host first, so the view says that it is running rather than the stop.
   if state.switching_provider and state.switch_notice then
     return { text = state.switch_notice, animated = true, outlives_host = true }
   end

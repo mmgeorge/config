@@ -155,7 +155,7 @@ end
 function M.open(target_session_id)
   local state = session.harness
   if valid_window(state.composer_win) then
-    -- A view whose host stopped or now serves another provider comes back in place.
+    -- A view whose host stopped resumes its saved session in place.
     M.reconnect(state)
     vim.api.nvim_set_current_win(state.composer_win)
     return
@@ -216,7 +216,7 @@ function M.open_active(on_open)
   return true
 end
 
----Describe the work in `state` that stopping the shared host would interrupt or lose.
+---Describe the pending work that keeps this view on its current session.
 ---@param state ForgeHarnessPresentationState
 ---@return string? work A phrase such as "a running turn", or nil when the session holds none.
 function M.session_pending_work(state)
@@ -234,32 +234,7 @@ function M.session_pending_work(state)
   end
 end
 
----Return whether `state` holds work that stopping the shared host would interrupt or lose.
----@param state ForgeHarnessPresentationState
----@return boolean
-function M.session_has_pending_work(state)
-  return M.session_pending_work(state) ~= nil
-end
-
----Name the view that holds blocking work: its tab number and session name, or "this tab".
----@param state ForgeHarnessPresentationState
----@param current boolean
----@return string
-function M.pending_work_place(state, current)
-  if current then return "this tab" end
-  local tab = state.timeline_tab
-  local tab_number = tab and vim.api.nvim_tabpage_is_valid(tab) and vim.api.nvim_tabpage_get_number(tab)
-  local name = state.session and state.session.name
-  name = type(name) == "string" and name ~= "" and name or nil
-  if tab_number then return name and ("tab %d (%s)"):format(tab_number, name) or ("tab %d"):format(tab_number) end
-  return name and ('session "%s"'):format(name) or "another Harness session"
-end
-
----Explain why the provider cannot switch now, or return nil when it can. Switching provider
----stops the one host that serves every Harness tab, so it waits until no session in any tab has a
----turn running, queued or unsent input, a finalization, or a provider switch in progress. A tab
----whose host already stopped has nothing left to interrupt, unless that tab is itself switching
----the host back to its provider: stopping the host then would discard that switch's session open.
+---Explain why this tab cannot leave its current session for another provider.
 ---@return string?
 function M.provider_switch_refusal()
   local state = session.harness
@@ -269,21 +244,17 @@ function M.provider_switch_refusal()
   if state.state_sync_pending then
     return "Cannot switch providers yet: Harness is still loading this tab's session."
   end
-  local function refusal(blocking_state, work)
-    return ("Cannot switch providers yet: %s has %s. Finish or cancel it first."):format(
-      M.pending_work_place(blocking_state, blocking_state == state), work)
-  end
   local work = M.session_pending_work(state)
-  if work then return refusal(state, work) end
-  for _, other_state in pairs(session.harness_by_id) do
-    if other_state ~= state and other_state.session then
-      if other_state.switching_provider == true then
-        return ("Cannot switch providers yet: %s is switching the Harness provider. Wait for it to finish.")
-          :format(M.pending_work_place(other_state, false))
-      end
-      local other_work = not other_state.host_error and M.session_pending_work(other_state)
-      if other_work then return refusal(other_state, other_work) end
-    end
+  if work then
+    return ("Cannot switch providers yet: this tab has %s. Finish or cancel it first."):format(work)
+  end
+  local buffer = state.composer_buf
+  if buffer and require("forge.views.harness.attachment").pending(buffer) then
+    return "Cannot switch providers yet: this tab is still importing an attachment."
+  end
+  if buffer and vim.api.nvim_buf_is_valid(buffer)
+    and vim.trim(table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")) ~= "" then
+    return "Cannot switch providers yet: this tab has an unsent draft. Submit or clear it first."
   end
 end
 
@@ -292,54 +263,7 @@ function M.provider_switch_available()
   return M.provider_switch_refusal() == nil
 end
 
----@param provider string?
----@return string
-function M.provider_label(provider)
-  local provider_config = provider and client.provider_map()[provider]
-  return provider_config and provider_config.label or tostring(provider)
-end
-
----Text a view shows while the one host does not serve its session.
----@param state ForgeHarnessPresentationState
----@param host_provider string The provider the host serves, or is starting for.
----@return string
-function M.detached_notice(state, host_provider)
-  local provider = state.session and state.session.provider
-  if provider == nil or provider == host_provider then
-    return "Harness restarted. Submit or run :ForgeHarness to reconnect."
-  end
-  return ("Harness now serves %s. Submit or run :ForgeHarness to return to %s."):format(
-    M.provider_label(host_provider), M.provider_label(provider))
-end
-
----Tell every view other than `served_state` that the host no longer serves its session. A host
----restart unloads every session, and a view that still drew its transcript and winbar would look
----alive while every submit failed, so the notice stays in the view's status rows until a submit or
----`:ForgeHarness` there brings it back (`reconnect`).
----@param served_state? ForgeHarnessPresentationState The view whose session the host now serves.
----@param failure? string Why the last return failed, put before each notice.
-function M.mark_detached_views(served_state, failure)
-  local diagnostic = require("forge.views.harness.diagnostic")
-  local host_provider = config.options.harness.provider
-  local marked = {}
-  for _, other_state in pairs(session.harness_by_id) do
-    if other_state ~= served_state and not marked[other_state] and other_state.session
-      and other_state.session.id and not other_state.switching_provider then
-      marked[other_state] = true
-      local text = M.detached_notice(other_state, host_provider)
-      if failure then text = failure .. ". " .. text end
-      diagnostic.set(other_state, "host_error", text, { owner = tostring(client.host_get_generation()),
-        category = "host", severity = "warning", recovery = "reconnect", clear_when = "session resumed" })
-      -- The status rows show this notice; the controller's own stop message would repeat it.
-      other_state.execution_notice = nil
-      if valid_window(other_state.transcript_win) then controller.with_state(other_state, controller.render) end
-    end
-  end
-end
-
----Bring back a view whose host stopped or now serves another provider: a host on another provider
----switches back to the view's provider under `switch_provider`'s rules, and a host on the same
----provider resumes the view's session in place. The composer keeps its draft unsent.
+---Resume this view's saved session after its host stops, keeping the composer draft unsent.
 ---@param state ForgeHarnessPresentationState
 ---@return boolean handled False when the view is not waiting for its host; true when the return
 ---  started, is already running, or was refused with its reason reported.
@@ -350,13 +274,7 @@ function M.reconnect(state)
     return false
   end
   if state.switching_provider then return true end
-  local session_id, provider = state.session.id, state.session.provider
-  if provider and provider ~= config.options.harness.provider then
-    controller.with_state(state, function()
-      M.switch_provider(provider, { kind = "resume", session_id = session_id, persist_default = false })
-    end)
-    return true
-  end
+  local session_id = state.session.id
   state.switching_provider, state.switch_notice = true, "Reconnecting Harness"
   controller.with_state(state, controller.render)
   local composer_insert = state.composer_win ~= nil and vim.api.nvim_get_current_win() == state.composer_win
@@ -374,7 +292,7 @@ function M.reconnect(state)
       on_error = function(reconnect_error)
         settle()
         notifications.error("Failed to reconnect Harness: " .. reconnect_error, "ForgeHarness")
-        M.mark_detached_views(nil, "Reconnect failed: " .. reconnect_error)
+        controller.with_state(state, controller.render)
       end,
     })
   end, { session_id = session_id })
@@ -385,36 +303,25 @@ end
 ---@field kind "new"|"resume"
 ---@field session_id? string
 ---@field open_mode? "current"|"tab" Place the destination in the current view by default.
+---@field insert? boolean Restore the composer's mode from before its picker opened.
+---@field on_settled? fun() Dismiss the picker once the destination replaces the source panes.
 ---@field persist_default? boolean Save `provider` as the default provider once the switch succeeds.
 ---  Defaults to true, for an explicit provider choice. A caller that only follows a chosen
 ---  session to its provider passes false, so resuming a session never changes the default.
 
----Say in plain words why a provider switch did not open its session, keeping the raw failure.
----@param failure string
----@return string
-function M.switch_failure_cause(failure)
-  if failure:find("unresolved request", 1, true) and failure:find("session.initialize", 1, true) then
-    return ("the Harness host stopped before the session opened (%s)"):format(failure)
-  end
-  if failure:find("ModelList", 1, true) and failure:find("Timeout", 1, true) then
-    return ("the provider did not list its models in time (%s)"):format(failure)
-  end
-  return failure
-end
-
----Replace the host with one that serves `provider`, then open `destination`.
----The source view reports progress until the destination opens. Other views keep a notice naming
----the provider the host now serves (`mark_detached_views`). A view whose own
----session the host no longer serves returns through this switch too (`reconnect`).
+---Open a destination with its own provider on the current host.
 ---@param provider string
 ---@param destination ForgeHarnessProviderDestination
----@return boolean started False when no switch started: a refused switch has reported its reason,
----  and a provider that already serves the view needs none. A caller dismisses its own picker
----  only for a started switch.
+---@return boolean started
 function M.switch_provider(provider, destination)
   local state = session.harness
+  if not destination or (destination.kind ~= "new" and destination.kind ~= "resume")
+    or (destination.kind == "resume" and not destination.session_id) then
+    notifications.error("Select a new chat or a session to resume", "Harness provider")
+    return false
+  end
   local provider_config = client.provider_map()[provider]
-  if not provider_config or provider_config.selectable == false then
+  if (not provider_config or provider_config.selectable == false) and destination.persist_default ~= false then
     notifications.error("Unknown Harness provider: " .. tostring(provider), "Harness provider")
     return false
   end
@@ -423,99 +330,69 @@ function M.switch_provider(provider, destination)
     notifications.warn(refusal, "Harness provider")
     return false
   end
-  if not destination or (destination.kind ~= "new" and destination.kind ~= "resume")
-    or (destination.kind == "resume" and not destination.session_id) then
-    notifications.error("Select a new chat or a session to resume", "Harness provider")
-    return false
-  end
-  -- A live view's own provider is the host's. A view the host no longer serves is returning to
-  -- its provider from whichever one the host serves now.
-  local returning = state.host_error ~= nil
-  local previous_provider = not returning and state.session.provider or config.options.harness.provider
-  local previous_session_id = state.session.id
-  local previous_mode = state.session.approval_mode
-  local previous_access = vim.deepcopy(state.session.access)
-  if provider == previous_provider then return false end
-  local initialize_options = destination.kind == "new" and { new_session_name = "" }
-    or { session_id = destination.session_id }
+  local source_id = state.session.id
+  if provider == state.session.provider then return false end
+  local provider_label = provider_config and provider_config.label or tostring(provider)
+  local transcript_buffer = state.transcript_buf
   local open_mode = destination.open_mode or "current"
-  require("forge.views.harness.diagnostic").set(state, "switch_failure", nil)
-  state.switching_provider, state.switch_notice = true, "Switching Harness to " .. provider_config.label
+  local diagnostic = require("forge.views.harness.diagnostic")
+  diagnostic.set(state, "switch_failure", nil)
+  state.switching_provider, state.switch_notice = true, "Switching Harness to " .. provider_label
   controller.with_state(state, controller.render)
-  client.host_stop(nil, function()
-    config.options.harness.provider = provider
-    M.mark_detached_views(state)
-    -- The pickers that chose this switch have returned focus to the composer by now. Replacing the
-    -- session swaps its buffers or focuses the chosen session's own tab, either of which leaves
-    -- Insert mode, so the activation restores the mode the composer had when the switch began.
-    local composer_insert = state.composer_win ~= nil and vim.api.nvim_get_current_win() == state.composer_win
-      and vim.fn.mode(1):sub(1, 1) == "i"
-    -- A current-tab destination renders behind this view before replacing it.
-    local served_session_id, settled = nil, false
-    local function finish_switch()
-      if not settled then
-        settled = true
-        state.switching_provider, state.switch_notice = false, nil
-      end
-      if served_session_id then M.mark_detached_views(session.harness_by_id[served_session_id] or state) end
+
+  local function settle()
+    state.switching_provider, state.switch_notice = false, nil
+    if destination.on_settled then destination.on_settled() end
+  end
+
+  local function complete(result, request_error)
+    if request_error or not (result and result.session and result.session.id) then
+      settle()
+      local message = ("Switching to %s failed: %s"):format(
+        provider_label, request_error or "Harness returned no destination session")
+      diagnostic.set(state, "switch_failure", message,
+        { category = "provider", severity = "error", recovery = "switch", clear_when = "next provider switch" })
+      notifications.error(message, "Harness provider")
+      controller.with_state(state, controller.render)
+      return
     end
-    client.session_initialize(function(result, start_error, error_detail)
-      finish_start(state, result, start_error, error_detail, {
-        open_mode = open_mode,
-        insert = composer_insert,
-        build_hidden = open_mode == "current",
-        on_settled = finish_switch,
-        on_ready = function(ready_result)
-          served_session_id = ready_result and ready_result.session and ready_result.session.id
-          local served_state = served_session_id and session.harness_by_id[served_session_id] or state
-          -- A destination that took over this view's panes directly is on screen already.
-          if served_state == state then finish_switch() end
-          -- The reply can arrive after the user selected another tab, so the configuration and
-          -- render act on the destination's view rather than on the selected one.
-          controller.with_state(served_state, function()
-            if destination.kind == "new" then
-              controller.configure({ access = previous_access, approval_mode = previous_mode })
-            end
-            controller.render()
-          end)
-          if settled then finish_switch() end
-          if destination.persist_default ~= false then
-            provider_preference.save(provider, function(saved, save_error)
-              if not saved then notifications.error(save_error or "Failed to save provider preference", "Harness provider") end
-            end)
-          end
-        end,
-        on_error = function(switch_error)
-          local cause = M.switch_failure_cause(switch_error)
-          notifications.error(("Switching to %s failed: %s"):format(provider_config.label, cause), "Harness provider")
-          config.options.harness.provider = previous_provider
-          if returning then
-            -- The view was already detached, and every other view returns on its own submit, so
-            -- no host is restarted on its behalf.
-            state.switching_provider, state.switch_notice = false, nil
-            M.mark_detached_views(nil, ("Switching to %s failed: %s"):format(provider_config.label, cause))
-            return
-          end
-          client.host_stop(nil, function()
-            client.session_initialize(function(previous_result, previous_error, previous_detail)
-              state.switching_provider, state.switch_notice = false, nil
-              finish_start(state, previous_result, previous_error, previous_detail)
-              if not previous_error then
-                -- The view is back on its own session; it keeps saying why the switch did not
-                -- happen until the next switch, since the notification alone fades.
-                require("forge.views.harness.diagnostic").set(state, "switch_failure",
-                  ("Switching to %s failed: %s. Harness still serves %s."):format(
-                    provider_config.label, cause, M.provider_label(previous_provider)),
-                  { category = "host", severity = "error", recovery = "switch", clear_when = "next provider switch" })
-                M.mark_detached_views(state)
-                controller.with_state(state, controller.render)
-              end
-            end, { session_id = previous_session_id })
-          end)
-        end,
-      })
-    end, initialize_options)
-  end)
+    if destination.persist_default ~= false then
+      provider_preference.save(provider, function(saved, save_error)
+        if saved then
+          config.options.harness.provider = provider
+        else
+          notifications.error(save_error or "Failed to save provider preference", "Harness provider")
+        end
+      end)
+    end
+    if not state.session or state.session.id ~= source_id or state.transcript_buf ~= transcript_buffer
+      or not valid_window(state.composer_win) then
+      settle()
+      return
+    end
+    local focus = session.selected_harness() == state and state.timeline_tab == vim.api.nvim_get_current_tabpage()
+    local insert = destination.insert
+    if insert == nil then
+      insert = focus and vim.api.nvim_get_current_win() == state.composer_win
+        and vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
+    end
+    if open_mode == "tab" then
+      settle()
+      controller.with_state(state, controller.render)
+    end
+    session_navigation.activate(result, {
+      source_state = state, open_mode = open_mode, focus = focus, insert = insert,
+      on_settled = open_mode == "current" and settle or nil,
+    })
+  end
+
+  if destination.kind == "new" then
+    client.session_create({ source_session_id = source_id, provider = provider, name = "", wait_for_provider = true }, complete)
+  else
+    local session_id = destination.session_id
+    client.request({ session_id = session_id, method = "session.resume",
+      params = { session_id = session_id, wait_for_provider = true } }, complete)
+  end
   return true
 end
 

@@ -824,7 +824,9 @@ Create a new session using explicit creation/inheritance context.
 
 ### Contract
 
-Accepts optional `name` and `source_session_id`, with optional explicit outer session context. When both source and context are supplied they must match. With a source it creates a provider-empty conversation using that source's workspace/backend and effective saved preferences. Without a source it uses the initialized shared runtime. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) for the new session, then publishes `session_created` with that session's identity. It does not inherit live task state or provider history. Subsequent requests must use the returned `session.id`; creation never retargets an existing callback. Missing source, incompatible configured backend, and storage/lease failure are errors.
+Accepts optional `name`, `source_session_id`, and `provider`. When both source and outer session context are supplied they must match. The provider defaults to the source session's provider, or to the startup choice when no source is supplied. An explicit different provider uses its own model defaults and inherits the source's access and approval policy. Every new session starts with fresh provider history and no active task.
+
+Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. On success, the host returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) and publishes `session_created` with the new identity. Use the returned `session.id` for subsequent requests. Unknown providers, missing sources, and storage or lease failures fail the request.
 
 ## `session.permission.set`
 
@@ -1284,7 +1286,7 @@ Open an explicitly identified saved session.
 
 ### Contract
 
-Requires the saved target `session_id` in parameters and explicit outer context for routing. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) from the target controller, resolving it from durable storage when necessary. It does not issue a provider prompt or change unrelated controllers. Unknown sessions, conflicting ownership/leases, and incompatible runtime configuration fail. A session saved under another provider is such a configuration, because one host serves one provider; the editor's session picker therefore opens that session by replacing the host through its provider switch instead of sending this request. The caller adopts the returned identity/epoch only if it still owns the original UI request.
+Requires the saved target `session_id` in parameters and explicit outer context for routing. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) from the target controller, resolving it from durable storage with the target's saved provider when necessary. Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. Otherwise, provider startup can continue after the snapshot is returned. The request leaves unrelated controllers alone. Unknown sessions and conflicting ownership or leases fail the request. The caller adopts the returned identity and epoch only if it still owns the original UI request.
 
 ## `session.state.get`
 

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1529,7 +1529,7 @@ struct SessionController {
     publications: Arc<crate::exchange::SessionPublications>,
     prompt_workers: Mutex<prompt::PromptWorkers>,
     questions: Arc<crate::question::QuestionController>,
-    provider_startup: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    provider_startup: Mutex<Option<provider_lifecycle::ProviderStartupTask>>,
     provider_startup_error: std::sync::Mutex<Option<String>>,
     /// Retain the one background check of the inherited model settings against the catalog.
     inherited_model_resolution: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1589,7 +1589,7 @@ impl SessionController {
             .lock()
             .await
             .as_ref()
-            .is_some_and(|task| task.is_finished())
+            .is_some_and(|startup| startup.is_finished())
             && self
                 .provider_startup_error
                 .lock()
@@ -1804,12 +1804,12 @@ impl SessionController {
     /// client holds once the old broker drops its runtime lock.
     async fn stop_failed_owner(&self) -> Result<()> {
         let session_id = self.observer.session_id().to_owned();
-        if let Some(mut task) = self.provider_startup.lock().await.take()
-            && tokio::time::timeout(FAILED_OWNER_STOP_BOUND, &mut task)
+        if let Some(mut startup) = self.provider_startup.lock().await.take()
+            && tokio::time::timeout(FAILED_OWNER_STOP_BOUND, &mut startup.task)
                 .await
                 .is_err()
         {
-            task.abort();
+            startup.task.abort();
         }
         self.stop_inherited_model_resolution();
         self.input_stopping.store(true, Ordering::Release);
@@ -2105,7 +2105,7 @@ impl SessionController {
 impl Drop for SessionController {
     fn drop(&mut self) {
         if let Some(task) = self.provider_startup.get_mut().take() {
-            task.abort();
+            task.task.abort();
         }
         self.input_stopping.store(true, Ordering::Release);
         self.coordinator.submissions.changed.notify_one();
@@ -2362,6 +2362,27 @@ impl SessionControllerRegistry {
         Ok(controller)
     }
 
+    /// Read a source session without waiting on its execution owner.
+    fn saved_root(&self, session_id: &str) -> Result<crate::session::HarnessSession> {
+        let data_root = Path::new(&self.initialize.data_root);
+        let session = crate::storage::HistoryReader::current(data_root)?
+            .load_session(session_id)?
+            .context("source session not found")?;
+        anyhow::ensure!(
+            session.background.is_none(),
+            "source session is a Background conversation"
+        );
+        let workspace = match self.runtime.workspace_kind() {
+            crate::workspace::WorkspaceKind::Git(path)
+            | crate::workspace::WorkspaceKind::Untracked(path) => path,
+        };
+        anyhow::ensure!(
+            crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
+            "session uses a different workspace"
+        );
+        Ok(session)
+    }
+
     /// Resolve a session for the editor to show, reopening a loaded owner that has failed.
     ///
     /// An owner whose provider stopped and could not be restarted never executes again, and the
@@ -2585,7 +2606,7 @@ async fn run_provider_fork(
     source_reservation: std::result::Result<Option<ExecutionPermit>, String>,
     message_sink: MessageSender,
 ) {
-    let provider = registry.runtime.provider_handle();
+    let provider = child_controller.provider_handle();
     let provider_started = Instant::now();
     let copies_live_conversation = provider_request.checkpoint_id.is_none();
     let (mut result, reservation) = match source_reservation {
@@ -2973,7 +2994,7 @@ async fn route_request(
         return Ok(());
     }
     if matches!(method, RuntimeMethod::SessionNew) {
-        return route_new_session(registry, session_id, request, message_sink).await;
+        return shared::create_session(registry, Some(session_id), request, message_sink).await;
     }
     let controller = registry.resolve(&session_id).await?;
     if !command::handles_owner_command(&controller, &request)? {
@@ -3404,6 +3425,7 @@ async fn publish_execution_completion(
 async fn route_new_session(
     registry: Arc<SessionControllerRegistry>,
     session_id: String,
+    provider: &str,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
@@ -3411,10 +3433,10 @@ async fn route_new_session(
     let child = prepare_new_session(
         PathBuf::from(&registry.initialize.data_root).as_path(),
         &registry.initialize.client_id,
-        registry.initialize.provider.kind.as_str(),
+        provider,
         registry
             .runtime
-            .provider_handle()
+            .provider_handle(provider)?
             .descriptor()
             .capability
             .native_compact,
@@ -3429,6 +3451,9 @@ async fn route_new_session(
         session_id = child.id, phase = "persist_new_session",
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     let child_controller = registry.resolve(&child.id).await?;
+    if request.params["wait_for_provider"] == true {
+        child_controller.wait_for_provider(message_sink).await?;
+    }
     let started = Instant::now();
     let snapshot = child_controller.broker.lock().await.snapshot()?;
     tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
@@ -3489,7 +3514,12 @@ async fn start_session_fork(
     // A turn that ends while the fork waits for the history writer may not have saved its
     // finished exchange yet, so a source seen executing here stays executing for this fork.
     let held_turn_before_preparation = source_holds_turn();
-    let provider = registry.runtime.provider_handle();
+    let provider = match &source {
+        Some(controller) => controller.provider_handle(),
+        None => registry
+            .runtime
+            .provider_handle(&registry.saved_root(source_session_id)?.provider)?,
+    };
     let descriptor = provider.descriptor();
     let data_root = std::path::Path::new(&registry.initialize.data_root);
     let inherited = if crate::storage::database::EVENT_HISTORY_ACTIVE
@@ -3502,7 +3532,7 @@ async fn start_session_fork(
             .event_inherited_fork_candidate(
                 source_session_id,
                 exchange,
-                registry.initialize.provider.kind.as_str(),
+                descriptor.kind.as_str(),
             )?;
         if let Some(candidate) = candidate {
             let reservation = controller
@@ -3548,7 +3578,7 @@ async fn start_session_fork(
             });
             let (preparation, reservation) = HarnessBroker::prepare_event_fork(
                 &mut store,
-                registry.initialize.provider.kind.as_str(),
+                descriptor.kind.as_str(),
                 &descriptor.capability,
                 &session_id,
                 &params,
@@ -3560,7 +3590,7 @@ async fn start_session_fork(
             let preparation = prepare_provider_fork(
                 data_root,
                 &registry.initialize.client_id,
-                registry.initialize.provider.kind.as_str(),
+                descriptor.kind.as_str(),
                 &descriptor.capability,
                 &session_id,
                 &params,
@@ -3756,7 +3786,7 @@ async fn delete_session(
         {
             let mut startup = controller.provider_startup.lock().await;
             if let Some(task) = startup.as_mut() {
-                tokio::time::timeout(Duration::from_secs(60), &mut *task)
+                tokio::time::timeout(Duration::from_secs(60), &mut task.task)
                     .await
                     .context("session startup did not settle before deletion")?
                     .context("session startup failed before deletion")?;
@@ -3901,12 +3931,21 @@ async fn resume_session(
         .and_then(Value::as_str)
         .context("session.resume requires session_id")?;
     let controller = registry.resolve_reopening(target_session_id).await?;
+    let wait_for_provider = request.params["wait_for_provider"] == true;
+    if wait_for_provider {
+        registry
+            .await_provider_fork(target_session_id, &controller, message_sink)
+            .await?;
+        controller.wait_for_provider(message_sink).await?;
+    }
     let snapshot = controller.observer.client_snapshot()?;
     message_sink
         .send_response(Response::success(request.id, snapshot)?)
         .await?;
-    fork_boundary::resume_waiting(&registry, &controller, message_sink).await?;
-    controller.start_provider(message_sink).await;
+    if !wait_for_provider {
+        fork_boundary::resume_waiting(&registry, &controller, message_sink).await?;
+        controller.start_provider(message_sink).await;
+    }
     Ok(())
 }
 

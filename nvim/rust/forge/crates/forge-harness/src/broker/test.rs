@@ -14,6 +14,28 @@ use test_support::{
 pub(crate) use test_support::{git_repository, save_host_interrupted_exchange};
 pub(super) use test_support::{planning_question_broker, repository};
 
+/// Install an in-process adapter for a registered identity before opening any of its sessions.
+pub(crate) fn install_root_provider_fixture(
+    runtime: &BrokerRuntime,
+    registration: forge_providers::registry::RegisteredProvider,
+) {
+    let id = registration.descriptor().kind.clone();
+    let provider = Arc::new(Provider::new(
+        registration,
+        runtime.permission_coordinator.clone(),
+        runtime.trace.clone(),
+        runtime.data_root.clone(),
+    ));
+    let previous = runtime.provider_by_id.lock().unwrap().insert(
+        id,
+        Arc::new(RootProviderRuntime::new(provider, runtime.trace.clone())),
+    );
+    assert!(
+        previous.is_none(),
+        "fixture must precede runtime construction"
+    );
+}
+
 pub(crate) fn execute_owner_fixture_sql(broker: &HarnessBroker, sql: &str) -> rusqlite::Result<()> {
     crate::storage::test::execute_fixture_sql(&broker.store, sql)
 }
@@ -4659,6 +4681,7 @@ async fn forks_a_live_session_without_taking_its_lease() {
         source_request,
         runtime.clone(),
         Box::new(FixedClock(100)),
+        None,
     )
     .unwrap();
     let source_session_id = source.session.id.clone();
@@ -4996,6 +5019,7 @@ async fn assert_indexed_live_session_fork(
             request,
             runtime.clone(),
             Box::new(FixedClock(at)),
+            None,
         )
     };
     let source_blocks = blocks(&source.store, &source_id)?;

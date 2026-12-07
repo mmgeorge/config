@@ -2463,16 +2463,14 @@ end
 ---@return boolean
 local function admit_composer_input(state)
   if state.switching_provider then
-    -- The host this view will run on is still starting, whether for a provider switch or for a
-    -- view returning to its own provider.
+    -- The destination session is still opening.
     notifications.warn((state.switch_notice or "Switching the Harness provider")
       .. ". The draft stays in the composer; submit it again once the switch finishes.", "ForgeHarness")
     return false
   end
   local host_error = state.host_error
   if host_error then
-    -- A view whose host stopped or now serves another provider comes back on its own submit; the
-    -- draft stays in the composer until the user submits it to the returned session.
+    -- Reopen the saved session on submit. The draft stays in the composer for the next submit.
     if not require("forge.views.harness").reconnect(state) then
       notifications.error(state.execution_notice or host_error, "ForgeHarness")
     end
@@ -3320,6 +3318,7 @@ function M.select_provider()
   end
   local source_session_id = state.session.id
   local workspace = state.session.workspace
+  local composer_insert = vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
   local function current_source()
     return session.harness == state and state.session and state.session.id == source_session_id
   end
@@ -3347,7 +3346,7 @@ function M.select_provider()
         }, function(destination)
           if not current_source() then return end
           if destination == "new" then
-            harness.switch_provider(provider, { kind = "new" })
+            harness.switch_provider(provider, { kind = "new", insert = composer_insert })
           else
             require("forge.views.harness.session_picker").open(picker_host(state), {
               include = function(entry)
@@ -3359,9 +3358,11 @@ function M.select_provider()
                   notifications.warn("Switch to the session's provider before forking it.", "ForgeSessions")
                   return
                 end
-                local started = harness.switch_provider(provider,
-                  { kind = "resume", session_id = entry.id, open_mode = selection.open_mode })
-                if started then selection.close() end
+                local started = harness.switch_provider(provider, {
+                  kind = "resume", session_id = entry.id, open_mode = selection.open_mode, insert = composer_insert,
+                  on_settled = selection.open_mode == "current" and selection.close or nil,
+                })
+                if started and selection.open_mode == "tab" then selection.close() end
               end,
               on_cancel = destination_picker,
             })
@@ -3776,7 +3777,6 @@ function M.attach()
   prompt_history.attach(state.composer_buf)
   if state.unsubscribe then state.unsubscribe() end
   state.unsubscribe = client.session_events_subscribe(function(event, payload, event_session_id)
-    if state.switching_provider then return end
     if state.session and event_session_id and state.session.id ~= event_session_id then return end
     local active_state = session.harness
     session.activate_harness(state)

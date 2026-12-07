@@ -9,6 +9,33 @@ use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
+use tokio::sync::watch;
+
+type StartupOutcome = Option<std::result::Result<(), String>>;
+
+/// Keep the startup worker joinable while multiple requests observe its outcome.
+pub(super) struct ProviderStartupTask {
+    pub(super) task: tokio::task::JoinHandle<()>,
+    outcome: watch::Receiver<StartupOutcome>,
+}
+
+impl ProviderStartupTask {
+    pub(super) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub(super) fn succeeded(&self) -> bool {
+        matches!(*self.outcome.borrow(), Some(Ok(())))
+    }
+}
+
+impl Future for ProviderStartupTask {
+    type Output = std::result::Result<(), tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.task).poll(context)
+    }
+}
 
 /// Retain the precise inbox alongside its one observation task.
 pub(super) struct SessionObservationTask {
@@ -104,20 +131,42 @@ impl SessionController {
 
     /// Retain startup work while the owner alone commits its initialized native identity.
     pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
+        let _ = self.provider_startup_outcome(sink).await;
+    }
+
+    /// Wait until the destination's native identity is committed before replacing an editor view.
+    pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
+        let mut outcome = self
+            .provider_startup_outcome(sink)
+            .await
+            .context("provider startup requires a ready conversation")?;
+        outcome
+            .wait_for(Option::is_some)
+            .await
+            .context("provider startup worker ended before reporting an outcome")?
+            .clone()
+            .expect("startup outcome was published")
+            .map_err(anyhow::Error::msg)
+    }
+
+    async fn provider_startup_outcome(
+        self: &Arc<Self>,
+        sink: &MessageSender,
+    ) -> Option<watch::Receiver<StartupOutcome>> {
         // A pending fork must obtain its copied history before opening the child binding.
         if !self.provider_fork_ready.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         let mut startup = self.provider_startup.lock().await;
-        if let Some(task) = startup.as_ref() {
-            if !task.is_finished()
-                || self
+        if let Some(previous) = startup.as_ref() {
+            let startup_succeeded = previous.succeeded()
+                && self
                     .provider_startup_error
                     .lock()
                     .expect("provider startup state poisoned")
-                    .is_none()
-            {
-                return;
+                    .is_none();
+            if !previous.is_finished() || startup_succeeded {
+                return Some(previous.outcome.clone());
             }
             startup.take();
         }
@@ -128,7 +177,8 @@ impl SessionController {
         let controller = Arc::downgrade(self);
         let provider = self.provider_handle();
         let sink = sink.clone();
-        *startup = Some(tokio::spawn(async move {
+        let (complete, outcome) = watch::channel(None);
+        let task = tokio::spawn(async move {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
@@ -155,6 +205,7 @@ impl SessionController {
                     ProviderLifecycleFailure::GenerationChanged
                         | ProviderLifecycleFailure::ControllerClosed
                 ) {
+                    complete.send_replace(Some(Err(error.to_string())));
                     return;
                 }
                 let message = format!("Provider initialization failed: {error}");
@@ -183,8 +234,16 @@ impl SessionController {
                         json!({"reason":publication.to_string()}),
                     );
                 }
+                complete.send_replace(Some(Err(message)));
+            } else {
+                complete.send_replace(Some(Ok(())));
             }
-        }));
+        });
+        *startup = Some(ProviderStartupTask {
+            task,
+            outcome: outcome.clone(),
+        });
+        Some(outcome)
     }
 
     /// Attach one listener to the current inbox, collecting the previous listener first.

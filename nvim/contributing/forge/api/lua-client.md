@@ -171,7 +171,7 @@ The first interactive initialization with no options uses the configured initial
 
 ### `session_create(options, callback)`
 
-Create a persisted session and return its snapshot asynchronously. Optional `options.name` names the session. Optional `options.source_session_id` selects inherited context. Omission does not read the active session. Read the new identity from `result.session.id`. Invalid source IDs and storage/provider initialization failures reach the callback.
+Create a persisted session and return its snapshot asynchronously. Optional `options.name` names the session. Optional `options.source_session_id` selects inherited context, including the source provider. Omission does not read the active session. Set `options.provider` to open a fresh chat with a specific provider. Set `options.wait_for_provider = true` to delay the callback until the provider opens or returns a failure. The host persists the session before waiting for that result. Read the new identity from `result.session.id`.
 
 ### `session_resolve_lease_conflict(action, conflict, callback)`
 

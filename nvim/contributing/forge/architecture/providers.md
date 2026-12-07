@@ -208,7 +208,7 @@ Conversations open or resume their provider session asynchronously, without crea
 
 Saved sessions use the current `SESSION_FORMAT_VERSION` in `storage/mod.rs` (66 for this contract). Explicit resume rejects older or missing versions before decoding changed session state or opening native history, with a create-new-session diagnostic. Listing omits unsupported records while retaining their stored history. New-contract sessions remain resumable.
 
-Harness defaults to the Codex app-server provider, and `harness.provider = "copilot"` selects the Copilot SDK. Broker initialization resumes the most recently updated session for the repository and provider. Switching providers requires choosing New chat or Resume session and never transfers context across providers. It stops the one host that serves every Harness tab, so it is unavailable while any connected tab has a running turn, queued or unsent input, or a finalization in progress. A failed switch restores the previous session.
+Harness defaults to the Codex app-server provider, and `harness.provider = "copilot"` selects the Copilot SDK. Startup recovery uses the selected provider to find sessions for the repository. Once the host is running, each interactive root resolves its own provider and uses the shared runtime for that provider. [Harness session navigation](harness.md) describes how the editor opens chats and saves the startup default.
 
 Copilot's native session registry serializes preparation per execution owner.
 Each conversation binding owns its own SDK client and CLI process. Catalog and persisted

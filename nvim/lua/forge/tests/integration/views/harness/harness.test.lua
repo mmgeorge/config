@@ -4789,6 +4789,7 @@ spec.on_change({ page = spec.page_list[1], option = option })
 local closed_preview = deferred_preview_list[#deferred_preview_list]
 defer_preview = false
 spec.on_confirm({ option = option })
+selected.destination.on_settled()
 closed_preview()
 assert(previewed == nil, 'a closed destination picker must reject late preview callbacks')
 assert(selected.provider == 'fixture_beta' and selected.destination.session_id == 'chosen')

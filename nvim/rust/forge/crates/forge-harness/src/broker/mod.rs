@@ -170,7 +170,7 @@ pub struct InitializeRequest {
     #[serde(alias = "backend")]
     pub provider: ProviderLaunch,
     #[serde(default)]
-    /// Supplies explicit launch descriptors for cross-provider children.
+    /// Supplies launch descriptors for root sessions and managed children.
     #[serde(alias = "backend_launch_by_provider")]
     pub provider_launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     #[serde(default = "default_model")]
@@ -2203,7 +2203,7 @@ pub struct DispatchResult {
     pub event: Vec<SessionEvent>,
 }
 
-/// Owns provider, permission, and analysis infrastructure shared by every session controller.
+/// Owns workspace services and retains one provider runtime per provider.
 pub struct BrokerRuntime {
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
     /// Routes messages between this host's sessions once the owning service binds it.
@@ -2211,11 +2211,50 @@ pub struct BrokerRuntime {
     repositories: Arc<forge_git::store::RepositoryStore>,
     diff: Arc<forge_diff::engine::DiffEngine>,
     workspace_kind: WorkspaceKind,
-    provider: Arc<Provider>,
-    execution_registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
+    provider_by_id:
+        std::sync::Mutex<HashMap<crate::provider::ProviderId, Arc<RootProviderRuntime>>>,
+    data_root: PathBuf,
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
     permission_coordinator: Arc<PermissionCoordinator>,
     trace: Arc<TraceStore>,
+}
+
+/// Keeps an adapter and its execution owners under the same lifetime.
+struct RootProviderRuntime {
+    provider: Arc<Provider>,
+    execution: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+}
+
+impl RootProviderRuntime {
+    fn new(provider: Arc<Provider>, trace: Arc<TraceStore>) -> Self {
+        let execution = Arc::new(
+            crate::provider::session_execution::SessionExecutionRegistry::new(
+                provider.clone(),
+                trace,
+            ),
+        );
+        Self {
+            provider,
+            execution,
+        }
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        let fence = self.execution.begin_orderly_shutdown().await;
+        let native = self.provider.shutdown().await;
+        let execution = self.execution.close().await;
+        let failure = RuntimeShutdownFailure {
+            fence: fence.err(),
+            native: native.err(),
+            execution: execution.err(),
+        };
+        if failure.fence.is_some() || failure.native.is_some() || failure.execution.is_some() {
+            Err(failure.into())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2287,51 +2326,94 @@ impl BrokerRuntime {
         let permission_coordinator =
             Arc::new(PermissionCoordinator::new(Arc::clone(&permission_store)));
 
-        let provider = crate::provider::build(
-            request.provider.clone(),
-            Arc::clone(&permission_coordinator),
-            Arc::clone(&trace),
-            data_root.clone(),
-        )?;
+        let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
+        provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
         Ok(Arc::new(Self {
             lsp: Arc::new(Default::default()),
             session_messages: Arc::default(),
             repositories,
             diff,
             workspace_kind,
-            execution_registry: Arc::new(
-                crate::provider::session_execution::SessionExecutionRegistry::new(
-                    provider.clone(),
-                    trace.clone(),
-                ),
-            ),
-            provider,
+            provider_launch_by_id,
+            provider_by_id: Default::default(),
+            data_root,
             permission_store,
             permission_coordinator,
             trace,
         }))
     }
 
-    /// Share the process-wide provider host with concurrent session controllers.
-    pub fn provider_handle(&self) -> Arc<Provider> {
-        Arc::clone(&self.provider)
+    /// Resolve a provider launch against the configuration captured by this host.
+    pub(crate) fn provider_launch(&self, provider: &str) -> Result<ProviderLaunch> {
+        let kind = forge_providers::registry::select(provider)?;
+        let launch = self
+            .provider_launch_by_id
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| ProviderLaunch {
+                kind: kind.clone(),
+                command: Vec::new(),
+            });
+        anyhow::ensure!(
+            launch.kind == kind,
+            "configured launch has a different provider identity"
+        );
+        Ok(launch)
+    }
+
+    fn provider_runtime(&self, launch: &ProviderLaunch) -> Result<Arc<RootProviderRuntime>> {
+        let mut providers = self
+            .provider_by_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(runtime) = providers.get(&launch.kind) {
+            return Ok(runtime.clone());
+        }
+        let provider = crate::provider::build(
+            launch.clone(),
+            self.permission_coordinator.clone(),
+            self.trace.clone(),
+            self.data_root.clone(),
+        )?;
+        let runtime = Arc::new(RootProviderRuntime::new(provider, self.trace.clone()));
+        providers.insert(launch.kind.clone(), runtime.clone());
+        Ok(runtime)
+    }
+
+    /// Get the adapter and preserve its shared execution lifetime for later session opens.
+    pub(crate) fn provider_handle(&self, provider: &str) -> Result<Arc<Provider>> {
+        let launch = self.provider_launch(provider)?;
+        Ok(self.provider_runtime(&launch)?.provider.clone())
+    }
+
+    /// Get the workspace that this host can admit sessions for.
+    pub(crate) fn workspace_kind(&self) -> &WorkspaceKind {
+        &self.workspace_kind
     }
 
     /// Fence admission, drain provider shutdown evidence, then collect execution owners.
     pub(crate) async fn shutdown(&self) -> Result<()> {
-        let fence = self.execution_registry.begin_orderly_shutdown().await;
-        let native = self.provider.shutdown().await;
-        let execution = self.execution_registry.close().await;
-        let failure = RuntimeShutdownFailure {
-            fence: fence.err(),
-            native: native.err(),
-            execution: execution.err(),
-        };
-        if failure.fence.is_some() || failure.native.is_some() || failure.execution.is_some() {
-            Err(failure.into())
-        } else {
-            Ok(())
-        }
+        let providers: Vec<_> = self
+            .provider_by_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let outcomes = futures_util::future::join_all(providers.iter().map(|runtime| async {
+            runtime
+                .shutdown()
+                .await
+                .with_context(|| format!("collect {} runtime", runtime.provider.descriptor().label))
+        }))
+        .await;
+        let failures: Vec<_> = outcomes
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| format!("{error:#}"))
+            .collect();
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
     }
 
     pub fn trace(&self) -> Arc<TraceStore> {
@@ -2772,7 +2854,7 @@ impl HarnessBroker {
             Arc::new(forge_git::store::RepositoryStore::default()),
             forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 4),
         )?;
-        Self::initialize_with_runtime_and_clock(request, runtime, clock)
+        Self::initialize_with_runtime_and_clock(request, runtime, clock, None)
     }
 
     /// Initialize one session controller against shared provider infrastructure.
@@ -2780,13 +2862,28 @@ impl HarnessBroker {
         request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
     ) -> Result<Self> {
-        Self::initialize_with_runtime_and_clock(request, runtime, Box::new(SystemClock))
+        Self::initialize_with_runtime_and_clock(request, runtime, Box::new(SystemClock), None)
+    }
+
+    /// Create a destination using its own provider defaults and the source's access policy.
+    pub(crate) fn initialize_provider_destination(
+        request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+        source: &HarnessSession,
+    ) -> Result<Self> {
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Box::new(SystemClock),
+            Some(source),
+        )
     }
 
     fn initialize_with_runtime_and_clock(
-        request: InitializeRequest,
+        mut request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
         clock: Box<dyn Clock>,
+        policy_source: Option<&HarnessSession>,
     ) -> Result<Self> {
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -2817,31 +2914,39 @@ impl HarnessBroker {
         let now_ms = clock.now_ms();
         let permission_store = Arc::clone(&runtime.permission_store);
         let permission_coordinator = Arc::clone(&runtime.permission_coordinator);
-        let provider = Arc::clone(&runtime.provider);
-        let trace = runtime.trace();
-        let provider_descriptor = provider.descriptor();
         let requested_new_session_name = request.new_session_name.as_deref().map(str::trim);
         let force_new_session = requested_new_session_name.is_some()
             || request.lease_conflict_action.as_deref() == Some("new");
-        let mut created_session = false;
-        let mut session = match request.session_id.as_deref().filter(|_| !force_new_session) {
-            Some(session_id) => {
-                let selected =
-                    SessionNotFound::require(store.load_session(session_id)?, session_id)?;
-                anyhow::ensure!(
-                    selected.background.is_some() == request.background.is_some(),
-                    "Background and interactive sessions cannot share a provider conversation"
-                );
-                anyhow::ensure!(
-                    crate::workspace::same(&selected.workspace, &workspace),
-                    "session uses a different workspace"
-                );
+        let selected = if let Some(session_id) =
+            request.session_id.as_deref().filter(|_| !force_new_session)
+        {
+            let selected = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
+            anyhow::ensure!(
+                selected.background.is_some() == request.background.is_some(),
+                "Background and interactive sessions cannot share a provider conversation"
+            );
+            anyhow::ensure!(
+                crate::workspace::same(&selected.workspace, &workspace),
+                "session uses a different workspace"
+            );
+            if request.background.is_some() {
                 anyhow::ensure!(
                     selected.provider == request.provider.kind.as_str(),
                     "session uses a different configured provider"
                 );
-                store.acquire_session_lease(session_id, &request.client_id)?
             }
+            request.provider = runtime.provider_launch(&selected.provider)?;
+            Some(selected)
+        } else {
+            None
+        };
+        let provider_runtime = runtime.provider_runtime(&request.provider)?;
+        let provider = provider_runtime.provider.clone();
+        let trace = runtime.trace();
+        let provider_descriptor = provider.descriptor();
+        let mut created_session = false;
+        let mut session = match selected {
+            Some(selected) => store.acquire_session_lease(&selected.id, &request.client_id)?,
             None => {
                 let latest_session = if force_new_session {
                     None
@@ -2945,14 +3050,19 @@ impl HarnessBroker {
             session.provider_label = provider_descriptor.label.clone();
         }
         session.updated_at_ms = now_ms;
-        let shared = crate::settings::SettingsStore::open(&data_root)?.get(
-            &session.workspace,
-            &session.id,
-            &session.provider,
-        )?;
+        let mut settings = crate::settings::SettingsStore::open(&data_root)?;
+        let shared = settings.get(&session.workspace, &session.id, &session.provider)?;
         shared
             .desired
             .apply(&mut session, provider_descriptor.capability.native_compact)?;
+        if let Some(source) = policy_source {
+            crate::settings::PortableSettings {
+                approval_mode: Some(source.approval_mode),
+                access: Some(source.access.clone()),
+                ..Default::default()
+            }
+            .apply(&mut session, provider_descriptor.capability.native_compact)?;
+        }
         if created_session && request.background.is_none() {
             let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
             shared.apply_provider_defaults(&mut session, workspace_choice.as_ref())?;
@@ -3047,6 +3157,19 @@ impl HarnessBroker {
                 .collect()
         };
         store.save_session(&session)?;
+        if let Some(source) = policy_source {
+            settings.patch(
+                crate::settings::SettingTarget {
+                    scope: crate::settings::SettingScope::Session,
+                    workspace: &session.workspace,
+                    session: &session.id,
+                },
+                &crate::settings::PortableSettings {
+                    access: Some(source.access.clone()),
+                    ..Default::default()
+                },
+            )?;
+        }
         if store
             .list_agent_run(&session.id)?
             .iter()
@@ -3155,8 +3278,8 @@ impl HarnessBroker {
             )),
             completion_queue: crate::checks::CompletionQueue::new(input),
             session_events: RwLock::new(
-                runtime
-                    .execution_registry
+                provider_runtime
+                    .execution
                     .observer(crate::provider::ThreadOwner::root(&session.id))?,
             ),
             data_root: data_root.clone(),
@@ -3213,7 +3336,7 @@ impl HarnessBroker {
             data_root,
             client_id: request.client_id,
             provider_launch: request.provider,
-            execution_registry: runtime.execution_registry.clone(),
+            execution_registry: provider_runtime.execution.clone(),
             provider,
             session,
             capability,

@@ -21,6 +21,7 @@ local active = nil
 ---@class ForgeHarnessSessionSelection
 ---@field action "resume"|"fork"
 ---@field open_mode "current"|"tab"
+---@field insert boolean
 ---@field close fun() Dismiss the picker when the selection is accepted.
 
 ---@param entry table
@@ -32,8 +33,7 @@ local function option(entry, scope, preview_only_reason)
   if name == "" then name = "[unnamed]" end
   local current_session = session.harness.session or {}
   local label = current_session.id == entry.id and (name .. " (current)") or name
-  -- A tab whose host stopped or now serves another provider still shows its session, which the
-  -- host has not loaded; the row says why that open session is listed as Inactive.
+  -- An open tab keeps its transcript after host loss, even when storage lists its session as inactive.
   local shown_state = not entry.active and session.harness_by_id[entry.id]
   if shown_state and shown_state.host_error and shown_state.transcript_win
     and vim.api.nvim_win_is_valid(shown_state.transcript_win) then
@@ -105,16 +105,16 @@ local function resume_session(instance, entry, selection)
     return
   end
   if entry.provider ~= current_session.provider then
-    -- The host serves one provider, so it cannot resume this session beside the current one. The
-    -- provider switch replaces the host and resumes the session there. Choosing a session is not
-    -- choosing a default provider, so the switch leaves the saved default alone. A switch that
-    -- cannot start reports its own reason, and the picker stays open on the selection.
-    local started = require("forge.views.harness").switch_provider(entry.provider,
-      { kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode })
-    if started then selection.close() end
+    -- Wait for the destination provider before replacing the source view. Keep the picker
+    -- open on a refusal so the user can make another selection.
+    local started = require("forge.views.harness").switch_provider(entry.provider, {
+      kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
+      insert = selection.insert, on_settled = open_mode == "current" and selection.close or nil,
+    })
+    if started and open_mode == "tab" then selection.close() end
     return
   end
-  local activation = { open_mode = open_mode, insert = instance.composer_insert }
+  local activation = { open_mode = open_mode, insert = selection.insert }
   if open_mode == "tab" then
     selection.close()
   else
@@ -189,7 +189,9 @@ local function dispatch_selection(instance, entry, action, open_mode)
     notifications.warn("This provider does not support session fork.", "ForgeSessions")
     return
   end
-  instance.on_select(entry, { action = action, open_mode = open_mode, close = function() dismiss(instance) end })
+  instance.on_select(entry, {
+    action = action, open_mode = open_mode, insert = instance.composer_insert, close = function() dismiss(instance) end,
+  })
 end
 
 ---@param instance table

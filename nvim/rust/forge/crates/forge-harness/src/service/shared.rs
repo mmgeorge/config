@@ -208,10 +208,14 @@ async fn settings(
     };
     // The empty storage key selects no session layer and never resolves a session.
     let session_key = session_id.as_deref().unwrap_or_default();
+    let session_provider = controller
+        .as_ref()
+        .map(|controller| controller.provider_handle().descriptor().kind.clone());
     let provider = request
         .params
         .get("provider")
         .and_then(Value::as_str)
+        .or_else(|| session_provider.as_ref().map(|provider| provider.as_str()))
         .unwrap_or(registry.initialize.provider.kind.as_str());
     forge_providers::registry::select(provider)?;
     let mut settings = crate::settings::SettingsStore::open(
@@ -277,14 +281,9 @@ async fn settings(
         return Ok(());
     }
     if method == RuntimeMethod::SettingsImportPreview {
-        let (_, preview) = preview_native_import(
-            settings,
-            &request.params,
-            &workspace,
-            session_key,
-            registry.initialize.provider.kind.as_str(),
-        )
-        .await?;
+        let (_, preview) =
+            preview_native_import(settings, &request.params, &workspace, session_key, provider)
+                .await?;
         let result = serde_json::to_value(preview)?;
         message_sink
             .send_response(Response::success(request.id, result)?)
@@ -309,15 +308,7 @@ async fn settings(
         );
         let revision = match request.params["expected_revision"].as_u64() {
             Some(revision) => revision,
-            None if resource_mutation => {
-                settings
-                    .get(
-                        &workspace,
-                        session_key,
-                        registry.initialize.provider.kind.as_str(),
-                    )?
-                    .revision
-            }
+            None if resource_mutation => settings.get(&workspace, session_key, provider)?.revision,
             None => anyhow::bail!("settings require expected_revision"),
         };
         let default_scope = if method == RuntimeMethod::SettingsImportApply {
@@ -341,14 +332,9 @@ async fn settings(
                 .as_str()
                 .context("native import preview fingerprint is required")?;
             let selected: Vec<String> = serde_json::from_value(request.params["selected"].clone())?;
-            let (restored, preview) = preview_native_import(
-                settings,
-                &request.params,
-                &workspace,
-                session_key,
-                registry.initialize.provider.kind.as_str(),
-            )
-            .await?;
+            let (restored, preview) =
+                preview_native_import(settings, &request.params, &workspace, session_key, provider)
+                    .await?;
             settings = restored;
             let resource = preview.select(fingerprint, &selected)?;
             commit_resource_settings(
@@ -707,7 +693,8 @@ async fn list_sessions(
     Ok(())
 }
 
-async fn create_session(
+/// Create a chat under the selected provider or inherit the source chat's provider.
+pub(super) async fn create_session(
     registry: Arc<SessionControllerRegistry>,
     session_id: Option<String>,
     request: Request,
@@ -720,10 +707,40 @@ async fn create_session(
     if let (Some(source), Some(context)) = (source, &session_id) {
         ensure!(source == context, "session source and context disagree");
     }
-    if let Some(source) = source.or(session_id.as_deref()) {
-        return route_new_session(registry.clone(), source.to_owned(), request, message_sink).await;
+    let selected = request
+        .params
+        .get("provider")
+        .map(|provider| provider.as_str().context("provider must be a provider ID"))
+        .transpose()?;
+    let source = source
+        .or(session_id.as_deref())
+        .map(|source| registry.saved_root(source))
+        .transpose()?;
+    if let Some(source) = &source
+        && selected.is_none_or(|provider| provider == source.provider)
+    {
+        return route_new_session(
+            registry,
+            source.id.clone(),
+            &source.provider,
+            request,
+            message_sink,
+        )
+        .await;
     }
     let mut initialize = registry.initialize.clone();
+    if let Some(selected) = selected {
+        let launch = registry.runtime.provider_launch(selected)?;
+        ensure!(
+            forge_providers::registry::resolve(&launch.kind)?.selectable,
+            "provider is not selectable"
+        );
+        if launch.kind != initialize.provider.kind {
+            initialize.model = "default".into();
+            initialize.effort = "default".into();
+        }
+        initialize.provider = launch;
+    }
     initialize.session_id = None;
     initialize.lease_conflict_action = Some("new".into());
     initialize.new_session_name = Some(
@@ -735,23 +752,30 @@ async fn create_session(
             .to_owned(),
     );
     let runtime = registry.runtime.clone();
-    let broker = tokio::task::spawn_blocking(move || {
-        HarnessBroker::initialize_with_runtime(initialize, runtime)
+    let broker = tokio::task::spawn_blocking(move || match source {
+        Some(source) => {
+            HarnessBroker::initialize_provider_destination(initialize, runtime, &source)
+        }
+        None => HarnessBroker::initialize_with_runtime(initialize, runtime),
     })
     .await
     .context("new session initialization worker failed")??;
     let controller = SessionController::new(broker).await?;
     let started = std::time::Instant::now();
+    let session_id = controller.observer.session_id().to_owned();
+    registry
+        .controller_by_id
+        .write()
+        .await
+        .insert(session_id, controller.clone());
+    if request.params["wait_for_provider"] == true {
+        controller.wait_for_provider(message_sink).await?;
+    }
     let snapshot = controller.observer.snapshot()?;
     let session = snapshot.session.clone();
     tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
         session_id = session.id, phase = "response_snapshot",
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
-    registry
-        .controller_by_id
-        .write()
-        .await
-        .insert(session.id.clone(), controller);
     message_sink
         .send_response(Response::success(request.id, snapshot)?)
         .await?;
