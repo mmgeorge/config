@@ -386,11 +386,16 @@ fn restore_turns(
     if read_messages {
         restore_turnless_steering(connection, history_root, exchange, cutoff)?;
     }
-    let mut source: Vec<_> =
-        accepted_check_inputs(connection, &exchange.session_id, &exchange.id, cutoff)?
-            .into_iter()
-            .map(|input| (input.position, ExchangeSource::CheckInput(input)))
-            .collect();
+    let mut source: Vec<_> = accepted_check_inputs(
+        connection,
+        &exchange.session_id,
+        &exchange.id,
+        cutoff,
+        read_messages,
+    )?
+    .into_iter()
+    .map(|input| (input.position, ExchangeSource::CheckInput(input)))
+    .collect();
     let owner = ExchangeOwner {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,

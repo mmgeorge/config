@@ -120,6 +120,8 @@ Uncertainty blocks automatic dispatch and keeps the earlier input and newest pro
 
 Event history uses the workflow reservation or check batch identity to recover generated input in its recipient session. Before native dispatch, Forge links the prepared receipt and its exact attempt to the admitted delivery and invocation. Recovery reads that binding and the latest receipt separately from the immutable admission, so an accepted delivery survives loss of the queue acknowledgement. Reconnect builds a current queue from pending deliveries and omits old editor notifications.
 
+When history includes the native source slot for an acknowledged check result sent as steering, replay uses the delivery binding to match the echo to the receipt and invocation. The echo positions the check result at its point of consumption, even if it arrived before the acknowledgement. At a history cutoff before the source slot, the acknowledged result remains unconfirmed.
+
 A retracted copy keeps its original prompt identity as source metadata. The owner commits that attribution with the replacement queue entry. Composer recall lists the authored prompt once, and the replacement stays available for explicit retry.
 
 ## Retained attachments

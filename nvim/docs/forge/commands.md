@@ -1172,6 +1172,8 @@ PowerShell, which Windows keeps outside the provider's process group. A command 
 prompt does not wait for it. If Forge cannot end such a process, the session reports
 that it could not confirm cleanup of the stopped work. A process the command had already
 detached from its wrapper before the Stop can keep running.
+On Codex, an interrupted turn can settle as soon as Codex confirms the turn ended.
+Codex owns any shell process that survives the interrupt.
 Interrupting a turn also stops a Copilot shell command that the turn is still waiting on,
 including the processes the command started, such as `nu -c "sleep 60sec"` under
 Copilot's PowerShell wrapper.

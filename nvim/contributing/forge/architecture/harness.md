@@ -408,6 +408,11 @@ continuation reads the relevant exchange when needed. The session compaction sta
 seeks the latest root compaction opening and reads that item's newest revision. An
 update to an earlier compaction leaves the latest operation as the status owner.
 
+When an indexed exchange is loaded for input admission, the reader restores
+accepted check deliveries from the generated inbox events. A retained steering
+source slot lets the native echo consume the check result in its original
+invocation. The reader can then apply the saved marker at that position.
+
 Disposable state version 63 separates grouped check results and partial-failure identities into a host-owned inbox. Its admission receipt commits with the pending delivery; no check result enters the user input journal or its editor publication. The exchange loop schedules those deliveries independently of user-queue controls, while reusing the provider submission journal to preserve acceptance and uncertain-send evidence across restart. Steering admission compares a result's originating exchange with the exchange that installed the captured provider receiver. A result for another exchange stays queued. The captured receiver keeps the delivery bound to the same turn through asynchronous preparation. Persistent settings remain outside this version boundary. See [Project checks](project-checks.md) for collection, routing, and diagnostic events.
 
 Disposable state version 99 stores the cancellation request and collection

@@ -4908,11 +4908,6 @@ async fn interrupt_native(
             errors.push(error);
         }
     }
-    if let Some(turn_id) = turn_id
-        && let Err(error) = stop_foreground_commands(session, thread_id, turn_id.as_str()).await
-    {
-        errors.push(error);
-    }
     combine_errors(errors).map(|()| root)
 }
 
@@ -4940,53 +4935,6 @@ fn record_interrupt_attempt(
         Ok(NativeInterrupt::NotActive) => *retry_pending = true,
         Err(error) => errors.push(error),
     }
-}
-
-/// Terminate processes of the interrupted turn's foreground commands. Codex aborts the
-/// turn on `turn/interrupt` but leaves its exec processes running, so a cancelled
-/// command would otherwise keep running and report output after the turn settled.
-async fn stop_foreground_commands(
-    session: &CodexBinding,
-    thread_id: &str,
-    native_turn: &str,
-) -> Result<(), ProviderError> {
-    let item_ids = session
-        .normalization
-        .lock()
-        .await
-        .foreground_command_items(thread_id, native_turn);
-    if item_ids.is_empty() {
-        return Ok(());
-    }
-    for row in terminal_inventory(session, thread_id).await? {
-        if !row
-            .get("itemId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| item_ids.contains(id))
-        {
-            continue;
-        }
-        let process_id = row
-            .get("processId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Protocol,
-                )
-            })?;
-        session
-            .rpc
-            .lock()
-            .await
-            .request(
-                "thread/backgroundTerminals/terminate",
-                json!({"threadId":thread_id,"processId":process_id}),
-                ProviderOperation::TurnInterrupt,
-            )
-            .await?;
-    }
-    Ok(())
 }
 
 /// Initialize and validate every native connection before exposing it to callers.
@@ -7368,6 +7316,11 @@ mod continuation_tests {
                 let interrupt: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
                 assert_eq!(interrupt["method"], "turn/interrupt");
                 assert_eq!(interrupt["params"]["turnId"], "late-ack-turn");
+                socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({
+                    "method":"item/started","params":{"threadId":"compaction-thread","turnId":"late-ack-turn",
+                        "item":{"type":"commandExecution","id":"command","command":"check-project",
+                            "status":"inProgress","source":"unifiedExecStartup","processId":"42"}}
+                }).to_string().into())).await.unwrap();
                 socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({"id":interrupt["id"],"result":{}}).to_string().into())).await.unwrap();
                 socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"interrupted"}}}).to_string().into())).await.unwrap();
                 while let Some(message) = socket.next().await { if matches!(message, Ok(tokio_tungstenite::tungstenite::Message::Close(_))) { break; } }
@@ -8506,9 +8459,7 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
 
     /// A command the turn still waits on is foreground work, never a background terminal.
     ///
-    /// Codex lists the interrupted turn's command with its background terminals from
-    /// `turn/interrupt` until the adapter terminates it, so the status split once showed
-    /// `1 terminal running` for a few hundred milliseconds of every stop of a shell command.
+    /// Codex can include a foreground command in its terminal list around a native interrupt.
     #[tokio::test]
     async fn terminal_inventory_omits_commands_of_unfinished_turns() {
         use super::super::normalization::CodexOutput;

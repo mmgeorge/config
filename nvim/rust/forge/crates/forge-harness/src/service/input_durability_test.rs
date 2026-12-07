@@ -3149,6 +3149,63 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     fixture.finish().await
 }
 
+/// Reopen an exchange after MockProvider echoes an accepted check result sent as steering.
+#[tokio::test]
+async fn echoed_check_steering_preserves_next_prompt_admission() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
+        return Ok(());
+    }
+    let fixture = DelegatingSession::start("echoed-check-steering").await?;
+    let hold = fixture
+        .control(MockResponseCommand::Hold {
+            mode: None,
+            any_session: false,
+        })
+        .await?;
+    let barrier = hold["id"].as_str().context("mock hold")?.to_owned();
+    fixture.submit("initial", "Review the check results")?;
+    fixture
+        .control(MockResponseCommand::Wait {
+            id: barrier.clone(),
+        })
+        .await?;
+    let controller = &fixture.controller;
+    let history = crate::storage::HistoryReader::current(&controller.data_root)?;
+    let exchange = history
+        .latest_exchange(&fixture.session)?
+        .context("active exchange")?;
+    submit_check_result(controller, &exchange.id, "echoed")?;
+    controller
+        .exchange_owner
+        .input_ready(fixture.sink.clone())
+        .await?;
+    let inbox = &controller.observer.check_inbox;
+    loop {
+        let changed = inbox.changed.notified();
+        if inbox.snapshot()?.messages.is_empty() {
+            break;
+        }
+        changed.await;
+    }
+    fixture
+        .control(MockResponseCommand::Release { id: barrier })
+        .await?;
+    let exchanges = fixture.settled_exchanges(1).await?;
+    let input = exchanges[0]
+        .input_node("check-result:echoed")
+        .context("retained check result")?;
+    assert_eq!(
+        input.consumption,
+        crate::exchange::InputConsumption::Consumed
+    );
+
+    fixture.submit("next", "Continue with the next step")?;
+    let exchanges = fixture.settled_exchanges(2).await?;
+    assert_eq!(exchanges[1].prompt, "Continue with the next step");
+    fixture.finish().await
+}
+
 /// Check steering into an older reopened owner on the legacy backend.
 #[tokio::test]
 async fn check_results_steer_resumed_exchange_below_newer_history() -> Result<()> {

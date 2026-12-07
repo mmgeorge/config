@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
+use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId, TurnId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc};
@@ -8,7 +8,7 @@ use crate::broker::{Clock, SystemClock};
 use crate::exchange::InputConsumption;
 use crate::input::{InputDelivery, InputMessage, InputPurpose, InputRoute, UserInputContent};
 use crate::provider::{
-    ScopeOwner,
+    ScopeOwner, ThreadOwner,
     session_execution::AcceptedInputDelivery,
     submission::{SubmissionRecord, SubmissionState, SubmissionStore},
 };
@@ -399,16 +399,17 @@ impl SqliteStore {
     }
 }
 
-/// Read acknowledged check batches and place turn prompts before their receiving turn's items.
+/// Read acknowledged check batches with the consumption state needed to replay their source.
 pub(in crate::storage::event_store) fn accepted_check_inputs(
     connection: &Connection,
     session: &str,
     exchange: &str,
     cutoff: i64,
+    read_messages: bool,
 ) -> Result<Vec<AcceptedCheckInput>> {
     let mut statement = connection.prepare_cached(
         "SELECT acknowledgement.event_id, acknowledgement.occurred_at_ms, acknowledgement.item_id,
-                opening.stream_id, phase.details, request.event_id
+                opening.stream_id, phase.details, request.event_id, slot.turn_id
          FROM session_event AS acknowledgement
          JOIN session_event AS opening ON opening.event_id = (
              SELECT event_id FROM session_event
@@ -436,13 +437,17 @@ pub(in crate::storage::event_store) fn accepted_check_inputs(
                AND request.session_id = ?1 AND request.exchange_id = ?2
                AND request.kind IN ('turn_requested', 'turn_resolved', 'turn_finished')
                AND request.kind = 'turn_requested' AND request.event_id < acknowledgement.event_id
+         LEFT JOIN session_event AS slot ON slot.kind = 'steering_source_slot'
+               AND slot.item_id = json_extract(phase.details, '$.receipt')
+               AND slot.session_id = ?1 AND slot.exchange_id = ?2 AND slot.turn_id = request.turn_id
+               AND slot.event_id <= ?3 AND ?4
          WHERE acknowledgement.session_id = ?1 AND acknowledgement.exchange_id = ?2
            AND acknowledgement.kind = 'delivery_acknowledged' AND acknowledgement.event_id <= ?3
            AND opening.exchange_id = ?2 AND opening.stream_id GLOB 'queued-input:*'
            AND json_extract(opening.details, '$.source.kind') = 'check_result'
          ORDER BY acknowledgement.event_id",
     )?;
-    let mut rows = statement.query(params![session, exchange, cutoff])?;
+    let mut rows = statement.query(params![session, exchange, cutoff, read_messages])?;
     let mut inputs = Vec::new();
     while let Some(row) = rows.next()? {
         let acknowledgement: i64 = row.get(0)?;
@@ -463,6 +468,7 @@ pub(in crate::storage::event_store) fn accepted_check_inputs(
             .receipt
             .context("accepted check result has no provider receipt")?;
         let request: Option<i64> = row.get(5)?;
+        let echo_turn: Option<String> = row.get(6)?;
         let message = read_stream(connection, &stream)?;
         let InputPurpose::CheckResult {
             exchange_id,
@@ -502,9 +508,17 @@ pub(in crate::storage::event_store) fn accepted_check_inputs(
                 result: Box::new(result.clone()),
                 additional_results,
             },
-            consumption: match route {
-                InputRoute::Turn => InputConsumption::Consumed,
-                InputRoute::Steering => InputConsumption::Unconfirmed,
+            // Replay the matching native echo before applying its retained source marker.
+            consumption: match (route, echo_turn) {
+                (InputRoute::Turn, _) => InputConsumption::Consumed,
+                (InputRoute::Steering, Some(turn_id)) => InputConsumption::AwaitingConsumption {
+                    invocation: InvocationScope {
+                        thread_id: ThreadOwner::root(session).thread_id(),
+                        exchange_id: exchange.into(),
+                        turn_id: TurnId::new(turn_id)?,
+                    },
+                },
+                (InputRoute::Steering, None) => InputConsumption::Unconfirmed,
             },
             accepted_at_ms: row.get(1)?,
         });

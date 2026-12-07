@@ -4083,7 +4083,7 @@ impl Exchange {
         Ok(())
     }
 
-    /// Restore acknowledged check evidence at the current history source boundary.
+    /// Restore acknowledged check evidence at its native echo or current history boundary.
     pub(crate) fn restore_accepted_check_input(
         &mut self,
         id: String,
@@ -4098,6 +4098,12 @@ impl Exchange {
             "accepted check input changed its source identity"
         );
         let (intent, text) = content.exchange_input();
+        let anchor = match &consumption {
+            InputConsumption::AwaitingConsumption { invocation } => {
+                self.consumption_anchor(invocation, &submission)
+            }
+            InputConsumption::Consumed | InputConsumption::Unconfirmed => None,
+        };
         let prompt = ExchangeInput {
             id,
             text,
@@ -4107,10 +4113,14 @@ impl Exchange {
             adopted_attachments: None,
             submission_id: Some(submission),
             restarted_submission: None,
-            consumption,
+            consumption: if anchor.is_some() {
+                InputConsumption::Consumed
+            } else {
+                consumption
+            },
             follow_up_at_ms: None,
         };
-        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, None, None);
+        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, anchor, None);
         Ok(())
     }
 

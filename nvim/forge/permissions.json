@@ -104,6 +104,7 @@
       "agy usage *": "allow",
       "arp": "allow",
       "arp *": "allow",
+      "ast-grep *": "allow",
       "awk *": "deny",
       "az": "deny",
       "az *": "deny",

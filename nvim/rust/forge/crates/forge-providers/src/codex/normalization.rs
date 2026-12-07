@@ -544,40 +544,11 @@ impl CodexNormalization {
             .collect()
     }
 
-    /// Name the native command items a user interrupt must stop: foreground commands of
-    /// the interrupted native turn that have no native terminal status. Backgrounded and
-    /// unified-exec sessions keep their independent lifetime.
-    pub(super) fn foreground_command_items(
-        &self,
-        thread_id: &str,
-        native_turn: &str,
-    ) -> std::collections::HashSet<String> {
-        let Some(address) = self
-            .turns
-            .get(&(thread_id.to_owned(), native_turn.to_owned()))
-        else {
-            return Default::default();
-        };
-        self.items
-            .iter()
-            .filter(|((turn, _, part), item)| {
-                turn == &address.turn_id
-                    && *part == ItemPart::Tool
-                    && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
-                    && item.lifetime == NativeItemLifetime::Foreground
-                    && (item.completed.is_none() || item.completion_synthesized())
-            })
-            .map(|((_, native, _), _)| native.clone())
-            .collect()
-    }
-
-    /// Name the native command items of `thread_id` that are foreground work rather than
-    /// background terminals: commands a turn still waits on, and commands an interrupted turn
-    /// leaves for `stop_foreground_commands` to terminate.
+    /// Get command items that the terminal list must omit as foreground work.
     ///
-    /// Codex lists the interrupted turn's command among its background terminals from
-    /// `turn/interrupt` until the adapter terminates it. A command still running after its turn
-    /// completed normally has outlasted its wait and remains a background terminal.
+    /// Codex can list commands still running from an interrupted turn. Keep those items
+    /// associated with their original foreground interaction. A command that outlasted a
+    /// normally completed turn can become a background terminal.
     pub(super) fn thread_foreground_command_items(
         &self,
         thread_id: &str,
@@ -774,6 +745,7 @@ impl CodexNormalization {
                 if let Some(item) =
                     self.items
                         .get_mut(&(address.turn_id.clone(), call.to_owned(), ItemPart::Tool))
+                    && item.completed.is_none()
                     && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
                 {
                     let output = raw
@@ -856,11 +828,15 @@ impl CodexNormalization {
                 {
                     continue;
                 }
-                if matches!(
-                    item.lifetime,
-                    NativeItemLifetime::UnifiedExec { .. }
-                        | NativeItemLifetime::UnobservableProcess
-                ) {
+                // Native interruption closes the foreground interaction. Codex owns any
+                // command process that outlives it.
+                if !matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted)
+                    && matches!(
+                        item.lifetime,
+                        NativeItemLifetime::UnifiedExec { .. }
+                            | NativeItemLifetime::UnobservableProcess
+                    )
+                {
                     self.unresolved_sessions.insert(address.turn_id.clone());
                     continue;
                 }
@@ -1932,10 +1908,17 @@ mod tests {
             assert_eq!(normalization.has_pending_background_tools(), expected);
             assert_eq!(result.is_ok(), reported_process == "42");
             normalization.activities(&json!({"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"interrupted"}}}), "")?;
-            assert_eq!(
-                normalization.has_unresolved_sessions(&address),
-                !expected && !stdout_spoof
-            );
+            assert!(!normalization.has_unresolved_sessions(&address));
+            assert_eq!(normalization.has_pending_background_tools(), expected);
+            if !expected {
+                let late_output = normalization.activities(&json!({
+                    "method":"rawResponseItem/completed","params":{"threadId":"native","turnId":"turn",
+                        "item":{"type":"function_call_output","call_id":"command",
+                            "output":"Chunk ID: native-chunk\nWall time: 0.0100 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\nready"}}
+                }), "")?;
+                assert!(late_output.is_empty());
+                assert!(!normalization.has_pending_background_tools());
+            }
         }
         Ok(())
     }
