@@ -96,6 +96,9 @@ pub struct FileCount {
     #[serde(flatten)]
     pub target: CountTarget,
     pub stats: StatusStatistics,
+    /// Highlighted heading suffix for an exact count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<[forge_buffer::block::TextChunk; 4]>,
 }
 
 #[derive(Clone, Debug, Serialize)]

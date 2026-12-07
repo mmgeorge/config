@@ -374,6 +374,7 @@ impl StatusService {
         files: Vec<crate::protocol::CountTarget>,
     ) -> Result<Vec<crate::protocol::FileCount>> {
         use crate::protocol::{FileCount, StatusStatistics};
+        use forge_diff::file_header::line_count_suffix;
         use forge_git::snapshot::{ChangeKind, ObservedPath, WorktreeStamp};
         ensure!(files.len() <= 100, "line count page exceeds 100 files");
         let owner = self.get(id)?;
@@ -438,14 +439,17 @@ impl StatusService {
             } else {
                 LineStats::Unknown
             };
+            let (stats, suffix) = match stats {
+                LineStats::Exact { added, deleted } => (
+                    StatusStatistics::Exact { added, deleted },
+                    Some(line_count_suffix(added, deleted)),
+                ),
+                LineStats::Unknown => (StatusStatistics::Unknown, None),
+            };
             result.push(FileCount {
                 target,
-                stats: match stats {
-                    LineStats::Exact { added, deleted } => {
-                        StatusStatistics::Exact { added, deleted }
-                    }
-                    LineStats::Unknown => StatusStatistics::Unknown,
-                },
+                stats,
+                suffix,
             });
         }
         Ok(result)

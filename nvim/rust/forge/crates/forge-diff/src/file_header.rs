@@ -52,17 +52,7 @@ impl FileChange {
             },
         ];
         if let Some((added, removed)) = counts {
-            for (text, capture) in [
-                (" ".into(), "ForgeStatusPath"),
-                (format!("+{added}"), "ForgeAddRange"),
-                (" ".into(), "ForgeStatusPath"),
-                (format!("-{removed}"), "ForgeDeleteRange"),
-            ] {
-                chunks.push(TextChunk {
-                    text,
-                    capture: capture.into(),
-                });
-            }
+            chunks.extend(line_count_suffix(added, removed));
         } else if untracked {
             chunks.push(TextChunk {
                 text: " new".into(),
@@ -71,4 +61,18 @@ impl FileChange {
         }
         chunks
     }
+}
+
+/// Format the highlighted line counts and their separators after a file path.
+pub fn line_count_suffix(added: u64, removed: u64) -> [TextChunk; 4] {
+    [
+        (" ".into(), "ForgeStatusPath"),
+        (format!("+{added}"), "ForgeAddRange"),
+        (" ".into(), "ForgeStatusPath"),
+        (format!("-{removed}"), "ForgeDeleteRange"),
+    ]
+    .map(|(text, capture)| TextChunk {
+        text,
+        capture: capture.into(),
+    })
 }

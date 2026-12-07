@@ -73,10 +73,7 @@ function M.demand(state, send, current, again, notice)
         local model, value = replica.file[target.id], received[target.id]
         if model and model.record.generation == target.generation then
           if value and value.generation == target.generation then
-            local stats = value.stats
-            model.count = stats.state == "exact" and {
-              { " +" .. stats.added, "ForgeAddRange" }, { " -" .. stats.deleted, "ForgeDeleteRange" },
-            } or {}
+            model.count = vim.tbl_map(function(chunk) return { chunk.text, chunk.capture } end, value.suffix or {})
           else
             -- Invalidation can discard a read without changing this file's generation.
             model.count_retry_epoch = epoch

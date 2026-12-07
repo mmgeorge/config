@@ -41,6 +41,8 @@ Expanding a file sends its handle through `StatusInput`. Rust acquires the sourc
 
 Opening or refreshing the main Status inventory does not read file contents for line counts. Lua displays the paths first and requests counts from the Git worker in pages of 100 file headers. It prioritizes the cursor's page and starts prefetching another page when its first displayed header is within 100 buffer lines ahead. A jump skips intervening pages. Only one count request runs per view document, and its completion checks the file generation before painting a suffix. Count delivery does not rewrite the buffer, advance the document revision, or create a body. While building the folds, Lua records each file's last body or placeholder block and resolves fold ends directly from that index.
 
+The host formats the same highlighted suffix for count pages and complete file headings. Lua overlays an on-demand suffix immediately after the displayed path, covering the trailing marker on an untracked file. When a refreshed or staged heading carries the count in its text, the suffix starts at the same column.
+
 Loading an editable file body delivers its header counts beside the body. This
 does not advance the inventory revision or capture a repository-wide selection
 history. The host replaces only action targets owned by the selected file. In

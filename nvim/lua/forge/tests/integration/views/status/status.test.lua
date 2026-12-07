@@ -432,10 +432,13 @@ T["cursor_gates_count_pages"] = function()
   move(300)
   MiniTest.expect.equality(#requests, 1)
   local tick = vim.api.nvim_buf_get_changedtick(state.replica.buffer)
-  requests[1].finish({ { id = 1, generation = 1, stats = { state = "exact", added = 3, deleted = 2 } } })
+  requests[1].finish({ { id = 1, generation = 1, stats = { state = "exact", added = 3, deleted = 2 },
+    suffix = vim.list_slice(fixture.header("path-1", 3, 2), 3) } })
   wait_until(function() return requests[2] end, "jump did not prioritize the cursor page")
   MiniTest.expect.equality(requests[2].params.files[1].id, 201)
-  MiniTest.expect.equality(state.replica.file[1].count, { { " +3", "ForgeAddRange" }, { " -2", "ForgeDeleteRange" } })
+  MiniTest.expect.equality(state.replica.file[1].count, {
+    { " ", "ForgeStatusPath" }, { "+3", "ForgeAddRange" }, { " ", "ForgeStatusPath" }, { "-2", "ForgeDeleteRange" },
+  })
   MiniTest.expect.equality(vim.api.nvim_buf_get_changedtick(state.replica.buffer), tick)
   requests[2].finish({})
   wait_until(function() return requests[3] end, "nearby page did not prefetch")
@@ -455,6 +458,22 @@ local function await_status_host(client)
   client.host_start(function(_, err) ready, failure = true, err end)
   wait_until(function() return ready end, "Status host did not initialize", { timeout_ms = 10000 })
   MiniTest.expect.equality(failure, nil)
+end
+
+local function count_columns(row)
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.cmd.redraw({ bang = true })
+  local screen_row = vim.fn.screenpos(0, row, 1).row
+  local added, deleted
+  local cells = {}
+  for column = 1, vim.o.columns do
+    local cell = vim.fn.screenstring(screen_row, column)
+    cells[column] = cell
+    if cell == "+" then added = column end
+    if cell == "-" then deleted = column end
+  end
+  assert(added and deleted, "line counts are missing from the displayed heading: " .. vim.trim(table.concat(cells)))
+  return { added, deleted }
 end
 
 local function stage_from_subdirectory(literal_pathspec, whole_section)
@@ -484,8 +503,9 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
   wait_until(function() return state.ready end, "Status did not open", { errors = errors })
   wait_until(function() return state.replica.file[state.replica.inventory.file[1].id].count end,
     "native count page did not reach the status header", { errors = errors })
-  MiniTest.expect.equality(state.replica.file[state.replica.inventory.file[1].id].count,
-    { { " +1", "ForgeAddRange" }, { " -1", "ForgeDeleteRange" } })
+  MiniTest.expect.equality(state.replica.file[state.replica.inventory.file[1].id].count, {
+    { " ", "ForgeStatusPath" }, { "+1", "ForgeAddRange" }, { " ", "ForgeStatusPath" }, { "-1", "ForgeDeleteRange" },
+  })
   local accepted_counts, settled_revision
   local unsubscribe = started.client.document_events_subscribe(state.document, function(event, update)
     if event ~= "status.update" then return end
@@ -498,8 +518,10 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
   end)
   MiniTest.finally(function() pcall(unsubscribe) end)
   local file_row = "Modified [tracked].txt"
-  local row = assert(buffer.find_row(state.replica.buffer, whole_section and "Unstaged changes (1):" or file_row))
-  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  local row = assert(buffer.find_row(state.replica.buffer, file_row))
+  local before_columns = count_columns(row)
+  local stage_row = whole_section and assert(buffer.find_row(state.replica.buffer, "Unstaged changes (1):")) or row
+  vim.api.nvim_win_set_cursor(0, { stage_row, 0 })
   keymap.feed("S")
   wait_until(function()
     return settled_revision and state.replica.revision >= settled_revision
@@ -511,6 +533,7 @@ local function stage_from_subdirectory(literal_pathspec, whole_section)
   MiniTest.expect.equality(state.replica.inventory.file[1].stats, counts)
   local staged_row = assert(buffer.find_row(state.replica.buffer, "Staged changes (1):"))
   MiniTest.expect.equality(buffer.find_row(state.replica.buffer, file_row .. " +1 -1"), staged_row + 1)
+  MiniTest.expect.equality(count_columns(staged_row + 1), before_columns)
   wait_until(function()
     return stage_timings["status.delivery.host"] and stage_timings["status.delivery.received"] and stage_timings["status.delivery.apply"]
   end, "missing accepted delivery metrics", { errors = errors })
@@ -531,6 +554,37 @@ end
 -- requires-forge-host
 T["collapsed_section_from_subdirectory_keeps_counts"] = function()
   stage_from_subdirectory(false, true)
+end
+
+-- requires-forge-host
+T["staging_new_file_keeps_count_columns"] = function()
+  local repository = git_repository.create({ files = { ["base.txt"] = { "base" } } })
+  vim.fn.writefile({ "new content" }, repository.path .. "/source.txt")
+  local original_directory = vim.fn.getcwd()
+  vim.opt.runtimepath:prepend(original_directory .. "/nvim")
+  MiniTest.finally(function() pcall(vim.fn.chdir, original_directory) end)
+  local started = host.start({ config = true })
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { provider = "mock" }, about_auto_generate = false })
+  local status = require("forge.status")
+  await_status_host(started.client)
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function()
+    local file = state.ready and state.replica.inventory.file[1]
+    local count = file and state.replica.file[file.id].count
+    return count and #count > 0
+  end, "new-file counts did not load")
+  local row = assert(buffer.find_row(state.replica.buffer, "source.txt new"))
+  local before_columns = count_columns(row)
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  keymap.feed("S")
+  wait_until(function()
+    return state.replica.inventory.file[1].section == "staged"
+      and buffer.find_row(state.replica.buffer, "source.txt +1 -0")
+  end, "new file did not move into Staged with its counts")
+  local staged_row = assert(buffer.find_row(state.replica.buffer, "source.txt +1 -0"))
+  MiniTest.expect.equality(count_columns(staged_row), before_columns)
 end
 
 -- requires-forge-host

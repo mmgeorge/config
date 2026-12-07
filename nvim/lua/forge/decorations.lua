@@ -164,8 +164,13 @@ vim.api.nvim_set_decoration_provider(namespace, {
       local header = session.source_entry[node.id]
       local model = header and header.kind == "file" and session.file[header.file]
       if model and model.count and #model.count > 0 and model.record.stats.state == "unknown" then
-        vim.api.nvim_buf_set_extmark(buffer, namespace, row, 0, {
-          virt_text = model.count, virt_text_pos = "eol", ephemeral = true,
+        local column = #header.text[1] + (location.display_indent or 0)
+        if model.record.untracked then
+          -- Counts replace the trailing new-file marker, just as in an exact heading.
+          column = column - #model.record.header[#model.record.header].text
+        end
+        vim.api.nvim_buf_set_extmark(buffer, namespace, row, column, {
+          virt_text = model.count, virt_text_pos = "overlay", ephemeral = true,
         })
       end
     end
