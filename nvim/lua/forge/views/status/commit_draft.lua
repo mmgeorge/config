@@ -48,7 +48,7 @@ function M.open(win, workspace, merge, files, submit)
     elseif code ~= "ENOENT" then error(failure) end
   end
   local footer = status_footer(files)
-  if #footer > 0 and merge then lines[#lines + 1] = "" end
+  if #footer > 0 then lines[#lines + 1] = "" end
   local message_end = #lines
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(buf, "forge://commit/" .. buf .. "/COMMIT_EDITMSG")

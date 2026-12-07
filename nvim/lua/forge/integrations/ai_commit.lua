@@ -279,7 +279,8 @@ function M.populate_commit_buffer_when_ready(buf, cwd, regenerate, comparison)
   local revision = (vim.b[buf].forge_ai_commit_revision or 0) + 1
   vim.b[buf].forge_ai_commit_revision = revision
   local changedtick = vim.api.nvim_buf_get_changedtick(buf)
-  local replace_end = 0
+  -- Reuse the empty subject when the template already provides a separator.
+  local replace_end = lines[2] == "" and 1 or 0
   if regenerate then
     replace_end = #lines
     for position, line in ipairs(lines) do

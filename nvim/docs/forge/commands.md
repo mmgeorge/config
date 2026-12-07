@@ -369,6 +369,7 @@ alive still trigger automatic regeneration.
 For a new commit, the editor copies the existing About draft or waits for its in-progress
 generation. It does not start another generation. About and the commit editor's first
 line show an animated `Generating with <model>` status, including thinking and speed.
+The commit editor shows the blank line above the file summary as soon as it opens.
 Failures and cancellation restore the previous subject. In the commit editor, `Ctrl-A` cancels the previous
 generation request before regenerating from staged changes, or from the latest commit
 when amending. Late results from the cancelled request cannot replace the new draft.

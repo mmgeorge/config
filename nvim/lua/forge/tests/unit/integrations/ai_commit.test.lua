@@ -70,8 +70,18 @@ T["ai_commit"] = function()
     vim.wait(250, function() return false end, 5)
     eq(#notices, 0, { fail_reason = "waiting for generation displayed a notification" })
     local finish_draft = take("generate", "status")
-    local buffer = buffer_support.scratch()
-    ai_commit.populate_commit_buffer_when_ready(buffer, cwd)
+    local function open_draft(submit)
+      require("forge.views.status.commit_draft").open(vim.api.nvim_get_current_win(), cwd, nil, {
+        { id = 1, generation = 1, section = "staged", change = "modified", path = "tracked.txt",
+          untracked = false, stats = { state = "unknown" }, header = {} },
+      }, submit)
+      return vim.api.nvim_get_current_buf()
+    end
+    local submitted
+    local buffer = open_draft(function(message) submitted = message end)
+    assert_progress(buffer)
+    local footer = { "", "# Changes to be committed:", "#\tmodified:   tracked.txt" }
+    eq(vim.list_slice(buffer_support.lines(buffer), 2), footer)
     eq(#requests, 0, { fail_reason = "pending draft performed validation or generation" })
     finish_draft({ state = "ready", message = "reused draft" })
     eq(#notices, 0, { fail_reason = "completed generation displayed a notification" })
@@ -79,7 +89,13 @@ T["ai_commit"] = function()
     vim.wait(250, function() return false end, 5)
     eq(#notices, completed_count, { fail_reason = "completed generation timer kept notifying" })
     eq(buffer_support.line(buffer, 1), "reused draft")
-    vim.api.nvim_buf_delete(buffer, { force = true })
+    eq(vim.list_slice(buffer_support.lines(buffer), 2), footer)
+    keymap.invoke("<C-c><C-c>")
+    eq(submitted, "reused draft")
+
+    buffer = open_draft(function() error("unexpected submit") end)
+    eq(buffer_support.lines(buffer), { "reused draft", unpack(footer) })
+    keymap.invoke("q")
 
     local source = { head = "fixture-head", file = { { id = 1, generation = 1, section = "staged" } } }
     local function open_context(document)
