@@ -550,7 +550,7 @@ fn heading_at(exchange: &crate::exchange::Exchange, now_ms: i64) -> Result<Strin
 }
 
 /// Render one exchange with every fold open, as a reader expanding the transcript sees it.
-fn expanded_text(exchange: &crate::exchange::Exchange) -> Result<String> {
+pub(super) fn expanded_text(exchange: &crate::exchange::Exchange) -> Result<String> {
     let mut expansion = std::collections::HashMap::new();
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     loop {

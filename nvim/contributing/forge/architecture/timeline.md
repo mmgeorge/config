@@ -485,6 +485,10 @@ pending delivery and preserves the collected check evidence.
 
 Provider compaction tied to a native turn appears in that exchange's Thinking
 section, even if the notification arrives after the turn settles.
+When an interrupt ends an in-turn compaction before confirmation, Forge
+records the cancellation and omits the unconfirmed row from the transcript.
+A later completion for the same compaction can still make the original row
+visible.
 
 A confirmed user steer opens a new conversation exchange when the provider reads
 it after a completed answer. For native steering, the input echo marks the read.

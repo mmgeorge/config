@@ -439,6 +439,32 @@ pub(crate) struct TerminalCompaction {
     pub completed_at_ms: i64,
 }
 
+impl TerminalCompaction {
+    /// Settle pending compaction with the turn and preserve whether it was interrupted.
+    pub(crate) fn settle(
+        &self,
+        compaction: &mut crate::provider::Compaction,
+        outcome: crate::turn::TurnOutcome,
+    ) {
+        use forge_provider_api::{
+            FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation,
+            ProviderPhase,
+        };
+
+        compaction.state = crate::provider::CompactionState::Unconfirmed;
+        compaction.completed_at_ms = Some(self.completed_at_ms);
+        if !compaction.manual && outcome == crate::turn::TurnOutcome::Interrupted {
+            compaction.result.error.get_or_insert_with(|| {
+                ProviderFailure::new(
+                    ProviderOperation::ThreadCompact,
+                    ProviderFailureKind::Cancelled,
+                )
+                .at_phase(ProviderPhase::Interruption, FailureDisposition::Uncertain)
+            });
+        }
+    }
+}
+
 /// Identify all steering rows and source links changed by one native user item.
 #[derive(Debug, Default)]
 pub(crate) struct NativeInputHistoryEdit {
@@ -2751,8 +2777,7 @@ impl Exchange {
             let ExchangeNode::Compaction { compaction, .. } = &mut self.node_list[position] else {
                 unreachable!("prepared compaction node kind");
             };
-            compaction.state = crate::provider::CompactionState::Unconfirmed;
-            compaction.completed_at_ms = Some(pending.completed_at_ms);
+            pending.settle(compaction, turn.completed.result().outcome());
         }
         for id in turn.streaming_message_ids() {
             self.refresh_message_entry(index, id);
@@ -4597,6 +4622,13 @@ impl Exchange {
                 false
             }
             ExchangeNode::ExchangeInput { prompt } => !self.input_waits_in_status(prompt),
+            ExchangeNode::Compaction { compaction, .. } => {
+                !(compaction.state == crate::provider::CompactionState::Unconfirmed
+                    && compaction.result.error.is_some_and(|error| {
+                        error.kind() == forge_provider_api::ProviderFailureKind::Cancelled
+                            && error.phase() == forge_provider_api::ProviderPhase::Interruption
+                    }))
+            }
             ExchangeNode::TurnContent {
                 item: crate::turn::TurnItem::Message { .. },
                 ..

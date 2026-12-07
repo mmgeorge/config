@@ -149,6 +149,8 @@ pub enum TestPromptStep {
     Checklist {
         update: crate::ProviderChecklistUpdate,
     },
+    /// Announce provider-initiated compaction within the scripted turn.
+    CompactionStarted { id: String },
     /// Run one native subagent the provider delegates to on its own, as Copilot runs a built-in
     /// subagent: the agent's start, one response message in the agent's own turn, then its
     /// completed finish.

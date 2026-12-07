@@ -2225,6 +2225,88 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     fixture.finish().await
 }
 
+/// Changing models interrupts native compaction and removes it from the transcript.
+#[tokio::test]
+async fn interrupted_native_compaction_leaves_no_transcript_row() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+
+    let fixture = MockOwnerFixture::start("model-during-compaction").await?;
+    let control = fixture.control()?;
+    let barrier = TestHoldId::new("during-native-compaction")?;
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![
+                        TestPromptStep::CompactionStarted {
+                            id: "native-compaction".into(),
+                        },
+                        TestPromptStep::Barrier {
+                            id: barrier.clone(),
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    fixture.submit("Keep working after changing models")?;
+    control
+        .dispatch(
+            &fixture.session,
+            MockResponseCommand::Wait {
+                id: barrier.as_str().into(),
+            },
+        )
+        .await?;
+    while !matches!(
+        fixture.controller.observer.snapshot()?.status,
+        crate::session::state_machine::SessionPhase::Compacting { .. }
+    ) {
+        tokio::task::yield_now().await;
+    }
+
+    let settings = super::super::native_settings::decode_command(&Request {
+        id: 1,
+        method: "session.configure".into(),
+        params: json!({"operation_id":"switch-during-compaction","model":"mock-alternate"}),
+    })?;
+    fixture
+        .controller
+        .exchange_owner
+        .execute_identified(settings, fixture.sink.clone())
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
+    let exchanges = fixture.exchanges()?;
+    let exchange = exchanges.first().context("the restart lost its exchange")?;
+    assert_eq!(exchange.turn.len(), 2);
+    let text = super::compaction::expanded_text(exchange)?;
+    assert!(!text.contains("Context compaction"), "{text}");
+    let cancelled = exchange
+        .compactions()
+        .next()
+        .context("compaction history was lost")?;
+    assert_eq!(cancelled.id, "native-compaction");
+    assert_eq!(
+        cancelled.state,
+        crate::provider::CompactionState::Unconfirmed
+    );
+    assert_eq!(
+        cancelled
+            .result
+            .error
+            .map(forge_provider_api::ProviderFailure::kind),
+        Some(forge_provider_api::ProviderFailureKind::Cancelled)
+    );
+    fixture.finish().await
+}
+
 /// A settings change waiting for a native interrupt cannot occupy the lane ahead of Stop.
 ///
 /// The provider never answers the interrupt, and the paused clock runs the Stop's interrupt

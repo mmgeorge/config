@@ -375,9 +375,7 @@ pub(super) fn settle_terminal_compactions(
          WHERE exchange_id=?1 AND node_id=?2 AND kind='compaction' AND related_thread=?3",
     )?;
     let mut update = connection.prepare_cached(
-        "UPDATE exchange_source_node SET payload=json_set(payload,
-            '$.compaction.state','unconfirmed','$.compaction.completed_at_ms',?3)
-         WHERE exchange_id=?1 AND node_id=?2",
+        "UPDATE exchange_source_node SET payload=?3 WHERE exchange_id=?1 AND node_id=?2",
     )?;
     for compaction in &terminal.compactions {
         let payload: String = current
@@ -385,16 +383,17 @@ pub(super) fn settle_terminal_compactions(
                 row.get(0)
             })
             .context("terminal compaction lost its durable source node")?;
-        let previous = decode_row(&compaction.node_id, &payload, &compaction.previous)?;
+        let mut previous = decode_row(&compaction.node_id, &payload, &compaction.previous)?;
         ensure!(
             previous.as_ref() == &compaction.previous,
             "terminal compaction changed its durable predecessor"
         );
-        let updated = update.execute(params![
-            exchange,
-            compaction.node_id,
-            compaction.completed_at_ms
-        ])?;
+        compaction.settle(&mut previous, terminal.turn.completed.result().outcome());
+        let row = ExchangeNode::Compaction {
+            id: compaction.node_id.clone(),
+            compaction: previous,
+        };
+        let updated = update.execute(params![exchange, row.id(), super::encode(&row)?])?;
         ensure!(
             updated == 1,
             "terminal compaction lost its durable source node"

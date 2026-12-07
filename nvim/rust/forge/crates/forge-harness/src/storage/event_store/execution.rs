@@ -288,8 +288,7 @@ fn commit_collection(
                 && expected.state == CompactionState::Running,
             "terminal compaction changed its retained predecessor"
         );
-        expected.state = CompactionState::Unconfirmed;
-        expected.completed_at_ms = Some(edit.completed_at_ms);
+        edit.settle(&mut expected, turn.completed.result().outcome());
         compaction::retain(
             connection,
             compaction::Scope {

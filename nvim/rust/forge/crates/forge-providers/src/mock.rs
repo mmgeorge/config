@@ -3410,6 +3410,24 @@ async fn run_prompt_inner(
                 })
                 .await?;
             }
+            TestPromptStep::CompactionStarted { id } => {
+                sink.send_wait(AdapterActivity::Thread {
+                    thread_id: turn.thread_id.clone(),
+                    event: ThreadEvent::CompactionUpdated {
+                        turn_id: Some(turn.turn_id.clone()),
+                        compaction: Box::new(Compaction {
+                            id,
+                            thread_id: turn.thread_id.as_str().to_owned(),
+                            state: CompactionState::Running,
+                            manual: false,
+                            started_at_ms: None,
+                            completed_at_ms: None,
+                            result: CompactionResult::default(),
+                        }),
+                    },
+                })
+                .await?;
+            }
             TestPromptStep::ToolCall { name, arguments } => {
                 let called = tokio::select! {
                     result = run_tool_call(&session, request, &sink, &turn, &name, arguments) => result.map(drop),
