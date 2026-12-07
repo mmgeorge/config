@@ -965,13 +965,14 @@ Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
 appear under **Inactive**. Searching keeps this section order. Both scopes hide
 sessions with no exchanges, inherited history, or pending prompts.
-The **Last Activity** column shows when the latest exchange closed. For a
+The **Activity** column shows when the latest exchange closed. For a
 session with no closed exchange, it shows when the session was created.
+Within each group, sessions with the most recent activity appear first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
-show a pin icon in the unlabeled column before **Last Activity** and appear first
+show a pin icon in the unlabeled column before **Activity** and appear first
 within their own section, including in search results. The **Active** and
-**Inactive** headings align with **Last Activity**.
+**Inactive** headings align with **Activity**.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
 **Select Session · Archived** in either scope. Press `A` in the archived view to
 unarchive a session. Archive membership only affects this picker.
@@ -1574,7 +1575,7 @@ line to open the picker. `/fast` and `/ultrafast` toggle supported speeds. These
 update the session's Ask settings. Comments become review feedback for the planner.
 Answers run in a forked session using the same provider and appear below their
 review questions without entering the main timeline. Answer sessions never appear in
-`/sessions` or **Resume session**, which list conversations newest created first.
+`/sessions` or **Resume session**.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,

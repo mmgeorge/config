@@ -354,8 +354,18 @@ async fn session_list_includes_a_session_new_created() -> Result<()> {
 }
 
 /// Stop a live session, preserve its paused queue, and require an explicit resume to reopen it.
-#[tokio::test]
-async fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {
+#[test]
+fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {
+    // Exercise provider cancellation on a worker with the same stack as the Forge host.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()?;
+    runtime.block_on(runtime.spawn(verify_session_stop()))?
+}
+
+async fn verify_session_stop() -> Result<()> {
     // Hold a provider turn while a second input waits in its queue.
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());

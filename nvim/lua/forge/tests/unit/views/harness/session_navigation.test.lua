@@ -179,6 +179,14 @@ T["stopped_session_releases_its_tab_and_keeps_its_draft_for_resume"] = function(
   eq(vim.api.nvim_get_current_buf() == composer, false)
   eq(vim.bo.buftype, "")
   eq(attachment.capture(composer), draft)
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.client"), "stopped_initial_session_id", function() return "stopped" end)
+  require("forge.views.harness").open()
+  wait_until(function() return stopped.presentation and stopped.presentation.ready end,
+    "opening Harness did not resume its stopped initial session", { errors = fixture.failures })
+  eq(stopped.runtime_epoch, "later-epoch")
+  eq(stopped.composer_buf, composer)
+  eq(attachment.capture(composer), draft)
   eq(fixture.refused_document_request, {})
   fixture.failures:assert_none()
 end

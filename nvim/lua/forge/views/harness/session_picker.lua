@@ -30,6 +30,12 @@ local stopping = {}
 ---@field close fun() Dismiss the picker when the selection is accepted.
 
 ---@param entry table
+---@return number
+local function last_activity_at_ms(entry)
+  return entry.last_activity_at_ms or entry.created_at_ms or 0
+end
+
+---@param entry table
 ---@param scope "repo"|"all"
 ---@param preview_only_reason? string
 ---@return table
@@ -45,10 +51,9 @@ local function option(entry, scope, preview_only_reason)
     label = label .. " (open, disconnected)"
   end
   if preview_only_reason then label = label .. " (preview only)" end
-  local mode = entry.approval_mode or "ask"
   local artifact_count = entry.artifact_count or 0
-  local last_activity = datetime.relative_ms(entry.last_activity_at_ms or entry.created_at_ms)
-  local columns = { entry.pinned and "" or "", last_activity, label, entry.provider or "", mode,
+  local last_activity = datetime.relative_ms(last_activity_at_ms(entry))
+  local columns = { entry.pinned and "" or "", last_activity, label, entry.provider or "",
     artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
   return {
@@ -353,7 +358,7 @@ build_spec = function(instance)
     for index, candidate in ipairs(option_list) do
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
-    local column_headers = { " ", "Last Activity", "Session", "Harness", "Mode", "Artifacts" }
+    local column_headers = { " ", "Activity", "Session", "Harness", "Artifacts" }
     if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
@@ -436,10 +441,18 @@ load_session_list = function(instance, refresh_only)
       end
       return
     end
-    instance.entry_list_by_scope[instance.scope] = vim.tbl_filter(function(entry)
+    local entry_list = vim.tbl_filter(function(entry)
       if entry.id == instance.leased_id then entry.active = true end
       return not instance.deleting[entry.id] and entry.has_conversation ~= false and instance.include(entry)
     end, result or {})
+    local index_by_entry = {}
+    for index, entry in ipairs(entry_list) do index_by_entry[entry] = index end
+    table.sort(entry_list, function(left, right)
+      local left_activity, right_activity = last_activity_at_ms(left), last_activity_at_ms(right)
+      if left_activity == right_activity then return index_by_entry[left] < index_by_entry[right] end
+      return left_activity > right_activity
+    end)
+    instance.entry_list_by_scope[instance.scope] = entry_list
     local window = instance.host.transcript_win
     local tab = window and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_tabpage(window)
     if refresh_only and tab and tab ~= vim.api.nvim_get_current_tabpage() then

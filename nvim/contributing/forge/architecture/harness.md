@@ -81,7 +81,7 @@ uses the session's creation time when there is no closure.
 The host stores session pin identities in user settings and includes pin
 membership in `session.list`. Pinning does not load the selected session or
 change its ownership. The picker orders pins within each active or inactive
-section rather than moving sessions between sections.
+section, then orders sessions within each group by descending activity time.
 
 Archive membership uses its own key in the same settings store. Both session
 list scopes return the membership flag. The session picker filters

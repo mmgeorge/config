@@ -1432,11 +1432,13 @@ impl SqliteStore {
             .into_iter()
             .map(|session| {
                 let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
-                    conversation_query.query_row(params![session.id, session.primary_agent_id], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?;
+                    conversation_query
+                        .query_row(params![session.id, session.primary_agent_id], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?;
                 Ok(ListedSession {
-                    last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(session.created_at_ms),
+                    last_activity_at_ms: last_exchange_closed_at_ms
+                        .unwrap_or(session.created_at_ms),
                     artifact_count: counts.get(&session.id).copied().unwrap_or(0),
                     has_conversation,
                     pinned: pins.contains(&session.id),
@@ -2647,7 +2649,12 @@ pub(crate) mod test {
             let listed: std::collections::BTreeMap<_, _> = store
                 .list_user_session(Some("D:/work"))?
                 .into_iter()
-                .map(|entry| (entry.session.id, (entry.has_conversation, entry.last_activity_at_ms)))
+                .map(|entry| {
+                    (
+                        entry.session.id,
+                        (entry.has_conversation, entry.last_activity_at_ms),
+                    )
+                })
                 .collect();
             assert_eq!(
                 listed,

@@ -160,6 +160,11 @@ function M.open(target_session_id)
     vim.api.nvim_set_current_win(state.composer_win)
     return
   end
+  local stopped_initial = not target_session_id and client.stopped_initial_session_id()
+  if stopped_initial and session.harness_by_id[stopped_initial] then
+    session_navigation.resume(stopped_initial, { open_mode = "tab" })
+    return
+  end
   -- A reopen can run before the previous tab's WinClosed cleanup.
   local detached, failure = require("forge.views.harness.workspace").detach(state)
   if not detached then

@@ -61,6 +61,20 @@ local function open_session_picker(current_session, entry_list)
   }
 end
 
+T["session_picker_orders_each_group_by_last_activity"] = function()
+  local fixture = open_session_picker({ id = "active" }, {
+    { id = "new", created_at_ms = 5, last_activity_at_ms = 10 },
+    { id = "fallback", created_at_ms = 4 },
+    { id = "same", created_at_ms = 4, last_activity_at_ms = 10 },
+    { id = "recent", created_at_ms = 3, last_activity_at_ms = 20 },
+    { id = "pinned", created_at_ms = 2, last_activity_at_ms = 8, pinned = true },
+    { id = "active", created_at_ms = 1, last_activity_at_ms = 6, active = true },
+  })
+
+  eq(vim.tbl_map(function(option) return option.id end, fixture.spec().page_list[1].option_list),
+    { "active", "pinned", "recent", "new", "same", "fallback" })
+end
+
 T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = function()
   local picker = require("forge.views.picker")
   local preview = require("forge.views.harness.session_preview")
@@ -347,20 +361,17 @@ T["session_picker"] = function()
   eq(vim.api.nvim_win_get_config(active_picker.win).title_pos, "left")
   eq(active_picker.spec.page_navigation, "tabs")
   eq(vim.tbl_map(function(page) return page.title end, active_picker.spec.page_list), { "Workspace", "All" })
-  eq(vim.trim(active_picker.spec.page_list[1].column_headers[1]), "")
-  eq(active_picker.spec.page_list[1].column_headers[2], "Last Activity")
-  eq(active_picker.spec.page_list[2].column_headers[2], "Last Activity")
-  eq(active_picker.spec.page_list[1].column_headers[6], "Artifacts")
-  eq(active_picker.spec.page_list[2].column_headers[6], "Artifacts")
+  eq(active_picker.spec.page_list[1].column_headers, { " ", "Activity", "Session", "Harness", "Artifacts" })
+  eq(active_picker.spec.page_list[2].column_headers, { " ", "Activity", "Session", "Harness", "Artifacts", "Workspace" })
   for _, page in ipairs(active_picker.spec.page_list) do
     eq(page.fixed_column, { index = 3, width_ratio = 0.4 })
   end
-  eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[1].option_list),
+  eq(vim.tbl_map(function(entry) return entry.columns[5] end, active_picker.spec.page_list[1].option_list),
     { "", "", "2" })
   local frame = require("forge.views.picker.layout").build(active_picker.spec.page_list[1], 1, 100)
   local activity_column, active_column, inactive_column
   for _, line in ipairs(frame.lines) do
-    activity_column = activity_column or line:find("Last Activity", 1, true)
+    activity_column = activity_column or line:find("Activity", 1, true)
     active_column = active_column or line:match("^%s*()Active$")
     inactive_column = inactive_column or line:match("^%s*()Inactive$")
   end
@@ -461,9 +472,8 @@ T["session_picker"] = function()
   active_picker = picker._state_for_test()
   eq(active_picker.state.page_index, 2)
   assert(buffer.line(active_picker.buf, 1):find("Workspace  [All]", 1, true))
-  eq(active_picker.spec.page_list[2].column_headers[7], "Workspace")
   eq(#active_picker.spec.page_list[2].option_list, 4)
-  eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[2].option_list),
+  eq(vim.tbl_map(function(entry) return entry.columns[5] end, active_picker.spec.page_list[2].option_list),
     { "", "", "", "2" })
   local function session_ids()
     return vim.tbl_map(function(entry) return entry.id end, active_picker.spec.page_list[2].option_list)

@@ -1285,6 +1285,12 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
   end, true)
 end
 
+---Get the stopped initial session that the next explicit Harness open will resume.
+---@return string?
+function M.stopped_initial_session_id()
+  return M._client and M._client.stopped_initial_session_id
+end
+
 --- Resolve isolated generation launch settings from the loaded provider registry.
 ---@param selection? ForgeBackgroundSelection
 ---@return ForgeTextGenerationConfig? generation
