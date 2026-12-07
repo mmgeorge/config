@@ -275,6 +275,13 @@ keep their own line-number settings when opened from Status or Harness.
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
 
+## Pull request editing
+
+In the PR overview and review buffers, press Backspace in Insert mode
+immediately after a completed `#` issue number or `@` mention to delete it in
+one edit. In Normal mode, `q` deletes the completion when the cursor is on its
+last character. Elsewhere, `q` closes the view.
+
 ## Pull request walkthrough
 
 A walkthrough is an ordered set of review comments that a Harness session writes for a

@@ -4,6 +4,7 @@ local editable = require("forge.editable")
 local input = require("forge.input")
 local effects = require("forge.effects")
 local log = require("forge.startup_log")
+local accepted_completion = require("forge.shared.accepted_completion")
 local runner_for_test
 local finish_close
 local dispatch_save
@@ -1612,6 +1613,7 @@ function M.open(options)
       local repo = repository.owner .. "/" .. repository.name
       local cache = require("github.repo_cache")
       if not repository.hostname or repository.hostname == cache.hostname() then
+        accepted_completion.attach(state.replica.buffer)
         cache.enable_user_completion(state.replica.buffer, repo)
         cache.ensure_metadata(state.directory, repo)
         local issues = require("github.issue_index")
@@ -1688,7 +1690,11 @@ function M.open(options)
       handler = {
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
-        close = function() M.close(state) end,
+        close = function()
+          if state.replica.status == "Applied" and not state.replica.applying and M.editable_region(state)
+            and accepted_completion.delete_at_cursor() then return end
+          M.close(state)
+        end,
         refresh = function() M.refresh(state) end,
         open = function() M.activate(state, "open") end,
         browse = function(visual)

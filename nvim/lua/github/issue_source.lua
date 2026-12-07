@@ -143,4 +143,14 @@ function source:get_completions(ctx, callback)
   end)
 end
 
+---@param context { bufnr: integer }
+---@param item { textEdit: ForgeCompletionEdit }
+---@param callback fun()
+---@param default_implementation fun()
+function source:execute(context, item, callback, default_implementation)
+  default_implementation()
+  require("forge.shared.accepted_completion").mark(context.bufnr, item.textEdit)
+  callback()
+end
+
 return source

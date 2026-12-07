@@ -1,14 +1,15 @@
 local M = {}
-local namespace = vim.api.nvim_create_namespace("ForgeHarnessAcceptedPath")
-local delete_path = "<Plug>(ForgeHarnessDeleteAcceptedPath)"
-local insert_delete_keys = vim.keycode("<C-g>u" .. delete_path .. "<C-g>u")
+local namespace = vim.api.nvim_create_namespace("ForgeAcceptedCompletion")
+local delete_completion = "<Plug>(ForgeDeleteAcceptedCompletion)"
+local insert_delete_keys = vim.keycode("<C-g>u" .. delete_completion .. "<C-g>u")
 local backspace = vim.keycode("<BS>")
 
----@alias ForgePathCompletionEdit { newText: string, range: { start: { line: integer, character: integer } } }
+---@alias ForgeCompletionEdit { newText: string, range: { start: { line: integer, character: integer } } }
 
 ---@param buffer integer
 ---@param normal boolean
-local function path_at_cursor(buffer, normal)
+local function completion_at_cursor(buffer, normal)
+  if not vim.bo[buffer].modifiable then return end
   local cursor = vim.api.nvim_win_get_cursor(0)
   local row, column = cursor[1] - 1, cursor[2]
   if normal then
@@ -26,37 +27,42 @@ local function path_at_cursor(buffer, normal)
     if not details.invalid and details.end_row == row and details.end_col == column
       and (first_row < row or first_column < column) then
       local line = vim.api.nvim_buf_get_lines(buffer, first_row, first_row + 1, true)[1]
-      if line:sub(first_column + 1, first_column + 1) == "@" then return mark end
+      local trigger = line:sub(first_column + 1, first_column + 1)
+      if trigger == "@" or trigger == "#" then return mark end
     end
   end
 end
 
-local function remove_path(buffer, normal)
-  local mark = path_at_cursor(buffer, normal)
-  if not mark then return end
+local function remove_completion(buffer, normal)
+  local mark = completion_at_cursor(buffer, normal)
+  if not mark then return false end
   local first_row, first_column, details = mark[2], mark[3], mark[4]
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_buf_set_text(buffer, first_row, first_column, details.end_row, details.end_col, {})
   vim.api.nvim_win_set_cursor(window, { first_row + 1, first_column })
+  return true
 end
 
----Delete the accepted path ending under the Normal-mode cursor.
+---Delete the accepted completion ending under the Normal-mode cursor.
+---@return boolean
 function M.delete_at_cursor()
-  remove_path(vim.api.nvim_get_current_buf(), true)
+  return remove_completion(vim.api.nvim_get_current_buf(), true)
 end
 
 ---@param buffer integer
 function M.attach(buffer)
-  vim.keymap.set("i", delete_path, function() remove_path(buffer, false) end, { buffer = buffer })
+  vim.b[buffer].forge_atomic_completion = true
+  vim.keymap.set("i", delete_completion, function() remove_completion(buffer, false) end, { buffer = buffer })
   vim.keymap.set("i", "<BS>", function()
-    return path_at_cursor(buffer, false) and insert_delete_keys or backspace
-  end, { buffer = buffer, expr = true, replace_keycodes = false, desc = "Delete an accepted @ path or Backspace" })
+    return completion_at_cursor(buffer, false) and insert_delete_keys or backspace
+  end, { buffer = buffer, expr = true, replace_keycodes = false, desc = "Delete an accepted completion or Backspace" })
 end
 
 ---Track the byte range installed by the completion's text edit.
 ---@param buffer integer
----@param edit ForgePathCompletionEdit
+---@param edit ForgeCompletionEdit
 function M.mark(buffer, edit)
+  if not vim.b[buffer].forge_atomic_completion then return end
   local first = edit.range.start
   local lines = vim.split(edit.newText, "\n", { plain = true })
   vim.api.nvim_buf_set_extmark(buffer, namespace, first.line, first.character, {

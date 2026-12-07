@@ -740,6 +740,7 @@ end
 
 T["editing"] = function()
   local adapter = require("forge.review_document")
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.text.service"), "initialize", function() end)
   dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
     ["markdown.preview"] = function(spec, reply)
       local params = spec.params
@@ -1058,6 +1059,39 @@ T["editing"] = function()
   eq(completion(6, "@al", users)[1].textEdit.newText, "@alice")
   local issues = require("github.issue_source").new()
   eq(completion(6, "#issue", issues)[1].textEdit.newText, "#42")
+  vim.opt.backspace = { "indent", "eol", "start" }
+  local function accept(source, query, expected)
+    local item = completion(6, query, source)[1]
+    local range = item.textEdit.range
+    local prefix = vim.api.nvim_get_current_line():sub(1, range.start.character)
+    local buffer_id = state.replica.buffer
+    local accepted = false
+    source:execute({ bufnr = buffer_id }, item, function() accepted = true end, function()
+      vim.api.nvim_buf_set_text(buffer_id, range.start.line, range.start.character,
+        range["end"].line, range["end"].character, { item.textEdit.newText })
+    end)
+    eq(accepted, true)
+    eq(vim.api.nvim_get_current_line(), prefix .. expected .. " ")
+    return prefix
+  end
+  for _, mode in ipairs({ "overview", "batched" }) do
+    state.mode = mode
+    state.bind_commands()
+    local prefix = accept(issues, "#issue", "#42")
+    cursor(6, #prefix + 3)
+    keys("i<BS><Esc>")
+    eq(vim.api.nvim_get_current_line(), prefix .. " ")
+    keys("u")
+    eq(vim.api.nvim_get_current_line(), prefix .. "#42 ")
+
+    prefix = accept(users, "@al", "@alice")
+    cursor(6, #prefix + 5)
+    keys("q")
+    eq(vim.api.nvim_get_current_line(), prefix .. " ")
+  end
+  local body_before_typing = vim.api.nvim_get_current_line()
+  keys("A#123<BS><Esc>")
+  eq(vim.api.nvim_get_current_line(), body_before_typing .. "#12")
   assert(warmed_users == 1 and warmed_issues == 1, "completion performed another remote refresh")
   assert(actions == 0 and vim.deep_equal(errors, { "injected save rejection", "Review save was rejected",
     "injected observation failure. Press gR to retry recovery. Your edits are retained.",
@@ -1079,6 +1113,8 @@ T["editing"] = function()
     ("https://%s/owner/repo/pull/7"):format(cache.hostname()),
   })
   eq(actions, 0)
+  keys("q")
+  eq(vim.api.nvim_get_current_buf() == state.replica.buffer, false)
   vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
 end
 

@@ -158,12 +158,13 @@ draft saves settle before a new recall starts. Replies apply only while the same
 session owner, composer buffer, and browsing action still hold their authority.
 Each submitted prompt retains its original text and attachment placements for recall.
 
-The completion source marks each accepted `@` path's inserted range with a
-buffer extmark. Insert-mode Backspace uses that range from immediately after
-the path. The composer also exposes an optional Normal-mode command that uses
-the same range when the cursor is on the path's final character. The composer
-installs Backspace before the filetype event so text correction can wrap the
-mapping and delegate to it.
+Completion sources mark the inserted byte range of each accepted Harness `@`
+path or PR `#` issue and `@` mention with a buffer extmark. Insert-mode
+Backspace deletes that range in one edit when the cursor is immediately after
+it. The Harness composer's optional Normal-mode deletion command and the PR
+view's Close binding both act on the range when the cursor is on its final
+character. Each view installs Backspace before text correction attaches so
+text correction can wrap the mapping and delegate to it.
 
 `forge/editable.lua` owns region anchors and locally pending text. Native `on_bytes` validates the change, shifts later anchors, records the field, and suspends generated text synchronously, but it never sends an edit request.
 
