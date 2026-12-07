@@ -584,7 +584,11 @@ impl BrokerObserver {
         let questions = self.questions.snapshot()?;
         let check_snapshot = self.check_runner.snapshot()?;
         let mut check_history = check_snapshot.history;
-        let active_check_run = check_snapshot.active_run;
+        let checks = check_snapshot.status;
+        let active_check_run = checks
+            .as_ref()
+            .and_then(crate::checks::CheckStatus::first_running)
+            .map(|run| run.run_id.clone());
         let mut interaction = Vec::new();
         if opening.is_none() {
             if indexed {
@@ -813,11 +817,7 @@ impl BrokerObserver {
                 approval.push(candidate);
             }
         }
-        let checks = active_check_run
-            .as_ref()
-            .and_then(|id| check_history.iter().find(|run| &run.id == id))
-            .and_then(crate::checks::CheckActivity::from_run);
-        let checks_running = checks.is_some();
+        let checks_running = active_check_run.is_some();
         let timeline = if include_timeline {
             if indexed {
                 // Indexed history pages project checks outside the exchanges retained here.

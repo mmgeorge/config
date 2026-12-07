@@ -1197,9 +1197,19 @@ impl SessionPresentation {
     pub(crate) fn update_checks(
         &mut self,
         run: &crate::checks::CheckRun,
-        activity: Option<crate::checks::CheckActivity>,
+        activity: Option<crate::checks::CheckStatus>,
     ) -> Result<TimelinePatch> {
         let patch = self.timeline.update_checks(run, activity)?;
+        self.project_patch(&patch);
+        Ok(patch)
+    }
+
+    /// Apply the admission queue's latest view alongside running checks.
+    pub(crate) fn update_check_queue(
+        &mut self,
+        activity: Option<crate::checks::CheckStatus>,
+    ) -> Result<TimelinePatch> {
+        let patch = self.timeline.update_check_queue(activity)?;
         self.project_patch(&patch);
         Ok(patch)
     }
@@ -1208,7 +1218,7 @@ impl SessionPresentation {
         &mut self,
         store: &SqliteStore,
         run: &crate::checks::CheckRun,
-        activity: Option<crate::checks::CheckActivity>,
+        activity: Option<crate::checks::CheckStatus>,
     ) -> Result<TimelinePatch> {
         let Some(id) = run.owner.exchange_id() else {
             return self.update_checks(run, activity);
@@ -2110,19 +2120,7 @@ impl SessionPresentation {
         let mut display = super::identity::DisplayRegistry::default();
         let live = self.timeline.recent_response_exchanges(None);
         let unsettled = if history.is_some() {
-            let unsettled = indexed_response_window(
-                live,
-                projected.iter().rev().filter_map(|projection| {
-                    let id = projection.entry.id.as_str();
-                    response_exchange(projection).map(|response| (id, response))
-                }),
-            );
-            for projection in &mut projected {
-                if !unsettled.contains(&projection.entry.id) {
-                    settle_responses(projection);
-                }
-            }
-            unsettled
+            settle_indexed_responses(&mut projected, live)
         } else {
             live
         };
@@ -3077,6 +3075,43 @@ fn settle_responses(projected: &mut ProjectedEntry) {
     for block in &mut projected.entry.block {
         super::message::settle(block);
     }
+}
+
+fn settle_indexed_responses(projected: &mut [ProjectedEntry], live: Vec<String>) -> Vec<String> {
+    let unsettled = indexed_response_window(
+        live,
+        projected.iter().rev().filter_map(|projection| {
+            let id = projection.entry.id.as_str();
+            response_exchange(projection).map(|response| (id, response))
+        }),
+    );
+    for projection in projected {
+        if !unsettled.contains(&projection.entry.id) {
+            settle_responses(projection);
+        }
+    }
+    unsettled
+}
+
+/// Create a read-only snapshot through the live transcript's section projection.
+pub(crate) fn preview_snapshot(
+    session_id: &str,
+    mut projected: Vec<ProjectedEntry>,
+) -> Result<BufferSnapshot> {
+    settle_indexed_responses(&mut projected, Vec::new());
+    let document = DocumentId("session-preview".into());
+    let mut source = TranscriptDocument::initialize(
+        document.clone(),
+        session_id.to_owned(),
+        0,
+        projected
+            .into_iter()
+            .map(|projection| projection.entry)
+            .collect(),
+    )?;
+    super::sections::SectionProjection::new(&mut source, document)?
+        .document
+        .snapshot()
 }
 
 /// Select the newest exchange before checking its metrics, so older speeds cannot leak forward.
@@ -10956,17 +10991,20 @@ mod tests {
             status: crate::session::state_machine::SessionPhase::Idle,
             status_thoughts: false,
             agents: Vec::new(),
-            checks: Some(CheckActivity {
-                run_id: "run".into(),
-                duration_ms: 400,
-                started_at_ms: Some(500),
-                completed_count: 1,
-                total_count: 2,
-                command_list: vec![
-                    command("Type check", CheckState::Passed, 0, Some(400)),
-                    command("ESLint", CheckState::Running, 500, None),
-                ],
-            }),
+            checks: Some(
+                CheckActivity {
+                    run_id: "run".into(),
+                    duration_ms: 400,
+                    started_at_ms: Some(500),
+                    completed_count: 1,
+                    total_count: 2,
+                    command_list: vec![
+                        command("Type check", CheckState::Passed, 0, Some(400)),
+                        command("ESLint", CheckState::Running, 500, None),
+                    ],
+                }
+                .into(),
+            ),
         }])?;
         let document = DocumentId("check-labels".into());
         owner.open(
@@ -11064,7 +11102,10 @@ mod tests {
             "workspace_identity":null, "workspace_digest":{}, "commands":[]
         }))?;
         clock.0.store(1_000, std::sync::atomic::Ordering::Relaxed);
-        owner.update_checks(&run, crate::checks::CheckActivity::from_run(&run))?;
+        owner.update_checks(
+            &run,
+            crate::checks::CheckActivity::from_run(&run).map(Into::into),
+        )?;
         let mut headings = Vec::new();
         for now_ms in [1_000, 2_000, 4_500] {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
@@ -11157,7 +11198,10 @@ mod tests {
             "workspace_identity":null, "workspace_digest":{},
             "commands":[command("typecheck"), command("lint")]
         }))?;
-        owner.update_checks(&run, crate::checks::CheckActivity::from_run(&run))?;
+        owner.update_checks(
+            &run,
+            crate::checks::CheckActivity::from_run(&run).map(Into::into),
+        )?;
         let checking = status_rows(&mut owner)?;
         assert!(
             checking[0] == "Working · 0s · 0/2 checks finished" && checking.len() == 3,

@@ -333,6 +333,7 @@ impl ExchangeDriver {
             check_runs,
             check_scope,
             pending_check_tools,
+            tool_check_sink,
             ..
         } = state;
         // Revalidate tool candidates after this update's command has closed any collection gate.
@@ -401,6 +402,13 @@ impl ExchangeDriver {
                     }
                 }
             }
+        }
+        if let Err(error) = check_runs.publish_queue(pending_check_tools, tool_check_sink) {
+            trace.record(
+                session_id,
+                "exchange.check.queue_publication_failed",
+                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+            );
         }
     }
 }

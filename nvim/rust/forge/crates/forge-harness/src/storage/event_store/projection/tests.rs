@@ -596,7 +596,7 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
 
     let width = WidthProfile::default();
     let preview = store
-        .indexed_session_preview("source", 8, &width)?
+        .indexed_session_preview("source", &width)?
         .context("opening preview is missing")?;
     let opening_prompt = preview
         .entries
@@ -1505,7 +1505,7 @@ fn indexed_restarted_turns_keep_the_prompt_and_activity_without_restart_rows() -
     let width = WidthProfile::default();
     for session_id in ["before-start", "after-start"] {
         let page = reopened
-            .indexed_session_preview(session_id, 8, &width)?
+            .indexed_session_preview(session_id, &width)?
             .context("indexed fork preview is unavailable")?;
         let [origin] = page.entries.as_slice() else {
             panic!("fork preview contains inherited exchanges");
@@ -1520,7 +1520,7 @@ fn indexed_restarted_turns_keep_the_prompt_and_activity_without_restart_rows() -
         );
     }
     let local = reopened
-        .indexed_session_preview("session", 8, &width)?
+        .indexed_session_preview("session", &width)?
         .context("indexed local preview is unavailable")?;
     let [entry] = local.entries.as_slice() else {
         panic!("expected local exchange");

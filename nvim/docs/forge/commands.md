@@ -962,9 +962,9 @@ current tab and closes its former tab; the session you left stays under **Active
 The transcript area previews the highlighted session in a layer drawn over the transcript,
 below its winbar. You can preview saved timelines before opening a session, including
 from **Select other session** when another editor owns the session. Hovering does not
-resume the highlighted session or switch providers. The preview shows the latest saved rows with
-their timeline and Markdown highlights. A session without exchanges says so. The live transcript replaces the
-preview when you choose the session. The preview ends at the session's latest exchange, on the last row above
+resume the highlighted session or switch providers. The preview uses the same collapsed history,
+gutter guides, and Markdown styling as the live transcript. A session without exchanges says so. The live transcript replaces the
+preview when you choose the session. One blank row separates the session's latest exchange from
 the picker. Highlighting the current session removes the preview and shows its own
 transcript, and closing the picker leaves that transcript exactly as it was, including its
 scroll position and expanded sections. A session that no editor owns, such as

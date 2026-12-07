@@ -19,15 +19,6 @@ local exchange_preview_namespace = vim.api.nvim_create_namespace("forge.harness.
 -- retained patch history, but nobody watches it, so it synchronizes once a second and leaves the
 -- main loop to the session on screen. Entering its tab page synchronizes it at once.
 local hidden_refresh_interval_ns = 1e9
-local transcript_options = {
-  margin = 0,
-  scrolloff = 3,
-  fold_markers = true,
-  conceal = { level = 3, cursor = "nvic" },
-  columns = { signcolumn = "yes:1", statuscolumn = "%s" },
-  wrapping = layout.transcript_wrapping,
-}
-
 function M.open(options, callback)
   local startup = options.startup_trace
   if startup then startup.mark("document.open.begin") end
@@ -227,7 +218,7 @@ function M.open(options, callback)
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= owner.transcript.buffer then return nil end
     local view = owner.views[window]
     if view then return view end
-    view = input.open(owner.transcript, window, transcript_options)
+    view = layout.open_transcript_view(owner.transcript, window)
     owner.views[window] = view
     request({ operation = "open_view", document = identity, view = view.id,
       width = require("forge.width").capture(window) }, function(_, failure)
@@ -342,7 +333,7 @@ function M.open(options, callback)
   end
   owner.selection = require("forge.document_commands").attach_selection(owner.transcript, { normalize = false })
   owner.transcript.fold_loading = {}
-  owner.view = input.open(owner.transcript, options.transcript_window, transcript_options)
+  owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window)
   owner.views[options.transcript_window] = owner.view
   request({ operation = "open", document = identity, view = owner.view.id,
     width = require("forge.width").capture(options.transcript_window) }, function(opened, failure)

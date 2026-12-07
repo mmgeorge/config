@@ -92,8 +92,8 @@ pub struct CheckSupervisor {
 pub(crate) struct CheckSnapshot {
     /// Complete retained run history in start order.
     pub history: Vec<CheckRun>,
-    /// Run that still owns process execution.
-    pub active_run: Option<String>,
+    /// Running and queued checks captured together for live presentation.
+    pub status: Option<super::CheckStatus>,
     /// Presentation revision corresponding to this check state.
     pub revision: u64,
 }
@@ -103,6 +103,7 @@ struct CheckStateStore {
     records: BTreeMap<String, Arc<CheckRun>>,
     evidence: BTreeMap<Option<String>, TaskEvidenceHistory>,
     active: BTreeMap<String, ActiveCheck>,
+    queued: Vec<super::CheckActivity>,
     task: BTreeMap<String, tokio::task::JoinHandle<()>>,
     notified: std::collections::BTreeSet<String>,
 }
@@ -121,13 +122,29 @@ struct ActiveCheck {
 }
 
 impl CheckStateStore {
-    /// Keep the timeline on one visible run until that run exits or is retired.
-    fn visible_run(&self) -> Option<&CheckRun> {
-        self.active
+    fn check_status(&self) -> Option<super::CheckStatus> {
+        let mut active: Vec<_> = self
+            .active
             .iter()
             .filter(|(_, active)| !active.retired)
             .filter_map(|(id, _)| self.records.get(id).map(Arc::as_ref))
-            .min_by_key(|run| (run.started_at_ms, &run.id))
+            .collect();
+        active.sort_unstable_by(|left, right| {
+            (left.started_at_ms, &left.id).cmp(&(right.started_at_ms, &right.id))
+        });
+        let running: Vec<_> = active
+            .into_iter()
+            .filter_map(super::CheckActivity::from_run)
+            .collect();
+        // Admission may publish progress before the owner publishes its shorter queue.
+        let queued: Vec<_> = self
+            .queued
+            .iter()
+            .filter(|run| !self.records.contains_key(&run.run_id))
+            .cloned()
+            .collect();
+        (!running.is_empty() || !queued.is_empty())
+            .then_some(super::CheckStatus { running, queued })
     }
 
     fn record(&mut self, run: Arc<CheckRun>) {
@@ -577,7 +594,7 @@ impl CheckSupervisor {
             .revision();
         Ok(CheckSnapshot {
             history,
-            active_run: state.visible_run().map(|run| run.id.clone()),
+            status: state.check_status(),
             revision,
         })
     }
@@ -694,6 +711,7 @@ impl CheckSupervisor {
             active.retired = true;
             active.cancellation.cancel();
         }
+        state.queued.clear();
         Ok(())
     }
 
@@ -2762,7 +2780,7 @@ impl CheckSupervisor {
         if run.state != CheckState::Running {
             state.active.remove(&run.id);
         }
-        let activity = super::CheckActivity::from_run(state.visible_run().unwrap_or(run));
+        let activity = state.check_status();
         let store = (run.state != CheckState::Running
             && run.owner.exchange_id().is_some()
             && crate::storage::state::database(&self.data_root).exists())
@@ -2790,13 +2808,7 @@ impl CheckSupervisor {
             .cloned();
         drop(state);
         self.changed.notify_waiters();
-        if !patch.is_empty()
-            && let Some(sink) = sink
-        {
-            self.notification
-                .get_or_init(|| CheckNotification::new(self.trace.clone(), self.session_id.clone()))
-                .publish(sink, patch);
-        }
+        self.publish_progress(sink, patch);
         if let (Some(error), Some(sink)) = (error, sink) {
             self.notification
                 .get_or_init(|| CheckNotification::new(self.trace.clone(), self.session_id.clone()))
@@ -2809,6 +2821,41 @@ impl CheckSupervisor {
                 );
         }
         Ok(())
+    }
+
+    /// Project the owner's waiting selections under the same lock as running checks.
+    pub(super) fn update_queue(
+        &self,
+        queued: Vec<super::CheckActivity>,
+        sink: &SessionUpdateSink,
+    ) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+        state.queued = queued;
+        let patch = self
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .update_check_queue(state.check_status())?;
+        drop(state);
+        self.publish_progress(Some(sink), patch);
+        Ok(())
+    }
+
+    fn publish_progress(
+        &self,
+        sink: Option<&SessionUpdateSink>,
+        patch: crate::timeline::stream::TimelinePatch,
+    ) {
+        if !patch.is_empty()
+            && let Some(sink) = sink
+        {
+            self.notification
+                .get_or_init(|| CheckNotification::new(self.trace.clone(), self.session_id.clone()))
+                .publish(sink, patch);
+        }
     }
 
     /// Install the session owner's internal check route exactly once.
@@ -3083,6 +3130,58 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_status_promotes_a_queued_run_without_duplicating_its_row() -> Result<()> {
+        let mut state = CheckStateStore::default();
+        let start = |state: &mut CheckStateStore, id: &str, started_at_ms: i64| -> Result<()> {
+            let run: CheckRun = serde_json::from_value(serde_json::json!({
+                "id":id, "owner":{"kind":"session","session_id":"session"}, "revision":0,
+                "shell":"system", "workspace":".", "environment_digest":"test",
+                "started_at_ms":started_at_ms, "state":"running",
+                "progress":crate::plan::execution::SemanticProgress::default(),
+                "workspace_digest":{}, "commands":[]
+            }))?;
+            state.record(Arc::new(run));
+            state.active.insert(
+                id.into(),
+                ActiveCheck {
+                    cancellation: Arc::new(CheckCancellation {
+                        requested: Arc::new(AtomicBool::new(false)),
+                        changed: Default::default(),
+                    }),
+                    retired: false,
+                },
+            );
+            Ok(())
+        };
+        start(&mut state, "a-newer-run", 2)?;
+        start(&mut state, "z-older-run", 1)?;
+        state.queued.push(super::super::CheckActivity {
+            run_id: "fix".into(),
+            duration_ms: 0,
+            started_at_ms: None,
+            completed_count: 0,
+            total_count: 1,
+            command_list: Vec::new(),
+        });
+        let status = state.check_status().unwrap();
+        assert_eq!(
+            status
+                .running
+                .iter()
+                .map(|run| run.run_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z-older-run", "a-newer-run"]
+        );
+        assert_eq!(status.queued[0].run_id, "fix");
+        start(&mut state, "fix", 3)?;
+        let status = state.check_status().unwrap();
+        assert!(status.queued.is_empty());
+        assert_eq!(status.running[2].run_id, "fix");
+        assert_eq!(status.running.len(), 3);
+        Ok(())
+    }
 
     #[test]
     fn evidence_history_keeps_task_and_definition_order_across_record_replacement() -> Result<()> {

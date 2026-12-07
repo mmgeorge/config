@@ -264,6 +264,7 @@ enum CheckToolReceiptState {
 
 /// Retain process collection independently of a dropped tool response receiver.
 pub(crate) struct CheckOwnerRuns {
+    published_queue: Vec<String>,
     runner: Arc<CheckSupervisor>,
     scopes: HashMap<String, (InvocationScope, CheckPurpose)>,
     admitted: HashMap<(InvocationScope, ToolCallId), (Vec<u8>, String)>,
@@ -558,11 +559,33 @@ impl CheckOwnerRuns {
     /// Create process ownership for one session's check supervisor.
     pub(crate) fn new(runner: Arc<CheckSupervisor>) -> Self {
         Self {
+            published_queue: Vec::new(),
             runner,
             scopes: HashMap::new(),
             admitted: HashMap::new(),
             workers: tokio::task::JoinSet::new(),
         }
+    }
+
+    /// Publish only changes to the owner's waiting check selections.
+    pub(crate) fn publish_queue(
+        &mut self,
+        pending: &VecDeque<PendingCheckTool>,
+        sink: &SessionUpdateSink,
+    ) -> anyhow::Result<()> {
+        let queued = pending.iter().filter_map(|request| match request {
+            PendingCheckTool::Run(request) if !*request.cancelled.borrow() => Some(&request.run),
+            _ => None,
+        });
+        if queued.clone().map(|run| &run.id).eq(&self.published_queue) {
+            return Ok(());
+        }
+        self.runner.update_queue(
+            queued.clone().map(super::CheckActivity::queued).collect(),
+            sink,
+        )?;
+        self.published_queue = queued.map(|run| run.id.clone()).collect();
+        Ok(())
     }
 
     /// Launch only after the owner has authenticated scope and revalidated its current resource gate.

@@ -1,13 +1,14 @@
 use serde::Serialize;
 
 use super::explicit::{CaseAddress, Selector};
+use super::model::{CheckCommand, CommandCheck, PreparedCheckRun};
 use super::{CheckRun, CheckState};
 use crate::buffer::check_display::FILE_LABEL;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-/// Active check progress independent of the provider or plan phase.
+/// Progress of one check run with its selected command rows.
 pub struct CheckActivity {
-    /// Durable run whose progress is currently visible.
+    /// Identity assigned to this run during preparation.
     pub run_id: String,
     /// Run time already elapsed when the run was suspended; zero while it advances.
     pub duration_ms: u64,
@@ -26,20 +27,6 @@ impl CheckActivity {
     pub(crate) fn from_run(run: &CheckRun) -> Option<Self> {
         if run.state != CheckState::Running {
             return None;
-        }
-        let mut selected = std::collections::BTreeMap::new();
-        for command in run.commands.iter().filter(|command| command.selected) {
-            let id = command
-                .context
-                .as_ref()
-                .map_or(command.id.as_str(), |context| {
-                    context.definition_id.as_str()
-                });
-            let completed = !matches!(command.state, CheckState::Pending | CheckState::Running);
-            selected
-                .entry(id)
-                .and_modify(|finished| *finished &= completed)
-                .or_insert(completed);
         }
         // The run is one execution interval from its start: discovery, scans, and the gaps
         // between commands are check work, so the timer never restarts when a command starts.
@@ -62,12 +49,65 @@ impl CheckActivity {
         } else {
             (0, Some(run.started_at_ms))
         };
-        let command_list = run
-            .commands
-            .iter()
-            .filter(|command| command.selected)
-            .map(|command| CheckCommandActivity {
-                title: command.context.as_ref().map_or_else(
+        let (completed_count, total_count, command_list) =
+            command_activity(&run.commands, Option::as_ref);
+        Some(Self {
+            run_id: run.id.clone(),
+            duration_ms,
+            started_at_ms,
+            completed_count,
+            total_count,
+            command_list,
+        })
+    }
+
+    /// Display the frozen selection before an owner can start it.
+    pub(crate) fn queued(run: &PreparedCheckRun) -> Self {
+        let (_, total_count, mut command_list) = command_activity(&run.commands, Some);
+        for command in &mut command_list {
+            command.state = CheckState::Pending;
+            command.started_at_ms = None;
+            command.completed_at_ms = None;
+        }
+        Self {
+            run_id: run.id.clone(),
+            duration_ms: 0,
+            started_at_ms: None,
+            completed_count: 0,
+            total_count,
+            command_list,
+        }
+    }
+
+    /// Advance the current execution interval while retaining accumulated work.
+    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> u64 {
+        self.duration_ms.saturating_add(
+            self.started_at_ms
+                .map_or(0, |started| now_ms.saturating_sub(started).max(0) as u64),
+        )
+    }
+}
+
+fn command_activity<'command, Context: 'command>(
+    commands: &'command [CommandCheck<Context>],
+    context: impl Fn(&'command Context) -> Option<&'command CheckCommand>,
+) -> (usize, usize, Vec<CheckCommandActivity>) {
+    let mut selected = std::collections::BTreeMap::new();
+    let command_list = commands
+        .iter()
+        .filter(|command| command.selected)
+        .map(|command| {
+            let context = context(&command.context);
+            let id = context.map_or(command.id.as_str(), |context| {
+                context.definition_id.as_str()
+            });
+            let completed = !matches!(command.state, CheckState::Pending | CheckState::Running);
+            selected
+                .entry(id)
+                .and_modify(|finished| *finished &= completed)
+                .or_insert(completed);
+            CheckCommandActivity {
+                title: context.map_or_else(
                     || {
                         crate::permissions::command::display_command(
                             &command.command,
@@ -94,14 +134,14 @@ impl CheckActivity {
                         _ => context.label(),
                     },
                 ),
-                selection: command.context.as_ref().and_then(|context| {
+                selection: context.and_then(|context| {
                     let super::CheckSelection::Tests { tests } = &context.selection else {
                         return None;
                     };
                     let count = tests.ids.len();
                     (count > 1).then(|| format!("{count} tests selected"))
                 }),
-                file: command.context.as_ref().and_then(|context| {
+                file: context.and_then(|context| {
                     if let super::CheckSelection::Explicit { invocation } = &context.selection
                         && let Selector::File { path } = &invocation.select
                     {
@@ -118,24 +158,78 @@ impl CheckActivity {
                     .error
                     .clone()
                     .or_else(|| super::output::latest_line(&command.preview)),
-            })
-            .collect();
-        Some(Self {
-            run_id: run.id.clone(),
-            duration_ms,
-            started_at_ms,
-            completed_count: selected.values().filter(|completed| **completed).count(),
-            total_count: selected.len(),
-            command_list,
+            }
         })
+        .collect();
+    (
+        selected.values().filter(|completed| **completed).count(),
+        selected.len(),
+        command_list,
+    )
+}
+
+/// Check rows visible for the session, in execution order followed by admission order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CheckStatus {
+    /// Active runs in start order.
+    pub(crate) running: Vec<CheckActivity>,
+    /// Requests waiting for admission in arrival order.
+    pub(crate) queued: Vec<CheckActivity>,
+}
+
+impl CheckStatus {
+    /// Read the oldest active run, the clock and identity exposed by existing session controls.
+    pub(crate) fn first_running(&self) -> Option<&CheckActivity> {
+        self.running.first()
     }
 
-    /// Advance the current execution interval while retaining accumulated work.
-    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> u64 {
-        self.duration_ms.saturating_add(
-            self.started_at_ms
-                .map_or(0, |started| now_ms.saturating_sub(started).max(0) as u64),
-        )
+    /// Iterate selected command rows in their display order.
+    pub(crate) fn commands(&self) -> impl Iterator<Item = &CheckCommandActivity> {
+        self.running
+            .iter()
+            .chain(&self.queued)
+            .flat_map(|run| &run.command_list)
+    }
+
+    /// Count finished and selected checks across the visible runs.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        self.running
+            .iter()
+            .chain(&self.queued)
+            .fold((0, 0), |(finished, total), run| {
+                (finished + run.completed_count, total + run.total_count)
+            })
+    }
+
+    /// Preserve each run's last command during the handoff to its next command.
+    pub(crate) fn retain_progress(&mut self, previous: &Self) {
+        for run in &mut self.running {
+            if (run.command_list.is_empty()
+                || run
+                    .command_list
+                    .iter()
+                    .any(|command| command.state == CheckState::Pending)
+                    && !run
+                        .command_list
+                        .iter()
+                        .any(|command| command.state == CheckState::Running))
+                && let Some(previous) = previous
+                    .running
+                    .iter()
+                    .find(|previous| previous.run_id == run.run_id)
+            {
+                run.clone_from(previous);
+            }
+        }
+    }
+}
+
+impl From<CheckActivity> for CheckStatus {
+    fn from(run: CheckActivity) -> Self {
+        Self {
+            running: vec![run],
+            queued: Vec::new(),
+        }
     }
 }
 

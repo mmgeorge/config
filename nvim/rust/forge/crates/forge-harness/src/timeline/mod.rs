@@ -124,7 +124,7 @@ pub enum TimelineEntry {
         /// Unfinished managed child exchanges across the root session, independent of its phase.
         agents: Vec<StatusAgent>,
         /// Active checks independent of the main workflow phase.
-        checks: Option<crate::checks::CheckActivity>,
+        checks: Option<crate::checks::CheckStatus>,
     },
 }
 

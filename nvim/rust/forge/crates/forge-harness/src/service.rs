@@ -942,18 +942,18 @@ impl HarnessService {
         }
         if method == RuntimeMethod::SessionPreview {
             let root = PathBuf::from(&registry.initialize.data_root);
-            let target = request.params["session_id"]
-                .as_str()
-                .context("session_id is required")?
-                .to_owned();
+            let preview: crate::broker::SessionPreviewRequest =
+                serde_json::from_value(request.params)?;
             let result = self
                 .repositories
                 .reads
-                .submit_wait(root.as_os_str().len() + target.len(), move |cancellation| {
-                    cancellation.check()?;
-                    let preview = crate::broker::SessionPreview::read(&root, &target)?;
-                    Ok(serde_json::to_value(preview)?)
-                })
+                .submit_wait(
+                    root.as_os_str().len() + preview.session_id.len(),
+                    move |cancellation| {
+                        cancellation.check()?;
+                        Ok(serde_json::to_value(preview.read(&root)?)?)
+                    },
+                )
                 .await?
                 .finish()
                 .await?;

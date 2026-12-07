@@ -86,10 +86,11 @@ worktree in `settings.db`. It does not edit `.forge/checks.json` or require
 runs continue unchanged. Legacy `ignore` fields in check definitions have
 no effect.
 
-The status area shows the check name and its selector, including `all` for a
-full run and `case · N` for N selected cases. Elapsed time follows that label,
-before the outcome or progress details. The spinner marks running checks. During Nextest's build
-phase, the progress detail shows `Building` and the latest built package name.
+The status area shows all running checks in the session, followed by checks
+waiting to start. Each row shows the check name and selector, including `all`
+for a full run and `case · N` for N selected cases. Running checks have a spinner
+and elapsed time. Waiting checks show `· queued`. During Nextest's build phase,
+the progress detail shows `Building` and the latest built package name.
 
 File selectors show an indented path bullet below the check in live status. Both status and plan review show the full path when it fits. On narrower views, `…/` marks omitted leading directories so the filename and as many parent directories as possible stay visible. This does not change the path used for execution.
 

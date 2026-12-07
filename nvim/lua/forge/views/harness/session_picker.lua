@@ -62,22 +62,27 @@ end
 ---removes the preview instead of drawing a copy of that transcript over it.
 ---@param instance table
 ---@param entry? table
----@param visible_height? integer Rows of the transcript window that the picker leaves uncovered.
+---@param visible_height? integer Host rows above the picker, including the transcript winbar.
 local function request_preview(instance, entry, visible_height)
-  instance.preview_height = visible_height
+  local window = instance.host.transcript_win
+  local valid_window = window and vim.api.nvim_win_is_valid(window)
+  local winbar_height = valid_window and vim.wo[window].winbar ~= "" and 1 or 0
+  instance.preview_height = visible_height and visible_height - winbar_height
   instance.preview_generation = instance.preview_generation + 1
   local generation = instance.preview_generation
   if not entry or entry.id == instance.owner_session_id then
     session_preview.hide()
     return
   end
-  client.request({ method = "session.preview", params = { session_id = entry.id } }, function(result, request_error)
-    if active ~= instance or generation ~= instance.preview_generation then return end
+  local function is_current() return active == instance and generation == instance.preview_generation end
+  local width = valid_window and require("forge.width").capture(window) or nil
+  client.request({ method = "session.preview", params = { session_id = entry.id, width = width } }, function(result, request_error)
+    if not is_current() then return end
     if request_error then
       notifications.error(request_error, "Session preview")
       return
     end
-    session_preview.render(result or {}, instance.preview_height)
+    if result then session_preview.render(result, instance.preview_height, is_current) end
   end)
 end
 

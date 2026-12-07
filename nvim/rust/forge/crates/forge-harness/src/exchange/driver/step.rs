@@ -1042,6 +1042,12 @@ impl ExchangeDriver {
                 check.reject();
             }
             let mut failures = Vec::new();
+            if let Err(error) = state
+                .check_runs
+                .publish_queue(&state.pending_check_tools, &state.tool_check_sink)
+            {
+                failures.push(error.to_string());
+            }
             if let Err(error) = state.check_runs.cancel_all() {
                 failures.push(error.to_string());
             }

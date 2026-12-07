@@ -494,7 +494,6 @@ impl SqliteStore {
     pub(crate) fn indexed_session_preview(
         &self,
         session_id: &str,
-        limit: usize,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
         if !self.uses_event_history() {
@@ -506,7 +505,7 @@ impl SqliteStore {
             HistoryPresentation::DetachedPreview
         };
         self.read_snapshot(|| {
-            self.collapsed_document(session_id, width, Some((limit, presentation)))
+            self.collapsed_document(session_id, width, Some(presentation))
                 .map(Some)
         })
     }
@@ -515,12 +514,10 @@ impl SqliteStore {
         &self,
         session_id: &str,
         width: &WidthProfile,
-        preview: Option<(usize, HistoryPresentation)>,
+        preview: Option<HistoryPresentation>,
     ) -> Result<DocumentPage> {
         let mut ordered = Vec::new();
-        let summaries = exchange_summary::read_local(&self.connection, session_id)?;
-        let skip = preview.map_or(0, |(limit, _)| summaries.len().saturating_sub(limit));
-        for saved in summaries.into_iter().skip(skip) {
+        for saved in exchange_summary::read_local(&self.connection, session_id)? {
             let entry =
                 saved
                     .summary
@@ -538,7 +535,7 @@ impl SqliteStore {
                 ));
             }
         }
-        if let Some((_, presentation)) = preview
+        if let Some(presentation) = preview
             && let Some(opening) =
                 transcript::local_unfinished_opening(&self.connection, session_id)?
             && let Some((root, page)) = transcript::local_activity(
@@ -577,12 +574,11 @@ impl SqliteStore {
             );
         }
         ordered.sort_unstable_by_key(|(event_id, ..)| *event_id);
-        let skip = preview.map_or(0, |(limit, _)| ordered.len().saturating_sub(limit));
-        let mut entries = Vec::with_capacity(ordered.len() - skip + 1);
+        let mut entries = Vec::with_capacity(ordered.len() + 1);
         if let Some(origin) = fork_origin(&self.connection, session_id, width)? {
             entries.push(origin);
         }
-        for (_, mut entry, exchange) in ordered.into_iter().skip(skip) {
+        for (_, mut entry, exchange) in ordered {
             if exchange && !entries.is_empty() {
                 prepend_exchange_separator(width, &mut entry)?;
             }

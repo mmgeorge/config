@@ -13,7 +13,7 @@ use super::check_display::file_bullet;
 use super::duration::elapsed_label;
 use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
-use crate::checks::{CheckActivity, CheckState};
+use crate::checks::{CheckState, CheckStatus};
 use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
 use crate::timeline::StatusAgent;
 
@@ -222,8 +222,8 @@ pub(super) struct StatusView<'source> {
     pub agents: &'source [StatusAgent],
     /// Whether the current reasoning preview is visible.
     pub status_thoughts: bool,
-    /// Current check run without its retained output or historical events.
-    pub checks: Option<&'source CheckActivity>,
+    /// Running and queued checks without their retained logs or history.
+    pub checks: Option<&'source CheckStatus>,
 }
 
 impl StatusView<'_> {
@@ -248,20 +248,20 @@ impl StatusView<'_> {
         // agents heading takes the primary row, as the check heading does for idle checks.
         let delegating = idle && checks.is_none();
         let mut text = if let Some(checks) = standalone_checks {
-            format!(
-                "Working · {}",
-                elapsed_label(checks.elapsed_ms(now_ms) / 1000)
-            )
+            match checks.first_running() {
+                Some(run) => format!("Working · {}", elapsed_label(run.elapsed_ms(now_ms) / 1000)),
+                None => "Checks queued".into(),
+            }
         } else if delegating {
             agents_heading(agents)
         } else {
             primary_text(status, now_ms)
         };
-        if let Some(checks) = checks.filter(|checks| checks.total_count > 0) {
-            text = format!(
-                "{text} · {}/{} checks finished",
-                checks.completed_count, checks.total_count
-            );
+        if let Some((finished, total)) = checks
+            .map(CheckStatus::counts)
+            .filter(|(_, total)| *total > 0)
+        {
+            text = format!("{text} · {finished}/{total} checks finished");
         }
         // Both phases keep the status area's height until the interrupted exchange settles.
         let stopping = matches!(
@@ -358,10 +358,14 @@ impl StatusView<'_> {
             _ => {}
         }
         if let Some(checks) = self.checks {
-            if matches!(self.status, SessionPhase::Idle) && checks.started_at_ms.is_some() {
-                due.elapsed(now_ms, checks.elapsed_ms(now_ms));
+            if matches!(self.status, SessionPhase::Idle)
+                && let Some(run) = checks
+                    .first_running()
+                    .filter(|run| run.started_at_ms.is_some())
+            {
+                due.elapsed(now_ms, run.elapsed_ms(now_ms));
             }
-            for command in &checks.command_list {
+            for command in checks.commands() {
                 if command.state == CheckState::Running
                     && let Some(elapsed) = command.elapsed_ms(now_ms)
                 {
@@ -532,19 +536,20 @@ fn bind_action(
 fn append_checks(
     block: &mut BufferBlock,
     width: &WidthProfile,
-    checks: &CheckActivity,
+    checks: &CheckStatus,
     last_group: bool,
     now_ms: i64,
 ) -> Result<()> {
     use crate::checks::adapter::{AdapterProgress, events::TestPhase};
 
-    if checks.command_list.is_empty() {
+    let mut commands = checks.commands().peekable();
+    if commands.peek().is_none() {
         return Ok(());
     }
     let mut lines = Vec::new();
     let mut running_rows = Vec::new();
-    for (command_index, command) in checks.command_list.iter().enumerate() {
-        let last = last_group && command_index + 1 == checks.command_list.len();
+    while let Some(command) = commands.next() {
+        let last = last_group && commands.peek().is_none();
         let branch = if last { "└─" } else { "├─" };
         let (marker, outcome) = match command.state {
             CheckState::Pending => ("○", " · queued"),
@@ -941,6 +946,7 @@ fn working_status_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::CheckActivity;
     use crate::checks::{
         CheckCommandActivity,
         adapter::{
@@ -980,7 +986,7 @@ mod tests {
                 status: &SessionPhase::Idle,
                 agents: &[],
                 status_thoughts: false,
-                checks: Some(&checks),
+                checks: Some(&checks.clone().into()),
             }
             .render(
                 &WidthProfile {
@@ -1084,7 +1090,7 @@ mod tests {
                     status,
                     agents: &[],
                     status_thoughts: false,
-                    checks: Some(&checks),
+                    checks: Some(&checks.clone().into()),
                 }
                 .render(&WidthProfile::default(), 2_000)
                 .map(|rendered| rendered.block.unwrap())
@@ -1188,7 +1194,7 @@ mod tests {
                 status: &SessionPhase::Idle,
                 agents: &[],
                 status_thoughts: false,
-                checks: Some(&checks),
+                checks: Some(&checks.clone().into()),
             }
             .render(&WidthProfile::default(), 2_000)
             .unwrap()
@@ -1264,7 +1270,7 @@ mod tests {
                 status: &SessionPhase::Idle,
                 agents: &[],
                 status_thoughts: false,
-                checks: Some(&checks),
+                checks: Some(&checks.clone().into()),
             }
             .render(&WidthProfile::default(), 27_000)
             .unwrap();
@@ -1342,7 +1348,7 @@ mod tests {
             status: &status,
             agents: &[],
             status_thoughts: true,
-            checks: Some(&checks),
+            checks: Some(&checks.clone().into()),
         }
         .render(
             &WidthProfile {
@@ -1398,7 +1404,7 @@ mod tests {
             status: &SessionPhase::Idle,
             agents: &[],
             status_thoughts: false,
-            checks: Some(&checks),
+            checks: Some(&checks.clone().into()),
         }
         .render(&WidthProfile::default(), 18_000)?
         .block
@@ -1438,7 +1444,7 @@ mod tests {
             status: &SessionPhase::Idle,
             agents: &[],
             status_thoughts: false,
-            checks: Some(&checks),
+            checks: Some(&checks.clone().into()),
         }
         .render(&WidthProfile::default(), 18_000)?
         .block
@@ -1605,7 +1611,7 @@ mod tests {
             status: &status,
             agents: &agents,
             status_thoughts: false,
-            checks: Some(&checks),
+            checks: Some(&checks.clone().into()),
         }
         .render(&WidthProfile::default(), 3_000)?
         .block

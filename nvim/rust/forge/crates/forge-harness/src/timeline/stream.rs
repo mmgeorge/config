@@ -164,7 +164,10 @@ impl From<&TimelineEntry> for EntryPublication {
             } => EntryDetail::Status {
                 status: Box::new(status.clone()),
                 status_thoughts: *status_thoughts,
-                active_check_run: checks.as_ref().map(|activity| activity.run_id.clone()),
+                active_check_run: checks
+                    .as_ref()
+                    .and_then(crate::checks::CheckStatus::first_running)
+                    .map(|run| run.run_id.clone()),
             },
             _ => EntryDetail::Content,
         };
@@ -4406,7 +4409,7 @@ impl TimelineStream {
     pub(crate) fn update_checks(
         &mut self,
         run: &crate::checks::CheckRun,
-        activity: Option<crate::checks::CheckActivity>,
+        activity: Option<crate::checks::CheckStatus>,
     ) -> Result<TimelinePatch> {
         self.update_check_activity(run, activity, false)
     }
@@ -4414,7 +4417,7 @@ impl TimelineStream {
     pub(crate) fn update_checks_with_settled_owner(
         &mut self,
         run: &crate::checks::CheckRun,
-        activity: Option<crate::checks::CheckActivity>,
+        activity: Option<crate::checks::CheckStatus>,
     ) -> Result<TimelinePatch> {
         self.update_check_activity(run, activity, true)
     }
@@ -4422,7 +4425,7 @@ impl TimelineStream {
     fn update_check_activity(
         &mut self,
         run: &crate::checks::CheckRun,
-        activity: Option<crate::checks::CheckActivity>,
+        activity: Option<crate::checks::CheckStatus>,
         settled_owner: bool,
     ) -> Result<TimelinePatch> {
         ensure!(
@@ -4435,7 +4438,6 @@ impl TimelineStream {
         );
         let base_revision = self.revision;
         let mut operation = Vec::new();
-        let status_id = format!("{}:status", self.session_id);
         if run.state != crate::checks::CheckState::Running {
             if let Some(owner) = run.owner.exchange_id() {
                 if let Some(location) = self.exchange_owner.get(owner) {
@@ -4467,6 +4469,31 @@ impl TimelineStream {
                 self.upsert(entry, value, insertion, &mut operation);
             }
         }
+        self.append_check_status(activity, &mut operation)?;
+        Ok(self.finish_check_patch(base_revision, operation))
+    }
+
+    /// Publish admission queue changes without adding a check result to history.
+    pub(crate) fn update_check_queue(
+        &mut self,
+        activity: Option<crate::checks::CheckStatus>,
+    ) -> Result<TimelinePatch> {
+        ensure!(
+            self.revision < forge_buffer::MAX_COUNTER,
+            "timeline revision exhausted"
+        );
+        let base_revision = self.revision;
+        let mut operation = Vec::new();
+        self.append_check_status(activity, &mut operation)?;
+        Ok(self.finish_check_patch(base_revision, operation))
+    }
+
+    fn append_check_status(
+        &mut self,
+        activity: Option<crate::checks::CheckStatus>,
+        operation: &mut Vec<TimelineOperation>,
+    ) -> Result<()> {
+        let status_id = format!("{}:status", self.session_id);
         let previous = match self.entry(&status_id) {
             Some(TimelineEntry::Status {
                 id,
@@ -4495,7 +4522,10 @@ impl TimelineStream {
                 checks: None,
             });
             if let TimelineEntry::Status { checks, status, .. } = &mut entry {
-                if let Some(activity) = activity {
+                if let Some(run) = activity
+                    .as_ref()
+                    .and_then(crate::checks::CheckStatus::first_running)
+                {
                     // A `Checking` phase reports this run, so the run is its clock. Run progress
                     // reaches only this entry, so without this the heading stayed at `0s` while
                     // the rows beneath it counted up. A run that was still starting becomes
@@ -4510,30 +4540,33 @@ impl TimelineStream {
                     } = status
                     {
                         *phase_activity = crate::session::state_machine::WorkflowActivity::Checking;
-                        *duration_ms = activity.duration_ms;
-                        *started_at_ms = activity.started_at_ms;
+                        *duration_ms = run.duration_ms;
+                        *started_at_ms = run.started_at_ms;
                     }
-                    *checks = Some(activity);
-                } else if checks
-                    .as_ref()
-                    .is_some_and(|checks| checks.run_id == run.id)
-                {
-                    *checks = None;
                 }
+                *checks = activity;
             }
             self.retain_check_progress(&mut entry);
             let value = crate::codec::to_value(&entry)?;
-            self.upsert(entry, value, self.entry_list.len(), &mut operation);
+            self.upsert(entry, value, self.entry_list.len(), operation);
         }
+        Ok(())
+    }
+
+    fn finish_check_patch(
+        &mut self,
+        base_revision: u64,
+        operation: Vec<TimelineOperation>,
+    ) -> TimelinePatch {
         if !operation.is_empty() {
             self.revision += 1;
         }
-        Ok(TimelinePatch {
+        TimelinePatch {
             session_id: self.session_id.clone(),
             base_revision,
             revision: self.revision,
             operation,
-        })
+        }
     }
 
     /// Keep the last visible command through preparation and handoff snapshots.
@@ -4541,32 +4574,13 @@ impl TimelineStream {
         let TimelineEntry::Status { id, checks, .. } = entry else {
             return;
         };
-        if !checks.as_ref().is_some_and(|activity| {
-            activity.command_list.is_empty()
-                || activity
-                    .command_list
-                    .iter()
-                    .any(|command| command.state == crate::checks::CheckState::Pending)
-                    && !activity
-                        .command_list
-                        .iter()
-                        .any(|command| command.state == crate::checks::CheckState::Running)
-        }) {
-            return;
-        }
-        let previous = self
-            .entry_index
-            .get(id)
-            .and_then(|index| match &self.entry_list[*index] {
-                TimelineEntry::Status { checks, .. } => checks.clone(),
-                _ => None,
-            });
-        if previous.as_ref().is_some_and(|previous| {
-            checks
-                .as_ref()
-                .is_some_and(|current| current.run_id == previous.run_id)
-        }) {
-            *checks = previous;
+        if let Some(current) = checks
+            && let Some(TimelineEntry::Status {
+                checks: Some(previous),
+                ..
+            }) = self.entry(id)
+        {
+            current.retain_progress(previous);
         }
     }
 
@@ -7658,26 +7672,29 @@ mod test {
             status: crate::session::state_machine::SessionPhase::Idle,
             status_thoughts: false,
             agents: Vec::new(),
-            checks: Some(CheckActivity {
-                run_id: run.into(),
-                duration_ms: 0,
-                started_at_ms: Some(0),
-                completed_count: usize::from(first == CheckState::Passed),
-                total_count: 2,
-                command_list: [("first", first), ("second", second)]
-                    .into_iter()
-                    .map(|(title, state)| CheckCommandActivity {
-                        file: None,
-                        title: title.into(),
-                        selection: None,
-                        state,
-                        started_at_ms: Some(0),
-                        completed_at_ms: None,
-                        output_line: Some("Retained output".into()),
-                        progress: None,
-                    })
-                    .collect(),
-            }),
+            checks: Some(
+                CheckActivity {
+                    run_id: run.into(),
+                    duration_ms: 0,
+                    started_at_ms: Some(0),
+                    completed_count: usize::from(first == CheckState::Passed),
+                    total_count: 2,
+                    command_list: [("first", first), ("second", second)]
+                        .into_iter()
+                        .map(|(title, state)| CheckCommandActivity {
+                            file: None,
+                            title: title.into(),
+                            selection: None,
+                            state,
+                            started_at_ms: Some(0),
+                            completed_at_ms: None,
+                            output_line: Some("Retained output".into()),
+                            progress: None,
+                        })
+                        .collect(),
+                }
+                .into(),
+            ),
         };
         let mut stream = TimelineStream::new("session".into());
         stream
@@ -7720,11 +7737,10 @@ mod test {
         else {
             panic!("missing status")
         };
-        assert_eq!(checks.run_id, "second-run");
+        assert_eq!(checks.first_running().unwrap().run_id, "second-run");
         assert!(
             checks
-                .command_list
-                .iter()
+                .commands()
                 .all(|command| command.state == CheckState::Pending)
         );
     }

@@ -5149,9 +5149,9 @@ impl Clock for AdvancingClock {
     }
 }
 
-/// A preview is read to see where a session stopped, so a long session keeps its final rows.
+/// Preserve the complete collapsed transcript and its formatting in a long session preview.
 #[tokio::test]
-async fn session_preview_keeps_the_final_rows_of_a_long_session() {
+async fn session_preview_preserves_structured_history() {
     let repository = repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
@@ -5183,6 +5183,8 @@ async fn session_preview_keeps_the_final_rows_of_a_long_session() {
             .map(|row| {
                 if label == "latest" && row == 149 {
                     "latest row 149 **highlighted reply**".to_owned()
+                } else if label == "latest" && row == 150 {
+                    format!("latest row 150 {}", "λ".repeat(1001))
                 } else {
                     format!("{label} row {row}")
                 }
@@ -5216,85 +5218,52 @@ async fn session_preview_keeps_the_final_rows_of_a_long_session() {
         })
         .await;
     assert!(preview.response.error().is_none());
-    let lines = preview.response.result().unwrap()["lines"]
-        .as_array()
-        .unwrap()
+    let snapshot: forge_buffer::patch::BufferSnapshot =
+        serde_json::from_value(preview.response.result().unwrap().clone()).unwrap();
+    snapshot.validate().unwrap();
+    let blocks = &snapshot.block;
+    let lines = blocks
         .iter()
-        .map(|line| line.as_str().unwrap())
+        .flat_map(|block| block.text.rows())
         .collect::<Vec<_>>();
-    assert_eq!(lines.len(), 200);
-    let decoration: Vec<forge_buffer::block::Decoration> =
-        serde_json::from_value(preview.response.result().unwrap()["decoration"].clone()).unwrap();
-    assert!(decoration.iter().any(|span| {
-        let start = span.range.start;
-        let end = span.range.end;
-        span.capture == "@markup.strong"
-            && start.row == end.row
-            && lines[start.row].get(start.column..end.column) == Some("highlighted reply")
-    }));
-    // The mock reply repeats its prompt, so the reply's first row places the final row in it.
+    assert!(lines.iter().any(|line| line.ends_with("earlier row 1")));
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("Mock response: latest row 1")),
-        "the preview omits the final reply: {:?}",
-        &lines[lines.len() - 3..]
+            .any(|line| line.contains("Mock response: latest row 1"))
     );
-    assert_eq!(lines.last(), Some(&"latest row 150"));
-    assert!(
-        !lines.iter().any(|line| line.ends_with("earlier row 1")),
-        "the preview spent its rows on the start of the session"
-    );
-}
-
-#[test]
-fn session_preview_clips_highlight_ranges_at_utf8_boundaries() -> Result<()> {
-    use forge_buffer::{
-        block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange},
-        identity::BlockId,
-        text::BufferText,
-    };
-
-    let line = "λ".repeat(1001);
-    let mut lines = vec!["retained"; 201];
-    lines[0] = "discarded";
-    lines[200] = &line;
-    let entry = crate::buffer::document::TranscriptEntry {
-        id: "entry".into(),
-        block: vec![BufferBlock {
-            id: BlockId("preview".into()),
-            text: BufferText::from_rows(&lines)?,
-            metadata: BlockMetadata {
-                decoration: vec![Decoration {
-                    range: TextRange {
-                        start: TextPosition { row: 0, column: 2 },
-                        end: TextPosition {
-                            row: 200,
-                            column: line.len(),
-                        },
-                    },
-                    capture: "ForgeHarnessPrompt".into(),
-                    priority: 100,
-                }],
-                ..Default::default()
-            },
-        }],
-    };
-    let preview = preview_projected_rows([Ok(entry)])?;
-    assert_eq!(preview.lines.len(), 200);
-    assert_eq!(preview.lines[0], "retained");
-    assert_eq!(preview.lines[199], "λ".repeat(1000));
     assert_eq!(
-        preview.decoration[0].range,
-        TextRange {
-            start: TextPosition { row: 0, column: 0 },
-            end: TextPosition {
-                row: 199,
-                column: preview.lines[199].len(),
-            },
-        }
+        lines.last().copied(),
+        Some(format!("latest row 150 {}", "λ".repeat(1001)).as_str())
     );
-    Ok(())
+    assert!(blocks.iter().any(|block| {
+        block.metadata.transcript_exchange.is_some()
+            && block
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .is_some()
+    }));
+    assert!(blocks.iter().any(|block| {
+        block
+            .metadata
+            .decoration
+            .iter()
+            .chain(&block.metadata.visible_decoration)
+            .any(|span| {
+                let start = span.range.start;
+                let end = span.range.end;
+                span.capture == "@markup.strong"
+                    && start.row == end.row
+                    && block
+                        .text
+                        .rows()
+                        .nth(start.row)
+                        .and_then(|line| line.get(start.column..end.column))
+                        == Some("highlighted reply")
+            })
+    }));
 }
 
 /// Preview a running exchange as recovery will settle it once nobody owns its session.
@@ -5404,11 +5373,12 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
             })
             .await;
         assert!(preview.response.error().is_none());
-        preview.response.result().unwrap()["lines"]
-            .as_array()
-            .unwrap()
+        let snapshot: forge_buffer::patch::BufferSnapshot =
+            serde_json::from_value(preview.response.result().unwrap().clone()).unwrap();
+        snapshot
+            .block
             .iter()
-            .map(|line| line.as_str().unwrap().to_owned())
+            .flat_map(|block| block.text.rows())
             .collect::<Vec<_>>()
             .join("\n")
     }

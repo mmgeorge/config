@@ -11,6 +11,12 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function preview_snapshot(lines)
+  return { document = "session-preview", revision = 0, block = #lines == 0 and {} or {
+    { id = "preview", text = lines, metadata = { decoration = {}, target = {}, editable_region = {} } },
+  } }
+end
+
 ---@class SessionPickerFixture
 ---@field spec fun(): table the specification the session picker last gave the shared picker
 ---@field is_open fun(): boolean whether the shared picker is still open
@@ -40,7 +46,7 @@ local function open_session_picker(current_session, entry_list)
   require("forge.session").harness.session = current_session
   local requests = mock_client.respond({
     ["session.list"] = entry_list,
-    ["session.preview"] = function(spec, callback) callback({ lines = { "preview " .. spec.params.session_id } }) end,
+    ["session.preview"] = function(spec, callback) callback(preview_snapshot({ "preview " .. spec.params.session_id })) end,
   })
   require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() })
   return {
@@ -255,10 +261,10 @@ T["session_picker"] = function()
       local entry = find_entry(params.session_id)
       if defer_preview then
         preview_callback_by_session[params.session_id] = function()
-          callback(snapshot(vim.deepcopy(entry)))
+          callback(preview_snapshot(snapshot(entry).lines))
         end
       else
-        callback(snapshot(vim.deepcopy(entry)))
+        callback(preview_snapshot(snapshot(entry).lines))
       end
     end,
     ["session.delete"] = function(request_specification, callback)
@@ -596,7 +602,7 @@ T["preview_receives_the_rows_above_the_picker"] = function()
     { { id = "current", provider = "fixture_alpha", workspace = workspace, created_at_ms = 2, active = true },
       { id = "saved", provider = "fixture_alpha", workspace = workspace, created_at_ms = 1 } })
   fixture.spec().on_change({ page = { id = "repo" }, option = fixture.option("saved"), preview_height = 9 })
-  eq(fixture.rendered, { { snapshot = { lines = { "preview saved" } }, visible_height = 9 } },
+  eq(fixture.rendered, { { snapshot = preview_snapshot({ "preview saved" }), visible_height = 9 } },
     { fail_reason = "the preview must learn how many rows the picker leaves uncovered" })
 end
 
@@ -653,7 +659,7 @@ T["footer_and_help_describe_session_commands"] = function()
   require("forge.session").harness.session = { id = "current", provider = "fixture_alpha", workspace = workspace }
   mock_client.respond({
     ["session.list"] = { { id = "current", provider = "fixture_alpha", workspace = workspace, created_at_ms = 1, active = true } },
-    ["session.preview"] = function(_, callback) callback({ lines = {} }) end,
+    ["session.preview"] = function(_, callback) callback(preview_snapshot({})) end,
   })
   local picker = require("forge.views.picker")
   MiniTest.finally(function() pcall(picker.close, true) end)
@@ -687,7 +693,7 @@ T["archive_toggles_between_exclusive_session_lists"] = function()
   require("forge.session").harness.session = { id = "current", provider = "mock", workspace = workspace }
   mock_client.respond({
     ["session.list"] = function(_, callback) callback({ vim.deepcopy(entry) }) end,
-    ["session.preview"] = function(_, callback) callback({ lines = {} }) end,
+    ["session.preview"] = function(_, callback) callback(preview_snapshot({})) end,
     ["session.archive.set"] = function(request, callback)
       eq(request.params.session_id, "saved")
       archived = request.params.archived

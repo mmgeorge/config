@@ -1680,6 +1680,71 @@ local function slow_check_config(name)
 end
 
 -- requires-forge-host
+T["status_shows_concurrent_checks_and_a_waiting_fix"] = function()
+  local workspace = temp.directory("concurrent-check-status")
+  local selector = { select = { { type = "all", argv = { "nu", "--no-config-file", "-c", "sleep 30sec" } } } }
+  local format_selector = { select = {
+    selector.select[1],
+    { type = "file", argv = { "rg", "--count", ".", "{path}" } },
+  } }
+  local checks = vim.json.encode({ checks = {
+    { name = "first-verify", command = { type = "custom", run = selector } },
+    { name = "second-verify", command = { type = "custom", run = selector } },
+    { name = "waiting-fix", command = { type = "format", check = format_selector, fix = format_selector } },
+  } })
+  git_repository.create({ path = workspace, files = { [".forge/checks.json"] = { checks } } })
+  local client = host.start({ config = true }).client
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local approval = dofile("nvim/lua/forge/tests/support/approval.lua")
+  local responder = approval.responder()
+  require("forge").setup({ harness = {
+    provider = "mock", providers = { mock = { command = { "mock" }, selectable = true } },
+  } })
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.harness.provider_preference"), "load",
+    function() return "mock" end)
+  vim.fn.chdir(workspace)
+  require("forge.views.harness").open()
+  local state = require("forge.session").harness
+  wait_until(function() return state.presentation and state.presentation.ready end,
+    "Harness did not open", { errors = diagnostics })
+  local function request(method, params)
+    local done, result, failure
+    client.request({ session_id = state.session.id, method = method, params = params }, function(value, error)
+      done, result, failure = true, value, error
+    end)
+    wait_until(function() return done end, method .. " did not finish", { errors = diagnostics })
+    eq(failure, nil)
+    return result
+  end
+  request("session.configure", { shell = "nushell" })
+  local catalog = request("session.check.list", {})
+  eq(type(catalog.error) == "string" and catalog.error or nil, nil)
+  eq(#catalog.definitions, 3)
+  local steps = {}
+  for _, selected in ipairs({ { "first-verify", "run" }, { "second-verify", "run" }, { "waiting-fix", "fix" } }) do
+    steps[#steps + 1] = { kind = "tool_call", name = "check_run",
+      arguments = { check = selected[1], operation = selected[2], select = { type = "all" } } }
+  end
+  request("session.provider.mock_response", { operation = "script", script = { steps = steps, terminal = "completed" } })
+  request("session.prompt.submit", { text = "Start the checks and then queue the fix." })
+  local function status_rows()
+    local content = state.presentation.status_view.content
+    return table.concat(content and content.lines or {}, "\n")
+  end
+  wait_until(function()
+    approval.answer_pending(responder)
+    local rows = status_rows()
+    return rows:find("first%-verify[^\n]* · %d+s")
+      and rows:find("second%-verify[^\n]* · %d+s")
+      and rows:find("waiting%-fix[^\n]* · queued")
+  end, "Status must show both running checks and the queued fix",
+    { timeout_ms = 2000, errors = diagnostics, context = function()
+      return status_rows() .. "\n" .. vim.inspect(request("session.check.list", {}).history)
+        .. "\n" .. buffer.text(state.transcript_buf)
+    end })
+end
+
+-- requires-forge-host
 T["check_shortcuts"] = function()
 local check_tool = dofile(check_tool_path)
 local workspace = temp.directory("workspace")
@@ -4535,6 +4600,80 @@ local release_failure = fixture_evidence.release(success and collected)
 assert(success and collected, failure or "host was not collected")
 assert(not release_failure, release_failure)
 end
+-- requires-forge-host
+T["session_picker_preview_draws_the_live_timeline_guides"] = function()
+  vim.o.lines, vim.o.columns = 34, 100
+  local workspace = temp.directory("session-preview-workspace")
+  local client = host.start({ config = true }).client
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  require("forge").setup({ harness = { provider = "mock" } })
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  vim.fn.chdir(workspace)
+  local harness = require("forge.views.harness")
+  local controller = require("forge.views.harness.controller")
+  local session = require("forge.session")
+  harness.open()
+  local target = session.harness
+  wait_until(function() return target.presentation and target.presentation.ready end,
+    "Harness did not open", { errors = diagnostics })
+  local configured, failure
+  client.request({ session_id = target.session.id, method = "session.provider.mock_response",
+    params = { operation = "script", script = { steps = {
+      { kind = "message", content = "response",
+        text = ("Earlier paragraph.\n\n"):rep(24) .. "Example\n\n```lua\nlocal preview_value = 42\n```\n\nDone." },
+    }, terminal = "completed" } } }, function(_, error)
+      configured, failure = true, error
+    end)
+  wait_until(function() return configured end, "Mock response did not configure")
+  eq(failure, nil)
+  buffer.set(target.composer_buf, { "Show an example" })
+  controller.submit()
+  local code = "local preview_value = 42"
+  wait_until(function()
+    return target.status.kind == "idle" and buffer.find_row(target.transcript_buf, code)
+  end, "The saved exchange did not settle", { errors = diagnostics })
+  local function guide(window)
+    local row = assert(buffer.find_row(vim.api.nvim_win_get_buf(window), code))
+    return vim.trim(vim.api.nvim_eval_statusline(vim.wo[window].statuscolumn,
+      { winid = window, use_statuscol_lnum = row }).str)
+  end
+  eq(guide(target.transcript_win), "│")
+  harness.new_session("Preview caller")
+  wait_until(function()
+    local current = session.harness
+    return current ~= target and current.presentation and current.presentation.ready
+  end, "The caller did not open", { errors = diagnostics })
+  local caller = session.harness
+  vim.wo[caller.transcript_win].winbar = "Session preview host"
+  controller.open_session_picker()
+  local preview_window
+  wait_until(function()
+    preview_window = vim.iter(vim.api.nvim_tabpage_list_wins(0)):find(function(window)
+      return vim.api.nvim_win_get_config(window).relative == "win"
+        and buffer.find_row(vim.api.nvim_win_get_buf(window), code) ~= nil
+    end)
+    return preview_window
+  end, "The picker did not show the saved exchange", { errors = diagnostics })
+  eq(guide(preview_window), "│")
+  local picker_window = require("forge.views.picker")._state_for_test().win
+  local tail_row = assert(buffer.find_row(vim.api.nvim_win_get_buf(preview_window), "Done."))
+  local function tail_gap()
+    vim.cmd.redraw()
+    local picker_top = vim.api.nvim_win_get_config(picker_window).row
+    return picker_top - vim.fn.screenpos(preview_window, tail_row, 1).row
+  end
+  eq(tail_gap(), 1,
+    { fail_reason = "Leave one empty screen row between the preview tail and picker border" })
+  local picker_top = vim.api.nvim_win_get_config(picker_window).row
+  vim.o.lines = 40
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  wait_until(function()
+    return vim.api.nvim_win_get_config(picker_window).row ~= picker_top and tail_gap() == 1
+  end, "The preview did not keep its one-row gap after resizing", { errors = diagnostics })
+  eq(session.harness, caller)
+end
+
 T["provider_destination"] = function()
 local session = require('forge.session')
 local client = require('forge.client')
@@ -4844,7 +4983,11 @@ client.request = function(request, callback)
     for _, session_id in ipairs(listed_id_list) do
       if not deleted_by_id[session_id] then result[#result + 1] = session_record(session_id) end
     end
-  elseif method == "session.preview" then result = { lines = { "preview " .. params.session_id } }
+  elseif method == "session.preview" then
+    result = { document = "session-preview", revision = 0, block = {
+      { id = "preview", text = { "preview " .. params.session_id },
+        metadata = { decoration = {}, target = {}, editable_region = {} } },
+    } }
   elseif method == "session.delete" then
     deleted_by_id[params.session_id] = true
     result = { deleted = params.session_id }

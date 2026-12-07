@@ -147,6 +147,22 @@ function M.configure_transcript_window(win)
   M.configure_gutterless_window(win)
 end
 
+---Attach native transcript presentation to a window displaying the document.
+---@param document table
+---@param window integer
+---@param scrolloff? integer
+---@return ForgeInputView
+function M.open_transcript_view(document, window, scrolloff)
+  return require("forge.input").open(document, window, {
+    margin = 0,
+    scrolloff = scrolloff or 3,
+    fold_markers = true,
+    conceal = { level = 3, cursor = "nvic" },
+    columns = { signcolumn = "yes:1", statuscolumn = "%s" },
+    wrapping = M.transcript_wrapping,
+  })
+end
+
 ---@param timeline_key? string
 ---@param open_mode? "current"|"tab"
 ---@return integer, integer, integer, integer, integer

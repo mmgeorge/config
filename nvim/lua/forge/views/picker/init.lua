@@ -352,12 +352,13 @@ end
 ---@return ForgePickerSelectionContext
 local function selection_context(instance)
   local bounds = layout.host_bounds(instance.spec.host.window_list)
+  local picker_top = vim.api.nvim_win_get_config(instance.win).row
   return {
     page = picker_state.page(instance.state, instance.spec),
     option = picker_state.selected_option(instance.state, instance.spec),
     field = picker_state.selected_field(instance.state, instance.spec),
     query = picker_state.query(instance.state, instance.spec),
-    preview_height = math.max(1, bounds.height - vim.api.nvim_win_get_height(instance.win) - 2),
+    preview_height = math.max(1, math.floor(picker_top) - bounds.top),
   }
 end
 
