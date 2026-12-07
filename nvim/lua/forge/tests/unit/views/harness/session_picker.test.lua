@@ -64,7 +64,7 @@ T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = fu
   local other_provider = { id = "provider", name = "Other provider", provider = "fixture_beta", workspace = workspace }
   local other_worktree = { id = "worktree", name = "Other worktree", provider = "mock", workspace = workspace .. "-other" }
   local scopes, warnings = {}, {}
-  local selected, previewed
+  local selected, selection_mode, previewed
   stub(preview, "open", function() end)
   stub(preview, "close", function() end)
   stub(preview, "render", function(snapshot) previewed = snapshot.id end)
@@ -73,20 +73,33 @@ T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = fu
     ["session.list"] = function(request, callback)
       local scope = request.params.scope
       scopes[#scopes + 1] = scope
-      local rows = { leased, compatible, other_provider }
+      local rows = { leased, compatible, other_provider,
+        { id = "empty", provider = "mock", workspace = workspace, has_conversation = false },
+        { id = "archived", provider = "mock", workspace = workspace, archived = true },
+      }
       if scope == "all" then rows[#rows + 1] = other_worktree end
       callback(vim.deepcopy(rows))
     end,
     ["session.preview"] = function(request, callback) callback({ id = request.params.session_id }) end,
   })
   require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() }, {
-    provider = "mock", workspace = workspace, leased_id = leased.id,
-    on_select = function(entry) selected = entry.id end,
+    leased_id = leased.id,
+    disabled_reason = function(entry)
+      if entry.provider ~= "mock" or entry.workspace ~= workspace then return "Preview only" end
+    end,
+    on_select = function(entry, selection)
+      selected, selection_mode = entry.id, selection.open_mode
+      selection.close()
+    end,
   })
   MiniTest.finally(function() pcall(picker.close, true) end)
   local instance = picker._state_for_test()
   eq(scopes, { "repo" })
+  eq(instance.spec.title, "Select Session")
   eq(instance.spec.page_navigation, "tabs")
+  eq(vim.tbl_map(function(action) return action.command or action.id end, instance.spec.page_list[1].action_list),
+    { "fork", "toggle-pin", "select", "select_tab", "archive", "delete", "show-archive" })
+  eq(#instance.spec.page_list[1].option_list, 3)
   eq(instance.spec.page_list[1].option_list[3].value.id, other_provider.id)
   eq(instance.spec.page_list[1].option_list[3].columns[3], "Other provider (preview only)")
   keymap.invoke("<Tab>", { buffer = instance.buf })
@@ -101,8 +114,9 @@ T["lease_recovery_browses_all_sessions_without_resuming_preview_only_rows"] = fu
   eq(picker.is_open("sessions"), true)
   keymap.invoke("<Up>", { buffer = instance.buf })
   keymap.invoke("<Up>", { buffer = instance.buf })
-  keymap.invoke("<CR>", { buffer = instance.buf })
+  keymap.invoke("<S-CR>", { buffer = instance.buf })
   eq(selected, compatible.id)
+  eq(selection_mode, "tab")
 end
 
 T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = function()
@@ -361,8 +375,8 @@ T["session_picker"] = function()
     "background Harness renders must not overwrite the visible session preview")
   buffer.set(active_picker.search_buf, { "" })
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  keymap.invoke("<C-j>", { mode = "i" })
-  eq(deleted_session_id, nil, { fail_reason = "Ctrl-j should refuse to delete the active session" })
+  keymap.invoke("J", { buffer = active_picker.search_buf })
+  eq(deleted_session_id, nil, { fail_reason = "J should refuse to delete the active session" })
   assert(picker.is_open("sessions"), "refusing active-session deletion should keep search open")
 
   buffer.set(active_picker.search_buf, { "gamma" })
@@ -410,12 +424,12 @@ T["session_picker"] = function()
   eq(vim.tbl_map(function(entry) return entry.columns[1] end, all_options), { "", "", "", "" })
   eq(all_options[3].columns[3], "Remote review")
   vim.api.nvim_set_current_win(active_picker.win)
-  -- All opens on the current session. Pin the other active row and keep it selected.
+  -- Pinning advances past the selected row in the order the user was browsing.
   keymap.invoke("<Down>", { buffer = active_picker.buf })
   keymap.invoke("p", { buffer = active_picker.buf })
   eq(last_request("session.pin.set").params, { session_id = "gamma", pinned = true })
   eq(session_ids(), { "gamma", "active", "remote", "beta" })
-  eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "gamma")
+  eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "remote")
   picker_state.set_query(active_picker.state, active_picker.spec, "a")
   local matches = picker_state.page(active_picker.state, active_picker.spec).option_list
   eq(vim.tbl_map(function(entry) return entry.id end, matches), { "gamma", "active", "beta" })
@@ -423,6 +437,12 @@ T["session_picker"] = function()
   keymap.invoke("p", { buffer = active_picker.buf })
   eq(last_request("session.pin.set").params, { session_id = "gamma", pinned = false })
   eq(session_ids(), { "active", "gamma", "remote", "beta" })
+  eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "active")
+  for _ = 1, 3 do keymap.invoke("<Down>", { buffer = active_picker.buf }) end
+  keymap.invoke("p", { buffer = active_picker.buf })
+  eq(last_request("session.pin.set").params, { session_id = "beta", pinned = true })
+  eq(session_ids(), { "active", "gamma", "beta", "remote" })
+  eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "remote")
   eq(active_picker.state.query_by_page.all, "",
     { fail_reason = "All should have its own search query" })
   vim.api.nvim_set_current_win(active_picker.win)
@@ -443,9 +463,9 @@ T["session_picker"] = function()
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
   local picker_owner = state.session
   state.session = vim.tbl_extend("force", picker_owner, { id = "another-active-view" })
-  keymap.invoke("<C-j>", { mode = "i" })
+  keymap.invoke("J", { buffer = active_picker.search_buf })
   state.session = picker_owner
-  eq(deleted_session_id, "gamma", { fail_reason = "Ctrl-j should delete the filtered session" })
+  eq(deleted_session_id, "gamma", { fail_reason = "J should delete the filtered session" })
   eq(last_request("session.delete").session_id, "active",
     { fail_reason = "deletion must retain the picker owner's context instead of the deletion target" })
   assert(picker.is_open("sessions"), "deletion should keep the session search open")
@@ -466,6 +486,24 @@ T["session_picker"] = function()
     { fail_reason = "the resumed session should replace the transcript pane, not draw over it" })
   eq(vim.api.nvim_buf_is_valid(original_transcript_buf), true,
     { fail_reason = "the session left behind keeps its transcript" })
+
+  entry_list[#entry_list + 1] = { id = "tab-target", name = "New tab target", workspace = workspace, provider = "mock" }
+  buffer.set(resumed.composer_buf, { "Keep this draft" })
+  session_picker.open({ transcript_win = resumed.transcript_win,
+    window_list = { resumed.transcript_win, resumed.composer_win }, control_win = resumed.composer_win })
+  active_picker = picker._state_for_test()
+  keymap.invoke("/", { buffer = active_picker.buf })
+  buffer.set(active_picker.search_buf, { "New tab target" })
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+  keymap.invoke("<S-CR>", { mode = "i" })
+  eq(picker.is_open("sessions"), false)
+  local opened = session.harness
+  eq(opened.session.id, "tab-target")
+  eq(vim.api.nvim_get_current_tabpage(), opened.timeline_tab)
+  eq(#vim.api.nvim_list_tabpages(), original_tab_count + 1)
+  eq(resumed.timeline_tab, original_tab)
+  eq(vim.api.nvim_win_get_buf(resumed.transcript_win), resumed.transcript_buf)
+  eq(buffer.lines(resumed.composer_buf), { "Keep this draft" })
 end
 
 T["enter_on_another_provider_session_switches_provider"] = function()
@@ -488,12 +526,16 @@ T["enter_on_another_provider_session_switches_provider"] = function()
   eq(fixture.spec().on_confirm({ option = fixture.option("other") }), false)
   eq(switch_request, {
     provider = "fixture_beta",
-    destination = { kind = "resume", session_id = "other", persist_default = false },
+    destination = { kind = "resume", session_id = "other", persist_default = false, open_mode = "current" },
   }, { fail_reason = "Enter on another provider's session must resume it through the provider switch" })
   eq(fixture.is_open(), true, { fail_reason = "a switch that did not start must keep the picker open" })
 
   switch_starts = true
-  fixture.spec().on_confirm({ option = fixture.option("other") })
+  local select_tab = assert(vim.iter(fixture.spec().page_list[1].action_list):find(function(action)
+    return action.command == "select_tab"
+  end))
+  select_tab.callback({ option = fixture.option("other") })
+  eq(switch_request.destination, { kind = "resume", session_id = "other", persist_default = false, open_mode = "tab" })
   eq(fixture.is_open(), false, { fail_reason = "a started switch must close the picker" })
   eq(require("forge.views.harness.session_picker")._state_for_test(), nil)
   eq(vim.tbl_filter(function(request) return request.spec.method == "session.resume" end, fixture.requests), {},
@@ -523,7 +565,10 @@ T["deleting_a_session_removes_its_row_at_once"] = function()
   local function listed_ids()
     return vim.tbl_map(function(option) return option.id end, fixture.spec().page_list[1].option_list)
   end
-  local function delete(option) fixture.spec().action_list[2].callback({ option = option }) end
+  local function delete(option)
+    local action = vim.iter(fixture.spec().page_list[1].action_list):find(function(item) return item.id == "delete" end)
+    assert(action).callback({ option = option })
+  end
   local first = fixture.option("first")
 
   delete(first)
@@ -580,7 +625,25 @@ T["the picker opens with the current session highlighted"] = function()
   eq(page.option_list[page.selected_index or 1].id, "current")
 end
 
+T["session search hides empty sessions in both scopes"] = function()
+  local workspace = vim.fn.getcwd()
+  local fixture = open_session_picker({ id = "current", provider = "mock", workspace = workspace }, {
+    { id = "current", provider = "mock", workspace = workspace, active = true, has_conversation = false },
+    { id = "empty", provider = "mock", workspace = workspace, pinned = true, has_conversation = false },
+    { id = "conversation", provider = "mock", workspace = workspace, has_conversation = true },
+  })
+  local function listed(page)
+    return vim.tbl_map(function(option) return option.id end, fixture.spec().page_list[page].option_list)
+  end
+  eq(listed(1), { "conversation" })
+  fixture.spec().on_change({ page = { id = "all" } })
+  eq(listed(2), { "conversation" })
+end
+
 T["footer_and_help_describe_session_commands"] = function()
+  local columns = vim.o.columns
+  vim.o.columns = 120
+  MiniTest.finally(function() vim.o.columns = columns end)
   require("forge.infra.config").setup({})
   local preview = require("forge.views.harness.session_preview")
   stub(preview, "open", function() end)
@@ -599,16 +662,59 @@ T["footer_and_help_describe_session_commands"] = function()
   local instance = picker._state_for_test()
   local footer = instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line]
     or vim.api.nvim_win_get_config(instance.win).footer[1][1]
-  eq(vim.trim(footer), "? help  / search  p pin")
+  eq(vim.trim(footer), "? help  / search  p pin  <CR> select  <S-CR> new tab  A archive  J delete  <C-a> archived")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     eq((mapping.desc or ""):find("planning", 1, true), nil, { fail_reason = mapping.lhs .. " says " .. tostring(mapping.desc) })
   end
   keymap.invoke("?", { buffer = instance.buf })
   local help = buffer.text(0)
-  for _, description in ipairs({ "Switch Workspace and All sessions", "Open selected session", "Delete selected Harness session", "Pin or unpin selected session",
-    "Search picker options" }) do
+  for _, description in ipairs({ "Switch Workspace and All sessions", "Open selected session", "Open selected session in a new tab", "Delete selected Harness session", "Pin or unpin selected session",
+    "Search picker options", "Archive selected session", "Toggle viewing archived sessions" }) do
     assert(help:find(description, 1, true), "help omitted " .. description)
   end
+end
+
+T["archive_toggles_between_exclusive_session_lists"] = function()
+  local picker = require("forge.views.picker")
+  local preview = require("forge.views.harness.session_preview")
+  local workspace = vim.fn.getcwd()
+  local entry = { id = "saved", provider = "mock", workspace = workspace }
+  local archived
+  stub(preview, "open", function() end)
+  stub(preview, "close", function() end)
+  stub(preview, "render", function() end)
+  stub(preview, "hide", function() end)
+  require("forge.session").harness.session = { id = "current", provider = "mock", workspace = workspace }
+  mock_client.respond({
+    ["session.list"] = function(_, callback) callback({ vim.deepcopy(entry) }) end,
+    ["session.preview"] = function(_, callback) callback({ lines = {} }) end,
+    ["session.archive.set"] = function(request, callback)
+      eq(request.params.session_id, "saved")
+      archived = request.params.archived
+      entry.archived = archived
+      callback({ archived = archived })
+    end,
+  })
+  require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() })
+  MiniTest.finally(function() pcall(picker.close, true) end)
+  local instance = picker._state_for_test()
+  local function snapshot()
+    local page = require("forge.views.picker.state").page(instance.state, instance.spec)
+    return { #page.option_list, page.header_title }
+  end
+  eq(snapshot(), { 1 })
+  keymap.invoke("A", { buffer = instance.buf })
+  eq(archived, true)
+  eq(snapshot(), { 0 })
+  keymap.invoke("<C-a>", { buffer = instance.buf })
+  eq(snapshot(), { 1, "Select Session · Archived" })
+  keymap.invoke("<Tab>", { buffer = instance.buf })
+  eq(snapshot(), { 1, "Select Session · Archived" })
+  keymap.invoke("A", { buffer = instance.buf })
+  eq(archived, false)
+  eq(snapshot(), { 0, "Select Session · Archived" })
+  keymap.invoke("<C-a>", { buffer = instance.buf })
+  eq(snapshot(), { 1 })
 end
 
 

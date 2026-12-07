@@ -1109,6 +1109,12 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "session.archive.set": {
+      "session_context": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "session.lsp.analyze": {
       "session_context": "required",
       "readiness": "runtime",

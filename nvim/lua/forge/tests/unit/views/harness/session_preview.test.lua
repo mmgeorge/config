@@ -62,6 +62,28 @@ T["an_empty_session_previews_as_a_message"] = function()
   end
 end
 
+T["preview_replaces_timeline_highlights_along_with_the_hovered_rows"] = function()
+  local preview = require("forge.views.harness.session_preview")
+  local window = vim.api.nvim_get_current_win()
+  local state = preview.open(window)
+  preview.render({ lines = { "● question", "answer" }, decoration = { {
+    range = { start = { row = 0, column = 4 }, ["end"] = { row = 0, column = 12 } },
+    capture = "ForgeHarnessPrompt", priority = 100,
+  } } }, 8)
+
+  local function highlights()
+    return vim.api.nvim_buf_get_extmarks(state.buffer, state.replica.namespace, 0, -1,
+      { details = true, type = "highlight" })
+  end
+  local marks = highlights()
+  eq(#marks, 1)
+  eq({ marks[1][2], marks[1][3], marks[1][4].end_col, marks[1][4].hl_group },
+    { 0, 4, 12, "ForgeHarnessPrompt" })
+  preview.render({ lines = { "a different session" } }, 8)
+  eq(buffer.lines(state.buffer), { "a different session" })
+  eq(highlights(), {})
+end
+
 -- A float relative to a window is placed from the window's first text row, below its winbar, in
 -- a running editor. Offsetting it by the winbar left the transcript's first row uncovered above
 -- the preview, which read as a duplicated row.

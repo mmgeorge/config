@@ -60,7 +60,8 @@ impl SqliteStore {
         workspace: Option<&str>,
     ) -> Result<Vec<ListedSession>> {
         let workspace = workspace.map(canonical_workspace);
-        let pins = preferences::session_pins(&self.data_root)?;
+        let pins = preferences::SessionListPreference::Pinned.load(&self.data_root)?;
+        let archives = preferences::SessionListPreference::Archived.load(&self.data_root)?;
         self.read_snapshot(|| {
             let mut counts = self.connection.prepare(
                 "SELECT session_id, count(*) FROM plan
@@ -81,6 +82,10 @@ impl SqliteStore {
                 )
             });
             sessions.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms));
+            let mut has_conversation = self.connection.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1)
+                  OR EXISTS(SELECT 1 FROM prompt WHERE session_id = ?1 AND state IN ('queued', 'sending', 'failed'))",
+            )?;
             sessions
                 .into_iter()
                 .map(|row| {
@@ -90,7 +95,10 @@ impl SqliteStore {
                         .map(|owner| owner.client_id.clone());
                     Ok(ListedSession {
                         artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
+                        has_conversation: row.fork.as_ref().is_some_and(|fork| fork.event_id.is_some())
+                            || has_conversation.query_row([&row.id], |row| row.get(0))?,
                         pinned: pins.contains(&row.id),
+                        archived: archives.contains(&row.id),
                         session: project(&self.connection, row, owner)?,
                     })
                 })

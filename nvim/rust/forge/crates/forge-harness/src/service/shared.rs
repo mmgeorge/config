@@ -33,6 +33,7 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionList
             | RuntimeMethod::SessionPinSet
+            | RuntimeMethod::SessionArchiveSet
             | RuntimeMethod::SessionNew
     )
 }
@@ -113,31 +114,62 @@ pub(super) async fn dispatch(
             permissions(registry, request, message_sink).await
         }
         RuntimeMethod::SessionList => list_sessions(registry, request, message_sink).await,
-        RuntimeMethod::SessionPinSet => {
+        RuntimeMethod::SessionPinSet | RuntimeMethod::SessionArchiveSet => {
+            use crate::storage::preferences::SessionListPreference;
+
             let root = PathBuf::from(&registry.initialize.data_root);
-            let pinned = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct PinRequest {
                     session_id: String,
                     pinned: bool,
                 }
-                let PinRequest { session_id, pinned } = serde_json::from_value(request.params)?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ArchiveRequest {
+                    session_id: String,
+                    archived: bool,
+                }
+                let (preference, session_id, included, operation, response) = if method
+                    == RuntimeMethod::SessionPinSet
+                {
+                    let PinRequest { session_id, pinned } = serde_json::from_value(request.params)?;
+                    (
+                        SessionListPreference::Pinned,
+                        session_id,
+                        pinned,
+                        "pin",
+                        json!({ "pinned": pinned }),
+                    )
+                } else {
+                    let ArchiveRequest {
+                        session_id,
+                        archived,
+                    } = serde_json::from_value(request.params)?;
+                    (
+                        SessionListPreference::Archived,
+                        session_id,
+                        archived,
+                        "archive",
+                        json!({ "archived": archived }),
+                    )
+                };
                 let store = crate::storage::HistoryReader::current(&root)?;
                 ensure!(
                     store.load_session(&session_id)?.is_some_and(|session| {
                         session.background.is_none()
                             && session.purpose == crate::session::SessionPurpose::Conversation
                     }),
-                    "session to pin does not exist or is not a conversation"
+                    "session to {operation} does not exist or is not a conversation"
                 );
-                crate::storage::preferences::session_pin_set(&root, &session_id, pinned)?;
-                Ok::<_, anyhow::Error>(pinned)
+                preference.set(&root, &session_id, included)?;
+                Ok::<_, anyhow::Error>(response)
             })
             .await
-            .context("session pin storage task failed")??;
+            .context("session picker preference task failed")??;
             message_sink
-                .send_response(Response::success(request.id, json!({ "pinned": pinned }))?)
+                .send_response(Response::success(request.id, result)?)
                 .await?;
             Ok(())
         }

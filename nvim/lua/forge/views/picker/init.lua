@@ -458,9 +458,11 @@ render_view = function(instance)
   local before_help, after_help = {}, {}
   for _, action in ipairs(action_list(instance, false)) do
     if action.show_hint then
+      local command = action.command and command_specs.view_spec_by_id.picker[action.command]
       local key = action.command and picker_keys(instance, action.command)[1] or action.key
       local hints = action.show_hint == "after_help" and after_help or before_help
-      if key then hints[#hints + 1] = key .. " " .. (action.label or action.desc or action.id or "action") end
+      local label = action.label or (command and command.label) or action.desc or action.id or "action"
+      if key then hints[#hints + 1] = key .. " " .. label end
     end
   end
   if page.search and page.search.show_hint then
@@ -843,6 +845,12 @@ local function move_selection(instance, delta)
   render_view(instance)
 end
 
+---Move the active picker's selection using its current filtered rows.
+---@param delta integer
+function Picker.move_selection(delta)
+  if active then move_selection(active, delta) end
+end
+
 ---@param instance table
 ---@param action table
 local function run_action(instance, action)
@@ -891,7 +899,7 @@ end
 ---@field label? string Short label used in picker footers.
 ---@field show_hint? boolean|"after_help" Include the effective binding and label before help by default, or after help.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
----@field callback? fun(context: ForgePickerSelectionContext, picker: table)
+---@field callback? fun(context: ForgePickerSelectionContext, picker: table) Omit to show a hint for an existing command.
 
 ---@param instance table
 ---@param buf integer
@@ -899,18 +907,19 @@ end
 ---@param input_only? boolean
 install_action_keymaps = function(instance, buf, preserve, input_only)
   for _, action in ipairs(action_list(instance, input_only)) do
-    local keys = action.command and picker_keys(instance, action.command) or { action.key }
+    local command = action.command and command_specs.view_spec_by_id.picker[action.command]
+    local keys = action.callback and (action.command and picker_keys(instance, action.command) or { action.key }) or {}
     for _, key in ipairs(keys) do
       if input_only or not (instance.page_key_set and instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)]) then
         if preserve then preserve_mapping(instance, buf, key) end
-        vim.keymap.set(action.modes or "n", key, function()
+        vim.keymap.set(action.modes or (command and command.modes) or "n", key, function()
           if input_only then after_input_mapping(instance, function() run_action(instance, action) end)
           else run_action(instance, action) end
         end, {
           buffer = buf,
           silent = true,
           nowait = true,
-          desc = action.desc or action.id or "Picker action",
+          desc = action.desc or (command and command.desc) or action.id or "Picker action",
         })
       end
     end

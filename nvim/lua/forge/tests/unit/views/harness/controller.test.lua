@@ -10,6 +10,31 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["timeline_compact_uses_the_composer_command_and_keeps_the_draft"] = function()
+  local controller = require("forge.views.harness.controller")
+  local state = require("forge.session").harness
+  state.session = { id = "current-session" }
+  state.capability = { native_compact = true }
+  state.transcript_buf = buffer.scratch()
+  state.composer_buf = buffer.scratch({ "Draft to keep" })
+  local requests = mock_client.record()
+  controller.attach_transcript(state.transcript_buf)
+  vim.api.nvim_set_current_buf(state.transcript_buf)
+  keymap.invoke("oc")
+  eq(buffer.lines(state.composer_buf), { "Draft to keep" })
+  eq(require("forge.shared.view_command_set").action(controller.composer_command_set(), "compact"), nil)
+
+  buffer.set(state.composer_buf, { "/compact" })
+  controller.submit()
+  eq(vim.tbl_map(function(request)
+    return { request.spec.session_id, request.spec.method, request.spec.params.action }
+  end, requests), {
+    { "current-session", "session.command.apply", "compact" },
+    { "current-session", "session.prompt.history.record" },
+    { "current-session", "session.command.apply", "compact" },
+  })
+end
+
 T["composer_marker_and_permission_code_follow_committed_access"] = function()
   local session = require("forge.session")
   local controller = require("forge.views.harness.controller")

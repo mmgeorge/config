@@ -15,6 +15,14 @@ local state_by_buffer = {}
 
 local function controller() return require("forge.views.harness.controller") end
 
+---@param left? string
+---@param right? string
+function M.same_workspace(left, right)
+  if left == right then return true end
+  local resolved = left and vim.uv.fs_realpath(left)
+  return resolved ~= nil and right ~= nil and resolved == vim.uv.fs_realpath(right)
+end
+
 ---@param state ForgeHarnessPresentationState
 local function valid_view(state)
   -- A hidden transcript window belongs to a session switch still being prepared, not to a tab.
@@ -31,6 +39,13 @@ end
 
 ---@param state ForgeHarnessPresentationState
 local function activate_state(state)
+  session.select_harness(state)
+end
+
+---@param window integer
+---@param state ForgeHarnessPresentationState
+local function restore_focus(window, state)
+  if vim.api.nvim_win_is_valid(window) then vim.api.nvim_set_current_win(window) end
   session.select_harness(state)
 end
 
@@ -490,6 +505,8 @@ function M.activate(result, options)
   -- restored when this activation does not take focus.
   local selected_state = session.harness
   local source_state = options.source_state or options.state or selected_state
+  local background_window = options.open_mode == "tab" and options.focus == false and vim.api.nvim_get_current_win()
+  local background_selection = background_window and session.selected_harness()
   -- Opening a session in the current tab targets the current view's windows. A retained session
   -- would otherwise reopen through `layout.open` in a new last tab while the source tab closes. A
   -- session already displayed in another tab moves into the current tab, its former tab closes,
@@ -554,7 +571,13 @@ function M.activate(result, options)
   controller().attach()
   controller().attach_transcript(state.transcript_buf)
   controller().refresh_winbar()
-  if options.focus == false then session.activate_harness(selected_state) else focus_state(state, options.insert) end
+  if background_window and background_selection and vim.api.nvim_get_current_win() ~= background_window then
+    restore_focus(background_window, background_selection)
+  elseif options.focus == false then
+    session.activate_harness(selected_state)
+  else
+    focus_state(state, options.insert)
+  end
   if options.on_open then options.on_open(state) end
   if rebuild then
     rebuild.presentation = state.presentation
@@ -618,13 +641,7 @@ function M.open_fork(result, source_state)
   end
   local state = create_view(child_session.id)
   M.activate(result, { state = state, source_state = source_state, focus = focus })
-  if not focus then
-    if vim.api.nvim_win_is_valid(previous_window) then
-      vim.api.nvim_set_current_tabpage(vim.api.nvim_win_get_tabpage(previous_window))
-      vim.api.nvim_set_current_win(previous_window)
-    end
-    session.select_harness(selected_state)
-  end
+  if not focus then restore_focus(previous_window, selected_state) end
   require("forge.views.harness.tabline").refresh()
   return state
 end
@@ -686,6 +703,7 @@ end
 function M.resume(session_id, options)
   local source_state = session.harness
   local source_window = vim.api.nvim_get_current_win()
+  local source_tab = vim.api.nvim_get_current_tabpage()
   local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
@@ -718,6 +736,7 @@ function M.resume(session_id, options)
       activation.state = source_state
     end
     if session.selected_harness() ~= source_state
+      or activation.open_mode == "tab" and vim.api.nvim_get_current_tabpage() ~= source_tab
       or activation.on_open and vim.api.nvim_get_current_win() ~= source_window then
       activation.focus = false
     end

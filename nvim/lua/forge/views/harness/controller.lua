@@ -1538,8 +1538,9 @@ function M.interrupt_turn()
   end)
 end
 function M.compact(completed)
-  if not (harness_state().capability and harness_state().capability.native_compact) then
-    notifications.error("The current provider does not support manual context compaction", "ForgeHarness")
+  local capability = harness_state().capability
+  if not capability or capability.native_compact ~= true then
+    notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
     return
   end
   M.task_transition({ action = "compact" }, nil, completed)
@@ -2781,10 +2782,6 @@ function M.submit()
   end
   if text == "/compact" then
     set_composer_text(state.composer_buf, "")
-    if state.capability.native_compact ~= true then
-      notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
-      return
-    end
     M.compact()
     return
   end
@@ -3294,6 +3291,7 @@ function M.select_provider()
     return
   end
   local source_session_id = state.session.id
+  local workspace = state.session.workspace
   local function current_source()
     return session.harness == state and state.session and state.session.id == source_session_id
   end
@@ -3324,9 +3322,18 @@ function M.select_provider()
             harness.switch_provider(provider, { kind = "new" })
           else
             require("forge.views.harness.session_picker").open(picker_host(state), {
-              provider = provider,
-              on_select = function(entry)
-                if current_source() then harness.switch_provider(provider, { kind = "resume", session_id = entry.id }) end
+              include = function(entry)
+                return entry.provider == provider and session_navigation.same_workspace(entry.workspace, workspace)
+              end,
+              on_select = function(entry, selection)
+                if not current_source() then return end
+                if selection.action == "fork" then
+                  notifications.warn("Switch to the session's provider before forking it.", "ForgeSessions")
+                  return
+                end
+                local started = harness.switch_provider(provider,
+                  { kind = "resume", session_id = entry.id, open_mode = selection.open_mode })
+                if started then selection.close() end
               end,
               on_cancel = destination_picker,
             })
@@ -3631,6 +3638,10 @@ function M.command_set()
     if not require("forge.views.harness").open_active() then M.toggle_activity() end
   end)
   command_set.register(set, "open_artifact", M.open_artifact_picker)
+  command_set.register(set, "compact", function()
+    local state = harness_state()
+    if admit_composer_input(state) and admit_execution(state) then M.compact() end
+  end)
   command_set.register(set, "status_details", function()
     local presentation = harness_state().presentation
     if presentation then presentation.status_view:open_details() end
@@ -3681,6 +3692,7 @@ function M.composer_command_set()
   local set = M.command_set()
   command_set.unregister(set, "ask")
   command_set.unregister(set, "visual_line_with_gutter")
+  command_set.unregister(set, "compact")
   command_set.unregister(set, "open_timeline")
   command_set.unregister(set, "timeline_back")
   command_set.unregister(set, "toggle_visibility")

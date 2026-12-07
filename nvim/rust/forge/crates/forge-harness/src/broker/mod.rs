@@ -230,7 +230,7 @@ fn agent_summaries(
 }
 
 /// Render the final rows of a session's most recent timeline entries for the session picker.
-fn preview_lines(timeline: &[TimelineEntry], now_ms: i64) -> Result<Vec<String>> {
+fn preview_timeline(timeline: &[TimelineEntry], now_ms: i64) -> Result<SessionPreview> {
     let mut display = crate::buffer::identity::DisplayRegistry::default();
     let width = forge_buffer::width::WidthProfile {
         columns: 100,
@@ -259,20 +259,76 @@ fn preview_lines(timeline: &[TimelineEntry], now_ms: i64) -> Result<Vec<String>>
 
 fn preview_projected_rows(
     entries: impl IntoIterator<Item = Result<crate::buffer::document::TranscriptEntry>>,
-) -> Result<Vec<String>> {
+) -> Result<SessionPreview> {
+    use forge_buffer::block::{BufferBlock, TextPosition};
+
     // A preview shows where the session stopped, so later rows displace earlier ones.
-    let mut lines = std::collections::VecDeque::new();
+    let mut blocks = std::collections::VecDeque::<BufferBlock>::new();
+    let mut row_count = 0usize;
     for entry in entries {
         for block in crate::buffer::sections::preview(entry?)?.block {
-            for row in block.text.wire_rows() {
-                if lines.len() == 200 {
-                    lines.pop_front();
-                }
-                lines.push_back(row.chars().take(1000).collect());
+            if block.text.row_count() > 0 {
+                row_count += block.text.row_count();
+                blocks.push_back(block);
+            }
+            while let Some(first) = blocks.front()
+                && row_count - first.text.row_count() >= 200
+            {
+                row_count -= first.text.row_count();
+                blocks.pop_front();
             }
         }
     }
-    Ok(lines.into())
+
+    let mut preview = SessionPreview::default();
+    let mut first_row = row_count.saturating_sub(200);
+    for block in blocks {
+        let end_row = block.text.row_count();
+        let offset = preview.lines.len();
+        preview.lines.extend(
+            block
+                .text
+                .slice(first_row..end_row)?
+                .into_iter()
+                .map(|row| row.chars().take(1000).collect::<String>()),
+        );
+        let translate = |position: TextPosition| {
+            let row = offset + position.row - first_row;
+            TextPosition {
+                row,
+                column: position
+                    .column
+                    .min(preview.lines.get(row).map_or(0, String::len)),
+            }
+        };
+        let start = TextPosition {
+            row: first_row,
+            column: 0,
+        };
+        let end = TextPosition {
+            row: end_row,
+            column: 0,
+        };
+        for mut decoration in block
+            .metadata
+            .decoration
+            .into_iter()
+            .chain(block.metadata.visible_decoration)
+        {
+            let clipped_start = decoration.range.start.max(start);
+            let clipped_end = decoration.range.end.min(end);
+            if clipped_start >= clipped_end {
+                continue;
+            }
+            decoration.range.start = translate(clipped_start);
+            decoration.range.end = translate(clipped_end);
+            if decoration.range.start < decoration.range.end {
+                preview.decoration.push(decoration);
+            }
+        }
+        first_row = 0;
+    }
+    Ok(preview)
 }
 
 /// Owns the complete client-visible state until it is published.
@@ -386,10 +442,12 @@ pub struct AgentSnapshot {
 }
 
 /// Saved timeline rows for the session picker.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SessionPreview {
     /// The tail of the projected timeline in display order.
     pub lines: Vec<String>,
+    /// Timeline highlight ranges in the displayed rows' UTF-8 byte coordinates.
+    pub decoration: Vec<forge_buffer::block::Decoration>,
 }
 
 impl SessionPreview {
@@ -415,12 +473,16 @@ impl SessionPreview {
             } else {
                 None
             };
-            let mut lines =
+            let mut preview =
                 preview_projected_rows(origin.into_iter().map(|entry| Ok(entry.entry)))?;
-            lines.extend(preview_projected_rows(
-                entries.map(|entry| Ok(entry.entry)),
-            )?);
-            return Ok(Self { lines });
+            let mut tail = preview_projected_rows(entries.map(|entry| Ok(entry.entry)))?;
+            for decoration in &mut tail.decoration {
+                decoration.range.start.row += preview.lines.len();
+                decoration.range.end.row += preview.lines.len();
+            }
+            preview.lines.extend(tail.lines);
+            preview.decoration.extend(tail.decoration);
+            return Ok(preview);
         }
         let plans = PlanFileStore::new(data_root, session.workspace)?;
         let mut interaction = store.list_exchange_metadata(session_id)?;
@@ -470,9 +532,7 @@ impl SessionPreview {
             &retired,
         )?;
         let timeline = store.with_fork_history(session_id, timeline, &plans)?;
-        Ok(Self {
-            lines: preview_lines(&timeline, Clock::now_ms(&SystemClock))?,
-        })
+        preview_timeline(&timeline, Clock::now_ms(&SystemClock))
     }
 }
 

@@ -4,27 +4,42 @@ use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const SESSION_PINS: &str = "session-pins";
-
-/// Load saved session pin identities.
-pub(super) fn session_pins(root: &Path) -> Result<BTreeSet<String>> {
-    Ok(host_get(root, SESSION_PINS)?.unwrap_or_default())
+/// Pick the session identities saved for one picker preference.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionListPreference {
+    Pinned,
+    Archived,
 }
 
-/// Change one session pin without losing another editor's changes.
-pub(crate) fn session_pin_set(root: &Path, session_id: &str, pinned: bool) -> Result<()> {
-    let mut connection = open(root)?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut pins: BTreeSet<String> = host_get_on(&transaction, SESSION_PINS)?.unwrap_or_default();
-    if pinned {
-        pins.insert(session_id.to_owned());
-    } else {
-        pins.remove(session_id);
+impl SessionListPreference {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Pinned => "session-pins",
+            Self::Archived => "session-archives",
+        }
     }
-    host_set_on(&transaction, SESSION_PINS, &pins)?;
-    transaction.commit()?;
-    Ok(())
+
+    /// Load this picker's saved session identities.
+    pub(in crate::storage) fn load(self, root: &Path) -> Result<BTreeSet<String>> {
+        Ok(host_get(root, self.key())?.unwrap_or_default())
+    }
+
+    /// Update one identity without losing another editor's changes.
+    pub(crate) fn set(self, root: &Path, session_id: &str, included: bool) -> Result<()> {
+        let mut connection = open(root)?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut selection: BTreeSet<String> =
+            host_get_on(&transaction, self.key())?.unwrap_or_default();
+        if included {
+            selection.insert(session_id.to_owned());
+        } else {
+            selection.remove(session_id);
+        }
+        host_set_on(&transaction, self.key(), &selection)?;
+        transaction.commit()?;
+        Ok(())
+    }
 }
 
 /// Workspace resource whose exclusions belong to the user rather than the project file.

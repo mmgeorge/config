@@ -1,5 +1,7 @@
 local SessionPreview = {}
 
+local buffer = require("forge.buffer")
+local notifications = require("forge.infra.notifications")
 local layout = require("forge.views.harness.layout")
 
 local active = nil
@@ -62,18 +64,14 @@ end
 ---@return table
 function SessionPreview.open(transcript_win, status_view)
   SessionPreview.close()
-  local buffer = vim.api.nvim_create_buf(false, true)
-  vim.bo[buffer].buftype = "nofile"
-  -- Hiding the float for the current session must keep the buffer for the next preview.
-  vim.bo[buffer].bufhidden = "hide"
-  vim.bo[buffer].swapfile = false
-  vim.bo[buffer].filetype = "ForgeHarness"
-  vim.bo[buffer].modifiable = false
-  layout.configure_transcript_buffer(buffer)
+  local replica = buffer.open("session-preview", { filetype = "ForgeHarness",
+    notice = function(diagnostic) notifications.error(diagnostic, "Session preview") end })
+  layout.configure_transcript_buffer(replica.buffer)
   active = {
     status_view = status_view,
     transcript_win = transcript_win,
-    buffer = buffer,
+    buffer = replica.buffer,
+    replica = replica,
   }
   return active
 end
@@ -93,13 +91,17 @@ end
 function SessionPreview.render(snapshot, visible_height)
   if not active or not vim.api.nvim_buf_is_valid(active.buffer) then return end
   local lines = snapshot.lines or {}
+  local decoration = snapshot.decoration or {}
   -- A session without exchanges would otherwise preview as a blank float over the transcript.
   if not vim.iter(lines):any(function(line) return vim.trim(line) ~= "" end) then
     lines = { "", "  This session has no exchanges yet." }
+    decoration = {}
   end
-  vim.bo[active.buffer].modifiable = true
-  vim.api.nvim_buf_set_lines(active.buffer, 0, -1, false, lines)
-  vim.bo[active.buffer].modifiable = false
+  local result = buffer.apply_snapshot(active.replica, {
+    document = active.replica.document, revision = 0,
+    block = { { id = "preview", text = lines, metadata = { decoration = decoration, target = {}, editable_region = {} } } },
+  })
+  if result.kind ~= "Applied" then hide(active) return end
   active.visible_height = visible_height
   show(active)
 end
@@ -115,7 +117,7 @@ function SessionPreview.close()
   active = nil
   if not preview then return end
   hide(preview)
-  if vim.api.nvim_buf_is_valid(preview.buffer) then vim.api.nvim_buf_delete(preview.buffer, { force = true }) end
+  buffer.close(preview.replica)
 end
 
 return SessionPreview

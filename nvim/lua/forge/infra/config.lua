@@ -104,6 +104,7 @@
 ---@field history_next ForgeKeymap
 ---@field toggle_activity ForgeKeymap
 ---@field open_artifact ForgeKeymap
+---@field compact ForgeKeymap
 ---@field status_details ForgeKeymap
 ---@field abort_plan ForgeKeymap
 ---@field agent ForgeKeymap
@@ -150,6 +151,7 @@
 ---@field previous ForgeKeymap
 ---@field next ForgeKeymap
 ---@field select ForgeKeymap
+---@field select_tab ForgeKeymap
 ---@field feedback ForgeKeymap
 ---@field comment_answer ForgeKeymap
 ---@field ask_option ForgeKeymap
@@ -364,6 +366,7 @@ M.defaults = {
       open_active = "oa",
       toggle_activity = "<Tab>",
       open_artifact = "op",
+      compact = "oc",
       status_details = "oS",
       abort_plan = "or",
       agent = "og",
@@ -372,7 +375,7 @@ M.defaults = {
       open_timeline = { "<CR>", "." },
       timeline_back = ",",
       reopen_question = "oe",
-      model = "oM",
+      model = "om",
       effort_down = { "<M-,>", "<C-,>" },
       effort_up = { "<M-.>", "<C-.>" },
       close = false,
@@ -421,6 +424,7 @@ M.defaults = {
       previous = { "<Up>", "s" },
       next = { "<Down>", "t" },
       select = "<CR>",
+      select_tab = "<S-CR>",
       feedback = "<Tab>",
       comment_answer = "C",
       ask_option = "A",

@@ -42,8 +42,14 @@ async fn session_list_reports_live_ownership() -> Result<()> {
             json!({"session_id": saved.id, "pinned": true}),
             false,
         ),
-        (6, "session.resume", json!({"session_id":saved.id}), true),
-        (7, "session.list", json!({"scope":"all"}), true),
+        (
+            6,
+            "session.archive.set",
+            json!({"session_id": saved.id, "archived": true}),
+            false,
+        ),
+        (7, "session.resume", json!({"session_id":saved.id}), true),
+        (8, "session.list", json!({"scope":"all"}), true),
     ] {
         host.dispatch(
             (method == "session.resume").then(|| source.clone()),
@@ -71,9 +77,13 @@ async fn session_list_reports_live_ownership() -> Result<()> {
                 .context("saved session missing")?;
             assert_eq!(source_entry["active"], true);
             assert_eq!(saved_entry["active"], saved_active);
-            assert_eq!(saved_entry["pinned"], request_id == 7);
+            assert_eq!(saved_entry["pinned"], request_id == 8);
+            assert_eq!(saved_entry["archived"], request_id == 8);
+            assert_eq!(saved_entry["has_conversation"], false);
         } else if method == "session.pin.set" {
             assert_eq!(response["result"]["pinned"], true);
+        } else if method == "session.archive.set" {
+            assert_eq!(response["result"]["archived"], true);
         }
     }
     host.shutdown(Duration::from_secs(5)).await?;
@@ -81,19 +91,19 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     let restarted = service();
     let mut options = initialize(&fixture, "mock");
     options.session_id = Some(source.clone());
-    restarted.open_session(8, options).await?;
+    restarted.open_session(9, options).await?;
     restarted
         .dispatch(
             Some(source),
             Request {
-                id: 9,
+                id: 10,
                 method: "session.list".into(),
                 params: json!({"scope":"all"}),
             },
             &sink,
         )
         .await?;
-    let response = response_for(&mut output, 9).await?;
+    let response = response_for(&mut output, 10).await?;
     let entries = response["result"]
         .as_array()
         .context("session list missing after restart")?;
@@ -106,6 +116,10 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         "live ownership must not be persisted"
     );
     assert_eq!(saved_entry["pinned"], true, "pins survive a host restart");
+    assert_eq!(
+        saved_entry["archived"], true,
+        "archives survive a host restart"
+    );
     restarted.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }

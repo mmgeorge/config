@@ -31,11 +31,12 @@ local function apply_snapshot(state, result, activation)
   -- `state` issued the request, so it is the activation's source even when the user has selected
   -- another tab meanwhile; focus follows only when it is still selected.
   session_navigation.activate(result, {
-    state = not activation.build_hidden and state or nil,
+    state = not activation.build_hidden and activation.open_mode ~= "tab" and state or nil,
     source_state = state,
     interaction_mode = "reconcile",
     open_mode = activation.open_mode,
-    focus = session.selected_harness() == state,
+    focus = session.selected_harness() == state
+      and (activation.open_mode ~= "tab" or state.timeline_tab == vim.api.nvim_get_current_tabpage()),
     insert = activation.insert,
     on_settled = activation.on_settled,
   })
@@ -82,18 +83,33 @@ local function finish_start(state, result, start_error, error_detail, callback)
         local action = result.option.value
         if action == "select" then
           picker.close(false, "user")
+          local provider, workspace = config.options.harness.provider, vim.fn.getcwd()
           require("forge.views.harness.session_picker").open({
             window_list = { state.transcript_win, state.composer_win }, control_win = state.composer_win,
             transcript_win = state.transcript_win,
           }, {
-            provider = config.options.harness.provider,
-            workspace = vim.fn.getcwd(),
             leased_id = conflict.session_id,
             native_fork = conflict.native_fork,
-            on_select = function(entry, action)
-              client.session_resolve_lease_conflict(action or "retry", { session_id = entry.id }, function(next_result, failure, detail)
-                finish_start(state, next_result, failure, detail, callback)
-              end)
+            disabled_reason = function(entry)
+              if not session_navigation.same_workspace(entry.workspace, workspace) then
+                return "Open Harness in the session's worktree to resume or fork it."
+              end
+              if entry.provider ~= provider then
+                return "Startup recovery can only resume or fork sessions on " .. provider .. "."
+              end
+            end,
+            on_select = function(entry, selection)
+              selection.close()
+              local activation = callback
+              -- The first launch already has a new tab waiting for its initial session.
+              if state.session then
+                activation = vim.tbl_extend("force", callback or {}, {
+                  open_mode = selection.open_mode, build_hidden = selection.open_mode == "current",
+                })
+              end
+              local recovery_action = selection.action == "fork" and "fork" or "retry"
+              client.session_resolve_lease_conflict(recovery_action, { session_id = entry.id },
+                function(next_result, failure, detail) finish_start(state, next_result, failure, detail, activation) end)
             end,
             on_cancel = function() finish_start(state, nil, start_error, error_detail, callback) end,
           })
@@ -368,6 +384,7 @@ end
 ---@class ForgeHarnessProviderDestination
 ---@field kind "new"|"resume"
 ---@field session_id? string
+---@field open_mode? "current"|"tab" Place the destination in the current view by default.
 ---@field persist_default? boolean Save `provider` as the default provider once the switch succeeds.
 ---  Defaults to true, for an explicit provider choice. A caller that only follows a chosen
 ---  session to its provider passes false, so resuming a session never changes the default.
@@ -385,9 +402,9 @@ function M.switch_failure_cause(failure)
   return failure
 end
 
----Replace the host with one that serves `provider`, then open `destination` in the current view.
----The view says that the switch is running until the destination replaces it, and every other view
----keeps a notice naming the provider the host now serves (`mark_detached_views`). A view whose own
+---Replace the host with one that serves `provider`, then open `destination`.
+---The source view reports progress until the destination opens. Other views keep a notice naming
+---the provider the host now serves (`mark_detached_views`). A view whose own
 ---session the host no longer serves returns through this switch too (`reconnect`).
 ---@param provider string
 ---@param destination ForgeHarnessProviderDestination
@@ -421,6 +438,7 @@ function M.switch_provider(provider, destination)
   if provider == previous_provider then return false end
   local initialize_options = destination.kind == "new" and { new_session_name = "" }
     or { session_id = destination.session_id }
+  local open_mode = destination.open_mode or "current"
   require("forge.views.harness.diagnostic").set(state, "switch_failure", nil)
   state.switching_provider, state.switch_notice = true, "Switching Harness to " .. provider_config.label
   controller.with_state(state, controller.render)
@@ -432,8 +450,7 @@ function M.switch_provider(provider, destination)
     -- Insert mode, so the activation restores the mode the composer had when the switch began.
     local composer_insert = state.composer_win ~= nil and vim.api.nvim_get_current_win() == state.composer_win
       and vim.fn.mode(1):sub(1, 1) == "i"
-    -- The destination is built behind this view and replaces it once rendered; the view it leaves
-    -- then joins the views the host no longer serves.
+    -- A current-tab destination renders behind this view before replacing it.
     local served_session_id, settled = nil, false
     local function finish_switch()
       if not settled then
@@ -444,9 +461,9 @@ function M.switch_provider(provider, destination)
     end
     client.session_initialize(function(result, start_error, error_detail)
       finish_start(state, result, start_error, error_detail, {
-        open_mode = "current",
+        open_mode = open_mode,
         insert = composer_insert,
-        build_hidden = true,
+        build_hidden = open_mode == "current",
         on_settled = finish_switch,
         on_ready = function(ready_result)
           served_session_id = ready_result and ready_result.session and ready_result.session.id

@@ -166,7 +166,7 @@ struct SessionEnvelope<Session> {
     session: Session,
 }
 
-/// Saved conversation and its artifact count for the session picker.
+/// Saved conversation and its picker metadata.
 #[derive(Serialize)]
 pub(crate) struct ListedSession {
     /// Saved conversation metadata.
@@ -174,8 +174,12 @@ pub(crate) struct ListedSession {
     pub(crate) session: HarnessSession,
     /// Number of plan artifacts available in the session's artifact list.
     pub(crate) artifact_count: i64,
+    /// Whether the session has an exchange, inherited history, or a pending prompt.
+    pub(crate) has_conversation: bool,
     /// Whether the user pinned this session in the picker.
     pub(crate) pinned: bool,
+    /// Whether the user archived this session in the picker.
+    pub(crate) archived: bool,
 }
 
 /// Bind editor authority to the operating-system lock held by this runtime.
@@ -1398,7 +1402,8 @@ impl SqliteStore {
                 && session.purpose == crate::session::SessionPurpose::Conversation
         });
         sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at_ms));
-        let pins = preferences::session_pins(&self.data_root)?;
+        let pins = preferences::SessionListPreference::Pinned.load(&self.data_root)?;
+        let archives = preferences::SessionListPreference::Archived.load(&self.data_root)?;
         let mut query = self.connection.prepare(
             "SELECT session_id, COUNT(*) FROM plan_record
              WHERE json_extract(payload, '$.schema_version') = ?1
@@ -1411,14 +1416,28 @@ impl SqliteStore {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-        Ok(sessions
+        let mut conversation_query = self.connection.prepare_cached(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM exchange_record WHERE session_id = ?1 AND agent_id = ?2)
+                OR EXISTS(SELECT 1 FROM fork_history_record WHERE session_id = ?1)
+                THEN 1 ELSE EXISTS(SELECT 1 FROM input_session WHERE session_id = ?1
+                    AND json_array_length(payload, '$.messages') > 0) END",
+        )?;
+        sessions
             .into_iter()
-            .map(|session| ListedSession {
-                artifact_count: counts.get(&session.id).copied().unwrap_or(0),
-                pinned: pins.contains(&session.id),
-                session,
+            .map(|session| {
+                let has_conversation = conversation_query
+                    .query_row(params![session.id, session.primary_agent_id], |row| {
+                        row.get(0)
+                    })?;
+                Ok(ListedSession {
+                    artifact_count: counts.get(&session.id).copied().unwrap_or(0),
+                    has_conversation,
+                    pinned: pins.contains(&session.id),
+                    archived: archives.contains(&session.id),
+                    session,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Find the current change request if admission has not yet assigned it an exchange.
@@ -2555,6 +2574,71 @@ pub(crate) mod test {
                 ("older".to_owned(), if indexed { 3 } else { 2 }),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn user_session_list_reports_exchanges_and_pending_prompts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for mut store in [
+            database::legacy_fixture::open(root.path())?,
+            SqliteStore::open_event_history(root.path())?,
+        ] {
+            for id in ["empty", "session", "queued", "drained", "inherited"] {
+                store.save_session(&session(id, "D:/work"))?;
+            }
+            if store.uses_event_history() {
+                store.connection.execute_batch(
+                    "INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'session', 'running');
+                     INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
+                        VALUES ('session', 'exchange', 'exchange_opened', 1);
+                     UPDATE session SET parent_id = 'session', fork_event_id = last_insert_rowid()
+                        WHERE id = 'inherited';
+                     INSERT INTO prompt (id, session_id, body_stream_id, state) VALUES
+                        ('pending', 'queued', 'pending-body', 'queued'),
+                        ('removed', 'drained', 'removed-body', 'removed');",
+                )?;
+            } else {
+                let exchange = running_exchange("exchange");
+                store.save_exchange(&exchange)?;
+                let entry = crate::timeline::TimelineEntry::Exchange {
+                    id: exchange.id.clone(),
+                    created_at_ms: exchange.created_at_ms,
+                    exchange: Box::new(exchange),
+                    agent_by_id: Default::default(),
+                };
+                let inherited = crate::timeline::TimelineEntry::Inherited {
+                    captured_at_ms: 20,
+                    entry: Box::new(entry),
+                };
+                store.connection.execute(
+                    "INSERT INTO fork_history_record(session_id, ordinal, payload) VALUES ('inherited', 0, ?1)",
+                    [encode(&inherited)?],
+                )?;
+                store.connection.execute(
+                    "INSERT INTO input_session(session_id, payload) VALUES ('queued', ?1), ('drained', ?2)",
+                    params![
+                        serde_json::json!({"messages": [{"text": "queued prompt"}]}).to_string(),
+                        serde_json::json!({"messages": []}).to_string(),
+                    ],
+                )?;
+            }
+            let has_conversation: std::collections::BTreeMap<_, _> = store
+                .list_user_session(Some("D:/work"))?
+                .into_iter()
+                .map(|entry| (entry.session.id, entry.has_conversation))
+                .collect();
+            assert_eq!(
+                has_conversation,
+                std::collections::BTreeMap::from([
+                    ("drained".to_owned(), false),
+                    ("empty".to_owned(), false),
+                    ("inherited".to_owned(), true),
+                    ("queued".to_owned(), true),
+                    ("session".to_owned(), true),
+                ])
+            );
+        }
         Ok(())
     }
 

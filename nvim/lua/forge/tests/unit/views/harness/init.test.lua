@@ -88,7 +88,10 @@ T["provider_switch"] = function()
   dofile('nvim/lua/forge/tests/support/stub.lua')(require('forge.views.harness.session_picker'), 'open',
     function(_, options) selector = options end)
   lease_picker.on_confirm({ option = choices[2] })
-  eq(selector.provider, 'fixture_beta')
+  local workspace = vim.fn.getcwd()
+  eq(selector.disabled_reason({ workspace = workspace, provider = 'fixture_beta' }), nil)
+  eq(selector.disabled_reason({ workspace = workspace, provider = 'fixture_alpha' }),
+    'Startup recovery can only resume or fork sessions on fixture_beta.')
   selector.on_cancel()
   state.initial_snapshot_pending = true
   lease_picker.on_close()
@@ -223,16 +226,19 @@ T["provider_switch_tells_other_tabs_and_their_submit_switches_back"] = function(
   activity.set_busy(source, false)
   activity.set_busy(other, false)
 
-  eq(harness.switch_provider("fixture_beta", { kind = "resume", session_id = "chosen", persist_default = false }), true)
-  -- The switching view says that a switch is running until the chosen session replaces it.
+  eq(harness.switch_provider("fixture_beta",
+    { kind = "resume", session_id = "chosen", persist_default = false, open_mode = "tab" }), true)
+  -- The source view reports progress until the destination opens.
   local running = health.notice(source)
   eq({ running and running.text, running and running.animated }, { "Switching Harness to Fixture 2", true })
   stop_host()
   pending_start({ session = { id = "chosen", provider = "fixture_beta" } })
-  -- The chosen session is built hidden behind the source view, as a same-provider switch is.
+  -- The chosen session gets its own tab while the source stays registered as a detached view.
   eq({ activation_options.state, activation_options.source_state, activation_options.open_mode },
-    { nil, source, "current" })
+    { nil, source, "tab" })
   eq(source.switching_provider, false)
+  eq(session.harness_by_id.source, source)
+  eq(health.notice(source).text, "Harness now serves Fixture 2. Submit or run :ForgeHarness to return to Fixture 1.")
   -- Every other tab keeps a notice in its own view that names the provider the host now serves.
   local detached = health.notice(other)
   eq(detached and detached.text,

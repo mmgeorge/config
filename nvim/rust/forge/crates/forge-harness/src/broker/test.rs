@@ -5180,7 +5180,13 @@ async fn session_preview_keeps_the_final_rows_of_a_long_session() {
     .unwrap();
     for (id, label) in [(1, "earlier"), (2, "latest")] {
         let text = (1..=150)
-            .map(|row| format!("{label} row {row}"))
+            .map(|row| {
+                if label == "latest" && row == 149 {
+                    "latest row 149 **highlighted reply**".to_owned()
+                } else {
+                    format!("{label} row {row}")
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let prompt = broker
@@ -5217,6 +5223,15 @@ async fn session_preview_keeps_the_final_rows_of_a_long_session() {
         .map(|line| line.as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(lines.len(), 200);
+    let decoration: Vec<forge_buffer::block::Decoration> =
+        serde_json::from_value(preview.response.result().unwrap()["decoration"].clone()).unwrap();
+    assert!(decoration.iter().any(|span| {
+        let start = span.range.start;
+        let end = span.range.end;
+        span.capture == "@markup.strong"
+            && start.row == end.row
+            && lines[start.row].get(start.column..end.column) == Some("highlighted reply")
+    }));
     // The mock reply repeats its prompt, so the reply's first row places the final row in it.
     assert!(
         lines
@@ -5230,6 +5245,56 @@ async fn session_preview_keeps_the_final_rows_of_a_long_session() {
         !lines.iter().any(|line| line.ends_with("earlier row 1")),
         "the preview spent its rows on the start of the session"
     );
+}
+
+#[test]
+fn session_preview_clips_highlight_ranges_at_utf8_boundaries() -> Result<()> {
+    use forge_buffer::{
+        block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange},
+        identity::BlockId,
+        text::BufferText,
+    };
+
+    let line = "λ".repeat(1001);
+    let mut lines = vec!["retained"; 201];
+    lines[0] = "discarded";
+    lines[200] = &line;
+    let entry = crate::buffer::document::TranscriptEntry {
+        id: "entry".into(),
+        block: vec![BufferBlock {
+            id: BlockId("preview".into()),
+            text: BufferText::from_rows(&lines)?,
+            metadata: BlockMetadata {
+                decoration: vec![Decoration {
+                    range: TextRange {
+                        start: TextPosition { row: 0, column: 2 },
+                        end: TextPosition {
+                            row: 200,
+                            column: line.len(),
+                        },
+                    },
+                    capture: "ForgeHarnessPrompt".into(),
+                    priority: 100,
+                }],
+                ..Default::default()
+            },
+        }],
+    };
+    let preview = preview_projected_rows([Ok(entry)])?;
+    assert_eq!(preview.lines.len(), 200);
+    assert_eq!(preview.lines[0], "retained");
+    assert_eq!(preview.lines[199], "λ".repeat(1000));
+    assert_eq!(
+        preview.decoration[0].range,
+        TextRange {
+            start: TextPosition { row: 0, column: 0 },
+            end: TextPosition {
+                row: 199,
+                column: preview.lines[199].len(),
+            },
+        }
+    );
+    Ok(())
 }
 
 /// Preview a running exchange as recovery will settle it once nobody owns its session.

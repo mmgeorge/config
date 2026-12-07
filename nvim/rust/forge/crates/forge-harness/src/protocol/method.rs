@@ -49,6 +49,8 @@ pub enum RuntimeMethod {
     SessionList,
     #[serde(rename = "session.pin.set")]
     SessionPinSet,
+    #[serde(rename = "session.archive.set")]
+    SessionArchiveSet,
     #[serde(rename = "host.trace.status")]
     HostTraceStatus,
     #[serde(rename = "host.trace.configure")]

@@ -944,21 +944,26 @@ The **Session** column gets 40% of the picker width. Press `/` to search by
 session name or `?` to see all shortcuts.
 Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
-appear under **Inactive**. Searching keeps this section order. Each scope lists every
-session it holds. Press `p` to pin or unpin the selected session. Pinned sessions
+appear under **Inactive**. Searching keeps this section order. Both scopes hide
+sessions with no exchanges, inherited history, or pending prompts.
+Press `p` to pin or unpin the selected session. The cursor moves to the next
+session in the current list, or to the previous session if you were on the last row. Pinned sessions
 show a pin icon in the unlabeled column before **Created** and appear first
 within their own section, including in search results. The **Active** and
 **Inactive** headings align with **Created**.
+Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
+**Select Session · Archived** in either scope. Press `A` in the archived view to
+unarchive a session. Archive membership only affects this picker.
 A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
-does when its rows do not fit. The picker opens with the
-current session highlighted. Choosing a session that another tab already shows moves it into the
+does when its rows do not fit. The picker highlights the current session when it appears in the list.
+Choosing a session that another tab already shows moves it into the
 current tab and closes its former tab; the session you left stays under **Active**.
 The transcript area previews the highlighted session in a layer drawn over the transcript,
 below its winbar. You can preview saved timelines before opening a session, including
 from **Select other session** when another editor owns the session. Hovering does not
-resume the highlighted session or switch providers. The preview shows the session's saved text without the transcript's
-rendering, and a session without exchanges says so; the rendered transcript replaces the
+resume the highlighted session or switch providers. The preview shows the latest saved rows with
+their timeline and Markdown highlights. A session without exchanges says so. The live transcript replaces the
 preview when you choose the session. The preview ends at the session's latest exchange, on the last row above
 the picker. Highlighting the current session removes the preview and shows its own
 transcript, and closing the picker leaves that transcript exactly as it was, including its
@@ -966,10 +971,13 @@ scroll position and expanded sections. A session that no editor owns, such as
 one whose editor was killed mid-turn, previews its unfinished exchange as **Interrupted**
 at its last recorded active time, as resuming it will show. A session open in another
 editor previews its stored state, with a timer that does not advance.
-In session search, Enter shows the chosen session in the current tab. The picker stays
-open until that session has rendered, then the session replaces it in one step. Its composer takes
-the mode yours had when you opened the picker, also when the session already had a tab and
-`/sessions` or `/provider` **Resume session** switches to it. A session of
+In `/sessions`, `Enter` shows the chosen session in the current tab. The picker stays
+open until that session has rendered, then the session replaces it in one step.
+`Shift-Enter` opens the chosen session in a new tab and keeps the source tab open.
+If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
+and the provider switch's **Resume session…** use the same picker and shortcuts.
+On first launch, recovery opens the session in the new tab already waiting for it.
+The destination composer takes the mode yours had when you opened the picker. A session of
 another provider opens through the same provider switch as `/provider`: Forge restarts
 its host on that session's provider, so the switch requires that no Harness tab has
 running, queued, or unsent work, and that no other tab is itself switching. A switch that
@@ -978,9 +986,8 @@ yet: tab 2 (Fix tax rate) has a running turn. Finish or cancel it first.", or "h
 waiting for an approval" when that turn stopped at an approval request, and leaves the
 picker open. While the switch runs, the status rows read **Switching Harness to** the
 provider, and a submit there keeps its draft and says that the switch is still running. The
-session you chose replaces the current one in the same tab once it has rendered and takes the
-focus, unless you moved to another tab meanwhile. The
-switch waits only for the session to open: the provider's model list loads afterwards, so
+session you chose opens in the requested tab and takes focus if you are still in the
+source tab. The switch waits only for the session to open: the provider's model list loads afterwards, so
 a provider that is slow to list its models does not fail or delay it. A switch that fails
 returns the tab to its own session, and the tab's status rows keep saying why, for example
 "Switching to Copilot CLI failed: … Harness still serves Codex CLI.", until the next switch. Unlike
@@ -996,7 +1003,7 @@ refused, and `:ForgeHarness` brings back the tab it runs in, even when the switc
 detached it finished while you were in that tab. Until then `/sessions` lists that tab's
 session under **Inactive** marked `(open, disconnected)`.
 A session of another worktree is history-only; open Harness from that worktree to
-resume it. `Ctrl-J` deletes the selected saved session and closes every tab that shows it.
+resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
 refuses the deletion, the row returns with the reason.
 The `/undo` list uses up to 30% of the Harness area and opens on the newest exchange
@@ -1126,7 +1133,10 @@ Use `ot` to list or stop running background terminals.
 Thought headers show successful/total tools and append changed-file counts when
 nonzero. Repeated successful edits to one file count once. Individual tool errors
 and compaction details remain available in the expanded timeline.
-`/compact` requires manual compaction support, which Antigravity lacks. It asks the
+Press `oc` in the timeline or submit `/compact` in the composer to compact the
+current session. The timeline shortcut keeps the composer draft. Configure or
+disable it through `keymaps.harness.compact`.
+Manual compaction requires provider support, which Antigravity lacks. Forge asks the
 provider to compact the conversation's context and adds one
 `Context compacted` row with the context size before and after the compaction, as the
 provider reports them; a provider that reports no counts gets no figures. Both figures measure
@@ -1384,7 +1394,7 @@ to close after its last check result and follow-up turn.
 The prompt inherits ordinary text-buffer editing and navigation mappings. Harness
 adds submission, queueing, steering, cancellation, mode, and effort controls there.
 Normal mode also supports session commands, including `oe` to reopen a pending
-question or approval, `op` for artifacts, `og` for agents, model selection, help,
+question or approval, `op` for artifacts, `og` for agents, `om` to select a model, help,
 and closing Harness. Submit `/artifacts` in the composer to browse the current session's
 artifacts, including plans, even while a plan awaits review.
 

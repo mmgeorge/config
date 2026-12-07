@@ -432,6 +432,24 @@ T["resume_targets_the_requesting_tab"] = function()
   assert(options.source_state == other and options.focus == nil, "a resume for the selected tab lost its focus")
 end
 
+T["resume_opens_a_new_tab_in_the_background_after_the_user_leaves"] = function()
+  local session = require("forge.session")
+  local navigation = require("forge.views.harness.session_navigation")
+  local fixture = native_host_fixture()
+  local source = fixture.create_session("source")
+  navigation.resume("chosen", { open_mode = "tab" })
+  vim.cmd.tabnew()
+  local other_window = vim.api.nvim_get_current_win()
+  wait_until(function() return session.harness_by_id.chosen end, "chosen session did not open")
+  local chosen = session.harness_by_id.chosen
+  fixture.settled(chosen)
+  eq(vim.api.nvim_get_current_win(), other_window)
+  eq(session.selected_harness(), source)
+  eq(vim.api.nvim_win_get_buf(source.composer_win), source.composer_buf)
+  eq(chosen.timeline_tab ~= source.timeline_tab, true)
+  fixture.failures:assert_none()
+end
+
 T["resume_reopens_only_an_unavailable_current_session"] = function()
   local session = require("forge.session")
   local navigation = require("forge.views.harness.session_navigation")

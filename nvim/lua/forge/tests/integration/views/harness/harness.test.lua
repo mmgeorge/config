@@ -4563,7 +4563,10 @@ picker.is_open = function() return false end
 picker.close = function(notify)
   if notify ~= false and spec and spec.on_close then spec.on_close() end
 end
-harness.switch_provider = function(provider, destination) selected = { provider = provider, destination = destination } end
+harness.switch_provider = function(provider, destination)
+  selected = { provider = provider, destination = destination }
+  return true
+end
 client.request = function(request_specification, callback)
   local method = request_specification.method
   local params = request_specification.params or {}
@@ -4607,7 +4610,8 @@ assert(spec.page_list[1].title == 'Select Harness' and selected == nil)
 choose_provider()
 assert(spec.page_list[1].title == 'Select Chat' and selected == nil)
 choose_destination('resume')
-assert(#spec.page_list[1].option_list == 1 and #spec.action_list == 0)
+assert(spec.title == 'Select Session' and spec.page_navigation == 'tabs')
+assert(#spec.page_list[1].option_list == 1)
 local option = spec.page_list[1].option_list[1]
 assert(option.id == 'chosen')
 local source_session = state.session
@@ -4631,7 +4635,17 @@ spec.on_confirm({ option = option })
 closed_preview()
 assert(previewed == nil, 'a closed destination picker must reject late preview callbacks')
 assert(selected.provider == 'fixture_beta' and selected.destination.session_id == 'chosen')
+assert(selected.destination.open_mode == 'current')
 assert(state.session.id == 'source', 'selection changed the source before startup')
+selected = nil
+choose_provider()
+choose_destination('resume')
+local select_tab = assert(vim.iter(spec.page_list[1].action_list):find(function(action)
+  return action.command == 'select_tab'
+end))
+select_tab.callback({ option = spec.page_list[1].option_list[1] })
+assert(selected.provider == 'fixture_beta' and selected.destination.session_id == 'chosen')
+assert(selected.destination.open_mode == 'tab')
 selected = nil
 choose_provider()
 empty_list = true
@@ -4874,11 +4888,12 @@ local function create_session(session_id)
   return state
 end
 
----Open /sessions from `state`, filter to `session_id`, and run the insert-mode `key` action.
+---Open /sessions from `state`, filter to `session_id`, and run the `key` action.
 ---@param state ForgeHarnessPresentationState
 ---@param session_id string
 ---@param key string
-local function picker_action(state, session_id, key)
+---@param mode? "n"|"i"
+local function picker_action(state, session_id, key, mode)
   vim.api.nvim_set_current_win(state.composer_win)
   controller.open_session_picker()
   wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
@@ -4886,7 +4901,7 @@ local function picker_action(state, session_id, key)
   local active_picker = picker._state_for_test()
   buffer.set(active_picker.search_buf, { session_id })
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  keymap.invoke(key, { mode = "i" })
+  keymap.invoke(key, { mode = mode or "i", window = mode == "n" and active_picker.win or active_picker.search_win })
 end
 
 do
@@ -4897,7 +4912,7 @@ do
   local bravo = create_session("bravo")
   local bravo_tab, bravo_presentation = bravo.timeline_tab, bravo.presentation
   local bravo_buffer_list = { bravo.transcript_buf, bravo.composer_buf }
-  picker_action(alpha, "bravo", "<C-j>")
+  picker_action(alpha, "bravo", "J", "n")
   wait_until(function() return deleted_by_id.bravo end, "picker did not delete bravo")
   local requests_at_deletion = document_request_by_session.bravo
   wait_until(function() return not vim.api.nvim_tabpage_is_valid(bravo_tab) end,
