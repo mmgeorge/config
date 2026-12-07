@@ -290,6 +290,9 @@ T["session_picker"] = function()
   eq(active_picker.spec.page_list[1].column_headers[2], "Created")
   eq(active_picker.spec.page_list[1].column_headers[6], "Artifacts")
   eq(active_picker.spec.page_list[2].column_headers[6], "Artifacts")
+  for _, page in ipairs(active_picker.spec.page_list) do
+    eq(page.fixed_column, { index = 3, width_ratio = 0.4 })
+  end
   eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[1].option_list),
     { "", "", "2" })
   local frame = require("forge.views.picker.layout").build(active_picker.spec.page_list[1], 1, 100)
@@ -596,7 +599,7 @@ T["footer_and_help_describe_session_commands"] = function()
   local instance = picker._state_for_test()
   local footer = instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line]
     or vim.api.nvim_win_get_config(instance.win).footer[1][1]
-  eq(vim.trim(footer), "? help  p pin")
+  eq(vim.trim(footer), "? help  / search  p pin")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     eq((mapping.desc or ""):find("planning", 1, true), nil, { fail_reason = mapping.lhs .. " says " .. tostring(mapping.desc) })
   end

@@ -818,6 +818,8 @@ expansion choice survives incoming activity. Tools and file writes accumulate in
 even when they alternate. **Edits** counts operations and preserves their order,
 individual patches, pending status, and failure diagnostics. Repeated writes to one file
 remain separate operations. A new assistant thought or question branch starts a new section.
+While planning, file headings inside this **Edits** group show paths relative
+to the editable plan workspace, such as `<session>/files/src/main.rs`.
 When Copilot saves a truncated edit diff to disk, Forge shows the full patch if it can recover it.
 Steering stays inside the current commentary and divides its activity into ordered groups.
 Subsequent tools and edits remain under that commentary until the assistant starts another
@@ -938,6 +940,8 @@ arrow keys, or `Ctrl-O`. Each tab retains its own search query, and **All** incl
 the workspace path for each session. Both scopes show the number of available
 artifacts per session in the **Artifacts** column, leaving it blank for sessions
 with none.
+The **Session** column gets 40% of the picker width. Press `/` to search by
+session name or `?` to see all shortcuts.
 Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
 appear under **Inactive**. Searching keeps this section order. Each scope lists every

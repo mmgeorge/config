@@ -19,6 +19,7 @@ use crate::exchange::{
 use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
 use crate::timeline::{SessionEventKind, TimelineEntry};
 
+use super::changes::ChangeTree;
 use super::document::TranscriptEntry;
 use super::tool::ToolOutputView;
 use super::transcript::TranscriptRenderer;
@@ -1215,6 +1216,7 @@ pub(super) fn heading_width<'profile>(
 /// Project the same file-change leaf or diff subtree as the complete activity renderer.
 pub(super) fn file_change_blocks(
     tool: &crate::turn::ToolCall,
+    session_id: &str,
     previous: &BufferBlock,
     group: &BufferBlock,
     order: usize,
@@ -1248,15 +1250,7 @@ pub(super) fn file_change_blocks(
             else {
                 return Ok(None);
             };
-            super::changes::ChangeTree::render(
-                &renderer,
-                &previous.id.0,
-                "Changed",
-                "",
-                &diff,
-                None,
-                None,
-            )?
+            ChangeTree::render_edit(&renderer, &previous.id.0, &diff, session_id)?
         }
         _ => return Ok(None),
     };
@@ -4759,7 +4753,11 @@ Action",
                     self.tool(call, Some(&identity), &identity, section.exchange, instant)?;
                 self.fold(tool_start, &format!("{call_id}:tool"), true, NodeKind::Tool);
             } else {
-                self.file_change(&format!("{}:operation", call.id), call.tool)?;
+                self.file_change(
+                    &format!("{}:operation", call.id),
+                    call.tool,
+                    &section.exchange.session_id,
+                )?;
             }
             if stable_prefix && call.tool.state() == ToolState::Running {
                 tail = Some(FileChangeTail {
@@ -4781,12 +4779,23 @@ Action",
         Ok(tail)
     }
 
-    fn file_change(&mut self, id: &str, tool: &crate::exchange::ToolCall) -> Result<()> {
+    fn file_change(
+        &mut self,
+        id: &str,
+        tool: &crate::exchange::ToolCall,
+        session_id: &str,
+    ) -> Result<()> {
         use crate::turn::ToolState;
         let identity = format!("{id}:changes");
         if let Some(diff) = crate::exchange::ProviderDiffBuilder::build(std::slice::from_ref(tool))
         {
-            return self.diff(&identity, "Changed", &diff, "", None, None);
+            let tree = ChangeTree::render_edit(
+                &TranscriptRenderer::new(self.content_width())?,
+                &identity,
+                &diff,
+                session_id,
+            )?;
+            return self.push_change_tree(tree);
         }
         let label = match tool.state() {
             ToolState::Running => changing_files_label(tool),
@@ -5005,6 +5014,10 @@ Action",
             file_label,
             declaration,
         )?;
+        self.push_change_tree(tree)
+    }
+
+    fn push_change_tree(&mut self, tree: ChangeTree) -> Result<()> {
         self.action.extend(tree.action);
         for block in tree.block {
             self.push(block)?;

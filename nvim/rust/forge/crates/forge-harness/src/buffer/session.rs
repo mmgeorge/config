@@ -5841,7 +5841,14 @@ fn update_file_change(
         return Ok(None);
     }
     let order = tail.map_or(0, |tail| tail.order);
-    let Some(tree) = super::projection::file_change_blocks(tool, previous, group, order, width)?
+    let Some(tree) = super::projection::file_change_blocks(
+        tool,
+        &exchange.session_id,
+        previous,
+        group,
+        order,
+        width,
+    )?
     else {
         return Ok(None);
     };

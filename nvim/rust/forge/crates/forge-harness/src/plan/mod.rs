@@ -9,7 +9,7 @@ use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 mod artifact_recovery;
 mod authoring;
-pub(crate) use authoring::{PlanAuthoringScope, is_authoring_path};
+pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label, is_authoring_path};
 pub(crate) use design::{CapturedSourceChanged, PlanSourceDrift};
 mod audit;
 mod comment_lint;

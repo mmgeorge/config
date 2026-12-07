@@ -146,6 +146,7 @@
 ---@field add_after ForgeKeymap
 ---@field delete_entry ForgeKeymap
 ---@field help ForgeKeymap
+---@field search ForgeKeymap
 ---@field previous ForgeKeymap
 ---@field next ForgeKeymap
 ---@field select ForgeKeymap
@@ -416,6 +417,7 @@ M.defaults = {
       add_after = "A",
       delete_entry = "J",
       help = "?",
+      search = "/",
       previous = { "<Up>", "s" },
       next = { "<Down>", "t" },
       select = "<CR>",

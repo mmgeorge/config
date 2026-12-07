@@ -136,7 +136,17 @@ impl SavedDiffProjection {
         source: SavedDiffSource,
         patch_presentation: SavedPatchPresentation,
     ) -> Result<Self, String> {
+        Self::new_with_file_labels(source, patch_presentation, |_| None)
+    }
+
+    /// Create a saved comparison with display-only labels for its file paths.
+    pub fn new_with_file_labels(
+        source: SavedDiffSource,
+        patch_presentation: SavedPatchPresentation,
+        file_label: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
         let patch = UnifiedPatch::parse(&source.text).map_err(|failure| failure.to_string())?;
+        let label = |path: &str| file_label(path).unwrap_or_else(|| path.to_owned());
         let mut captured = BTreeMap::new();
         for file in source.file {
             let key = (file.old_path, file.new_path);
@@ -217,8 +227,10 @@ impl SavedDiffProjection {
             file.push(Arc::new(SavedFileProjection {
                 key,
                 display_path: match (&patch.old_path, &patch.new_path) {
-                    (Some(old), Some(new)) if old != new => format!("{old} \u{2192} {new}"),
-                    _ => path.clone(),
+                    (Some(old), Some(new)) if old != new => {
+                        format!("{} \u{2192} {}", label(old), label(new))
+                    }
+                    _ => label(&path),
                 },
                 metadata: metadata_ranges(patch, &source.text),
                 path,

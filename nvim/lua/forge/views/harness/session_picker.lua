@@ -267,6 +267,7 @@ build_spec = function(instance)
       id = scope,
       title = show_scopes and (scope == "repo" and "Workspace" or "All") or "Resume Session",
       column_headers = column_headers,
+      fixed_column = { index = 3, width_ratio = 0.4 },
       header_right = instance.provider,
       option_list = option_list,
       action_list = {
@@ -278,7 +279,7 @@ build_spec = function(instance)
       selected_index = current_index,
       wrap_selection = false,
       empty_text = instance.entry_list_by_scope[scope] and "No matching Harness sessions." or "Loading sessions...",
-      search = { start_in_normal = true, preserve_sections = true },
+      search = { start_in_normal = true, preserve_sections = true, show_hint = true },
       confirm_description = instance.provider and "Resume selected session" or "Open selected session",
     }
   end

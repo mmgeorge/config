@@ -1,6 +1,7 @@
 local Picker = {}
 
 local command_set = require("forge.shared.view_command_set")
+local command_specs = require("forge.shared.command_specs")
 local config = require("forge.infra.config")
 local input = require("forge.views.picker.input")
 local keymaps = require("forge.shared.keymaps")
@@ -379,8 +380,8 @@ function Picker._navigation_keys(instance)
   local reserved = {}
   local result = vim.tbl_extend("force", {}, instance.spec.keymaps or {}, { page_previous = {}, page_next = {} })
   local page = picker_state.page(instance.state, instance.spec)
-  if page.search then reserved["/"] = true end
   local command_list = { "previous", "next", "select", "scroll_previous", "scroll_next", "focus_input", "close", "help" }
+  if page.search then command_list[#command_list + 1] = "search" end
   if not page.field_navigation then command_list[#command_list + 1] = "feedback" end
   if page.question_input then
     command_list[#command_list + 1] = "comment_answer"
@@ -461,6 +462,10 @@ render_view = function(instance)
       local hints = action.show_hint == "after_help" and after_help or before_help
       if key then hints[#hints + 1] = key .. " " .. (action.label or action.desc or action.id or "action") end
     end
+  end
+  if page.search and page.search.show_hint then
+    local key = picker_keys(instance, "search")[1]
+    if key then table.insert(after_help, 1, key .. " " .. command_specs.view_spec_by_id.picker.search.label) end
   end
   if #before_help > 0 then footer = vim.trim(table.concat(before_help, "  ") .. "  " .. footer) end
   if #after_help > 0 then footer = vim.trim(footer .. "  " .. table.concat(after_help, "  ")) end
@@ -914,7 +919,20 @@ end
 
 install_keymaps = function(instance)
   local set = command_set.new()
+  local page = picker_state.page(instance.state, instance.spec)
   command_set.register(set, "help", function() show_help(instance) end)
+  if page.search then
+    command_set.register(set, "search", function()
+      if not valid_window(instance.search_win) then
+        instance.search_visible = true
+        render_view(instance)
+        open_search(instance, true)
+        return
+      end
+      vim.api.nvim_set_current_win(instance.search_win)
+      enter_insert_mode(instance, instance.search_win)
+    end)
+  end
   command_set.register(set, "previous", function()
     move_selection(instance, -1)
   end)
@@ -923,7 +941,7 @@ install_keymaps = function(instance)
   end)
   command_set.register(set, "select", function() confirm(instance, false) end)
   command_set.register(set, "feedback", function() confirm(instance, true) end)
-  local question_input = picker_state.page(instance.state, instance.spec).question_input
+  local question_input = page.question_input
   if question_input then
     command_set.register(set, "comment_answer", function() confirm(instance, true) end)
     if question_input.allow_ask then
@@ -938,7 +956,7 @@ install_keymaps = function(instance)
   command_set.register(set, "scroll_next", function() Picker.scroll_content(1) end)
   command_set.register(set, "focus_input", function() focus_input(instance) end)
   command_set.register(set, "close", function() Picker.close(true, "user") end)
-  if picker_state.page(instance.state, instance.spec).field_navigation then
+  if page.field_navigation then
     for _, entry in ipairs({ { "next_field", 1 }, { "previous_field", -1 } }) do
       command_set.register(set, entry[1], function()
         picker_state.move_field(instance.state, instance.spec, entry[2])
@@ -967,19 +985,6 @@ install_keymaps = function(instance)
         instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)] = true
       end
     end
-  end
-  if picker_state.page(instance.state, instance.spec).search then
-    preserve_mapping(instance, instance.buf, "/")
-    vim.keymap.set("n", "/", function()
-      if not valid_window(instance.search_win) then
-        instance.search_visible = true
-        render_view(instance)
-        open_search(instance, true)
-        return
-      end
-      vim.api.nvim_set_current_win(instance.search_win)
-      enter_insert_mode(instance, instance.search_win)
-    end, { buffer = instance.buf, silent = true, nowait = true, desc = "Search picker options" })
   end
   install_option_keymaps(instance, instance.buf, true)
   install_action_keymaps(instance, instance.buf, true)

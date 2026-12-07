@@ -18,6 +18,13 @@ pub(super) struct ChangeTree {
     pub preview_error: Option<String>,
 }
 
+/// Select the display label while retaining the original patch paths for actions.
+#[derive(Clone, Copy)]
+enum FileLabel<'a> {
+    Override { path: &'a str, label: &'a str },
+    SessionEdits(&'a str),
+}
+
 pub(super) fn file_identity(root: &str, path: &str) -> String {
     format!("{root}:file:{}:{path}", path.len())
 }
@@ -102,6 +109,44 @@ impl ChangeTree {
         file_label: Option<(&str, &str)>,
         declaration: Option<(&crate::exchange::DeclarationRevision, bool)>,
     ) -> Result<Self> {
+        Self::render_with_labels(
+            renderer,
+            id,
+            label,
+            suffix,
+            text,
+            file_label.map(|(path, label)| FileLabel::Override { path, label }),
+            declaration,
+        )
+    }
+
+    /// Render an operation in Edits with labels relative to its session's plan workspace.
+    pub(super) fn render_edit(
+        renderer: &TranscriptRenderer<'_>,
+        id: &str,
+        text: &str,
+        session_id: &str,
+    ) -> Result<Self> {
+        Self::render_with_labels(
+            renderer,
+            id,
+            "Changed",
+            "",
+            text,
+            Some(FileLabel::SessionEdits(session_id)),
+            None,
+        )
+    }
+
+    fn render_with_labels(
+        renderer: &TranscriptRenderer<'_>,
+        id: &str,
+        label: &str,
+        suffix: &str,
+        text: &str,
+        file_label: Option<FileLabel<'_>>,
+        declaration: Option<(&crate::exchange::DeclarationRevision, bool)>,
+    ) -> Result<Self> {
         let mut tree = Self {
             block: Vec::new(),
             action: HashMap::new(),
@@ -172,14 +217,26 @@ impl ChangeTree {
             } else {
                 FileChange::Modified
             };
-            let display_path = if let Some((_, label)) = file_label
-                .filter(|(source, _)| source.replace('\\', "/") == path.replace('\\', "/"))
-            {
-                label.replace(['\n', '\r'], " ")
-            } else if matches!(status, FileChange::Renamed) {
-                format!("{} → {path}", file.old_path.as_deref().unwrap())
-            } else {
-                path.clone()
+            let label_path = |path: &str| {
+                if let Some(FileLabel::SessionEdits(session_id)) = file_label
+                    && let Some(label) = crate::plan::authoring_edit_label(path, session_id)
+                {
+                    return label;
+                }
+                path.to_owned()
+            };
+            let display_path = match file_label {
+                Some(FileLabel::Override {
+                    path: source,
+                    label,
+                }) if source.replace('\\', "/") == path.replace('\\', "/") => {
+                    label.replace(['\n', '\r'], " ")
+                }
+                _ if matches!(status, FileChange::Renamed) => {
+                    let old = label_path(file.old_path.as_deref().unwrap());
+                    format!("{old} → {}", label_path(path))
+                }
+                _ => label_path(path),
             };
             let heading = presenter.file(
                 BlockId(file_id.clone()),
@@ -381,6 +438,60 @@ mod tests {
     use forge_buffer::identity::{DocumentId, DocumentRevision};
     use forge_buffer::patch::BufferSnapshot;
     use forge_buffer::width::WidthProfile;
+
+    #[test]
+    fn session_edit_labels_preserve_original_file_targets() -> Result<()> {
+        use forge_diff::{
+            saved_projection::{SavedDiffProjection, SavedPatchPresentation},
+            saved_source::SavedDiffSource,
+        };
+        use std::sync::Arc;
+
+        let width = WidthProfile::default();
+        let renderer = TranscriptRenderer::new(&width)?;
+        let root = format!(
+            "D:/editor/state/v{}/plan-workspaces/session",
+            crate::storage::state::VERSION
+        );
+        let path = format!("{root}/plan/files/src/edit.rs");
+        let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n");
+        let live = ChangeTree::render_edit(&renderer, "edits", &patch, "session")?;
+        assert_eq!(
+            live.block[1].text.row(0),
+            Some("Modified <session>/files/src/edit.rs +1 -1")
+        );
+        assert!(matches!(
+            live.action.get(&TargetId(live.block[1].id.0.clone())),
+            Some(TranscriptAction::File { path: target, line: 1, .. }) if target == &path
+        ));
+
+        let plain = ChangeTree::render(&renderer, "changes", "Changed", "", &patch, None, None)?;
+        assert!(plain.block[1].text.row(0).unwrap().contains(&path));
+
+        let mut saved = SavedDiffProjection::new_with_file_labels(
+            SavedDiffSource {
+                text: Arc::new(patch),
+                file: Vec::new(),
+                diagnostic: None,
+            },
+            SavedPatchPresentation::Hunks,
+            |path| crate::plan::authoring_edit_label(path, "session"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        saved.collapse_files();
+        assert!(saved.key_for_path(&path).is_some());
+        assert_eq!(
+            saved.render("saved")?.block[0].text.row(0),
+            Some("Modified <session>/files/src/edit.rs +1 -1")
+        );
+        assert!(crate::plan::authoring_edit_label(&path, "other-session").is_none());
+        let amendment = format!("{root}/amendments/2/plan/docs/overview.md").replace('/', "\\");
+        assert_eq!(
+            crate::plan::authoring_edit_label(&amendment, "session").as_deref(),
+            Some("<session>/docs/overview.md")
+        );
+        Ok(())
+    }
 
     #[test]
     fn change_tree_preserves_counts_folds_gutters_and_source_actions() {

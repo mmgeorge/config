@@ -56,6 +56,7 @@ struct DiffWork {
     model: Option<Arc<SavedDiffProjection>>,
     previous_model: Option<Arc<SavedDiffProjection>>,
     target: Option<SavedDiffTarget>,
+    edit_session: Option<String>,
 }
 
 struct PreparedDiff {
@@ -300,6 +301,7 @@ pub(crate) async fn update(
                 let mut presentation = presentation
                     .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                let session_id = presentation.session_id.clone();
                 let open = OpenPresentation::document_mut(&mut presentation.open, &document)?;
                 let options = match &transition {
                     Transition::Control(request) => {
@@ -356,6 +358,7 @@ pub(crate) async fn update(
                                     .cloned(),
                                 _ => None,
                             },
+                            edit_session: in_edit_group(open, id).then(|| session_id.clone()),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -552,6 +555,7 @@ async fn prepare_diff(
         model,
         previous_model,
         target,
+        edit_session,
     } = work;
     let restoring = previous_model.is_some();
     // Read and analyze the selected source without holding the presentation lock.
@@ -559,8 +563,16 @@ async fn prepare_diff(
         Some(model) => model,
         None => {
             let prepare_model = move |saved| {
-                let mut model = SavedDiffProjection::new(saved, SavedPatchPresentation::Hunks)
-                    .map_err(anyhow::Error::msg)?;
+                let mut model = SavedDiffProjection::new_with_file_labels(
+                    saved,
+                    SavedPatchPresentation::Hunks,
+                    |path| {
+                        edit_session.as_deref().and_then(|session_id| {
+                            crate::plan::authoring_edit_label(path, session_id)
+                        })
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
                 model.collapse_files();
                 if let Some(previous) = previous_model {
                     model.inherit_expansion(&previous);
@@ -700,6 +712,18 @@ async fn prepare_diff(
         })
     })
     .await
+}
+
+fn in_edit_group(open: &OpenPresentation, target: &TargetId) -> bool {
+    let document = &open.transcript.document;
+    document
+        .block(&BlockId(target.0.clone()))
+        .and_then(|block| block.metadata.node.as_ref())
+        .and_then(|node| node.parent.as_ref())
+        .and_then(|parent| open.sections.nodes.anchor(&parent.0))
+        .and_then(|anchor| document.block(anchor))
+        .and_then(|block| block.metadata.node.as_ref())
+        .is_some_and(|node| node.kind == NodeKind::Changes)
 }
 
 fn node_root(open: &OpenPresentation, node: &str) -> Option<TargetId> {

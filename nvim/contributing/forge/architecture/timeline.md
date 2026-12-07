@@ -623,6 +623,11 @@ Harness retains each provider's checklist on its exchange, but nothing displayed
 
 Each committed host callback's file diff appears as **Host file changes** after activity and before results. Its identity includes the original scope's exchange and a digest of that scope and exact host call ID. The view remains independent from native file-change snapshots, including when the host effect arrives before the matching native transcript item.
 
+File headings inside the activity **Edits** group display paths in the owning
+session's editable plan workspace relative to `<session>`. Live tool rows and
+saved diff expansion use the same label rule. Fold identities, file actions,
+and raw patches use the original paths.
+
 Indexed history retains a provider checklist revision and its elapsed clock observation under the original running turn in one transaction. The first tool attribution also commits its checklist item and tool evidence together. Late revisions seek the original turn and its checklist without loading messages or tool output. A reopened transcript renders the latest local checklist revision under the last conversation section.
 
 ## Check results

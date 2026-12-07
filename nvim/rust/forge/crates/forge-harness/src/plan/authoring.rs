@@ -17,11 +17,32 @@ pub(crate) const AUTHORING_ROOT: &str = "plan-workspaces";
 /// A planner writes its design and proposed files there rather than in the workspace, so a
 /// count of the workspace files an exchange changed leaves these paths out.
 pub(crate) fn is_authoring_path(path: &str) -> bool {
+    authoring_suffix(&path.replace('\\', "/")).is_some()
+}
+
+/// Get the display path of a file in the owning session's editable plan workspace.
+pub(crate) fn authoring_edit_label(path: &str, session_id: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let session = authoring_suffix(&normalized)?
+        .strip_prefix(session_id)?
+        .strip_prefix('/')?;
+    let plan = match session.strip_prefix("amendments/") {
+        Some(amendment) => amendment.split_once('/')?.1,
+        None => session,
+    };
+    let (plan_id, relative) = plan.split_once('/')?;
+    if plan_id.is_empty() || !(relative.starts_with("docs/") || relative.starts_with("files/")) {
+        return None;
+    }
+    Some(format!("<session>/{relative}"))
+}
+
+fn authoring_suffix(path: &str) -> Option<&str> {
     let marker = format!(
         "/state/v{}/{AUTHORING_ROOT}/",
         crate::storage::state::VERSION
     );
-    path.replace('\\', "/").contains(&marker)
+    path.split_once(&marker).map(|(_, suffix)| suffix)
 }
 
 /// Bind ordinary planning tools to one authenticated plan and its version lease.

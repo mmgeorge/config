@@ -224,6 +224,7 @@ M.view_specs = {
     { id = "add_after", label = "add after", desc = "Add after selected entry", modes = "n", pinned = false },
     { id = "delete_entry", label = "delete", desc = "Delete selected entry", modes = "n", pinned = false },
     { id = "help", label = "help", desc = "Show picker help", modes = "n", pinned = true },
+    { id = "search", label = "search", desc = "Search picker options", modes = "n", pinned = false },
     { id = "previous", label = "previous", desc = "Highlight the previous option", modes = "n", pinned = false },
     { id = "next", label = "next", desc = "Highlight the next option", modes = "n", pinned = false },
     { id = "select", label = "select", desc = "Select the highlighted option", modes = "n", pinned = false },

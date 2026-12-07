@@ -217,7 +217,11 @@ so different tabs can use the same subsection label without misrouting fields. O
 retain automatically sized focused-field help beneath the list.
 Configuration pages also set `toggle_on_confirm = true`: Enter toggles boolean
 fields and activates other fields. Space retains its generic toggle binding.
-The shared picker shows only the help shortcut in its normal-selection footer.
+The shared picker shows the help shortcut in its normal-selection footer.
+Search pages can show their configured search binding there from the same
+command spec that installs the mapping. A page can also reserve a display-cell
+fraction for one column so its width depends on the frame width even as search
+changes the visible rows.
 Item counts and keyboard-settling notices appear in the title. The help popup
 opens above the picker and lists its effective buffer bindings,
 including caller overrides and aliases. Closing help preserves selection; closing

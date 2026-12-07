@@ -205,7 +205,7 @@ local function detail_field_lines(fields, width)
   return result
 end
 
----@param page { option_list: table[], wrap_column?: integer, highlight_selected_line?: boolean, highlight_selected_text?: boolean, [string]: any }
+---@param page ForgePickerPage
 ---@param selected_index integer
 ---@param width integer
 ---@param options? { input_visible?: boolean, search_visible?: boolean, footer?: string, wrap_footer?: boolean, field_by_option?: table<string, string>, field_message?: string }
@@ -261,16 +261,26 @@ function PickerLayout.build(page, selected_index, width, options)
     end
   end
   local total = prefix_width + math.max(0, #column_width - 1) * 2
+  local fixed = page.fixed_column
+  local fixed_index = fixed and fixed.index
+  if fixed_index and column_width[fixed_index] then
+    local reserved = total
+    for column, size in ipairs(column_width) do
+      if column ~= fixed_index and size > 0 then reserved = reserved + 1 end
+    end
+    column_width[fixed_index] = math.max(1, math.min(math.floor(width * fixed.width_ratio), usable_width - reserved))
+  end
   for _, size in ipairs(column_width) do total = total + size end
-  if page.flexible_column and column_width[page.flexible_column] then
+  if page.flexible_column and page.flexible_column ~= fixed_index and column_width[page.flexible_column] then
     local reduction = math.min(math.max(0, total - usable_width), math.max(0, column_width[page.flexible_column] - 3))
     column_width[page.flexible_column] = column_width[page.flexible_column] - reduction
     total = total - reduction
   end
+  local minimum = fixed_index and 1 or 3
   while total > usable_width do
     local widest = nil
     for column, size in ipairs(column_width) do
-      if size > 3 and (not widest or size > column_width[widest]) then widest = column end
+      if column ~= fixed_index and size > minimum and (not widest or size > column_width[widest]) then widest = column end
     end
     if not widest then break end
     column_width[widest] = column_width[widest] - 1

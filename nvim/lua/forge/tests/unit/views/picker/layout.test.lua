@@ -3,6 +3,27 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["fixed column reserves its width for short and clipped values"] = function()
+  local layout = require("forge.views.picker.layout")
+  local page = {
+    column_headers = { "Session", "Harness", "Workspace" },
+    fixed_column = { index = 1, width_ratio = 0.4 },
+    option_list = {
+      { label = "short", columns = { "short", "mock", "repo" } },
+      { label = "long", columns = { string.rep("x", 80), "mock", string.rep("w", 80) } },
+    },
+  }
+  for _, width in ipairs({ 80, 40 }) do
+    local frame = layout.build(page, 1, width)
+    local expected = math.floor(width * 0.4)
+    local short = frame.lines[frame.option_range[1].first]
+    local long = frame.lines[frame.option_range[2].first]
+    eq(short:sub(3, 2 + expected), "short" .. string.rep(" ", expected - 5))
+    eq(long:sub(3, 2 + expected + #"…" - 1), string.rep("x", expected - 1) .. "…")
+    eq(vim.fn.strdisplaywidth(long) <= width, true)
+  end
+end
+
 T["expanded content keeps diff styling through wrapping and viewport projection"] = function()
   local layout = require("forge.views.picker.layout")
   local text = "+ " .. string.rep("λ", 90)
