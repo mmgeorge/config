@@ -3650,6 +3650,7 @@ async fn review_asks_reuse_the_comment_chain_session() -> Result<()> {
         if matches!(name, "first" | "follow-up" | "inherit") {
             use crate::session::SessionStore;
             let history = fixture.store()?;
+            assert!(!history.event_session_inherited_history(&children[0])?);
             let session = history
                 .load_session(&children[0])?
                 .context("missing review session")?;
@@ -3878,7 +3879,22 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
         }
     };
     let first = ready_child(None).await?;
-    assert!(fixture.store()?.list_exchange(&first)?.is_empty());
+    {
+        let history = fixture.store()?;
+        assert!(history.list_exchange(&first)?.is_empty());
+        assert!(history.event_session_inherited_history(&first)?);
+        let source = history
+            .load_session(&fixture.session_id)?
+            .context("missing planner session")?;
+        assert!(source.git_checkpoints_enabled());
+        let answer = history
+            .load_session(&first)?
+            .context("missing answer session")?;
+        assert!(
+            !answer.git_checkpoints_enabled(),
+            "standby answer sessions must not capture Git workspace checkpoints"
+        );
+    }
     let snapshot: forge_buffer::patch::BufferSnapshot =
         serde_json::from_value(opened["snapshot"].clone())?;
     let block = &snapshot.block[0];
@@ -3888,7 +3904,10 @@ async fn plan_tab_warms_an_idle_answer_fork() -> Result<()> {
     fixture.dispatch(44,"session.plan.question.answer",json!({"review":input,
         "draft_source_digest":opened["saved_source_digest"],"draft_annotation":[{"id":"first","kind":"question",
         "source":{"start_line":1,"end_line":1,"body":"Explain the objective."}}]})).await?;
-    assert_eq!(fixture.store()?.list_exchange(&first)?.len(), 1);
+    let exchanges = fixture.store()?.list_exchange(&first)?;
+    assert_eq!(exchanges.len(), 1);
+    assert!(exchanges[0].checkpoint_before.is_none() && exchanges[0].checkpoint_after.is_none());
+    assert!(exchanges[0].native_checkpoint().is_some());
     let spare = ready_child(Some(first.clone())).await?;
     assert!(fixture.store()?.list_exchange(&spare)?.is_empty());
     // Only thinking effort changes. This external save sends no configure event to this host.

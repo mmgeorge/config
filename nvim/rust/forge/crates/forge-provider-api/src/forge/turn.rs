@@ -49,12 +49,15 @@ pub enum TurnKind {
         questions: PendingQuestions,
         scope: PendingScope,
     },
-    /// The user asked about the plan in a forked review session.
+    /// The user asked about the plan in a read-only review session.
     PlanReviewQuestion {
         input: PromptInput,
         /// Saved plan evidence and earlier messages, separate from the editable question.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         context: String,
+        /// Planner history copied into this answer session by a native provider fork.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inherited_planner_history: bool,
     },
     /// The user asked about or requested edits to a captured Status diff.
     StatusDiff {

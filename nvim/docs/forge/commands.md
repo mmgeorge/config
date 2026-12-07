@@ -1596,9 +1596,10 @@ The **Ask** and **Comment** prompts show the Ask model and its settings in the h
 Use the main prompt's model and thinking shortcuts there, or type `/model` on its own
 line to open the picker. `/fast` and `/ultrafast` toggle supported speeds. These controls
 update the session's Ask settings. Comments become review feedback for the planner.
-Answers run in a forked session using the same provider and appear below their
-review questions without entering the main timeline. Answer sessions never appear in
-`/sessions` or **Resume session**.
+Answers run in a separate read-only session using the same provider. They use
+forked planner history when available and appear below their review questions
+without entering the main timeline. Answer sessions do not take Git workspace
+snapshots or appear in `/sessions` or **Resume session**.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,

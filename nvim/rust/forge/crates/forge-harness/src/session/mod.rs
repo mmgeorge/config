@@ -227,7 +227,9 @@ pub fn catalog_model_label(
 impl HarnessSession {
     /// Check whether this session can capture Git workspace checkpoints.
     pub(crate) fn git_checkpoints_enabled(&self) -> bool {
-        self.background.is_none() && !self.git_checkpoints_disabled
+        self.background.is_none()
+            && self.purpose != SessionPurpose::PlanReviewAnswer
+            && !self.git_checkpoints_disabled
     }
 
     /// Select a model with its display label and discard evidence about the previous model.

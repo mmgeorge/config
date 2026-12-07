@@ -166,6 +166,8 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "code"
             | "enabled"
             | "cached"
+            | "input_tokens"
+            | "cached_input_tokens"
             | "cancelled"
             | "generation"
             | "revision"

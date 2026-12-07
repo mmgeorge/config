@@ -3270,7 +3270,7 @@ impl HarnessBroker {
                 capability: capability.clone(),
                 manifest: None,
                 active_wait: None,
-                no_checkpoint: session.git_checkpoints_disabled
+                no_checkpoint: !session.git_checkpoints_enabled()
                     || matches!(workspace_kind, WorkspaceKind::Untracked(_)),
             }),
             plan_file: Arc::clone(&plan_file),
@@ -10498,9 +10498,11 @@ impl HarnessBroker {
                     .as_ref()
                     .expect("accepted replacement"),
             )?,
-            _ if usage.is_some() => self
-                .store
-                .save_usage_report(interaction, usage.as_ref().expect("checked usage mutation"))?,
+            _ if usage.is_some() => {
+                let usage = usage.as_ref().expect("checked usage mutation");
+                self.store.save_usage_report(interaction, usage)?;
+                self.record_review_model_usage(&interaction.id, usage);
+            }
             (_, Some(output), _, _) => self
                 .store
                 .save_tool_output_delta_behind(interaction, output)?,
@@ -11110,6 +11112,7 @@ impl HarnessBroker {
                     elapsed_ms,
                     mutation,
                 } => {
+                    self.record_review_model_usage(&exchange_id, &mutation);
                     let patch = self
                         .presentation
                         .lock()

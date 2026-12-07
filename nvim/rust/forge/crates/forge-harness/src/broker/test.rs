@@ -3536,6 +3536,8 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.clock = Arc::new(FixedClock(10));
+    broker.session.purpose = crate::session::SessionPurpose::PlanReviewAnswer;
+    broker.trace.configure(crate::trace::LogLevel::Info)?;
 
     let mut settled = completed_interaction("usage-owner", &broker.session.id, Vec::new());
     let address = crate::turn::test_support::address(&settled, "usage-turn");
@@ -3580,6 +3582,8 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
                 None,
                 5,
                 Some(TokenUsage {
+                    input: Some(128),
+                    cached_input: Some(96),
                     output: Some(37),
                     ..Default::default()
                 }),
@@ -3612,6 +3616,24 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
             .observe_session_event(super::OwnerObservation::Event(observation))?
             .is_empty()
     );
+    broker.trace.flush()?;
+    let log = std::fs::read_to_string(broker.trace.session_status(&broker.session.id).path)?;
+    let records = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let cache_records: Vec<_> = records
+        .iter()
+        .filter(|record| record["event"] == "review.answer.model_usage")
+        .collect();
+    assert_eq!(cache_records.len(), 1, "replayed usage must not log twice");
+    let inspected = crate::trace::inspection_record(cache_records[0]);
+    let payload = &inspected["payload"];
+    assert_eq!(payload["exchange_id"], settled.id);
+    assert_eq!(payload["turn_id"], address.turn_id.as_str());
+    assert_eq!(payload["input_tokens"], 128);
+    assert_eq!(payload["cached_input_tokens"], 96);
+    assert_eq!(payload["cached"], true);
 
     let diagnostic = crate::provider::test_support::native_event(
         address.scope.clone(),

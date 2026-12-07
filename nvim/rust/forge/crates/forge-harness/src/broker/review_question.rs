@@ -218,6 +218,42 @@ impl HarnessBroker {
         self.session.access.writable_directory.clear();
         self.save_session()
     }
+
+    /// Record accepted prompt-cache measurements in the answer session's diagnostic log.
+    pub(super) fn record_review_model_usage(
+        &self,
+        exchange_id: &str,
+        mutation: &crate::exchange::UsageMutation,
+    ) {
+        if self.session.purpose != crate::session::SessionPurpose::PlanReviewAnswer {
+            return;
+        }
+        let (sequence, previous, report) = mutation.record();
+        let Some(usage) = report.usage() else {
+            return;
+        };
+        if previous
+            .and_then(|report| report.usage().as_ref())
+            .is_some_and(|previous| {
+                previous.input == usage.input && previous.cached_input == usage.cached_input
+            })
+        {
+            return;
+        }
+        self.trace.record_info(
+            &self.session.id,
+            "review.answer.model_usage",
+            &json!({
+                "exchange_id": exchange_id,
+                "turn_id": mutation.address().turn_id,
+                "sequence": sequence,
+                "input_tokens": usage.input,
+                "cached_input_tokens": usage.cached_input,
+                "cached": usage.cached_input.map(|tokens| tokens > 0),
+                "duration_ms": report.reported_duration_ms(),
+            }),
+        );
+    }
 }
 
 #[cfg(test)]

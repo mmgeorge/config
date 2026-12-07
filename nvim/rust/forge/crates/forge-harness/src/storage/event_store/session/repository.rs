@@ -121,6 +121,16 @@ impl SqliteStore {
         )?)
     }
 
+    /// Detect a completed native fork that inherited a provider turn.
+    pub(crate) fn event_session_inherited_history(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session
+                WHERE id = ?1 AND deleted = 0 AND fork_event_id IS NOT NULL AND fork_state IS NULL)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Load the active task without decoding unrelated session metadata.
     pub(in crate::storage) fn event_session_task_load(&self, id: &str) -> Result<Option<Task>> {
         let payload: Option<String> = self

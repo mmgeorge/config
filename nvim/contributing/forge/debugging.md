@@ -33,6 +33,14 @@ exchange with `harness_session_exchange` to inspect its messages and activity.
 Then use the same session and exchange IDs with `harness_session_log`, for example
 with `events: ["exchange.turn.waiting", "exchange.turn.wait_stalled", "exchange.turn.completion_forwarded"]`.
 
+For Plan Review Ask cache diagnostics, query the answer session with
+`events: ["review.answer.model_usage"]` at Info or Trace. Records include the
+exchange, turn, report position, and provider-reported input and cached input
+token counts. `cached: true` means the provider reported cached input tokens.
+`false` means it reported zero, and `null` means it gave a usage report without
+a cache count. A cache hit does not identify the session that warmed the
+prefix. Forge records neither the prompt nor the plan alongside these counts.
+
 `exchange.turn.waiting` records a change in the foreground wait at Trace. If
 the same wait persists for 30 seconds, `exchange.turn.wait_stalled` records it
 once at Info with the elapsed time. Both events include the foreground work ID

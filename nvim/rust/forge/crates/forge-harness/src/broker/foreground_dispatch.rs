@@ -864,6 +864,9 @@ impl HarnessBroker {
         question: String,
         sink: publication::SessionUpdateSink,
     ) -> Result<TurnTransaction> {
+        let inherited_planner_history = self
+            .store
+            .event_session_inherited_history(&self.session.id)?;
         let request = Request {
             id: 0,
             method: "session.prompt.submit".into(),
@@ -881,6 +884,7 @@ impl HarnessBroker {
             ProviderInput::kind(forge_provider_api::forge::TurnKind::PlanReviewQuestion {
                 input: forge_provider_api::PromptInput::Text(admission.text.clone()),
                 context,
+                inherited_planner_history,
             }),
         ));
         admission.phase = AdmissionPhase::Prepared;
