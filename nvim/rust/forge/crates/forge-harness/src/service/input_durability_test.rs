@@ -3504,6 +3504,7 @@ async fn prompt_while_the_parent_waits_for_children_reaches_the_parent() -> Resu
         .context("delegating exchange")?;
     let coordinator = &fixture.controller.agent_coordinator;
     let spawn = crate::agent::SpawnAgentRequest {
+        fork: false,
         profile: Some("worker".into()),
         access: None,
         text: "Inspect the sources".into(),
@@ -3515,7 +3516,8 @@ async fn prompt_while_the_parent_waits_for_children_reaches_the_parent() -> Resu
             operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
         },
         &spawn,
-        crate::agent::AgentSelection {
+        crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+            forked: false,
             profile: "worker".into(),
             instructions: String::new(),
             provider: fixture
@@ -3530,7 +3532,7 @@ async fn prompt_while_the_parent_waits_for_children_reaches_the_parent() -> Resu
             service_tier: crate::provider::ServiceTier::Standard,
             access: Default::default(),
             approval_mode: crate::session::ApprovalMode::Ask,
-        },
+        }),
         &parent.id,
         1,
     )?;

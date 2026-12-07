@@ -96,6 +96,7 @@ fn main() -> Result<()> {
 fn fixture_session(id: &str, workspace: &std::path::Path) -> HarnessSession {
     HarnessSession {
         aside: None,
+        git_checkpoints_disabled: false,
         purpose: Default::default(),
         background: None,
         auto_compaction: Default::default(),

@@ -219,6 +219,9 @@ pub struct HarnessSession {
     /// Distinguishes tool-free Background conversations from interactive sessions.
     #[serde(default)]
     pub background: Option<crate::background::BackgroundIdentity>,
+    /// Skip future Git workspace checkpoint captures for this conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_checkpoints_disabled: bool,
     /// Controls explicit compaction using reported context usage.
     #[serde(default)]
     pub auto_compaction: AutoCompaction,
@@ -1583,17 +1586,20 @@ Source: [agent/coordinator.rs](../../../rust/forge/crates/forge-harness/src/agen
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-/// Describes a fresh child without inheriting parent transcript or workflow state.
+/// Describes a new child and its initial assignment.
 pub struct SpawnAgentRequest {
     pub profile: Option<String>,
     /// Use the profile's access mode when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<SpawnAccess>,
+    /// Fork the parent's last finished provider conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork: bool,
     pub text: String,
 }
 ```
 
-`SpawnAccess` accepts `read` and `write`.
+`SpawnAccess` accepts `read` and `write`. The model's `agent_spawn` tool accepts `fork: true`. The editor's session command creates fresh child work.
 
 ## Agent
 

@@ -85,6 +85,8 @@ pub(super) struct SessionSettings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct AppliedSessionSettings {
     auto_compaction: AutoCompaction,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    git_checkpoints_disabled: bool,
     model: String,
     model_label: Option<String>,
     provider_label: String,
@@ -117,6 +119,7 @@ impl From<&HarnessSession> for AppliedSessionSettings {
     fn from(session: &HarnessSession) -> Self {
         Self {
             auto_compaction: session.auto_compaction.clone(),
+            git_checkpoints_disabled: session.git_checkpoints_disabled,
             model: session.model.clone(),
             model_label: session.model_label.clone(),
             provider_label: session.provider_label.clone(),
@@ -179,6 +182,7 @@ impl SessionRow {
         let mut settings = root.settings.clone();
         settings.overrides = None;
         settings.application = None;
+        settings.applied.git_checkpoints_disabled = true;
         settings.applied.model = selection.model.clone();
         settings.applied.model_label = None;
         settings.applied.provider_label = selection.provider.as_str().to_owned();
@@ -241,6 +245,7 @@ impl SessionRow {
 
     /// Assemble the current Harness projection from metadata and caller-owned observations.
     pub(super) fn into_session(self, observations: SessionObservations) -> HarnessSession {
+        let managed_child = matches!(self.purpose, Purpose::ManagedChild { .. });
         let (purpose, aside, background) = match self.purpose {
             Purpose::Conversation | Purpose::ManagedChild { .. } => {
                 (SessionPurpose::Conversation, None, None)
@@ -265,6 +270,7 @@ impl SessionRow {
         };
         let AppliedSessionSettings {
             auto_compaction,
+            git_checkpoints_disabled,
             model,
             model_label,
             provider_label,
@@ -292,6 +298,7 @@ impl SessionRow {
             aside,
             purpose,
             background,
+            git_checkpoints_disabled: managed_child || git_checkpoints_disabled,
             primary_agent_id: HarnessSession::primary_agent_id(&self.id),
             id: self.id,
             name: self.name,

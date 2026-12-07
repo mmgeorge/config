@@ -318,7 +318,8 @@ pub struct PlanSubmitRequest {
 #[derive(Clone, Debug)]
 pub struct ProviderForkRequest {
     pub source: ProviderRequest,
-    pub target_harness_session_id: String,
+    /// Identify the owner that will open the copied conversation.
+    pub target: ThreadOwner,
     pub checkpoint_id: Option<String>,
     /// Supplements an inherited checkpoint with the exact binding that proved membership.
     pub(crate) checkpoint_binding: Option<forge_provider_api::BindingId>,

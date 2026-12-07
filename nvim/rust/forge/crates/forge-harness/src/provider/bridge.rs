@@ -2211,7 +2211,8 @@ impl ProviderBridge {
         self.ensure_admission(ProviderOperation::ThreadFork)?;
         let id = forge_provider_api::OperationId::new(format!(
             "fork/{}/{}",
-            request.target_harness_session_id, request.attempt_id
+            request.target.thread_id(),
+            request.attempt_id
         ))?;
         self.history_operations
             .fork(
@@ -3655,7 +3656,7 @@ impl ProviderBridge {
         &self,
         request: super::ProviderForkRequest,
     ) -> Result<forge_provider_api::SessionForkRequest, ProviderError> {
-        let owner = ThreadOwner::root(request.target_harness_session_id);
+        let owner = request.target;
         let scope = super::ResourceCatalogScope {
             workspace: &request.source.workspace,
             session_id: owner.session_id().as_str(),

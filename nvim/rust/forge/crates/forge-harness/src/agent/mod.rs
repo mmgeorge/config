@@ -40,6 +40,7 @@ pub(crate) use observed::{
     ObservedNativeEvent, ObservedPendingFileEdit, ObservedThreadEvent, apply_observed_host,
 };
 pub use provider::AgentProviderFactory;
+pub(crate) use provider::{AgentForkPoint, PreparedAgentSpawn};
 pub use registry::AgentRegistry;
 pub use runtime::AgentRuntime;
 pub use tool_scope::{AgentToolLease, AgentToolScope};

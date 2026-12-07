@@ -138,6 +138,127 @@ async fn fork_of_a_first_turn_uses_the_active_history_boundary() -> Result<()> {
     Ok(())
 }
 
+/// Spawn through the provider tool while the parent turn is still open.
+#[tokio::test]
+async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{TestPromptScript, TestPromptStep, TestPromptTerminal};
+
+    let root = tempfile::tempdir()?;
+    let workspace = crate::broker::test::git_repository();
+    crate::checks::configure_fixture(workspace.path());
+    let profiles = workspace.path().join(".rulesync/subagents");
+    std::fs::create_dir_all(&profiles)?;
+    std::fs::write(
+        profiles.join("reader.md"),
+        "---\nname: reader\n---\nRead the workspace.\n",
+    )?;
+    let service = super::bootstrap::service();
+    let mut request = initialize(&root, "mock");
+    request.workspace = workspace.path().to_string_lossy().into_owned();
+    service.open_session(1, request).await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    controller.agent_coordinator.set_enabled(true);
+    let script = controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock controls missing")?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<_, anyhow::Error>(())
+    });
+    controller.start_provider(&sink).await;
+    controller.attach_agents(&sink).await?;
+    controller.attach_input(&sink).await?;
+    let store = crate::storage::HistoryReader::current(&controller.data_root)?;
+
+    for (number, fails) in [(1, true), (2, false)] {
+        script
+            .dispatch(
+                &session_id,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: Default::default(),
+                        steps: vec![TestPromptStep::ToolCall {
+                            name: "agent_spawn".into(),
+                            arguments: json!({
+                                "profile": "reader",
+                                "fork": true,
+                                "text": "Inspect the entry point.",
+                            }),
+                        }],
+                        terminal: TestPromptTerminal::Completed,
+                    },
+                },
+            )
+            .await?;
+        submit_input(
+            &service,
+            &controller,
+            &session_id,
+            number as u64 + 10,
+            &format!("fork-child-{number}"),
+            "Delegate an investigation.",
+            &sink,
+        )
+        .await?;
+        settle_exchanges(&controller, &session_id, number).await?;
+        let exchanges = store.list_exchange(&session_id)?;
+        let exchange = &exchanges[number - 1];
+        assert!(exchange.checkpoint_before.is_some());
+        assert!(exchange.checkpoint_after.is_some());
+        let tools = exchange
+            .turn
+            .iter()
+            .flat_map(|turn| exchange.tools_for_turn(turn.id()))
+            .collect::<Vec<_>>();
+        let [spawn] = tools.as_slice() else {
+            anyhow::bail!("expected one spawn tool call in exchange {number}");
+        };
+        assert_eq!(spawn.title, "agent_spawn");
+        let expected = if fails {
+            "agent_spawn fork requires a provider checkpoint from a finished parent exchange"
+        } else {
+            "\"status\":\"admitted\""
+        };
+        assert!(spawn.output.contains(expected), "{}", &*spawn.output);
+        assert_eq!(
+            store.list_agent_task(&session_id)?.len(),
+            usize::from(!fails)
+        );
+    }
+    let agent = store
+        .list_agent_run(&session_id)?
+        .into_iter()
+        .find(|agent| !agent.is_primary())
+        .context("forked child was not retained")?;
+    let selection = agent.selection.context("forked child selection missing")?;
+    assert!(selection.forked);
+    assert_eq!(
+        selection.access.write_access,
+        crate::session::WriteScope::Off
+    );
+    let child_thread = agent.provider_thread_id.context("forked thread missing")?;
+    let parent = store.load_session(&session_id)?.context("parent missing")?;
+    assert_ne!(
+        parent.provider_session_id.as_deref(),
+        Some(child_thread.as_str())
+    );
+    let task = store.list_agent_task(&session_id)?.remove(0);
+    let exchange = store
+        .load_exchange(&task.id)?
+        .context("child exchange missing")?;
+    assert_eq!(task.state, crate::exchange::ExchangeState::Complete);
+    assert!(exchange.checkpoint_before.is_none());
+    assert!(exchange.checkpoint_after.is_none());
+    service.shutdown(Duration::from_secs(5)).await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A failed fork refuses input rather than opening fresh provider history that lacks the forked
 /// conversation, and stays failed so a later input can retry it.
 #[tokio::test]

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Agent, AgentContinuationPolicy, AgentSelection, AgentSource, AgentTask};
+use super::{Agent, AgentContinuationPolicy, AgentSource, AgentTask};
 use crate::{
     exchange::ExchangeState,
     provider::{ProviderCompletion, ThreadOwner},
@@ -43,12 +43,15 @@ pub enum SpawnAccess {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-/// Describes a fresh child without inheriting parent transcript or workflow state.
+/// Describes a new child and its initial assignment.
 pub struct SpawnAgentRequest {
     pub profile: Option<String>,
     /// Use the profile's access mode when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<SpawnAccess>,
+    /// Fork the parent's last finished provider conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork: bool,
     pub text: String,
 }
 
@@ -57,6 +60,11 @@ impl SpawnAgentRequest {
     pub(crate) fn matches_admission(&self, agent: &Agent, task: &AgentTask) -> bool {
         task.ordinal == 1
             && task.message == self.text
+            && self.fork
+                == agent
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.forked)
             && self
                 .profile
                 .as_deref()
@@ -1043,14 +1051,24 @@ impl AgentCoordinator {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    pub fn reserve_spawn(
+    /// Reserve identity and capacity for a selected child.
+    pub(crate) fn reserve_spawn(
         &self,
         request: &AgentRequest,
         spawn: &SpawnAgentRequest,
-        selection: AgentSelection,
+        prepared: super::PreparedAgentSpawn,
         parent_exchange_id: &str,
         now_ms: i64,
     ) -> Result<AgentAdmission> {
+        let super::PreparedAgentSpawn {
+            mut selection,
+            fork,
+        } = prepared;
+        ensure!(
+            spawn.fork == fork.is_some(),
+            "child fork preparation is missing or unexpected"
+        );
+        selection.forked = spawn.fork;
         validate_message(&spawn.text)?;
         ensure!(
             matches!(request.source, AgentSource::User | AgentSource::Model),
@@ -1105,6 +1123,10 @@ impl AgentCoordinator {
             ordinal += 1;
         };
         let mut agent = Agent::pending(&self.session_id, &selection.profile, &spawn.text, now_ms);
+        if let Some(fork) = fork {
+            agent.id = fork.agent_id;
+            agent.provider_thread_id = Some(fork.provider_thread_id.into());
+        }
         agent.task_path = format!("{}/{task_name}", forge_provider_api::forge::ROOT_AGENT_PATH);
         agent.task_name = task_name;
         agent.source = request.source;

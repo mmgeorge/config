@@ -805,6 +805,8 @@ Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in
 
 `/agents spawn` lets you choose a profile, access mode, and task. Use `/agents spawn --read <profile> <text>` for an inspection or `--write` to require write access from the session and profile. The model can make the same choice with the `access` field in `agent_spawn`. Omit the choice to use the definition's access. Definitions are read-only by default.
 
+The model can set `fork: true` in `agent_spawn` to start the child with the parent's conversation through its last finished exchange. The child's profile must use the same provider, and the fork needs a saved provider checkpoint. The child uses its own profile and permissions. Git workspace checkpoints remain the parent session's responsibility.
+
 Use `explore` for workspace code, upstream source and technical docs, or a comparison between them. Forge uses this read-only profile by default when it is enabled.
 
 `/agents edit` groups Markdown definitions under **User** (`<config_dir>/rulesync-global/.rulesync/subagents/`) and **Workspace** (`<workspace>/.rulesync/subagents/`). Press Space to enable or disable the selected agent. Tab moves the highlight between **Provider** and **Model**. Enter opens the picker for the highlighted field. The provider picker offers all selectable Forge providers and **Inherit** to use the parent session's provider. Press `.` to open the selected agent's Markdown file.

@@ -1909,6 +1909,7 @@ mod tests {
             .context("managed fixture parent")?;
         let mut agent = Agent::pending(&root.id, "worker", "Produce output", 1);
         agent.selection = Some(AgentSelection {
+            forked: false,
             profile: "worker".into(),
             instructions: "Produce output".into(),
             provider: forge_providers::registry::nonselectable_id().context("fixture provider")?,

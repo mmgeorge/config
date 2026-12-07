@@ -2380,6 +2380,7 @@ pub(crate) mod test {
         profile: &str,
     ) -> Result<crate::agent::AgentSelection> {
         Ok(crate::agent::AgentSelection {
+            forked: false,
             profile: profile.to_owned(),
             instructions: "Inspect the workspace.".into(),
             provider: forge_providers::registry::nonselectable_id()
@@ -2654,6 +2655,7 @@ pub(crate) mod test {
     pub(crate) fn session(id: &str, workspace: &str) -> HarnessSession {
         HarnessSession {
             aside: None,
+            git_checkpoints_disabled: false,
             purpose: crate::session::SessionPurpose::Conversation,
             id: id.into(),
             primary_agent_id: HarnessSession::primary_agent_id(id),

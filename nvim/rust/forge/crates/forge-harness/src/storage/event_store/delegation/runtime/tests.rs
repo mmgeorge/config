@@ -688,6 +688,7 @@ fn managed_agent(root: &crate::session::HarnessSession, source: AgentSource) -> 
     let mut agent = Agent::pending(&root.id, "worker", "inspect", 1);
     agent.source = source;
     agent.selection = Some(AgentSelection {
+        forked: false,
         profile: "worker".into(),
         instructions: "Inspect the workspace.".into(),
         provider: forge_providers::registry::nonselectable_id()

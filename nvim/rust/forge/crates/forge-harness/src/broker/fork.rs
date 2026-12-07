@@ -32,6 +32,13 @@ enum ForkBoundary<'a> {
     AfterExchange(&'a str),
 }
 
+fn native_fork_boundary(exchanges: &[Exchange], boundary: ForkBoundary<'_>) -> NativeBoundary {
+    NativeBoundary::after(exchanges.iter().filter(|exchange| {
+        exchange.disposition() == HistoryDisposition::Current
+            && (boundary != ForkBoundary::Settled || exchange.is_finished())
+    }))
+}
+
 /// Resolve the selected visible exchange to its stored execution record and display ordinal.
 fn retained_exchange<'a>(exchanges: &'a [Exchange], id: &str) -> Result<(&'a Exchange, u64)> {
     let mut extra = 0;
@@ -119,7 +126,7 @@ fn provider_fork_request(
             control_context: None,
             child_agent: None,
         },
-        target_harness_session_id: child.id.clone(),
+        target: crate::provider::ThreadOwner::root(&child.id),
         checkpoint_id,
         checkpoint_binding: None,
         attempt_id: Uuid::new_v4().to_string(),
@@ -213,10 +220,7 @@ pub fn prepare_provider_fork(
                 .collect::<HashSet<_>>();
             let native_boundary = match &retained {
                 Some((_, _, _, checkpoint)) => NativeBoundary::Checkpoint(checkpoint.clone()),
-                None => NativeBoundary::after(interaction.iter().filter(|exchange| {
-                    exchange.disposition() == HistoryDisposition::Current
-                        && !omitted_exchange_id.contains(&exchange.id)
-                })),
+                None => native_fork_boundary(&interaction, boundary),
             };
             let plan_list = store.list_plan(&source.id)?;
             let agent_run_list = store
@@ -456,6 +460,30 @@ pub fn prepare_provider_fork(
 }
 
 impl HarnessBroker {
+    /// Capture the immutable provider position a managed child can copy during a parent turn.
+    pub(super) fn settled_agent_fork_point(&self) -> Result<Option<crate::agent::AgentForkPoint>> {
+        let Some(provider_session_id) = &self.session.provider_session_id else {
+            return Ok(None);
+        };
+        let exchanges = self.store.list_exchange_metadata(&self.session.id)?;
+        let NativeBoundary::Checkpoint(checkpoint_id) =
+            native_fork_boundary(&exchanges, ForkBoundary::Settled)
+        else {
+            return Ok(None);
+        };
+        let agent_id = Uuid::new_v4().to_string();
+        let assignment = crate::provider::ThreadOwner::new(
+            self.session.id.clone().into(),
+            crate::provider::AgentId::new(agent_id.clone())?,
+        )?;
+        Ok(Some(crate::agent::AgentForkPoint {
+            target: self.managed_execution_owner(&assignment),
+            agent_id,
+            provider_session_id: provider_session_id.clone().try_into()?,
+            checkpoint_id,
+        }))
+    }
+
     /// Select the fork route matching the broker's validated history schema.
     pub(crate) fn uses_event_forks(&self) -> bool {
         self.store.uses_event_history()

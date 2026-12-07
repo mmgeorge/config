@@ -8,6 +8,9 @@ pub struct AgentSelection {
     pub instructions: String,
     /// Chooses the adapter independently of the root provider.
     pub provider: crate::provider::ProviderId,
+    /// Keep the child's inherited-history instructions across follow-ups and reopen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forked: bool,
     /// Retains the advertised model selected before task admission.
     pub model: String,
     /// Retains reasoning validated against that model's supported choices.

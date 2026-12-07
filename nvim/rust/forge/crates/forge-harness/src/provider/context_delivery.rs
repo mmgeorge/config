@@ -262,6 +262,7 @@ mod tests {
             }
         }
         let agent = ChildAgent {
+            forked: false,
             path: "/root/explore-1".into(),
             parent: "/root".into(),
             profile_instructions: "Read only.".into(),
@@ -270,12 +271,17 @@ mod tests {
             profile_instructions: "Edit freely.".into(),
             ..agent.clone()
         };
+        let forked = ChildAgent {
+            forked: true,
+            ..agent.clone()
+        };
         let mut delivery = ContextDelivery::new();
         let first = delivery.pending(agent_sections(&agent));
         assert!(first.agent.is_some());
         delivery.commit(&first);
         assert!(delivery.pending(agent_sections(&agent)).is_empty());
         assert!(delivery.pending(agent_sections(&updated)).agent.is_some());
+        assert!(delivery.pending(agent_sections(&forked)).agent.is_some());
         delivery.clear();
         assert!(delivery.pending(agent_sections(&agent)).agent.is_some());
     }

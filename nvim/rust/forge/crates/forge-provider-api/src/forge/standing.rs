@@ -148,10 +148,15 @@ pub struct ChildAgent {
     pub parent: String,
     /// Instructions from the agent's profile; empty when the profile has none.
     pub profile_instructions: String,
+    /// Tell the child that the conversation starts with its parent's finished history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forked: bool,
 }
 
 /// Role of a child agent, written after the section names its path and parent.
 const CHILD_AGENT_RULE: &str = "You are a child agent. Your parent assigns each task in an <agent_message type=\"new_task\"> and may send more information about it in an <agent_message type=\"message\">. Harness delivers your final response to each task to your parent as your answer, so make that response a complete report of what you did and found.";
+
+const FORKED_CHILD_AGENT_RULE: &str = "Harness forked this conversation from your parent through its last finished exchange. Use the inherited conversation as background for your assignment. The parent's current turn is outside the fork. Your assignment starts with the new_task message, and your current permissions and profile instructions govern your work.";
 
 impl ChildAgent {
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -160,6 +165,9 @@ impl ChildAgent {
             &[("path", self.path.clone()), ("parent", self.parent.clone())],
         );
         writer.text(CHILD_AGENT_RULE);
+        if self.forked {
+            writer.text(FORKED_CHILD_AGENT_RULE);
+        }
         if !self.profile_instructions.trim().is_empty() {
             writer.element("profile_instructions", &[], &self.profile_instructions);
         }

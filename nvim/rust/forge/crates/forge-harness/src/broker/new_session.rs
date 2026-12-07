@@ -39,6 +39,7 @@ pub fn prepare_new_session(
     let session_id = Uuid::new_v4().to_string();
     let mut child = HarnessSession {
         aside: None,
+        git_checkpoints_disabled: false,
         purpose: crate::session::SessionPurpose::Conversation,
         primary_agent_id: HarnessSession::primary_agent_id(&session_id),
         id: session_id,

@@ -874,9 +874,9 @@ pub(crate) enum ForegroundSignal {
         result: Result<Vec<CancelledApproval>>,
     },
     AgentInterrupted(AgentInterrupt),
-    AgentSpawnSelected {
+    AgentSpawnPrepared {
         request: OwnedAgentRequest,
-        selection: Box<Result<crate::agent::AgentSelection>>,
+        prepared: Box<Result<crate::agent::PreparedAgentSpawn>>,
     },
     AgentMessageSteered {
         request: OwnedAgentRequest,
@@ -1011,7 +1011,7 @@ impl ForegroundSignal {
             Self::AgentResultDelivered { .. } => "AgentResultDelivered",
             Self::AgentApprovalsCancelled { .. } => "AgentApprovalsCancelled",
             Self::AgentInterrupted(..) => "AgentInterrupted",
-            Self::AgentSpawnSelected { .. } => "AgentSpawnSelected",
+            Self::AgentSpawnPrepared { .. } => "AgentSpawnPrepared",
             Self::AgentMessageSteered { .. } => "AgentMessageSteered",
             Self::ExecutionControl(..) => "ExecutionControl",
             Self::ExecutionControlEvidence { .. } => "ExecutionControlEvidence",
@@ -1254,10 +1254,12 @@ pub(crate) enum ForegroundJob {
         coordinator: Arc<PermissionCoordinator>,
         operation: AgentInterrupt,
     },
-    AgentSpawnSelect {
+    AgentSpawnPrepare {
         factory: crate::agent::AgentProviderFactory,
         root: Box<ProviderRequest>,
         root_provider: crate::provider::ProviderId,
+        provider: Arc<Provider>,
+        fork_point: Option<crate::agent::AgentForkPoint>,
         request: OwnedAgentRequest,
     },
     AgentMessageSteer {
@@ -1332,7 +1334,7 @@ impl ForegroundJob {
             Self::AgentResult { .. } => "AgentResult",
             Self::AgentCancelApprovals { .. } => "AgentCancelApprovals",
             Self::AgentInterrupt { .. } => "AgentInterrupt",
-            Self::AgentSpawnSelect { .. } => "AgentSpawnSelect",
+            Self::AgentSpawnPrepare { .. } => "AgentSpawnPrepare",
             Self::AgentMessageSteer { .. } => "AgentMessageSteer",
             Self::AutomaticCheckRefresh(..) => "AutomaticCheckRefresh",
             Self::AutomaticCheckRun(..) => "AutomaticCheckRun",
@@ -1389,7 +1391,7 @@ impl ForegroundJob {
             | Self::ExecutionControl { .. }
             | Self::ExecutionControlReport { .. }
             | Self::AgentResult { .. }
-            | Self::AgentSpawnSelect { .. }
+            | Self::AgentSpawnPrepare { .. }
             | Self::AgentMessageSteer { .. }
             | Self::UserSteering { .. } => ForegroundEffectDisposition::Invocation,
             Self::Compaction(_) | Self::AutomaticCheckRefresh(_) | Self::AutomaticCheckRun(_) => {
@@ -1727,19 +1729,23 @@ impl ForegroundJob {
                 }
                 Ok(ForegroundSignal::AgentInterrupted(operation))
             }
-            Self::AgentSpawnSelect {
+            Self::AgentSpawnPrepare {
                 factory,
                 root,
                 root_provider,
+                provider,
+                fork_point,
                 request,
             } => {
                 let crate::agent::AgentOperation::Spawn(spawn) = &request.request.operation else {
-                    unreachable!("child selection jobs own a spawn request");
+                    unreachable!("child preparation jobs own a spawn request");
                 };
-                let selection = factory.resolve(&root, root_provider, spawn).await;
-                Ok(ForegroundSignal::AgentSpawnSelected {
+                let prepared = factory
+                    .prepare_spawn(*root, root_provider, spawn, &provider, fork_point)
+                    .await;
+                Ok(ForegroundSignal::AgentSpawnPrepared {
                     request,
-                    selection: Box::new(selection),
+                    prepared: Box::new(prepared),
                 })
             }
             Self::AgentMessageSteer {
@@ -2974,6 +2980,7 @@ impl HarnessBroker {
                         let session_id = Uuid::new_v4().to_string();
                         let mut session = HarnessSession {
                             aside: None,
+                            git_checkpoints_disabled: false,
                             purpose: crate::session::SessionPurpose::Conversation,
                             primary_agent_id: HarnessSession::primary_agent_id(&session_id),
                             id: session_id,
@@ -3292,7 +3299,8 @@ impl HarnessBroker {
                 capability: capability.clone(),
                 manifest: None,
                 active_wait: None,
-                no_checkpoint: matches!(workspace_kind, WorkspaceKind::Untracked(_)),
+                no_checkpoint: session.git_checkpoints_disabled
+                    || matches!(workspace_kind, WorkspaceKind::Untracked(_)),
             }),
             plan_file: Arc::clone(&plan_file),
             permission_coordinator: Arc::clone(&permission_coordinator),
@@ -3321,7 +3329,7 @@ impl HarnessBroker {
             observer,
             repositories: Arc::clone(&runtime.repositories),
             checkpoint: match &workspace_kind {
-                WorkspaceKind::Git(workspace) if request.background.is_none() => {
+                WorkspaceKind::Git(workspace) if session.git_checkpoints_enabled() => {
                     Some(GitCheckpoint::new(workspace))
                 }
                 _ => None,
@@ -4585,6 +4593,10 @@ impl HarnessBroker {
         };
         let admission = match work {
             ChildWork::Spawn(spawn) => {
+                anyhow::ensure!(
+                    !spawn.fork,
+                    "fork is available only to the agent_spawn tool"
+                );
                 let mut root = self.provider_request(
                     ProviderInput::from_user_text(String::new()),
                     self.child_access_mode()?,
@@ -4612,7 +4624,7 @@ impl HarnessBroker {
                 self.agent_coordinator.reserve_spawn(
                     &request,
                     spawn,
-                    selection,
+                    crate::agent::PreparedAgentSpawn::fresh(selection),
                     &admitted_parent.id,
                     self.clock.now_ms(),
                 )?
@@ -8482,7 +8494,7 @@ impl HarnessBroker {
             ForegroundAction::Effect(
                 ForegroundJob::AgentCancelApprovals { .. }
                     | ForegroundJob::AgentInterrupt { .. }
-                    | ForegroundJob::AgentSpawnSelect { .. }
+                    | ForegroundJob::AgentSpawnPrepare { .. }
                     | ForegroundJob::AgentMessageSteer { .. }
             )
         );
@@ -8545,7 +8557,11 @@ impl HarnessBroker {
                     json!({"status":"interrupting"}),
                 )
             }
-            AgentOperation::Spawn(_) => {
+            AgentOperation::Spawn(spawn) => {
+                if let Err(error) = self.validate_foreground_agent_identity(transaction, &owned) {
+                    let _ = owned.response.send(Err(error));
+                    return Ok(ForegroundAction::Wait);
+                }
                 let mut root = match self.provider_request(
                     ProviderInput::from_user_text(String::new()),
                     PromptMode::Chat,
@@ -8569,10 +8585,23 @@ impl HarnessBroker {
                         return Ok(ForegroundAction::Wait);
                     }
                 };
-                Ok(ForegroundAction::Effect(ForegroundJob::AgentSpawnSelect {
+                let fork_point = match spawn
+                    .fork
+                    .then(|| self.settled_agent_fork_point())
+                    .transpose()
+                {
+                    Ok(point) => point.flatten(),
+                    Err(error) => {
+                        let _ = owned.response.send(Err(error));
+                        return Ok(ForegroundAction::Wait);
+                    }
+                };
+                Ok(ForegroundAction::Effect(ForegroundJob::AgentSpawnPrepare {
                     factory: self.agent_provider_factory.clone(),
                     root: Box::new(root),
                     root_provider,
+                    provider: Arc::clone(&self.provider),
+                    fork_point,
                     request: owned,
                 }))
             }
@@ -8815,7 +8844,7 @@ impl HarnessBroker {
         &mut self,
         transaction: &mut ForegroundTransaction,
         mut owned: OwnedAgentRequest,
-        selection: Option<crate::agent::AgentSelection>,
+        prepared: Option<crate::agent::PreparedAgentSpawn>,
     ) -> Result<ForegroundAction> {
         use crate::agent::AgentOperation;
         let authority = owned
@@ -8827,14 +8856,14 @@ impl HarnessBroker {
             let parent = &mut transaction.state.interaction;
             let admission = match &owned.request.operation {
                 AgentOperation::Spawn(spawn) => {
-                    let selection = selection.context("child provider selection is missing")?;
+                    let prepared = prepared.context("child spawn preparation is missing")?;
                     self.agent_provider_factory
                         .profiles
-                        .require_enabled(&selection.profile)?;
+                        .require_enabled(&prepared.selection.profile)?;
                     self.agent_coordinator.reserve_spawn(
                         &owned.request,
                         spawn,
-                        selection,
+                        prepared,
                         &parent.id,
                         self.clock.now_ms(),
                     )?
@@ -8961,16 +8990,16 @@ impl HarnessBroker {
         ]))
     }
 
-    pub(crate) fn apply_foreground_agent_selection(
+    pub(crate) fn apply_foreground_agent_preparation(
         &mut self,
         transaction: &mut ForegroundTransaction,
         owned: OwnedAgentRequest,
-        selection: Result<crate::agent::AgentSelection>,
+        prepared: Result<crate::agent::PreparedAgentSpawn>,
     ) -> Result<ForegroundAction> {
         transaction.agent_command_active = false;
-        match selection {
-            Ok(selection) => {
-                self.commit_foreground_agent_admission(transaction, owned, Some(selection))
+        match prepared {
+            Ok(prepared) => {
+                self.commit_foreground_agent_admission(transaction, owned, Some(prepared))
             }
             Err(error) => {
                 let _ = owned.response.send(Err(error));

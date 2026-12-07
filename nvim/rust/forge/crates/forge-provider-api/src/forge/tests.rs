@@ -504,6 +504,7 @@ fn session_messages_name_their_sender() {
 fn child_agent_section_follows_the_aside_and_precedes_instructions() {
     let mut context = context();
     context.agent = Some(ChildAgent {
+        forked: false,
         path: "/root/explore-1".into(),
         parent: ROOT_AGENT_PATH.into(),
         profile_instructions: "Read only.".into(),
@@ -524,6 +525,7 @@ fn child_agent_section_follows_the_aside_and_precedes_instructions() {
         .unwrap_or_else(|| panic!("agent missing from {}", blocks.lead));
     assert!(blocks.lead.find("<permissions>").unwrap() < agent);
     assert!(agent < blocks.lead.find("<instructions>").unwrap());
+    assert!(!blocks.lead.contains("Harness forked this conversation"));
     assert!(
         blocks
             .lead
@@ -531,11 +533,15 @@ fn child_agent_section_follows_the_aside_and_precedes_instructions() {
     );
 
     context.agent = Some(ChildAgent {
+        forked: true,
         path: "/root/explore-1".into(),
         parent: ROOT_AGENT_PATH.into(),
         profile_instructions: String::new(),
     });
     let unconfigured = render(&context, &input, ContextChannel::UserMessage).lead;
+    assert!(unconfigured.contains(
+        "Harness forked this conversation from your parent through its last finished exchange."
+    ));
     assert!(
         !unconfigured.contains("<profile_instructions>"),
         "{unconfigured}"

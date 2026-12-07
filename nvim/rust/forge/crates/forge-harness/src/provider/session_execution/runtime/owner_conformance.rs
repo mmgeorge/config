@@ -230,6 +230,7 @@ impl Fixture {
         child.id = CHILD_SESSION.into();
         child.source = AgentSource::User;
         child.selection = Some(AgentSelection {
+            forked: false,
             profile: child.definition.clone(),
             instructions: "Inspect the workspace".into(),
             provider: forge_providers::registry::nonselectable_id()

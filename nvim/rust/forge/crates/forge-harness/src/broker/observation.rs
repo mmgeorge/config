@@ -506,7 +506,8 @@ impl BrokerObserver {
             capability: broker.capability.clone(),
             manifest: broker.latest_manifest.clone(),
             active_wait: broker.active_wait_projection.clone(),
-            no_checkpoint: matches!(broker.workspace_kind, WorkspaceKind::Untracked(_)),
+            no_checkpoint: broker.session.git_checkpoints_disabled
+                || matches!(broker.workspace_kind, WorkspaceKind::Untracked(_)),
         };
         let session = broker.session_view()?;
         let result = self.build(

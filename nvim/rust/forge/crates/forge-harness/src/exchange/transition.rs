@@ -1602,6 +1602,7 @@ mod tests {
     /// Admit and launch one child task in a coordinator with no other work.
     fn launched_child(coordinator: &AgentCoordinator) -> AgentWork {
         let spawn = SpawnAgentRequest {
+            fork: false,
             profile: Some("review".into()),
             access: None,
             text: "bounded task".into(),
@@ -1612,6 +1613,7 @@ mod tests {
             operation: AgentOperation::Spawn(spawn.clone()),
         };
         let selection = AgentSelection {
+            forked: false,
             profile: "worker".into(),
             instructions: String::new(),
             provider: forge_providers::registry::nonselectable_id()
@@ -1624,7 +1626,13 @@ mod tests {
             approval_mode: crate::session::ApprovalMode::Ask,
         };
         let admission = coordinator
-            .reserve_spawn(&request, &spawn, selection, "parent", 1)
+            .reserve_spawn(
+                &request,
+                &spawn,
+                crate::agent::PreparedAgentSpawn::fresh(selection),
+                "parent",
+                1,
+            )
             .expect("an idle coordinator admits one child");
         match admission.commit().expect("the child admission commits") {
             AgentCommit::Admitted(work) => work,
@@ -1674,6 +1682,7 @@ mod tests {
     async fn cancel_collects_pending_children_without_execution_slots() {
         let coordinator = AgentCoordinator::new("root".into());
         let spawn = SpawnAgentRequest {
+            fork: false,
             profile: Some("review".into()),
             access: None,
             text: "bounded task".into(),
@@ -1684,6 +1693,7 @@ mod tests {
             operation: AgentOperation::Spawn(spawn.clone()),
         };
         let selection = AgentSelection {
+            forked: false,
             profile: "worker".into(),
             instructions: String::new(),
             provider: forge_providers::registry::nonselectable_id()
@@ -1696,7 +1706,13 @@ mod tests {
             approval_mode: crate::session::ApprovalMode::Ask,
         };
         let admission = coordinator
-            .reserve_spawn(&request, &spawn, selection, "parent", 1)
+            .reserve_spawn(
+                &request,
+                &spawn,
+                crate::agent::PreparedAgentSpawn::fresh(selection),
+                "parent",
+                1,
+            )
             .expect("an idle coordinator admits one child");
         // A launch fence that begins between reservation and commit queues the task instead.
         let quiescence = coordinator.begin_quiescence();

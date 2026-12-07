@@ -7,6 +7,7 @@ use crate::{
 
 fn selection(provider: ProviderId) -> AgentSelection {
     AgentSelection {
+        forked: false,
         profile: "worker".into(),
         instructions: String::new(),
         provider,
@@ -21,6 +22,7 @@ fn selection(provider: ProviderId) -> AgentSelection {
 
 fn request(operation_id: &str, task_name: &str) -> (AgentRequest, SpawnAgentRequest) {
     let spawn = SpawnAgentRequest {
+        fork: false,
         profile: Some(task_name.into()),
         access: None,
         text: "bounded task".into(),
@@ -45,10 +47,10 @@ pub(super) fn admit(
         .reserve_spawn(
             &request,
             &spawn,
-            selection(
+            super::PreparedAgentSpawn::fresh(selection(
                 forge_providers::registry::nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
-            ),
+            )),
             "parent",
             1,
         )
@@ -93,7 +95,9 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
         .reserve_spawn(
             &initial_request,
             &spawn,
-            selection(forge_providers::registry::nonselectable_id().unwrap()),
+            super::PreparedAgentSpawn::fresh(selection(
+                forge_providers::registry::nonselectable_id().unwrap(),
+            )),
             "parent",
             1,
         )
@@ -113,7 +117,9 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
             .reserve_spawn(
                 &next_request,
                 &next_spawn,
-                selection(forge_providers::registry::nonselectable_id().unwrap()),
+                super::PreparedAgentSpawn::fresh(selection(
+                    forge_providers::registry::nonselectable_id().unwrap()
+                )),
                 "parent",
                 2,
             )
@@ -214,6 +220,7 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
 /// Admit one model-delegated child and return its committed work.
 fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
     let spawn = SpawnAgentRequest {
+        fork: false,
         profile: Some("review".into()),
         access: None,
         text: "bounded task".into(),
@@ -227,10 +234,10 @@ fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
         .reserve_spawn(
             &request,
             &spawn,
-            selection(
+            super::PreparedAgentSpawn::fresh(selection(
                 forge_providers::registry::nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
-            ),
+            )),
             "parent",
             1,
         )

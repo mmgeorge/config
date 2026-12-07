@@ -439,6 +439,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Admission".into(), 100);
     let selection = crate::agent::AgentSelection {
+        forked: false,
         profile: "worker".into(),
         instructions: String::new(),
         provider: forge_providers::registry::nonselectable_id()
@@ -453,6 +454,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let mut admission = Vec::new();
     for name in ["first", "sibling"] {
         let spawn = crate::agent::SpawnAgentRequest {
+            fork: false,
             profile: Some(name.into()),
             access: None,
             text: "Inspect".into(),
@@ -465,7 +467,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         let admitted = broker.agent_coordinator.reserve_spawn(
             &request,
             &spawn,
-            selection.clone(),
+            crate::agent::PreparedAgentSpawn::fresh(selection.clone()),
             &parent.id,
             100,
         )?;
@@ -1261,7 +1263,8 @@ pub(super) fn admit_model_task(
         crate::agent::AgentOperation::Spawn(spawn) => broker.agent_coordinator.reserve_spawn(
             &request,
             spawn,
-            crate::agent::AgentSelection {
+            crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+                forked: false,
                 profile: "worker".into(),
                 instructions: String::new(),
                 provider: forge_providers::registry::nonselectable_id()
@@ -1272,7 +1275,7 @@ pub(super) fn admit_model_task(
                 service_tier: Default::default(),
                 access: broker.session.access.clone(),
                 approval_mode: broker.session.approval_mode,
-            },
+            }),
             &parent.id,
             100,
         )?,
@@ -1321,6 +1324,7 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
         &mut broker,
         &mut staged.exchange,
         AgentOperation::Spawn(SpawnAgentRequest {
+            fork: false,
             profile: Some("worker".into()),
             access: None,
             text: "Inspect the entry point".into(),
@@ -1422,6 +1426,7 @@ async fn stopped_child_retry_rejects_without_blocking_parent_save() -> Result<()
             &mut broker,
             &mut parent,
             crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+                fork: false,
                 profile: Some("explorer".into()),
                 access: None,
                 text: "Inspect".into(),
@@ -2099,6 +2104,7 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2237,6 +2243,7 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2306,6 +2313,7 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         &mut broker,
         &mut orphaned,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect elsewhere".into(),
@@ -2356,6 +2364,7 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2425,6 +2434,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     broker.agent_coordinator.set_enabled(true);
     let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
     let spawn = crate::agent::SpawnAgentRequest {
+        fork: false,
         profile: Some("explorer".into()),
         access: None,
         text: "Inspect".into(),
@@ -2437,7 +2447,8 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     let admission = broker.agent_coordinator.reserve_spawn(
         &request,
         &spawn,
-        crate::agent::AgentSelection {
+        crate::agent::PreparedAgentSpawn::fresh(crate::agent::AgentSelection {
+            forked: false,
             profile: "worker".into(),
             instructions: String::new(),
             provider: forge_providers::registry::nonselectable_id()
@@ -2448,7 +2459,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
             service_tier: Default::default(),
             access: broker.session.access.clone(),
             approval_mode: broker.session.approval_mode,
-        },
+        }),
         &parent.id,
         100,
     )?;
@@ -2696,6 +2707,32 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
             None => assert!(selection.is_err(), "{profile} gained write authority"),
         }
     }
+    Ok(())
+}
+
+/// Reject a fork before asking a different provider for its catalog.
+#[tokio::test]
+async fn agent_spawn_forks_reject_a_different_profile_provider() -> Result<()> {
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let broker = planning_question_broker(workspace.path(), data.path(), false);
+    let root = broker.provider_request(
+        ProviderInput::from_user_text(String::new()),
+        PromptMode::Chat,
+    )?;
+    let spawn = serde_json::from_value(json!({
+        "profile": "worker", "fork": true, "text": "Inspect the workspace."
+    }))?;
+    let error = broker
+        .agent_provider_factory
+        .resolve(&root, forge_providers::registry::select("codex")?, &spawn)
+        .await
+        .expect_err("the worker profile inherits the mock provider");
+    assert!(
+        error
+            .to_string()
+            .contains("agent_spawn fork requires the parent's provider (codex)")
+    );
     Ok(())
 }
 

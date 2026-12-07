@@ -100,6 +100,9 @@ pub struct HarnessSession {
     /// Distinguishes tool-free Background conversations from interactive sessions.
     #[serde(default)]
     pub background: Option<crate::background::BackgroundIdentity>,
+    /// Skip future Git workspace checkpoint captures for this conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_checkpoints_disabled: bool,
     /// Controls explicit compaction using reported context usage.
     #[serde(default)]
     pub auto_compaction: AutoCompaction,
@@ -222,6 +225,11 @@ pub fn catalog_model_label(
 }
 
 impl HarnessSession {
+    /// Check whether this session can capture Git workspace checkpoints.
+    pub(crate) fn git_checkpoints_enabled(&self) -> bool {
+        self.background.is_none() && !self.git_checkpoints_disabled
+    }
+
     /// Select a model with its display label and discard evidence about the previous model.
     pub fn select_model(&mut self, model: String, model_label: Option<String>) {
         self.model = model;

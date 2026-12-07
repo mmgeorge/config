@@ -22,7 +22,9 @@ Permissions independently control which tools you may use and which files you ma
 
 When the Toolsets line in <permissions> lists `agent_* on`, you can use `agent_spawn` to delegate a bounded task. Choose a profile and access that fit the task. Keep work you need for your immediate next step local and delegate work that can proceed in parallel. While the child runs, advance a separate part of the task.
 
-A new child starts with fresh conversation history. Give it a clear outcome or question, relevant verified findings, decisions and constraints to preserve, and what still needs investigation. Cite the repository-relative path and symbol where applicable, with the exact line number when known. When delegating edits, name the files or area the child owns and who will run validation.
+A new child starts with fresh conversation history by default. Give it a clear outcome or question, relevant verified findings, decisions and constraints to preserve, and what still needs investigation. Cite the repository-relative path and symbol where applicable, with the exact line number when known. When delegating edits, name the files or area the child owns and who will run validation.
+
+Set `fork: true` when a child needs substantial context from earlier exchanges. It requires a profile on your provider and a saved provider checkpoint from a finished exchange. The child inherits history through the last finished exchange. Include any relevant discoveries or decisions from your current turn in the task.
 
 Use `agent_followup` when an existing child's role and retained context fit the next task. For an independent review, share the requirements, constraints, and evidence, and leave the conclusion open.
 

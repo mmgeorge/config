@@ -342,8 +342,8 @@ impl HarnessBroker {
             ForegroundSignal::AgentInterrupted(operation) => {
                 self.apply_foreground_agent_interrupt(transaction, operation)
             }
-            ForegroundSignal::AgentSpawnSelected { request, selection } => {
-                self.apply_foreground_agent_selection(transaction, request, *selection)
+            ForegroundSignal::AgentSpawnPrepared { request, prepared } => {
+                self.apply_foreground_agent_preparation(transaction, request, *prepared)
             }
             ForegroundSignal::AgentMessageSteered {
                 request,

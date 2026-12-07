@@ -361,6 +361,7 @@ pub(super) fn admit_child_fixture(
         100,
     );
     let spawn = crate::agent::SpawnAgentRequest {
+        fork: false,
         profile: Some(name.into()),
         access: None,
         text: "Inspect".into(),
@@ -371,6 +372,7 @@ pub(super) fn admit_child_fixture(
         operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
     };
     let selection = crate::agent::AgentSelection {
+        forked: false,
         profile: "worker".into(),
         instructions: String::new(),
         provider: forge_providers::registry::nonselectable_id()
@@ -382,9 +384,13 @@ pub(super) fn admit_child_fixture(
         access: broker.session.access.clone(),
         approval_mode: broker.session.approval_mode,
     };
-    let admission = broker
-        .agent_coordinator
-        .reserve_spawn(&request, &spawn, selection, &parent.id, 100)?;
+    let admission = broker.agent_coordinator.reserve_spawn(
+        &request,
+        &spawn,
+        crate::agent::PreparedAgentSpawn::fresh(selection),
+        &parent.id,
+        100,
+    )?;
     parent.append_agent_task(&admission.task)?;
     broker.store.admit_agent_task(
         &admission.agent,

@@ -4,7 +4,9 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 
 ## Child ownership
 
-`AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. It commits the agent, the parent `Delegation`, the queued child `Exchange`, and the task in one transaction, so a crash cannot leave a child without its parent record. Each child runs one task at a time and starts with fresh provider history in the shared workspace.
+`AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. It commits the agent, the parent `Delegation`, the queued child `Exchange`, and the task in one transaction, so a crash cannot leave a child without its parent record. Each child runs one task at a time in the shared workspace and starts with fresh provider history by default.
+
+With `agent_spawn` and `fork: true`, the broker selects the same finished-exchange boundary that an in-progress conversation fork uses. The provider copies that immutable checkpoint while the parent continues its turn. A different profile provider, a missing checkpoint, or a failed native fork rejects the tool call before child admission. The transaction saves the new provider thread ID with the agent selection, so the first assignment and later follow-ups open the same thread. The child starts with its own profile and permissions. Its standing `<agent>` section explains the inherited history and points to the new assignment.
 
 The broker resolves a replay through the task's unique session operation ID.
 The provider selection worker reads the spawn parameters from the original
