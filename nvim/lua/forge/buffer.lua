@@ -517,6 +517,11 @@ local function install_metadata(session, prepared, replace_all)
         else
           install_range(decoration.range, { hl_group = decoration.capture,
             hl_eol = decorations.full_width(decoration.capture), priority = decoration.priority })
+          local padding = decorations.heading_padding(decoration.capture, decoration.priority)
+          if padding then
+            local anchor = decoration.range["end"]
+            install_range({ start = anchor, ["end"] = anchor }, padding)
+          end
         end
       end
       for _, conceal in ipairs(row_marks.conceal or {}) do

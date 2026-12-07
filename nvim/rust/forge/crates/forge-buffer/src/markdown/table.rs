@@ -106,11 +106,23 @@ impl Table {
         let original_source = state.source_row.clone();
         state.break_row(false)?;
         state.source_row = self.rows[0].source.clone();
-        rule(state, &widths, frame.horizontal, frame.top)?;
+        rule(
+            state,
+            &widths,
+            frame.horizontal,
+            frame.top,
+            "RenderMarkdownTableHead",
+        )?;
         for (index, row) in self.rows.iter().enumerate() {
             state.source_row = row.source.clone();
             if index == 1 {
-                rule(state, &widths, frame.horizontal, frame.divider)?;
+                rule(
+                    state,
+                    &widths,
+                    frame.horizontal,
+                    frame.divider,
+                    "RenderMarkdownTableHead",
+                )?;
             }
             let lines = row
                 .cells
@@ -125,17 +137,29 @@ impl Table {
                     state.append_span(" ", None)?;
                     if let Some(line) = lines.get(column).and_then(|cell| cell.get(continuation)) {
                         let cell = &row.cells[column];
-                        cell.emit(state, line, width, self.alignment[column], index == 0)?;
+                        cell.emit(state, line, width, self.alignment[column])?;
                     } else {
                         state.append_span(&" ".repeat(width), None)?;
                     }
                     state.append_span(" ", None)?;
                     state.append_span(frame.vertical, None)?;
                 }
+                let capture = if index == 0 {
+                    "RenderMarkdownTableHead"
+                } else {
+                    "RenderMarkdownTableRow"
+                };
+                state.decorate_row(state.row.len() - 1, capture, 109);
                 state.break_row(true)?;
             }
         }
-        rule(state, &widths, frame.horizontal, frame.bottom)?;
+        rule(
+            state,
+            &widths,
+            frame.horizontal,
+            frame.bottom,
+            "RenderMarkdownTableRow",
+        )?;
         state.source_row = original_source;
         Ok(())
     }
@@ -198,7 +222,6 @@ impl Cell {
         line: &Line<'_>,
         width: usize,
         alignment: Alignment,
-        heading: bool,
     ) -> Result<(), ContractError> {
         let text = &self.text[line.bytes.clone()];
         let unused = width.saturating_sub(state.profile.cells(text, 0)?);
@@ -222,13 +245,6 @@ impl Cell {
                 )
             })
         };
-        if heading && !text.is_empty() {
-            state.metadata.decoration.push(crate::block::Decoration {
-                range: row_range(row, column, column + text.len()),
-                capture: "@markup.heading".into(),
-                priority: 109,
-            });
-        }
         state
             .metadata
             .decoration
@@ -278,6 +294,7 @@ fn rule(
     widths: &[usize],
     horizontal: &str,
     [left, join, right]: [&str; 3],
+    capture: &str,
 ) -> Result<(), ContractError> {
     let mut text = left.to_owned();
     for (index, &width) in widths.iter().enumerate() {
@@ -288,6 +305,7 @@ fn rule(
     }
     text.push_str(right);
     state.append_span(&text, None)?;
+    state.decorate_row(state.row.len() - 1, capture, 109);
     state.break_row(true)
 }
 

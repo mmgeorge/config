@@ -8,9 +8,12 @@ function M.source(buffer, namespace, source, projection)
     local row = source[record.source_index]
     local metadata = row.metadata or {}
     for _, decoration in ipairs(metadata.decoration or {}) do
-      local projected = decorations.project_row(decoration, row.position.row, record.row, #row.text, row.display_indent)
+      local projected, padding = decorations.project_row(decoration, row.position.row, record.row, #row.text, row.display_indent)
       if projected then
         vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, projected.column, projected.options)
+      end
+      if padding then
+        vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, padding.column, padding.options)
       end
     end
     for _, conceal in ipairs(metadata.conceal or {}) do

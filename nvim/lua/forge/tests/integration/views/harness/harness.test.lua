@@ -526,9 +526,12 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   MiniTest.expect.no_equality(replica.locate(transcript, header - 1, path_column).target, nil)
   local code_marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
     { header - 1, 0 }, { signature - 1, -1 }, { details = true, hl_name = true })
-  eq(vim.iter(code_marks):any(function(mark) return mark[4].hl_group == "ForgeMarkdownCode" end), false)
+  eq(vim.iter(code_marks):any(function(mark)
+    return mark[2] == signature - 1 and mark[4].hl_group == "RenderMarkdownCode"
+  end), true)
   local icon = vim.iter(code_marks):find(function(mark)
-    return mark[2] == header - 1 and vim.deep_equal(mark[4].virt_text, { { "🦀 ", "Comment" } })
+    return mark[2] == header - 1
+      and vim.deep_equal(mark[4].virt_text, { { "🦀 ", { "RenderMarkdownCodeBorder", "Comment" } } })
   end)
   eq(icon and { icon[3], icon[4].virt_text_pos }, { path_column, "inline" })
   vim.api.nvim_win_set_cursor(state.transcript_win, { signature, 0 })
@@ -552,13 +555,11 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
     end
     return text
   end
-  eq(marked_text("@markup.raw"), { "source" })
-  eq(marked_text("ForgeHarnessLink"), { "Rust reference", "source" }, { fail_reason = function()
+  eq(marked_text("RenderMarkdownCodeInline"), { "source" })
+  eq(marked_text("RenderMarkdownLink"), { "Rust reference", "source" }, { fail_reason = function()
     local node = transcript.sequence:locate(row - 1)
     return vim.inspect({ line = line, marks = marks, decorations = node and node.entry.metadata.decoration })
   end })
-  local style = vim.api.nvim_get_hl(0, { name = "ForgeHarnessLink", link = false })
-  eq({ style.fg, style.underline }, { tonumber(require("theme.palette").light_blue:sub(2), 16), true })
 
   activate("source")
   wait_until(function()

@@ -3,7 +3,9 @@ use std::collections::{BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BrokenLink, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ContractError;
@@ -285,6 +287,17 @@ fn row_range(row: usize, start: usize, end: usize) -> TextRange {
     }
 }
 
+fn heading_highlights(level: HeadingLevel) -> (&'static str, &'static str) {
+    match level {
+        HeadingLevel::H1 => ("RenderMarkdownH1", "RenderMarkdownH1Bg"),
+        HeadingLevel::H2 => ("RenderMarkdownH2", "RenderMarkdownH2Bg"),
+        HeadingLevel::H3 => ("RenderMarkdownH3", "RenderMarkdownH3Bg"),
+        HeadingLevel::H4 => ("RenderMarkdownH4", "RenderMarkdownH4Bg"),
+        HeadingLevel::H5 => ("RenderMarkdownH5", "RenderMarkdownH5Bg"),
+        HeadingLevel::H6 => ("RenderMarkdownH6", "RenderMarkdownH6Bg"),
+    }
+}
+
 fn parser_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -392,7 +405,11 @@ fn record_span(
             metadata.decoration.push(Decoration {
                 range: range.clone(),
                 capture: capture.to_owned(),
-                priority: 110,
+                priority: match capture {
+                    "RenderMarkdownCode" => 90,
+                    "RenderMarkdownLink" => 120,
+                    _ => 110,
+                },
             });
         }
     }
@@ -857,6 +874,7 @@ impl MarkdownRenderer {
                     None => *label = Some(range.clone()),
                 }
             }
+            let mut heading_background = None;
             let capture = match event {
                 Event::Text(ref text) if open_fence.is_some() => {
                     if let Some(fence) = &mut open_fence {
@@ -877,7 +895,11 @@ impl MarkdownRenderer {
                     }
                     continue;
                 }
-                Event::Start(Tag::Heading { .. }) => "@markup.heading",
+                Event::Start(Tag::Heading { level, .. }) => {
+                    let (foreground, background) = heading_highlights(level);
+                    heading_background = Some(background);
+                    foreground
+                }
                 Event::Start(Tag::Emphasis) => "@markup.italic",
                 Event::Start(Tag::Strong) => "@markup.strong",
                 Event::Start(Tag::Strikethrough) => "@markup.strikethrough",
@@ -896,15 +918,24 @@ impl MarkdownRenderer {
                             text: String::new(),
                         });
                     }
-                    "@markup.raw.block"
+                    "RenderMarkdownCode"
                 }
-                Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => "@markup.raw",
+                Event::Code(_) => "RenderMarkdownCodeInline",
+                Event::InlineMath(_) | Event::DisplayMath(_) => "RenderMarkdownMath",
+                Event::Html(text) | Event::InlineHtml(text)
+                    if text.trim_start().starts_with("<!--") =>
+                {
+                    "RenderMarkdownHtmlComment"
+                }
+                Event::Rule => "RenderMarkdownDash",
+                Event::TaskListMarker(true) => "RenderMarkdownChecked",
+                Event::TaskListMarker(false) => "RenderMarkdownUnchecked",
                 Event::Start(Tag::Link { dest_url, .. }) => {
                     if labels {
                         labelled_link = Some((range.clone(), None));
                     }
                     add_link(&range, dest_url.into_string(), MarkdownLinkKind::Inline);
-                    "@markup.link.label"
+                    "RenderMarkdownLink"
                 }
                 _ => continue,
             };
@@ -924,17 +955,16 @@ impl MarkdownRenderer {
                     .saturating_sub(start[source_row])
                     .min(row[source_row].len());
                 if first_column < last_column {
+                    let range = row_range(source_row, first_column, last_column);
+                    if let Some(background) = heading_background {
+                        metadata.decoration.push(Decoration {
+                            range: range.clone(),
+                            capture: background.into(),
+                            priority: 90,
+                        });
+                    }
                     metadata.decoration.push(Decoration {
-                        range: TextRange {
-                            start: TextPosition {
-                                row: source_row,
-                                column: first_column,
-                            },
-                            end: TextPosition {
-                                row: source_row,
-                                column: last_column,
-                            },
-                        },
+                        range,
                         capture: capture.into(),
                         priority: 100,
                     });
@@ -1109,6 +1139,7 @@ impl MarkdownRenderer {
         let source_line: Vec<&str> = source.split('\n').collect();
         let mut scanned_source = 0;
         let mut paragraph_continues_item = false;
+        let mut heading_start = 0;
         let mut linked_fence = Vec::new();
         let mut fence = None;
         let mut math = Vec::new();
@@ -1188,9 +1219,10 @@ impl MarkdownRenderer {
                                 state.break_row(false)?;
                             }
                         }
-                        Tag::Heading { .. } => {
+                        Tag::Heading { level, .. } => {
                             state.break_row(false)?;
-                            state.capture.push("@markup.heading");
+                            heading_start = state.row.len() - 1;
+                            state.capture.push(heading_highlights(level).0);
                         }
                         Tag::Emphasis => state.capture.push("@markup.italic"),
                         Tag::Strong => state.capture.push("@markup.strong"),
@@ -1233,7 +1265,7 @@ impl MarkdownRenderer {
                                                 )
                                             }
                                         };
-                                        state.capture.push("ForgeMarkdownCodeHeader");
+                                        state.capture.push("RenderMarkdownCodeInfo");
                                         state.append_span(
                                             header,
                                             Some(SourceExtent::of(
@@ -1244,6 +1276,7 @@ impl MarkdownRenderer {
                                         )?;
                                         state.capture.pop();
                                         let row = state.row.len() - 1;
+                                        state.decorate_row(row, "RenderMarkdownCodeBorder", 90);
                                         let start = state.row[row].len() - header.len();
                                         state.metadata.decoration.push(Decoration {
                                             range: row_range(
@@ -1274,7 +1307,7 @@ impl MarkdownRenderer {
                                 language,
                                 row: Vec::new(),
                             });
-                            state.capture.push("@markup.raw.block");
+                            state.capture.push("RenderMarkdownCode");
                         }
                         Tag::List(start) => {
                             state.break_row(false)?;
@@ -1290,6 +1323,7 @@ impl MarkdownRenderer {
                                 }
                                 _ => "• ".to_owned(),
                             };
+                            state.capture.push("RenderMarkdownBullet");
                             state.append(
                                 &format!(
                                     "{}{prefix}",
@@ -1298,6 +1332,7 @@ impl MarkdownRenderer {
                                 false,
                                 None,
                             )?;
+                            state.capture.pop();
                         }
                         Tag::BlockQuote(_) => {
                             state.break_row(false)?;
@@ -1311,7 +1346,7 @@ impl MarkdownRenderer {
                                 kind: MarkdownLinkKind::Inline,
                             });
                             state.active_link.push(target);
-                            state.capture.push("@markup.link.label");
+                            state.capture.push("RenderMarkdownLink");
                         }
                         Tag::Table(alignment) => {
                             state.table = Some(table::Table {
@@ -1337,8 +1372,12 @@ impl MarkdownRenderer {
                     }
                 }
                 Event::End(tag) => match tag {
-                    TagEnd::Heading(_) => {
+                    TagEnd::Heading(level) => {
                         state.capture.pop();
+                        let (_, background) = heading_highlights(level);
+                        for row in heading_start..state.row.len() {
+                            state.decorate_row(row, background, 90);
+                        }
                         state.break_row(false)?;
                     }
                     TagEnd::CodeBlock => {
@@ -1399,6 +1438,14 @@ impl MarkdownRenderer {
                     }
                     _ => {}
                 },
+                Event::Html(text) | Event::InlineHtml(text)
+                    if text.trim_start().starts_with("<!--") =>
+                {
+                    state.capture.push("RenderMarkdownHtmlComment");
+                    let extent = SourceExtent::of(source, source_range, &text);
+                    state.append(&text, !soft_wrap, Some(extent))?;
+                    state.capture.pop();
+                }
                 Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                     if let Some(fence) = &mut fence {
                         fence.text.push_str(&text);
@@ -1407,7 +1454,7 @@ impl MarkdownRenderer {
                     state.append(&text, !state.code && !soft_wrap, Some(extent))?
                 }
                 Event::Code(text) => {
-                    state.capture.push("@markup.raw");
+                    state.capture.push("RenderMarkdownCodeInline");
                     let extent = SourceExtent::of(source, source_range, &text);
                     state.append(&text, !soft_wrap, Some(extent))?;
                     state.capture.pop();
@@ -1432,6 +1479,7 @@ impl MarkdownRenderer {
                 Event::HardBreak => state.break_row(true)?,
                 Event::Rule => {
                     state.break_row(false)?;
+                    state.capture.push("RenderMarkdownDash");
                     state.append(
                         &"─".repeat(
                             profile
@@ -1442,6 +1490,7 @@ impl MarkdownRenderer {
                         false,
                         None,
                     )?;
+                    state.capture.pop();
                     state.break_row(false)?;
                 }
                 Event::TaskListMarker(checked) => {
@@ -1449,7 +1498,13 @@ impl MarkdownRenderer {
                         bytes: source_range,
                         identity: false,
                     };
-                    state.append(if checked { "[✓] " } else { "[ ] " }, false, Some(extent))?
+                    state.capture.push(if checked {
+                        "RenderMarkdownChecked"
+                    } else {
+                        "RenderMarkdownUnchecked"
+                    });
+                    state.append(if checked { "[✓] " } else { "[ ] " }, false, Some(extent))?;
+                    state.capture.pop();
                 }
                 Event::FootnoteReference(label) => {
                     let text = format!("[{label}]");
@@ -1987,6 +2042,18 @@ fn project_link_labels(
 }
 
 impl RenderState<'_> {
+    fn decorate_row(&mut self, row: usize, capture: &str, priority: u16) {
+        let start = self.quote_depth * "│ ".len();
+        let end = self.row[row].len();
+        if start < end {
+            self.metadata.decoration.push(Decoration {
+                range: row_range(row, start, end),
+                capture: capture.into(),
+                priority,
+            });
+        }
+    }
+
     fn break_row(&mut self, force: bool) -> Result<(), ContractError> {
         if force || !self.row.last().unwrap().is_empty() {
             self.row.push(String::new());
@@ -2006,11 +2073,7 @@ impl RenderState<'_> {
         if display {
             self.break_row(false)?;
         }
-        self.capture.push(if display {
-            "@markup.math.block"
-        } else {
-            "@markup.math"
-        });
+        self.capture.push("RenderMarkdownMath");
         let extent = SourceExtent {
             bytes: formula.source.clone(),
             identity: false,
@@ -2192,26 +2255,26 @@ impl RenderState<'_> {
             return Ok(());
         }
         self.mark_source();
-        let prefix = if self.row.last().unwrap().is_empty() {
-            "│ ".repeat(self.quote_depth)
-        } else {
-            String::new()
-        };
         let row = self.row.len() - 1;
         let output = self.row.last_mut().unwrap();
-        if !prefix.is_empty() {
-            output.push_str(&prefix);
-            self.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition { row, column: 0 },
-                    end: TextPosition {
-                        row,
-                        column: prefix.len(),
-                    },
-                },
-                capture: "@markup.quote".into(),
-                priority: 110,
-            });
+        if output.is_empty() {
+            const QUOTE_HIGHLIGHTS: [&str; 6] = [
+                "RenderMarkdownQuote1",
+                "RenderMarkdownQuote2",
+                "RenderMarkdownQuote3",
+                "RenderMarkdownQuote4",
+                "RenderMarkdownQuote5",
+                "RenderMarkdownQuote6",
+            ];
+            for depth in 0..self.quote_depth {
+                let start = output.len();
+                output.push_str("│ ");
+                self.metadata.decoration.push(Decoration {
+                    range: row_range(row, start, output.len()),
+                    capture: QUOTE_HIGHLIGHTS[depth.min(QUOTE_HIGHLIGHTS.len() - 1)].into(),
+                    priority: 110,
+                });
+            }
         }
         let start = output.len();
         output.push_str(text);
@@ -2231,6 +2294,34 @@ impl RenderState<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_headings_use_their_theme_groups_on_each_rendered_row() -> Result<(), ContractError>
+    {
+        let profile = WidthProfile::default();
+        let source = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nSetext\n------";
+        let rendered =
+            MarkdownRenderer::render_transcript(BlockId("headings".into()), source, &profile)?;
+        for (row, level, heading) in [
+            (0, 1, "One"),
+            (2, 2, "Two"),
+            (4, 3, "Three"),
+            (6, 4, "Four"),
+            (8, 5, "Five"),
+            (10, 6, "Six"),
+            (12, 2, "Setext"),
+        ] {
+            assert_eq!(rendered.block.text.row(row), Some(heading));
+            for (suffix, priority) in [("", 110), ("Bg", 90)] {
+                assert!(rendered.block.metadata.decoration.iter().any(|span| {
+                    span.capture == format!("RenderMarkdownH{level}{suffix}")
+                        && span.range == row_range(row, 0, heading.len())
+                        && span.priority == priority
+                }));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn wrapped_table_maps_each_visible_cell_and_wrap_join() -> Result<(), ContractError> {
@@ -2295,7 +2386,7 @@ mod tests {
             MarkdownRenderer::render(BlockId("inline".into()), source, &WidthProfile::default())?;
         let block = rendered.block;
         assert_eq!(block.text.row(0), Some("the diff * 3 * 5 and x*y"));
-        for capture in ["@markup.strong", "@markup.link.label"] {
+        for capture in ["@markup.strong", "RenderMarkdownLink"] {
             assert!(
                 block.metadata.decoration.iter().any(|span| {
                     span.capture == capture && span.range == row_range(0, 0, "the diff".len())

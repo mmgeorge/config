@@ -1337,7 +1337,7 @@ mod tests {
                             .metadata
                             .decoration
                             .iter()
-                            .any(|span| span.capture == "@markup.heading")
+                            .any(|span| span.capture == "RenderMarkdownH1")
                     );
                 }
                 if let Some(fenced_heading) = blocks
@@ -1349,7 +1349,7 @@ mod tests {
                             .metadata
                             .decoration
                             .iter()
-                            .any(|decoration| decoration.capture == "@markup.raw.block")
+                            .any(|decoration| decoration.capture == "RenderMarkdownCode")
                     );
                 }
                 let design = submitted

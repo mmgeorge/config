@@ -21,6 +21,32 @@ function M.setup()
   local statement_hl = vim.api.nvim_get_hl(0, { name = "Statement", link = false })
   local variable_hl = vim.api.nvim_get_hl(0, { name = "@variable", link = false })
 
+  local heading_backgrounds = { "DiffText", "DiffAdd", "DiffChange", "DiffDelete", "Visual", "CursorColumn" }
+  for level, background in ipairs(heading_backgrounds) do
+    vim.api.nvim_set_hl(0, "RenderMarkdownH" .. level, { default = true, link = "@markup.heading." .. level .. ".markdown" })
+    vim.api.nvim_set_hl(0, "RenderMarkdownH" .. level .. "Bg", { default = true, link = background })
+    vim.api.nvim_set_hl(0, "RenderMarkdownQuote" .. level, { default = true, link = "RenderMarkdownQuote" })
+  end
+  for group, link in pairs({
+    RenderMarkdownBullet = "Normal",
+    RenderMarkdownChecked = "@markup.list.checked",
+    RenderMarkdownCode = "ColorColumn",
+    RenderMarkdownCodeBorder = "RenderMarkdownCode",
+    RenderMarkdownCodeFallback = "Normal",
+    RenderMarkdownCodeInfo = "@label",
+    RenderMarkdownCodeInline = "RenderMarkdownCode",
+    RenderMarkdownDash = "LineNr",
+    RenderMarkdownHtmlComment = "@comment",
+    RenderMarkdownLink = "@markup.link.label.markdown_inline",
+    RenderMarkdownMath = "@markup.math",
+    RenderMarkdownQuote = "@markup.quote",
+    RenderMarkdownTableHead = "@markup.heading",
+    RenderMarkdownTableRow = "Normal",
+    RenderMarkdownUnchecked = "@markup.list.unchecked",
+  }) do
+    vim.api.nvim_set_hl(0, group, { default = true, link = link })
+  end
+
   vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = add_bg })
   vim.api.nvim_set_hl(0, "ForgeDeleteBg", { bg = del_bg })
   vim.api.nvim_set_hl(0, "ForgeModifyBg", { bg = modify_bg })
@@ -71,8 +97,6 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeTimelineStatusSpinner", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessResponse", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessMessageGuide", { link = "ForgeStatusFold" })
-  vim.api.nvim_set_hl(0, "ForgeHarnessLink", { fg = palette.light_blue, underline = true })
-  vim.api.nvim_set_hl(0, "ForgeMarkdownCodeHeader", { link = "Comment" })
   vim.api.nvim_set_hl(0, "ForgeHarnessGoal", { fg = palette.green, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessRead", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessYoloIndicator", { fg = palette.red, bold = true })

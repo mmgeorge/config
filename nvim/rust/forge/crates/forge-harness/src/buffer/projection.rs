@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -1649,14 +1649,6 @@ pub(super) fn message_suffix_block(
     if let Some(layout) = &mut block.metadata.layout {
         layout.source_indent = 0;
     }
-    block
-        .metadata
-        .decoration
-        .extend(block.metadata.target.iter().map(|target| Decoration {
-            range: target.range.clone(),
-            capture: "ForgeHarnessLink".into(),
-            priority: 200,
-        }));
     super::layout::materialize(&mut block)?;
     let mut next = previous.clone();
     next.text = previous.text.replace_tail(cut.row, block.text)?;
@@ -5064,24 +5056,6 @@ Action",
         };
         super::source_excerpt::project(&mut rendered, self.excerpts)?;
         let metadata = &mut rendered.block.metadata;
-        let code_target: HashSet<_> = rendered
-            .link
-            .iter()
-            .filter(|link| link.kind != MarkdownLinkKind::Inline)
-            .map(|link| &link.target)
-            .collect();
-        // Fenced targets retain their language highlighting across the entire activation range.
-        metadata.decoration.extend(
-            metadata
-                .target
-                .iter()
-                .filter(|target| !code_target.contains(&target.id))
-                .map(|target| Decoration {
-                    range: target.range.clone(),
-                    capture: "ForgeHarnessLink".into(),
-                    priority: 200,
-                }),
-        );
         metadata
             .decoration
             .sort_by_key(|span| (span.range.start, span.range.end, span.priority));

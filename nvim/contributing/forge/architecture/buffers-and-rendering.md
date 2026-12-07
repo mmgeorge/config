@@ -97,6 +97,8 @@ before advancing the revision.
 
 Generated buffers use the Rust Markdown projection. Lua applies its captures and actions without starting a Markdown parser. The host uses authored text to lay out table columns and produce physical continuation rows. Nested cells carry their authored identity and any whitespace omitted at a wrap. A same-cell characterwise yank joins those ranges in reading order. The other selection types use ordinary buffer positions.
 
+Forge uses the same `RenderMarkdown*` highlight groups as render-markdown.nvim for headings, code, links, list and quote markers, rules, math, HTML comments, and tables. Theme overrides apply to both renderers. Each heading uses its level's text and background groups. The background spans the heading with one virtual space at the right edge, keeping copied text and source coordinates free of padding.
+
 The writer captures every attached window's cursor and viewport immediately before that commit and restores them in the same commit, so movement during preparation is included, and no snapshot crosses an asynchronous boundary. In Visual or Select mode it also captures the anchor and restores both endpoints with their type and direction, clamping each independently, so a replacement cannot extend a selection into appended rows. A replica with `preserve_topline` retains the top row's source identity separately from the cursor. Harness uses it so removing progress below the top row does not move an unchanged prompt down with the cursor.
 
 The replica's `before_commit` callback runs at that same boundary. Harness uses it to save outgoing timeline views.

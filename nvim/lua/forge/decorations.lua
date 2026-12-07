@@ -13,6 +13,16 @@ function M.full_width(capture)
     or capture == "RenderMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
 end
 
+---Get the virtual space that extends a heading background past its text.
+---@param capture string
+---@param priority integer
+---@return vim.api.keyset.set_extmark?
+function M.heading_padding(capture, priority)
+  if capture:match("^RenderMarkdownH[1-6]Bg$") then
+    return { virt_text = { { " ", capture } }, virt_text_pos = "overlay", priority = priority }
+  end
+end
+
 local function language_icon(language)
   if not code_info[language] then
     local icon, capture
@@ -34,7 +44,7 @@ function M.code_icon(capture, priority)
   if not language then return nil end
   local icon = language_icon(require("markdown_code").language(language))
   local text = linked_language and icon[1] .. " " or " " .. icon[1]
-  return { virt_text = { { text, icon[2] or "ForgeMarkdownCodeHeader" } },
+  return { virt_text = { { text, { "RenderMarkdownCodeBorder", icon[2] or "RenderMarkdownCodeFallback" } } },
     virt_text_pos = "inline", hl_mode = "combine", priority = priority }, linked_language ~= nil
 end
 
@@ -49,6 +59,7 @@ end
 ---@param length? integer Current source byte length, when edited text needs clipping.
 ---@param prefix? integer Materialized presentation columns before the source text.
 ---@return ForgeProjectedDecoration? # Nil when the source row does not intersect the span or clipping removes it.
+---@return ForgeProjectedDecoration? padding
 function M.project_row(decoration, relative, row, length, prefix)
   local first, last = decoration.range.start, decoration.range["end"]
   if relative < first.row or relative > last.row or (relative == last.row and last.column == 0) then return nil end
@@ -62,6 +73,7 @@ function M.project_row(decoration, relative, row, length, prefix)
   if icon then
     return { column = (before and column or finish) + (prefix or 0), options = icon }
   end
+  local padding = not continues and last.column == length and M.heading_padding(decoration.capture, decoration.priority)
   return {
     column = full_width and 0 or column + (prefix or 0),
     options = {
@@ -70,7 +82,7 @@ function M.project_row(decoration, relative, row, length, prefix)
       hl_group = decoration.capture, hl_eol = full_width, priority = decoration.priority,
       line_hl_group = full_width and decoration.capture or nil,
     },
-  }
+  }, padding and { column = finish + (prefix or 0), options = padding } or nil
 end
 
 local function overlay_chunks(overlay)

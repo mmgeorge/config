@@ -6,6 +6,50 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["markdown_heading_background_stays_at_block_width"] = function()
+  local buffer = require("forge.buffer")
+  local source = "見出し"
+  local heading = {
+    range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #source } },
+    capture = "RenderMarkdownH2Bg", priority = 90,
+  }
+  local session = buffer.open("markdown-heading")
+  MiniTest.finally(function() pcall(buffer.close, session) end)
+  local block = { id = "heading", text = { source }, metadata = {
+    decoration = { heading }, target = {}, editable_region = {},
+  } }
+  eq(buffer.apply_snapshot(session, { document = session.document, revision = 0, block = { block } }).kind, "Applied")
+  local marks = vim.api.nvim_buf_get_extmarks(session.buffer, session.namespace, 0, -1,
+    { details = true, hl_name = true })
+  local mark = assert(vim.iter(marks):find(function(candidate) return candidate[4].hl_group == heading.capture end))
+  local options = mark[4]
+  eq({ options.hl_group, options.end_col, options.hl_eol or false }, { heading.capture, #source, false })
+  local padding_mark = assert(vim.iter(marks):find(function(candidate) return candidate[4].virt_text end))
+  local padding_options = padding_mark[4]
+  eq({ padding_mark[3], padding_options.virt_text_pos, padding_options.virt_text },
+    { #source, "overlay", { { " ", heading.capture } } })
+
+  local project = require("forge.decorations").project_row
+  local projected, padding_projection = project(heading, 0, 10, #source, 2)
+  assert(projected and padding_projection)
+  eq({ projected.column, projected.options.end_col, padding_projection.column, padding_projection.options.virt_text },
+    { 2, #source + 2, #source + 2, padding_options.virt_text })
+  local _, no_padding = project(heading, 0, 10)
+  eq(no_padding, nil)
+  eq(buffer_support.lines(session.buffer), { source })
+
+  local previous = vim.api.nvim_get_hl(0, { name = heading.capture })
+  MiniTest.finally(function() pcall(vim.api.nvim_set_hl, 0, heading.capture, previous) end)
+  vim.api.nvim_set_hl(0, heading.capture, { bg = "#003366" })
+  vim.api.nvim_win_set_buf(0, session.buffer)
+  vim.cmd.redraw()
+  local position = vim.fn.screenpos(0, 1, 1)
+  local padding = position.col + vim.fn.strdisplaywidth(source)
+  local background = vim.fn.screenattr(position.row, position.col)
+  eq(vim.fn.screenattr(position.row, padding), background)
+  MiniTest.expect.no_equality(vim.fn.screenattr(position.row, padding + 1), background)
+end
+
 T["source_overlay"] = function()
   local original_provider = vim.api.nvim_set_decoration_provider
   local provider

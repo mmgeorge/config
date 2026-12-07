@@ -86,6 +86,7 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
     let mut rows = Vec::new();
     let mut original_row = Vec::new();
     let mut targets = Vec::new();
+    let mut background = Vec::new();
     let mut captures = Vec::new();
     let mut source_link = |row: usize, path: &str, source: usize, prefix: usize| {
         let destination = format!("{path}#L{}", source + 1);
@@ -111,6 +112,17 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
             for addition in *additions {
                 let row = rows.len();
                 rows.push(format!("{prefix}{}", addition.text));
+                background.push(Decoration {
+                    range: TextRange {
+                        start: TextPosition { row, column: 0 },
+                        end: TextPosition {
+                            row: row + 1,
+                            column: 0,
+                        },
+                    },
+                    capture: "RenderMarkdownCode".into(),
+                    priority: 90,
+                });
                 if let Some(source) = addition.source {
                     source_link(row, path, source, prefix.len());
                 }
@@ -157,6 +169,7 @@ pub(super) fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> 
     // The specific context line wins over its enclosing fence's destination.
     targets.append(&mut block.metadata.target);
     block.metadata.target = targets;
+    block.metadata.decoration.extend(background);
     block.metadata.visible_decoration.extend(captures);
     block.text = BufferText::from_rows(rows)?;
     Ok(())

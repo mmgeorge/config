@@ -14,12 +14,14 @@ function M.marks(result, source_row, row, prefix)
   local metadata = result.block.metadata
   local project = require("forge.decorations").project_row
   for _, decoration in ipairs(metadata.decoration or {}) do
-    local mark = project(decoration, source_row, row, #text, prefix)
+    local mark, padding = project(decoration, source_row, row, #text, prefix)
     if mark then marks[#marks + 1] = mark end
+    if padding then marks[#marks + 1] = padding end
   end
   for _, decoration in ipairs(metadata.visible_decoration or {}) do
-    local mark = project(decoration, source_row, row, #text, prefix)
+    local mark, padding = project(decoration, source_row, row, #text, prefix)
     if mark then marks[#marks + 1] = mark end
+    if padding then marks[#marks + 1] = padding end
   end
   local destination = {}
   for _, link in ipairs(result.link or {}) do destination[link.target] = link.destination end
