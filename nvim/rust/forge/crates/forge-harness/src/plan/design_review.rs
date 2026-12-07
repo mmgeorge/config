@@ -75,8 +75,9 @@ fn file_heading(
     change: FileChange,
     label: &str,
     delta: Option<super::design::DeclarationDelta>,
+    width: Option<&WidthProfile>,
 ) -> Result<BufferBlock> {
-    let mut chunks = change.header(label, None, false);
+    let mut suffix = Vec::new();
     if let Some(delta) = delta {
         for (count, marker, capture) in [
             (delta.added, '+', "ForgeAddRange"),
@@ -84,13 +85,20 @@ fn file_heading(
             (delta.removed, '-', "ForgeDeleteRange"),
         ] {
             if count > 0 {
-                chunks.push(TextChunk {
+                suffix.push(TextChunk {
                     text: format!(" {marker}{count}"),
                     capture: capture.into(),
                 });
             }
         }
     }
+    let chunks = if let Some(width) = width {
+        change.fitted_header(LayoutWidth::from(width), label, suffix)?
+    } else {
+        let mut chunks = change.header(label, None, false);
+        chunks.extend(suffix);
+        chunks
+    };
     Ok(presenter.heading(id, chunks)?)
 }
 
@@ -99,6 +107,7 @@ pub(super) fn render(document: &PlanDocument) -> Result<RenderedPlan> {
         block, navigation, ..
     } = rows(
         document,
+        None,
         &HashMap::new(),
         false,
         None,
@@ -235,7 +244,7 @@ pub(super) fn project(
         contextual,
         skipped,
         mut walkthrough,
-    } = rows(document, syntax, true, trace, files, selection)?;
+    } = rows(document, Some(width), syntax, true, trace, files, selection)?;
     let check_rows = if body.is_none() {
         review_checks(document.design.as_ref(), width)?
     } else {
@@ -701,6 +710,7 @@ fn walkthrough_positions(
 
 fn rows(
     document: &PlanDocument,
+    width: Option<&WidthProfile>,
     syntax: &HashMap<(String, String), super::review_source::ReviewSyntax>,
     inspection: bool,
     trace: Option<&ReviewTrace>,
@@ -835,6 +845,7 @@ fn rows(
                 change,
                 &label,
                 heading.delta,
+                width,
             )?);
             block.last_mut().unwrap().metadata.change_scope =
                 Some(forge_buffer::change::ChangeScope {
@@ -1031,6 +1042,7 @@ fn rows(
             status,
             &display,
             delta,
+            width,
         )?);
         let scope = |target| {
             Some(forge_buffer::change::ChangeScope {
@@ -3110,6 +3122,7 @@ mod tests {
                     modified,
                     removed,
                 }),
+                None,
             )?;
             assert_eq!(heading.text.row(0), Some(expected));
         }

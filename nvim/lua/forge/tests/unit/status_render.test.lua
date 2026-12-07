@@ -8,6 +8,40 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["file_headings_fit_counts_and_restore_paths_on_resize"] = function()
+  local render = require("forge.status_render")
+  local replica = render.open("file-heading-width", { notice = function() end })
+  MiniTest.finally(function() pcall(render.close, replica) end)
+  local path = "workspace/project/src/library.rs"
+  local snapshot = fixture.snapshot(replica.document, { path = path })
+  snapshot.cursor_counts = true
+  snapshot.file[2] = fixture.file(path, 2)
+  snapshot.file[2].section = "staged"
+  snapshot.file[2].header = fixture.header(path, 12, 3)
+  snapshot.file[2].stats = { state = "exact", added = 12, deleted = 3 }
+  snapshot.section[2] = { kind = "staged", file = { 2 } }
+  eq(render.apply_snapshot(replica, snapshot).kind, "Applied")
+  eq(replica.file[2].header.text[1], "Modified " .. path .. " +12 -3")
+
+  local current_width = 29
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.width"), "capture",
+    function() return { columns = current_width } end)
+  render.resize(replica, vim.api.nvim_get_current_win())
+  eq(replica.status, "Applied")
+  eq(replica.file[2].header.text[1], "Modified …/library.rs +12 -3")
+  eq(replica.file[2].record.path, path)
+  local model = replica.file[1]
+  model.count = { { " +12", "ForgeAddRange" }, { " -3", "ForgeDeleteRange" } }
+  local painted = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, replica.count_heading(model)))
+  eq(vim.trim(painted), replica.file[2].header.text[1])
+  eq(vim.fn.strdisplaywidth(painted) <= current_width, true)
+
+  current_width = 80
+  render.resize(replica, vim.api.nvim_get_current_win())
+  eq(replica.file[2].header.text[1], "Modified " .. path .. " +12 -3")
+  eq(replica.revision, snapshot.revision)
+end
+
 T["compact_moves_resolve_against_each_queued_revision"] = function()
   local render = require("forge.status_render")
   local replica = render.open("compact-section", { notice = function() end })

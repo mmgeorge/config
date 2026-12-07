@@ -10,6 +10,8 @@ Check configuration approvals adapt host-authored field diffs and helper source 
 
 `forge-diff::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It sizes gutters from the whole display group so chunks of one hunk stay aligned.
 
+Plan Review and PR Review fit file headings to the width of the owning view. The formatter reserves cells for the change label and counts, then keeps the longest path suffix made of whole components. In an exceptionally narrow view, counts and then the label yield to the filename. Status applies the same rule in its Lua renderer after resolving the display path relative to the opening directory. These projections leave the paths used by staging, navigation, and review actions unchanged.
+
 Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
 ## Views of a comparison

@@ -25,9 +25,11 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@class ForgeStatusFileModel
 ---@field record ForgeStatusFileRecord
 ---@field display_path string
+---@field width integer
 ---@field header table
 ---@field ordinal? integer Index in the live inventory.
 ---@field count? string[][] Display-only suffix for this generation, empty for an unavailable count.
+---@field count_display? {width: integer, count: string[][]?, chunks: string[][]}
 ---@field count_retry_epoch? integer Last refresh at which this file's count read was discarded.
 ---@field body? ForgeBufferFragment
 ---@field recovering? boolean
@@ -70,6 +72,7 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field inventory table
 ---@field presentation table
 ---@field width integer
+---@field count_heading fun(model: ForgeStatusFileModel): string[][]
 ---@field context_width? integer
 ---@field row_count integer
 ---@field retain_removed_position boolean
@@ -134,33 +137,53 @@ local function relative_file_path(session, snapshot, path)
   end
 end
 
-local function header_text(record, display_path, chunks)
+local cells = vim.fn.strdisplaywidth
+local clip_path_tail = require("forge.render.display_text").clip_path_tail
+local function header_text(record, display_path, width, chunks, count)
   counter(record.id)
   counter(record.generation)
   assert(type(record.path) == "string" and not record.path:find("[\n\r%z]"), "invalid status display path")
   assert(section_label[record.section] or record.section == "untracked", "unknown status section")
   assert(type(record.header) == "table" and #record.header > 0, "missing native file header")
-  local line, path_segment_seen = "", false
+  local prefix, path, suffix = {}, nil, {}
+  local prefix_width, suffix_width = 0, 0
   for _, segment in ipairs(record.header) do
     assert(type(segment.text) == "string" and not segment.text:find("[\n\r%z]"), "invalid file header text")
     assert(type(segment.capture) == "string", "invalid file header highlight")
-    local text = segment.text
-    local is_path_segment = segment.capture == "ForgeStatusPath" and not path_segment_seen
-    if segment.capture == "ForgeStatusPath" then path_segment_seen = true end
-    if is_path_segment and display_path ~= record.path then
-      local start = text:find(record.path, 1, true)
-      if start then text = text:sub(1, start - 1) .. display_path .. text:sub(start + #record.path) end
+    if not path and segment.capture == "ForgeStatusPath" then
+      local start = assert(segment.text:find(record.path, 1, true), "missing status heading path")
+      path = { segment.text:sub(1, start - 1), segment.capture }
+      prefix_width = prefix_width + cells(path[1])
+    elseif not path then
+      prefix[#prefix + 1] = { segment.text, segment.capture }
+      prefix_width = prefix_width + cells(segment.text)
+    elseif not count then
+      suffix[#suffix + 1] = { segment.text, segment.capture }
     end
-    if chunks then chunks[#chunks + 1] = { text, segment.capture } end
-    line = line .. text
+  end
+  assert(path, "missing status path segment")
+  suffix = count or suffix
+  for _, chunk in ipairs(suffix) do suffix_width = suffix_width + cells(chunk[1]) end
+  display_path = display_path:gsub("\t", "\\t")
+  local minimum_path = math.min(cells(display_path), cells("…") + 1)
+  if prefix_width + suffix_width + minimum_path > width then suffix, suffix_width = {}, 0 end
+  if prefix_width + minimum_path > width then prefix, prefix_width, path[1] = {}, 0, "" end
+  display_path = clip_path_tail(display_path, width - prefix_width - suffix_width)
+  path[1] = path[1] .. display_path
+  prefix[#prefix + 1] = path
+  vim.list_extend(prefix, suffix)
+  local line = ""
+  for _, chunk in ipairs(prefix) do
+    line = line .. chunk[1]
+    if chunks then chunks[#chunks + 1] = chunk end
   end
   return line
 end
 
 local compact_header = require("forge.status_collapsed").factory(header_text)
-local function file_header(record, body, key, display_path)
+local function file_header(record, body, key, display_path, width)
   local chunk = {}
-  local line = header_text(record, display_path, chunk)
+  local line = header_text(record, display_path, width, chunk)
   local header = entry({ line }, { chunk }, { kind = "file", id = key or record.id }, "file")
   header.file = key or record.id
   header.row_count = body and body.row_count > 0 and 1 + body.row_count or 2
@@ -302,11 +325,13 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
     local same_header = previous and previous.header and (not totals or candidates or not previous.header.compact)
-      and previous.record == value and previous.display_path == display_path
-    local header = same_header and previous.header or candidates and not body
+      and previous.record == value and previous.display_path == display_path and previous.width == session.width
+    local header = same_header and previous.header or (candidates or not totals and previous and previous.header and previous.header.compact)
+      and not body
       and (not previous or not previous.header or previous.header.compact)
-      and compact_header(value, display_path, header_text(value, display_path)) or file_header(value, body, nil, display_path)
-    file[value.id] = { record = value, display_path = display_path, header = header, body = body, ordinal = index,
+      and compact_header(value, display_path, session.width, header_text(value, display_path, session.width))
+      or file_header(value, body, nil, display_path, session.width)
+    file[value.id] = { record = value, display_path = display_path, width = session.width, header = header, body = body, ordinal = index,
       count = previous and previous.record.generation == value.generation and previous.count or nil,
       count_retry_epoch = previous and previous.record.generation == value.generation and previous.count_retry_epoch or nil,
       recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
@@ -327,8 +352,9 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
     local previous = candidates and candidates[key] or session.file[key]
     local body = previous and previous.record.generation == value.generation and previous.body or nil
     local display_path = relative_file_path(session, snapshot, value.path)
-    local model = { record = value, display_path = display_path, body = body, owner = owner, comparison_ordinal = ordinal,
-      header = file_header(value, body, key, display_path),
+    local model = { record = value, display_path = display_path, width = session.width,
+      body = body, owner = owner, comparison_ordinal = ordinal,
+      header = file_header(value, body, key, display_path, session.width),
       recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
     file[key] = model
     return push_file(key, model)
@@ -560,7 +586,7 @@ local function publish_file(session, key, model, expanded, fold_id)
   end
   local header = model.header
   if header.compact then
-    header = file_header(model.record, body, key, model.display_path)
+    header = file_header(model.record, body, key, model.display_path, session.width)
     model.header = header
   end
   local outer = { owner = id, fold = { id = id, start = { row = 0, column = 0 },
@@ -644,6 +670,16 @@ function M.open(document, options)
   session.file, session.body_owner, session.root, session.commit = {}, {}, Sequence.new(), {}
   session.presentation, session.width = { pr = { state = "fetching" }, about = { state = "none" } }, 80
   session.publication_revision = 0
+  session.count_heading = function(model)
+    local cached = model.count_display
+    if cached and cached.width == session.width and cached.count == model.count then return cached.chunks end
+    local chunks = {}
+    local text = header_text(model.record, model.display_path, session.width, chunks, model.count)
+    local padding = cells(model.header.text[1]) - cells(text)
+    if padding > 0 then chunks[#chunks + 1] = { string.rep(" ", padding), "ForgeStatusPath" } end
+    model.count_display = { width = session.width, count = model.count, chunks = chunks }
+    return chunks
+  end
   session.locate = function(row, column) return M.locate(session, row, column) end
   session.capture = function(view, action) return M.capture(session, view, action) end
   session.expand_region = function(identity, expanded)
@@ -690,8 +726,8 @@ local function bulk_snapshot(session, snapshot, started, checkpoint)
       local path = relative_file_path(session, snapshot, record.path)
       local previous = session.file[record.id]
       local same = previous and previous.record.generation == record.generation
-      return { record = record, display_path = path, ordinal = index, count = same and previous.count or nil,
-        count_retry_epoch = same and previous.count_retry_epoch or nil }, header_text(record, path)
+      return { record = record, display_path = path, width = session.width, ordinal = index, count = same and previous.count or nil,
+        count_retry_epoch = same and previous.count_retry_epoch or nil }, header_text(record, path, session.width)
     end, compact_header)
   end
   return prepared, initial, formatted, buffer_started
@@ -1028,7 +1064,7 @@ function M.apply_body(session, delivery, expanded)
         and record.section == model.record.section and record.path == model.record.path, "body header identity differs")
       model.record = record
     end
-    model.header = file_header(model.record, body, delivery.file, model.display_path)
+    model.header = file_header(model.record, body, delivery.file, model.display_path, session.width)
     if record and model.owner then model.owner.snapshot.file[model.comparison_ordinal] = record end
     if file_local(session) then
       local applied = publish_file(session, delivery.file, model, expanded)
@@ -1275,10 +1311,10 @@ end
 ---@param session ForgeStatusReplica
 ---@param window integer
 function M.resize(session, window)
-  local width = math.max(1, math.min(4096, vim.api.nvim_win_get_width(window)))
+  local width = require("forge.width").capture(window).columns
   if session.width == width then return end
   session.width = width
-  if session.inventory then M.present_context(session, session.presentation) end
+  if session.inventory then M.apply_snapshot(session, session.inventory) end
 end
 
 ---@param session ForgeStatusReplica

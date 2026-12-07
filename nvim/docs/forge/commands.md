@@ -248,6 +248,11 @@ in the timeline without carrying it forward to the new diff. A question on a
 file heading can be restored if Status had loaded the complete comparison
 identity when you asked. Questions on unchanged context are not restored.
 
+File rows in ForgeStatus, Plan Review's Viewed and Unviewed Changes, and PR Review
+shorten long paths as you resize the window. They keep the filename and nearby
+directories, with room for change counts. In very narrow windows the decorations
+give way to the filename. File actions still use the full path.
+
 ForgeStatus file rows, file-specific comparison labels, and single-file discard
 confirmations show paths relative to the editor cwd in the window that opened the view.
 Git actions continue to use native file identities and repository paths.

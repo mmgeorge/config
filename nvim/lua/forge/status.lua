@@ -1162,7 +1162,7 @@ function M.open(options)
   state.replica = buffer.open(document, { filetype = options.filetype or "forge", notice = notice, recover = function() recover(state) end })
   state.replica.display_cwd = vim.fs.normalize(display_cwd, { expand_env = false })
   state.replica.workspace = options.workspace
-  state.replica.width = math.max(1, vim.api.nvim_win_get_width(opening_window))
+  buffer.resize(state.replica, opening_window)
   state.replica.recover_body = function(file, generation)
     local model = state.replica.file[file]
     local owner = model and model.owner

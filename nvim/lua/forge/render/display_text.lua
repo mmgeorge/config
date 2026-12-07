@@ -23,6 +23,32 @@ function M.take_prefix(value, width)
   return { prefix = prefix, remainder = "" }
 end
 
+---Fit a path by retaining its longest whole-component suffix, then its filename tail.
+---@param path string
+---@param width integer
+---@return string
+function M.clip_path_tail(path, width)
+  local cells = vim.fn.strdisplaywidth
+  if cells(path) <= width then return path end
+  local marker = "…"
+  local marker_width = cells(marker)
+  if marker_width > width then return "" end
+  local filename = path
+  for slash in path:gmatch("()/") do
+    filename = path:sub(slash + 1)
+    if cells("…/" .. filename) <= width then return "…/" .. filename end
+  end
+  if cells(filename) <= width then return filename end
+  local tail = ""
+  local count = vim.fn.strchars(filename, 1)
+  for index = count - 1, 0, -1 do
+    local candidate = vim.fn.strcharpart(filename, index, count - index, 1)
+    if marker_width + cells(candidate) > width then break end
+    tail = candidate
+  end
+  return marker .. tail
+end
+
 --- Wraps text into lines fitting within a column width budget.
 --- Applies custom prefix strings to the initial and continuation lines.
 ---@param text string Source text to wrap.

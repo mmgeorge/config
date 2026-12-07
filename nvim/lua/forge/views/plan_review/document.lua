@@ -61,8 +61,10 @@ function M.attach(options, callback)
   -- Let independent view inputs supersede one another. A file body advances their shared
   -- document revision, so finish earlier inputs before loading it and later inputs afterward.
   local queued, active, loading_body = {}, 0, false
-  local function loads_body(params)
-    return params.operation == "plan_body" or (params.input and walkthrough_action[params.input.action])
+  local function serialized(pending)
+    local params = pending.params
+    return pending.exclusive or params.operation == "plan_body"
+      or (params.input and walkthrough_action[params.input.action])
   end
   local dispatch_next
   local function dispatch(pending)
@@ -74,7 +76,7 @@ function M.attach(options, callback)
       captured.revision = owner.replica.revision
     end
     active = active + 1
-    local exclusive = loads_body(params)
+    local exclusive = serialized(pending)
     if exclusive then loading_body = true end
     local function complete(result, failure)
       if owner.closed or not vim.api.nvim_buf_is_valid(options.buffer) then return end
@@ -89,12 +91,12 @@ function M.attach(options, callback)
   end
   dispatch_next = function()
     while queued[1] and not loading_body and not owner.closed do
-      if active > 0 and loads_body(queued[1].params) then return end
+      if active > 0 and serialized(queued[1]) then return end
       dispatch(table.remove(queued, 1))
     end
   end
-  local function request(params, receive)
-    queued[#queued + 1] = { params = params, receive = receive, digest = owner.saved_source_digest }
+  local function request(params, receive, exclusive)
+    queued[#queued + 1] = { params = params, receive = receive, digest = owner.saved_source_digest, exclusive = exclusive }
     dispatch_next()
   end
   function owner.attached() return alive() and owner.ready == true end
@@ -722,6 +724,18 @@ function M.attach(options, callback)
     if pending and not expanded then pending.open_on_arrival = false end
     return buffer.set_expansion(owner.replica, id, expanded)
   end
+  local function request_view(view, width, done)
+    request({ operation = "plan_view", document = owner.document, view = view.id, width = width }, function(result, failure)
+      if not failure and result and result.patch and result.patch ~= vim.NIL then
+        local refreshed = vim.tbl_extend("keep", result, { version = owner.version, public_only = owner.public_only,
+          saved_source_digest = owner.saved_source_digest, checks = owner.checks })
+        local applied, problem = owner.update(options.plan, refreshed)
+        if not applied then failure = problem end
+      end
+      if failure and options.notice then options.notice(failure) end
+      if done then done(failure) end
+    end, done ~= nil)
+  end
   local function open_view(window)
     local columns = require("forge.window_presentation").capture(window)
     columns.number, columns.relativenumber, columns.statuscolumn = false, false, ""
@@ -729,20 +743,27 @@ function M.attach(options, callback)
       wrapping = wrapping() })
     owner.views[window] = view
     if owner.ready and alive() then
-      request({ operation = "plan_view", document = owner.document, view = view.id, width = owner.source_width }, function(result, failure)
-        if not failure and result and result.patch and result.patch ~= vim.NIL then
-          local refreshed = vim.tbl_extend("keep", result, { version = owner.version, public_only = owner.public_only,
-            saved_source_digest = owner.saved_source_digest, checks = owner.checks })
-          local applied, problem = owner.update(options.plan, refreshed)
-          if not applied then failure = problem end
-        end
-        if failure and options.notice then options.notice(failure) end
-      end)
+      request_view(view, require("forge.width").capture(window))
     end
     return view
   end
   owner.view = open_view(options.window)
   owner.source_width = require("forge.width").capture(options.window)
+  local resizing = false
+  local function resize()
+    local view = owner.view
+    if not owner.attached() or resizing or not vim.api.nvim_win_is_valid(view.window)
+      or vim.api.nvim_win_get_buf(view.window) ~= options.buffer then return end
+    local width = require("forge.width").capture(view.window)
+    if vim.deep_equal(width, owner.source_width) then return end
+    resizing = true
+    request_view(view, width, function(failure)
+      resizing = false
+      if failure then return end
+      owner.source_width = width
+      resize()
+    end)
+  end
   local started = perf.now()
   -- Drafts rebased onto a new revision were written against another saved source, so only a
   -- same-revision recovery asks the host to confirm the saved source digest.
@@ -804,7 +825,10 @@ function M.attach(options, callback)
     vim.api.nvim_create_autocmd("BufWinEnter", { group = owner.group, buffer = options.buffer, callback = function()
       local window = vim.api.nvim_get_current_win()
       if not owner.views[window] then open_view(window) end
+      resize()
     end })
+    vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, { group = owner.group, callback = resize })
+    resize()
     callback(owner)
     mark_phase("commands_ms")
     local timing = vim.tbl_extend("force", phases, { buf = options.buffer, retained_buffer = options.retained_buffer == true,

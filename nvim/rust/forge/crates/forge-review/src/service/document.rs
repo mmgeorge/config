@@ -13,6 +13,7 @@ use forge_buffer::identity::{
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
+use forge_diff::file_header::FileChange;
 use forge_diff::presentation::title_block;
 use forge_diff::workers::{WorkBudget, WorkPriority};
 use serde::Serialize;
@@ -606,7 +607,8 @@ impl ReviewService {
                             continue;
                         }
                         if let Some(source) = &item.source {
-                            let mut header = file_header(format!("{identity}:title"), &item)?;
+                            let mut header =
+                                file_header(format!("{identity}:title"), &item, &width)?;
                             if heading.is_some() {
                                 header.metadata.change_scope =
                                     Some(forge_buffer::change::ChangeScope {
@@ -1075,19 +1077,22 @@ fn region_block(
     })
 }
 
-fn file_header(identity: String, item: &super::ReviewSectionItem) -> Result<BufferBlock> {
+fn file_header(
+    identity: String,
+    item: &super::ReviewSectionItem,
+    width: &WidthProfile,
+) -> Result<BufferBlock> {
     let source = item
         .source
         .as_ref()
         .context("file header requires source")?;
-    let (label, capture) = match source.status.as_str() {
-        "added" => ("New", "ForgeStatusFileNew"),
-        "removed" => ("Deleted", "ForgeStatusFileDeleted"),
-        "renamed" => ("Renamed", "ForgeStatusFileRenamed"),
-        _ => ("Modified", "ForgeStatusFileModified"),
+    let change = match source.status.as_str() {
+        "added" => FileChange::Added,
+        "removed" => FileChange::Deleted,
+        "renamed" => FileChange::Renamed,
+        _ => FileChange::Modified,
     };
-    let mut text = format!("{label:8} {}", source.path);
-    let mut spans = vec![(0, label.len(), capture)];
+    let mut suffix = Vec::new();
     for (field, sign, capture) in [
         ("additions", '+', "ForgeAddRange"),
         ("deletions", '-', "ForgeDeleteRange"),
@@ -1097,11 +1102,24 @@ fn file_header(identity: String, item: &super::ReviewSectionItem) -> Result<Buff
             .iter()
             .find_map(|(key, value)| (key == field).then_some(value))
         {
-            text.push(' ');
-            let start = text.len();
-            text.push(sign);
-            text.push_str(value);
-            spans.push((start, text.len(), capture));
+            suffix.push(TextChunk {
+                text: " ".into(),
+                capture: "ForgeStatusPath".into(),
+            });
+            suffix.push(TextChunk {
+                text: format!("{sign}{value}"),
+                capture: capture.into(),
+            });
+        }
+    }
+    let chunks = change.fitted_header(width.into(), &source.path, suffix)?;
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for chunk in chunks {
+        let start = text.len();
+        text.push_str(&chunk.text);
+        if chunk.capture != "ForgeStatusPath" {
+            spans.push((start, text.len(), chunk.capture));
         }
     }
     let mut block = title_block(identity, &text)?;
@@ -1118,7 +1136,7 @@ fn file_header(identity: String, item: &super::ReviewSectionItem) -> Result<Buff
                     column: end,
                 },
             },
-            capture: capture.into(),
+            capture,
             priority: 110,
         });
     }

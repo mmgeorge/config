@@ -63,12 +63,12 @@ local function sequence_entries(sequence)
   return entries
 end
 
----@param header_text fun(record: ForgeStatusFileRecord, path: string, chunks: table): string
+---@param header_text fun(record: ForgeStatusFileRecord, path: string, width: integer, chunks: table): string
 function M.factory(header_text)
   local compact = { __index = function(header, key)
     if key == "chunk" then
       local chunks = {}
-      header_text(header.record, header.display_path, chunks)
+      header_text(header.record, header.display_path, header.width, chunks)
       header.chunk = { chunks }
       return header.chunk
     elseif key == "location" then
@@ -77,9 +77,9 @@ function M.factory(header_text)
     end
     return attributes[key]
   end }
-  return function(record, display_path, line)
+  return function(record, display_path, width, line)
     return setmetatable({ id = "file:" .. string.format("%.0f", record.id), file = record.id,
-      record = record, display_path = display_path, text = { line } }, compact)
+      record = record, display_path = display_path, width = width, text = { line } }, compact)
   end
 end
 
@@ -90,7 +90,7 @@ end
 ---@param anchors table<string, integer[]>
 ---@param ordinal table<integer, integer>
 ---@param make_model fun(record: ForgeStatusFileRecord, index: integer): table, string
----@param make_header fun(record: ForgeStatusFileRecord, path: string, line: string): table
+---@param make_header fun(record: ForgeStatusFileRecord, path: string, width: integer, line: string): table
 function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, make_header)
   local source, physical = initial.owner.source, initial.validated
   local insertions = {}
@@ -102,7 +102,7 @@ function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, mak
       local key = ids[i]
       local index = ordinal[key]
       local model, line = make_model(snapshot.file[index], index)
-      local header = make_header(model.record, model.display_path, line)
+      local header = make_header(model.record, model.display_path, model.width, line)
       local id = header.id
       model.header = header
       entries[i] = { id = id, entry = header }
