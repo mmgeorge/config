@@ -996,11 +996,12 @@ The transcript area previews the highlighted session in a layer drawn over the t
 below its winbar. You can preview saved timelines before opening a session, including
 from **Select other session** when another editor owns the session. Hovering does not
 resume the highlighted session or switch providers. The preview uses the same collapsed history,
-gutter guides, and Markdown styling as the live transcript. A session without exchanges says so. The live transcript replaces the
-preview when you choose the session. One blank row separates the session's latest exchange from
-the picker. Highlighting the current session removes the preview and shows its own
-transcript, and closing the picker leaves that transcript exactly as it was, including its
-scroll position and expanded sections. A session that no editor owns, such as
+gutter guides, and Markdown styling as the live transcript. A session without exchanges says so.
+The live transcript replaces the preview when you choose the session. The preview starts at the
+top when the whole conversation fits above the picker. It scrolls to the latest exchange when
+the conversation exceeds the available space, with a blank row reserved above the picker.
+Highlighting the current session removes the preview and shows its own transcript. Closing the
+picker preserves that transcript's scroll position and expanded sections. A session that no editor owns, such as
 one whose editor was killed mid-turn, previews its unfinished exchange as **Interrupted**
 at its last recorded active time, as resuming it will show. A session open in another
 editor previews its stored state, with a timer that does not advance.

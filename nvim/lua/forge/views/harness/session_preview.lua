@@ -13,7 +13,6 @@ local layout = require("forge.views.harness.layout")
 ---@field session_id string
 
 local active = nil
-local padding_namespace = vim.api.nvim_create_namespace("ForgeHarnessSessionPreviewPadding")
 
 -- The preview draws in a float over the transcript window instead of in that window. The window
 -- keeps its transcript buffer, view, folds, and host view throughout, because swapping the buffer
@@ -24,20 +23,25 @@ local preview_zindex = 60
 ---@param preview table
 ---@return boolean
 local function show(preview)
-  if not vim.api.nvim_win_is_valid(preview.transcript_win) then return false end
+  local transcript_win = preview.transcript_win
+  if not vim.api.nvim_win_is_valid(transcript_win) then return false end
   local height = preview.visible_height and preview.visible_height - 1
-    or vim.api.nvim_win_get_height(preview.transcript_win)
+    or vim.api.nvim_win_get_height(transcript_win)
+  local position = vim.api.nvim_win_get_position(transcript_win)
+  local winbar_height = vim.wo[transcript_win].winbar ~= "" and 1 or 0
   -- The float starts at the transcript's first text row. Its blank bottom border covers the
   -- gap above the picker, even when the calling transcript has text on that row.
-  local config = { relative = "win", win = preview.transcript_win, row = 0, col = 0,
-    width = vim.api.nvim_win_get_width(preview.transcript_win), height = height,
+  local config = { relative = "editor", row = position[1] + winbar_height, col = position[2],
+    width = vim.api.nvim_win_get_width(transcript_win), height = height,
     border = preview.visible_height and { "", "", "", "", "", " ", "", "" } or "none",
     focusable = false, mouse = false, zindex = preview_zindex }
   if preview.window and vim.api.nvim_win_is_valid(preview.window) then
     vim.api.nvim_win_set_config(preview.window, config)
   else
     config.style = "minimal"
-    preview.window = vim.api.nvim_open_win(preview.buffer, false, config)
+    preview.window = vim.api.nvim_win_call(transcript_win, function()
+      return vim.api.nvim_open_win(preview.buffer, false, config)
+    end)
     local window = preview.window
     if preview.view then input.close(preview.view) end
     layout.configure_transcript_window(window)
@@ -45,17 +49,14 @@ local function show(preview)
     vim.wo[window].winhighlight = "NormalFloat:Normal,FloatBorder:Normal"
     layout.attach_scroll_boundary(preview.buffer, window)
   end
-  vim.api.nvim_buf_clear_namespace(preview.buffer, padding_namespace, 0, -1)
-  layout.position_tail(preview.buffer, preview.window)
-  if preview.visible_height then
-    local content_height = vim.api.nvim_win_text_height(preview.window, { max_height = height }).all
-    if content_height < height then
-      local padding = {}
-      for _ = 1, height - content_height do padding[#padding + 1] = { { " " } } end
-      vim.api.nvim_buf_set_extmark(preview.buffer, padding_namespace, 0, 0,
-        { virt_lines_above = true, virt_lines = padding })
-      vim.api.nvim_win_call(preview.window, function() vim.fn.winrestview({ topline = 1, topfill = #padding }) end)
-    end
+  -- Measure one row past the viewport to distinguish an exact fit from overflow.
+  local content_height = vim.api.nvim_win_text_height(preview.window, { max_height = height + 1 }).all
+  if content_height <= height then
+    vim.api.nvim_win_call(preview.window, function()
+      vim.fn.winrestview({ lnum = 1, col = 0, curswant = 0, topline = 1, topfill = 0, skipcol = 0 })
+    end)
+  else
+    layout.position_tail(preview.buffer, preview.window)
   end
   if preview.status_view and not preview.status_suspended then
     preview.status_suspended = true
@@ -136,12 +137,11 @@ function SessionPreview.is_open(transcript_win)
   return active ~= nil and (transcript_win == nil or active.transcript_win == transcript_win)
 end
 
----Show a saved session's latest rows. The session picker floats over the lower rows of the
----transcript window, so the preview covers only the rows it leaves uncovered and ends on the last
----of them after reserving a blank row above the picker.
+---Show a saved session from the top when it fits. The preview reserves a blank row above the
+---picker and scrolls to the latest rows when the conversation exceeds the available space.
 ---@param snapshot table
 ---@param visible_height? integer Rows from the transcript window's top edge that the picker leaves
----  uncovered; absent when nothing covers the window.
+---  uncovered. Omit when nothing covers the window.
 ---@param is_current? fun(): boolean Whether the picker still highlights the requested session.
 ---@param timing? ForgeSessionPreviewTiming
 function SessionPreview.render(snapshot, visible_height, is_current, timing)

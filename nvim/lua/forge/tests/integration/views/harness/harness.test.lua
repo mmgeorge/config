@@ -4738,7 +4738,7 @@ T["session_picker_preview_draws_the_live_timeline_guides"] = function()
   local preview_window
   wait_until(function()
     preview_window = vim.iter(vim.api.nvim_tabpage_list_wins(0)):find(function(window)
-      return vim.api.nvim_win_get_config(window).relative == "win"
+      return vim.api.nvim_win_get_config(window).relative ~= ""
         and buffer.find_row(vim.api.nvim_win_get_buf(window), code) ~= nil
     end)
     return preview_window
@@ -4759,6 +4759,17 @@ T["session_picker_preview_draws_the_live_timeline_guides"] = function()
   wait_until(function()
     return vim.api.nvim_win_get_config(picker_window).row ~= picker_top and tail_gap() == 1
   end, "The preview did not keep its one-row gap after resizing", { errors = diagnostics })
+
+  local preview_height = vim.api.nvim_win_get_height(preview_window)
+  vim.o.lines = 100
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  wait_until(function()
+    return vim.api.nvim_win_get_height(preview_window) > preview_height
+  end, "The preview did not grow with the editor", { errors = diagnostics })
+  vim.cmd.redraw()
+  eq(vim.fn.screenpos(preview_window, 1, 1).row, vim.fn.win_screenpos(preview_window)[1],
+    { fail_reason = "A preview that fits must begin on its first screen row" })
+  eq(vim.fn.line("w$", preview_window), vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(preview_window)))
   eq(session.harness, caller)
 end
 

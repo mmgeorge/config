@@ -46,16 +46,36 @@ T["render_shows_the_tail_above_the_picker"] = function()
   vim.api.nvim_exec_autocmds("WinScrolled", { buffer = state.buffer })
   eq(topline(), 54, { fail_reason = "the scroll boundary moved the tail behind the picker" })
 
-  -- A preview that fits in the uncovered rows starts at its first line.
-  preview.render(snapshot(numbered_lines(5)), 8)
-  eq(topline(), 1)
-  vim.cmd.redraw()
-  eq(vim.fn.screenpos(state.window, 5, 1).row, vim.fn.win_screenpos(state.window)[1] + 6,
-    { fail_reason = "the short preview must end at the same screen row" })
-
   -- Without a picker over the window, the tail rests on the window's last row.
   preview.render(snapshot(numbered_lines(60)))
   eq(topline(), 60 - window_height + 1)
+end
+
+T["render_starts_at_the_top_when_the_preview_fits"] = function()
+  local preview = require("forge.views.harness.session_preview")
+  local window = vim.api.nvim_get_current_win()
+  local state = preview.open(window)
+  preview.render(snapshot(numbered_lines(60)), 8)
+
+  for _, count in ipairs({ 5, 7 }) do
+    preview.render(snapshot(numbered_lines(count)), 8)
+    vim.cmd.redraw()
+    local first_row = vim.fn.win_screenpos(state.window)[1]
+    eq(vim.fn.screenpos(state.window, 1, 1).row, first_row)
+    eq(vim.fn.screenpos(state.window, count, 1).row, first_row + count - 1)
+  end
+end
+
+T["render_shows_the_tail_when_wrapping_makes_the_preview_overflow"] = function()
+  local preview = require("forge.views.harness.session_preview")
+  local window = vim.api.nvim_get_current_win()
+  local state = preview.open(window)
+  local lines = numbered_lines(7)
+  lines[1] = string.rep("x", 2 * vim.api.nvim_win_get_width(window))
+  preview.render(snapshot(lines), 8)
+  vim.cmd.redraw()
+  eq(vim.fn.line("w0", state.window), 2)
+  eq(vim.fn.line("w$", state.window), #lines)
 end
 
 -- A session without exchanges previewed as a blank float, which read as the transcript area
@@ -117,21 +137,19 @@ T["a_new_hover_supersedes_a_snapshot_still_being_prepared"] = function()
   eq(vim.api.nvim_win_get_height(state.window), 9)
 end
 
--- A float relative to a window is placed from the window's first text row, below its winbar, in
--- a running editor. Offsetting it by the winbar left the transcript's first row uncovered above
--- the preview, which read as a duplicated row.
 T["the preview covers the transcript from its first text row"] = function()
   local preview = require("forge.views.harness.session_preview")
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(window, buffer.scratch({ "session transcript" }))
   vim.wo[window].winbar = "transcript winbar"
+  local text_row = vim.api.nvim_win_get_position(window)[1] + 1
   local text_height = vim.api.nvim_win_get_height(window)
   local state = preview.open(window)
   preview.render(snapshot(numbered_lines(60)))
   local config = vim.api.nvim_win_get_config(state.window)
-  eq({ config.row, config.height }, { 0, text_height })
+  eq({ config.row, config.height }, { text_row, text_height })
   preview.render(snapshot(numbered_lines(60)), 8)
-  eq({ vim.api.nvim_win_get_config(state.window).row, vim.api.nvim_win_get_height(state.window) }, { 0, 7 })
+  eq({ vim.api.nvim_win_get_config(state.window).row, vim.api.nvim_win_get_height(state.window) }, { text_row, 7 })
 end
 
 T["hide_and_close_leave_the_transcript_window_alone"] = function()
