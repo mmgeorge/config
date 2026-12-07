@@ -1130,6 +1130,12 @@ provider. Checks can still be closing. A paused task stops automatic continuatio
 Prompts you send can still request work with the session's current permissions.
 Use `/task resume` or its alias `/plan resume` to resume the task workflow.
 **Paused** appears while the session has no foreground work.
+
+Use `/plan` to browse plans with a saved draft or submitted revision. **Resume task**
+continues a matching paused or blocked task. **Start implementation** opens the
+submitted revision for execution. **Reopen draft** starts a new planning task from
+a cancelled plan's saved design, with a fresh workspace baseline. The picker asks
+you to confirm when an action would replace another unfinished task.
 On Windows, a Stop that ends the provider's processes on a Codex, Claude Code, or
 Antigravity turn also ends a shell command's own processes when the provider ran it through the Microsoft Store build of
 PowerShell, which Windows keeps outside the provider's process group. A command such as
@@ -1414,9 +1420,9 @@ artifacts, including plans, even while a plan awaits review.
 A question popup closed on any of its pages, by its close key or the
 interrupt key, leaves the question pending with its answers, and `oe` reopens it; earlier
 questions that were already answered or withdrawn do not stand in its way. The artifact list
-omits cancelled plans; their transcript rows still
-open them. Cancelling a plan also removes its editable planning directory, so a later plan
-never reads the cancelled draft as current work. These hotkeys also work with Read permissions.
+omits cancelled plans. Their transcript rows still open submitted revisions, and
+`/plan` offers **Reopen draft** when the cancelled plan has saved work. These hotkeys
+also work with Read permissions.
 In Insert mode, `Ctrl-J` inserts a newline at the cursor and preserves the draft.
 `Ctrl-C` pressed in Insert mode keeps the composer in Insert mode at the same cursor,
 including when Neovim is busy and delivers the key as an interrupt rather than through

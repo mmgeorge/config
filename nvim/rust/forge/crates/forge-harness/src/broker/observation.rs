@@ -1241,6 +1241,11 @@ impl BrokerObserver {
         for session in [&session] {
             let execution = store.list_plan_execution(&session.id)?;
             for plan in store.list_plan(&session.id)? {
+                if plan.model_revision == 0
+                    && !self.plan_file.authoring_has_draft(&session.id, &plan.id)?
+                {
+                    continue;
+                }
                 choices.push(PlanChoice {
                     implemented: execution.iter().any(|record| {
                         record.plan_id == plan.id && record.state == PlanExecutionState::Complete

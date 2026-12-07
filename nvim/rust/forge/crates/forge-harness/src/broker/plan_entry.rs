@@ -466,6 +466,15 @@ impl BrokerObserver {
                     source.session_id == self.session_id,
                     "source plan belongs to another conversation"
                 );
+                let reopening = source.state == PlanState::Cancelled;
+                anyhow::ensure!(
+                    !reopening
+                        || source.model_revision > 0
+                        || self
+                            .plan_file
+                            .authoring_has_draft(&self.session_id, &plan_id)?,
+                    "the cancelled plan has no saved draft or submitted revision"
+                );
                 let mut document = self
                     .plan_file
                     .read_working_document(&self.session_id, &plan_id)?;
@@ -480,10 +489,17 @@ impl BrokerObserver {
                 }
                 document.plan_id = Uuid::new_v4().to_string();
                 document.version = 1;
-                let objective = format!(
-                    "Fork {}. Assess this saved design against the current repository and create a new plan. Original objective: {}",
-                    source.title, source.request
-                );
+                let objective = if reopening {
+                    format!(
+                        "Reopen {}. Continue the saved planning draft and reconcile it with the current repository. Original objective: {}",
+                        source.title, source.request
+                    )
+                } else {
+                    format!(
+                        "Fork {}. Assess this saved design against the current repository and create a new plan. Original objective: {}",
+                        source.title, source.request
+                    )
+                };
                 document.prompt = objective.clone();
                 self.plan_file
                     .prepare_entry(&self.session_id, objective, Some(document), now_ms)?

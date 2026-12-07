@@ -489,12 +489,7 @@ impl SqliteStore {
             retired_plans = effects
                 .plan
                 .iter()
-                .filter(|plan| {
-                    matches!(
-                        plan.state,
-                        crate::plan::PlanState::Cancelled | crate::plan::PlanState::Rejected
-                    )
-                })
+                .filter(|plan| plan.state == crate::plan::PlanState::Rejected)
                 .map(|plan| plan.id.clone())
                 .collect();
             for plan in &effects.plan {
@@ -787,12 +782,12 @@ impl SqliteStore {
                 }
             }
         }
-        // A committed cancellation retires the plan's editable tree; the commit already
+        // A committed rejection retires the plan's editable tree; the commit already
         // stands, so a removal failure is reported without failing it.
         if result.is_ok() {
             for id in retired_plans {
                 if let Err(error) = artifacts.authoring_remove(session_id, &id) {
-                    tracing::warn!(target: "forge::plan", session_id, plan_id = %id, error = %format!("{error:#}"), "Cancelled plan workspace was not removed");
+                    tracing::warn!(target: "forge::plan", session_id, plan_id = %id, error = %format!("{error:#}"), "Rejected plan workspace was not removed");
                 }
             }
         }
@@ -1075,13 +1070,11 @@ impl SqliteStore {
         }
         if result.is_ok() {
             for record in &effects.plan {
-                if matches!(
-                    record.state,
-                    crate::plan::PlanState::Cancelled | crate::plan::PlanState::Rejected
-                ) && let Err(error) = artifacts.authoring_remove(session_id, &record.id)
+                if record.state == crate::plan::PlanState::Rejected
+                    && let Err(error) = artifacts.authoring_remove(session_id, &record.id)
                 {
                     tracing::warn!(target: "forge::plan", session_id, plan_id = %record.id, error = %format!("{error:#}"),
-                        "Cancelled plan workspace was not removed");
+                        "Rejected plan workspace was not removed");
                 }
             }
         }

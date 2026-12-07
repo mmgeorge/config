@@ -467,11 +467,44 @@ impl PlanFileStore {
             .join(plan_id)
     }
 
-    /// Remove the editable tree of a plan that no longer accepts edits.
-    ///
-    /// A cancelled plan's draft must not stay beside a later plan's directory, where its
-    /// files and review notes could be read as current work. The submitted revisions under
-    /// the plan directory remain, so transcript rows still open the cancelled plan.
+    /// Detect saved design content beyond the files generated for a new plan.
+    pub(crate) fn authoring_has_draft(&self, session_id: &str, plan_id: &str) -> Result<bool> {
+        let directory = self.authoring_directory(session_id, plan_id);
+        if !directory.try_exists()? {
+            return Ok(false);
+        }
+        let contents = directory_contents(&directory)?;
+        for artifact in [
+            PlanArtifact::Overview,
+            PlanArtifact::Flows,
+            PlanArtifact::Tests,
+            PlanArtifact::Walkthrough,
+        ] {
+            let path = artifact_file(artifact)?;
+            if contents.get(&path).is_some_and(|text| {
+                let text = text.trim();
+                !text.is_empty() && (artifact != PlanArtifact::Walkthrough || text != "[]")
+            }) {
+                return Ok(true);
+            }
+        }
+        let ledger = self.authoring_ledger(session_id, plan_id)?;
+        let changed_proposal = contents.iter().any(|(path, text)| {
+            path.strip_prefix("files/").is_some_and(|path| {
+                ledger
+                    .baseline
+                    .get(path)
+                    .is_none_or(|file| file.editable_text != *text)
+            })
+        });
+        let planned_deletion = ledger
+            .baseline
+            .keys()
+            .any(|path| !contents.contains_key(&format!("files/{path}")));
+        Ok(changed_proposal || planned_deletion)
+    }
+
+    /// Remove the editable tree of a rejected plan while retaining submitted revisions.
     pub(crate) fn authoring_remove(&self, session_id: &str, plan_id: &str) -> Result<()> {
         let directory = self.authoring_directory(session_id, plan_id);
         match std::fs::remove_dir_all(&directory) {

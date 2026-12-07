@@ -12,8 +12,8 @@ local diagnostic = require("forge.views.harness.diagnostic")
 ---@field status string
 ---@field auto_accept_plan boolean
 ---@field goal? {objective:string, state:string}
----@field plan? {paused:boolean, artifact:{title:string, state:string}}
----@field execution? {title:string, record:{state:string}}
+---@field plan? {paused:boolean, artifact:{id:string, title:string, state:string}}
+---@field execution? {title:string, record:{plan_id:string, state:string}}
 
 ---@param state table
 ---@return ForgeHarnessActiveTask?
@@ -143,6 +143,36 @@ function M.open(state, host, transition)
   choose(host, M.title(task), options, transition)
 end
 
+local function task_plan_id(task)
+  return task and (task.plan and task.plan.artifact.id or task.execution and task.execution.record.plan_id)
+end
+
+local function can_implement(plan)
+  return plan.revision_count > 0 and (plan.state == "awaiting_review" or plan.state == "accepted")
+end
+
+local function plan_actions(plan, task)
+  local options = {}
+  if task_plan_id(task) == plan.id and (task.status == "paused" or task.status == "blocked") then
+    options[#options + 1] = { label = "Resume task", detail = M.phase(task), value = { action = "resume" } }
+  elseif can_implement(plan) then
+    options[#options + 1] = { label = "Start implementation", detail = "Use the submitted revision",
+      value = { action = "execute", plan_id = plan.id, digest = plan.digest } }
+  end
+  if plan.state == "cancelled" then
+    options[#options + 1] = { label = "Reopen draft", detail = "Start a new task from the saved design",
+      value = { action = "fork", plan_id = plan.id } }
+  else
+    if plan.state ~= "accepted" and plan.state ~= "rejected" and task_plan_id(task) ~= plan.id then
+      options[#options + 1] = { label = "Start planning task", detail = "Use this saved design",
+        value = { action = "attach_plan", plan_id = plan.id } }
+    end
+    options[#options + 1] = { label = "Fork plan", detail = "Reassess this design against the repository",
+      value = { action = "fork", plan_id = plan.id } }
+  end
+  return options
+end
+
 ---@param state table
 ---@param host table
 ---@param execute boolean
@@ -154,17 +184,41 @@ function M.plans(state, host, execute, transition)
     if not state.session or state.session.id ~= session_id then return end
     local options = {}
     for _, plan in ipairs(result or {}) do
-      if not execute or plan.revision_count > 0 then
+      if not execute or can_implement(plan) then
         options[#options + 1] = { label = plan.title, detail = plan.state, value = plan }
       end
     end
     choose(host, execute and "Execute Plan" or "Plans", options, function(plan)
-      if execute then transition({ action = "execute", plan_id = plan.id, digest = plan.digest }) return end
-      local actions = {
-        { label = "Start planning task", detail = "Use this saved design", value = { action = "attach_plan", plan_id = plan.id } },
-        { label = "Fork plan", detail = "Reassess this design against the repository", value = { action = "fork", plan_id = plan.id } },
-      }
-      choose(host, plan.title, actions, transition)
+      local task = M.current(state)
+      local task_id, revision = task and task.id, task and task.revision
+      local function apply(action)
+        if not state.session or state.session.id ~= session_id then return end
+        local current = M.current(state)
+        if (current and current.id) ~= task_id or (current and current.revision) ~= revision then
+          notifications.warn("The active task changed. Reopen the plan picker.", "Harness plans")
+          return
+        end
+        transition(action)
+      end
+      local function select(action)
+        if task and action.action ~= "resume" and task.status ~= "complete" and task.status ~= "cancelled"
+          and not (action.action == "execute" and task.kind == "plan" and task_plan_id(task) == plan.id)
+        then
+          choose(host, "Replace unfinished task?", {
+            { label = "Keep current task", detail = M.title(task), value = {} },
+            { label = "Replace " .. M.title(task), detail = "Continue with " .. plan.title, value = action },
+          }, function(confirmed)
+            if confirmed.action then apply(confirmed) end
+          end)
+        else
+          apply(action)
+        end
+      end
+      if execute then
+        select({ action = "execute", plan_id = plan.id, digest = plan.digest })
+      else
+        choose(host, plan.title, plan_actions(plan, task), select)
+      end
     end)
   end)
 end

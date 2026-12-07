@@ -1441,26 +1441,37 @@ async fn acceptance_after_an_undone_check_toggle_creates_no_revision() -> Result
     fixture.finish().await
 }
 
-/// Cancelling a plan hides its artifacts and removes its authoring directory, while the
-/// submitted revisions that transcript rows open remain.
+/// Cancellation preserves authored work for reopening and leaves empty drafts out of the picker.
 #[tokio::test]
-async fn cancelled_plan_leaves_no_artifact_or_authoring_directory() -> Result<()> {
+async fn cancelled_plan_preserves_the_draft_for_reopening() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     let files =
         crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?;
+    let empty = files.prepare_entry(&fixture.session_id, "Empty draft".into(), None, 100)?;
+    fixture.store()?.save_plan(&empty.record)?;
     let authoring = files.authoring_directory(&fixture.session_id, &plan.id);
-    assert!(authoring.exists());
+    let overview_path = authoring.join("docs/overview.md");
+    let draft = format!(
+        "{}\n## Follow-up\n\nKeep this unsubmitted draft note.\n",
+        std::fs::read_to_string(&overview_path)?
+    );
+    std::fs::write(&overview_path, &draft)?;
     fixture.prompt(10, "/plan cancel").await?;
     fixture
         .settled("cancellation", |fixture| {
             Ok(fixture.controller.task_controller.current()?.is_none())
         })
         .await?;
-    assert!(
-        !authoring.exists(),
-        "the cancelled plan kept its authoring directory"
-    );
+    assert_eq!(std::fs::read_to_string(&overview_path)?, draft);
+    fixture.dispatch(11, "session.plan.list", json!({})).await?;
+    let response = fixture.response(11).await?;
+    let choices = response["result"]
+        .as_array()
+        .context("plan choices missing")?;
+    assert_eq!(choices.len(), 1, "{response}");
+    assert_eq!(choices[0]["id"], plan.id);
+    assert_eq!(choices[0]["state"], "cancelled");
     assert!(std::path::Path::new(&plan.working_path).exists());
     let snapshot = fixture.controller.observer.snapshot()?;
     assert!(
@@ -1469,6 +1480,26 @@ async fn cancelled_plan_leaves_no_artifact_or_authoring_directory() -> Result<()
             .iter()
             .all(|artifact| artifact.id != plan.id),
         "the cancelled plan stayed in the artifact list"
+    );
+    fixture.script_prose_responses(1).await?;
+    fixture
+        .dispatch(
+            12,
+            "session.command.apply",
+            json!({"action":"fork","plan_id":plan.id,"operation_id":"reopen-draft"}),
+        )
+        .await?;
+    let response = fixture.response(12).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    let reopened = fixture.plan()?.context("reopened plan missing")?;
+    assert_ne!(reopened.id, plan.id);
+    assert_eq!(
+        std::fs::read_to_string(
+            files
+                .authoring_directory(&fixture.session_id, &reopened.id)
+                .join("docs/overview.md")
+        )?,
+        draft
     );
     fixture.finish().await
 }

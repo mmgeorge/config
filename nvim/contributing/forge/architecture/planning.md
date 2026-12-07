@@ -57,6 +57,8 @@ During filesystem planning, submission compares the full source digest for every
 
 An explicitly new forked or replanned task captures current repository evidence while preserving its seeded proposals and deletions. This is separate from continuing an existing draft: repeated capture never silently refreshes that draft's source baseline.
 
+Cancellation ends the live task and retains its authored files alongside any submitted revisions. The plan list includes unsubmitted plans only when the authoring tree contains design content, changed proposals, or planned deletions. Reopening a cancelled plan uses the existing fork path to seed a new planning task and capture fresh workspace evidence. Resuming a paused task retains its original identity and phase.
+
 Turn settlement fingerprints the editable tree and records the last observed input identity outside it. A changed directory counts as progress once. Later edits enter review on the next successful submission. Repeated turns over the same files leave the progress count unchanged.
 
 ### Artifacts

@@ -2562,10 +2562,10 @@ function M.submit()
     input_state.clear_queue(state)
     return
   end
-  if text == "/task" or text == "/plan" or text == "/execute" then
+  if text == "/task" or text == "/plan" then
     set_composer_text(state.composer_buf, "")
     if text == "/task" then task_control.open(state, picker_host(state), M.task_transition)
-    else task_control.plans(state, picker_host(state), text == "/execute", M.task_transition) end
+    else task_control.plans(state, picker_host(state), false, M.task_transition) end
     return
   end
   if text == "/task new" then
@@ -2594,9 +2594,8 @@ function M.submit()
     ["/goal resume"] = "resume", ["/goal pause"] = "pause", ["/goal clear"] = "clear",
     ["/plan cancel"] = "clear", ["/plan resume"] = "resume", ["/plan retry"] = "resume" })[text]
   local task_kind, task_text = text:match("^/(%a+)%s+(.+)$")
-  if task_action or (task_kind == "plan" and task_text ~= "cancel" and task_text ~= "retry") or task_kind == "goal" or text == "/execute last" then
+  if task_action or (task_kind == "plan" and task_text ~= "cancel" and task_text ~= "retry") or task_kind == "goal" then
     local action = task_action and { action = task_action }
-      or text == "/execute last" and { action = "execute", plan_id = "last" }
       or { action = task_kind, text = task_text }
     prompt_history.record(text)
     M.task_transition(action, text)

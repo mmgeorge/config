@@ -367,9 +367,6 @@ impl SessionCommand {
             "/goal continue" => SessionAction::ReserveContinuation {
                 completed_turn: None,
             },
-            "/execute" => SessionAction::Execute {
-                selection: ExecuteSelection::default(),
-            },
             _ if trimmed.starts_with("/goal resume ") => SessionAction::Resume {
                 request: ResumeRequest {
                     message: Some(trimmed[13..].trim().to_owned()),
@@ -381,13 +378,6 @@ impl SessionCommand {
             },
             _ if trimmed.starts_with("/plan ") => SessionAction::NewPlan {
                 text: trimmed[6..].trim().to_owned(),
-            },
-            _ if trimmed.starts_with("/execute ") => SessionAction::Execute {
-                selection: ExecuteSelection {
-                    plan_id: (trimmed[9..].trim() != "last")
-                        .then(|| trimmed[9..].trim().to_owned()),
-                    ..Default::default()
-                },
             },
             _ if trimmed.starts_with("/replan ") => {
                 let mut fields = trimmed[8..].split_whitespace();
