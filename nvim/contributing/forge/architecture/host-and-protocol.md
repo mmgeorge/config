@@ -104,6 +104,10 @@ The host projects the named session's saved timeline on a read worker and return
 
 `forge/protocol_contract.json` defines the event vocabulary, routing policy, required payload fields, and node enum spellings. Rust embeds it at compile time, and Lua loads it at runtime. Serialization rejects undeclared events and missing fields. Lua validates frames through the same contract, and unknown variants, conflicting identities, or invalid counters stop the connection. Any contract change requires a wire-version change. Provider events remain an internal typed boundary: the host resolves them to durable session/timeline records before translating them into this editor protocol. Host permission and retry events never become adapter publication authority. Wire version 46 removes the cancellation progress field from session snapshots.
 
+Wire version 64 adds `session.plan.freshness`. It reads the working review named by `plan_id`
+and `digest` and returns the stale `paths`. The `plan_stale` acceptance error carries the same
+path list in its error data.
+
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
 ## Flow control

@@ -32,6 +32,7 @@ local plan_review_host = {}
 ---@field rename? table the `rename` result of a `rename_entity` action
 ---@field open_path? table<string, string> workspace files by their heading block ID
 ---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
+---@field freshness? fun(spec: table, callback: function)
 
 ---@class PendingPlanAnswer
 ---@field question_id string
@@ -76,6 +77,7 @@ function plan_review_host.start(options)
   end
 
   local handler = {
+    ["session.plan.freshness"] = options.freshness or { paths = {} },
     ["markdown.preview"] = function(spec, callback)
       local params = spec.params
       local lines, metadata

@@ -137,6 +137,15 @@ Within the source session’s disposable state directory, each standby has a mar
 
 ## Decisions
 
+`oY` checks the working review's plan ID and digest through `session.plan.freshness`.
+The host compares the captured source digests and proposed destinations with the workspace
+or the execution checkpoint. When it finds stale paths, the editor lists them in the shared
+`y/n` dialog. `y` submits a change request with the review feedback and asks the planner to
+refresh and resubmit. `n` leaves the review open. Acceptance checks the same sources again,
+and a `plan_stale` response carries the paths if they drifted while the reviewer was deciding.
+`oN` sends the review feedback directly. The host includes any stale paths in that revision
+prompt so the same turn can reconcile the workspace changes and address the feedback.
+
 Only one decision can be pending at a time. Submitting a decision checks that the plan and buffer still match the captured revision and keeps the review open until the host answers. An accepted decision hides the review and focuses the Harness composer. A refused one leaves the review and its unsaved feedback in place and reports the host's full reason in an error notice wrapped to the notifier's width, which the notification history keeps. The decision popup drains keys already in the typeahead when it opens and discards keys that arrive within the focus-taking settle interval, including keys a key-hint plugin feeds back rather than types, so a repeated `oY` does not become comment text or submit it. Harness never opens PlanReview automatically.
 
 Accepting nonempty inline comments uses the same revision feedback as requesting changes. Each comment retains its saved source anchors and any associated question-and-answer thread. Question-only threads do not become revision instructions. `PlanAcceptance` retains the captured comments until execution choices are confirmed. Harness then revises the plan instead of entering implementation.

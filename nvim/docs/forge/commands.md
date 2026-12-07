@@ -1837,7 +1837,13 @@ thread and opens a multiline input aligned with the card's borders.
 In Insert mode, `Enter` adds a line. `Ctrl-S` or `:write` saves feedback and submits
 unanswered questions. In Normal mode, `Enter` keeps the draft in the review for a
 later save. `Ctrl-C` cancels the input.
-Approving a plan and requesting changes both open an optional-comment popup. Press
+Press `oY` to accept a plan. If captured files changed or proposed destinations are now
+occupied, Forge lists the paths before opening the approval comment. Press `y` to ask
+the planner to refresh and resubmit the plan with your saved feedback, or `n` to return
+to the review. Press `oN` to request changes. Forge includes stale paths with your feedback
+in the planner's prompt.
+
+The approval and change request popups both accept an optional comment. Press
 `Enter` or `Ctrl-S` in normal or insert mode to submit. Approval accepts an empty
 comment. A change request needs an overall comment, a saved or unsaved inline comment, or
 a review edit; an empty request is refused with that reason and the review stays open.

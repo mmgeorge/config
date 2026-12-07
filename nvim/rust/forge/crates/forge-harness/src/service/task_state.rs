@@ -1,5 +1,28 @@
 use super::*;
+use crate::exchange::command::{CommandFailure, ExecuteCommandError, TaskCommandFailure};
 use crate::task::command::SessionCommand;
+
+/// Answer a review freshness check without admitting a task command.
+pub(super) async fn respond_plan_freshness(
+    controller: &SessionController,
+    request: Request,
+    sink: &MessageSender,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Selection {
+        plan_id: String,
+        digest: String,
+    }
+
+    let Selection { plan_id, digest } = serde_json::from_value(request.params)?;
+    let observer = controller.observer.clone();
+    let paths =
+        tokio::task::spawn_blocking(move || observer.plan_review_stale_paths(&plan_id, &digest))
+            .await??;
+    sink.send_response(Response::success(request.id, json!({"paths":paths}))?)
+        .await?;
+    Ok(())
+}
 
 pub(super) fn handles(_controller: &SessionController, request: &Request) -> Result<bool> {
     Ok(is_plan_edit_method(&request.method) || SessionCommand::parse_request(request)?.is_some())
@@ -58,7 +81,6 @@ async fn apply_owned_command(
     use crate::exchange::command::{Command, CommandId, CommandRequest, TaskCommand};
     let id = CommandId::new(command.operation_id.clone())?;
     let result = async {
-        use crate::exchange::command::{CommandFailure, ExecuteCommandError, TaskCommandFailure};
         let previous = controller.exchange_owner.command_status(id.clone()).await?;
         let current = if previous.is_none() {
             controller.task_controller.current().map_err(|_| {
@@ -163,12 +185,18 @@ async fn apply_owned_command(
         Ok(result) => result,
         Err(error) => {
             if let Some(request_id) = request_id {
-                sink.send_control_response(Response::failure(
-                    request_id,
-                    error.code(),
-                    error.to_string(),
-                ))
-                .await?;
+                let response = match &error {
+                    ExecuteCommandError::Failed(CommandFailure::Task(
+                        TaskCommandFailure::PreparationRefused { stale_paths, .. },
+                    )) if !stale_paths.is_empty() => Response::failure_with_data(
+                        request_id,
+                        error.code(),
+                        error.to_string(),
+                        json!({"paths":stale_paths}),
+                    ),
+                    _ => Response::failure(request_id, error.code(), error.to_string()),
+                };
+                sink.send_control_response(response).await?;
                 return Ok(());
             }
             return Err(error.into());

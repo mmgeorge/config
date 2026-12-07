@@ -2935,6 +2935,9 @@ async fn route_request(
         drop(admission.take());
         return reconnect::respond(&controller, request, message_sink).await;
     }
+    if method == RuntimeMethod::SessionPlanFreshness {
+        return task_state::respond_plan_freshness(&controller, request, message_sink).await;
+    }
     // A submission, retry, or queue resume can start delivery, so it recovers a closed or
     // uncertain provider generation first, as a prompt does. A resumed queue in a session
     // loaded with an uncertain configuration otherwise waits for a later submission.

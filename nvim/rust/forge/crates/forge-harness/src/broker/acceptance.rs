@@ -387,12 +387,14 @@ impl BrokerObserver {
                     "saved plan source changed after the review action"
                 );
             }
-            if let Some(design) = &reviewed.document.design {
+            let stale_paths = if let Some(design) = &reviewed.document.design {
                 let session = store
                     .load_session(&self.session_id)?
                     .context("session is missing")?;
-                Self::check_design_baseline(&store, &session, &plan.id, design)?;
-            }
+                Self::design_baseline_drift(&store, &session, &plan.id, design)?.paths()
+            } else {
+                Vec::new()
+            };
             {
                 self.prepare_review_revision(
                     &mut plan,
@@ -407,8 +409,22 @@ impl BrokerObserver {
                         &reviewed.rendered,
                         review.annotations.clone(),
                     )?;
-                    let feedback =
+                    let mut feedback =
                         crate::plan::render_review_feedback(&reviewed.document, &annotation)?;
+                    if !stale_paths.is_empty() {
+                        if !feedback.trim().is_empty() {
+                            feedback.push_str("\n\n");
+                        }
+                        feedback.push_str(
+                            "Workspace changes since submission affect these plan paths. \
+                             Review them, reconcile affected proposals, and resubmit the plan.\n",
+                        );
+                        for path in stale_paths {
+                            feedback.push_str("- ");
+                            feedback.push_str(&path);
+                            feedback.push('\n');
+                        }
+                    }
                     let instruction = PlanPrompt::revision(
                         feedback.clone(),
                         review.comment.as_deref(),
@@ -611,17 +627,32 @@ impl BrokerObserver {
         Ok(())
     }
 
-    /// Require the reviewed design's baselines to describe the sources the plan applies to.
+    /// Inspect a specific working review against the sources its design applies to.
+    pub(crate) fn plan_review_stale_paths(&self, plan_id: &str, digest: &str) -> Result<Vec<String>> {
+        let reviewed = self.capture_plan_review(plan_id, digest)?;
+        let design = reviewed
+            .document
+            .design
+            .as_ref()
+            .context("execution requires a semantic plan")?;
+        let store = crate::storage::HistoryReader::current(&self.data_root)?;
+        let session = store
+            .load_session(&self.session_id)?
+            .context("session is missing")?;
+        Ok(Self::design_baseline_drift(&store, &session, plan_id, design)?.paths())
+    }
+
+    /// Compare the reviewed design's baselines with the sources the plan applies to.
     ///
     /// A plan reviewed before execution applies to the live workspace. A revision submitted
     /// during Execute applies to the sources the execution started from, because Implement has
     /// already edited the workspace; its baselines are checked against the execution checkpoint.
-    fn check_design_baseline(
+    fn design_baseline_drift(
         store: &crate::storage::SqliteStore,
         session: &crate::session::HarnessSession,
         plan_id: &str,
         design: &crate::plan::DeclarationDesign,
-    ) -> Result<()> {
+    ) -> Result<crate::plan::PlanSourceDrift> {
         let checkpoint = session
             .active_task
             .as_ref()
@@ -635,12 +666,12 @@ impl BrokerObserver {
                 _ => None,
             });
         let Some(checkpoint) = checkpoint else {
-            return design.check_workspace(Path::new(&session.workspace));
+            return design.workspace_drift(Path::new(&session.workspace));
         };
         let checkpoint = store
             .load_checkpoint(&checkpoint)?
             .context("the execution checkpoint is missing")?;
-        design.check_baseline_sources("execution checkpoint", |path| {
+        design.baseline_drift("execution checkpoint", |path| {
             checkpoint.read(&store.objects, path)
         })
     }
@@ -855,7 +886,11 @@ impl BrokerObserver {
             .design
             .as_ref()
             .context("execution requires a semantic plan")?;
-        Self::check_design_baseline(&store, &session, &plan.id, design)?;
+        let drift = Self::design_baseline_drift(&store, &session, &plan.id, design)?;
+        let stale_paths = drift.paths();
+        drift.require_fresh().map_err(|error| {
+            crate::exchange::command::TaskCommandFailure::stale_plan(stale_paths, error.to_string())
+        })?;
         // The reviewed snapshot describes project defaults; task preferences apply at execution admission.
         let checks = crate::checks::ConfigSnapshot::load_effective(
             Path::new(&session.workspace), &self.data_root,

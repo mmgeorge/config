@@ -150,6 +150,7 @@ T["controller"] = function()
 
     callback = encode_delivery(callback)
     eq(session_id, "plan-session")
+    if method == "session.plan.freshness" then callback({ paths = {} }) return end
     if method == "session.plan.accept" or method == "session.plan.changes.request" then
       pending = { method = method, params = params, callback = callback } return
     end
@@ -388,6 +389,7 @@ T["submission_close"] = function()
     local params = request_specification.params or {}
 
     callback = encode_delivery(callback)
+    if method == "session.plan.freshness" then callback({ paths = {} }) return end
     pending[#pending + 1] = { method = method, params = params, callback = callback }
   end
   package.loaded["forge.views.harness.controller"] = {
@@ -484,9 +486,11 @@ local function focus_source(scene, literal)
 end
 
 ---@param use_harness_controller? boolean
-local function question_review(use_harness_controller)
+local function question_review(use_harness_controller, freshness)
   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = question_plan_lines, use_harness_controller = use_harness_controller })
+  local plan_host = plan_review_host.start({
+    lines = question_plan_lines, use_harness_controller = use_harness_controller, freshness = freshness,
+  })
   local scene = { host = plan_host, review = plan_host.open(), notices = notify.capture() }
   scene.comments = require("forge.draft_comments")
   focus_source(scene)
@@ -509,6 +513,84 @@ end
 local function save(scene)
   vim.api.nvim_set_current_win(scene.review.win)
   vim.cmd("write")
+end
+
+T["stale preflight asks before requesting a refresh with review feedback"] = function()
+  local requests = {}
+  local scene = question_review(false, function(spec, callback)
+    requests[#requests + 1] = { spec = spec, callback = callback }
+  end)
+  add_message(scene, "C", "Saved feedback")
+  save(scene)
+  focus_source(scene, "Requirements")
+  add_message(scene, "C", "Draft feedback")
+
+  local approve = scene.review.command_set.action_by_id.accept.run
+  approve({})
+  approve({})
+  eq(#requests, 1)
+  eq(requests[1].spec, { method = "session.plan.freshness", session_id = "plan-session",
+    params = { plan_id = scene.review.plan.id, digest = scene.review.plan.review_digest } })
+  local paths = { "src/one.rs", "src/two.rs" }
+  requests[1].callback({ paths = paths })
+  local confirmation = vim.api.nvim_get_current_buf()
+  eq(vim.bo[confirmation].filetype, "ForgeConfirm")
+  eq(vim.api.nvim_buf_get_lines(confirmation, 0, 4, false),
+    { paths[1], paths[2], "", "Ask the planner to refresh and resubmit?" })
+  approve({})
+  eq(#requests, 1)
+  keymap.invoke("n", { buffer = confirmation })
+  eq(#scene.host.requests, 0)
+  eq(vim.api.nvim_get_current_win(), scene.review.win)
+
+  approve({})
+  requests[2].callback({ paths = paths })
+  keymap.invoke("y", { buffer = vim.api.nvim_get_current_buf() })
+  local request = scene.host.requests[1]
+  eq(request.method, "session.plan.changes.request")
+  eq(request.params.comment, "Refresh and resubmit the plan against the current workspace.")
+  local feedback = vim.tbl_map(function(item) return item.source.body end, request.params.draft_annotation)
+  table.sort(feedback)
+  eq(feedback, { "Draft feedback", "Saved feedback" })
+end
+
+T["stale accept response carries the typed comment into the refresh request"] = function()
+  local scene = question_review()
+  scene.review.command_set.action_by_id.accept.run({})
+  local buffer = vim.api.nvim_get_current_buf()
+  eq(vim.bo[buffer].filetype, "ForgePlanDecision")
+  buffer_support.set(buffer, { "Overall feedback" })
+  keymap.invoke("<CR>", { buffer = buffer, mode = "i" })
+
+  local request = scene.host.requests[1]
+  eq(request.method, "session.plan.accept")
+  request.callback(nil, "Plan is stale", { code = "plan_stale", data = { paths = { "src/main.rs" } } })
+  local confirmation = vim.api.nvim_get_current_buf()
+  eq(vim.bo[confirmation].filetype, "ForgeConfirm")
+  keymap.invoke("y", { buffer = confirmation })
+  local refresh = scene.host.requests[2]
+  eq(refresh.method, "session.plan.changes.request")
+  eq(refresh.params.comment:find("Overall feedback", 1, true) ~= nil, true)
+  eq(scene.notices:messages(), {})
+end
+
+T["approval freshness callbacks ignore a superseded version"] = function()
+  local pending
+  local scene = question_review(false, function(_, callback) pending = callback end)
+  local approve = scene.review.command_set.action_by_id.accept.run
+  approve({})
+  scene.review.owner.version = scene.review.owner.version + 1
+  pending({ paths = {} })
+  eq(vim.api.nvim_get_current_win(), scene.review.win)
+
+  approve({})
+  pending({ paths = { "src/main.rs" } })
+  local confirmation = vim.api.nvim_get_current_buf()
+  eq(vim.bo[confirmation].filetype, "ForgeConfirm")
+  scene.review.owner.version = scene.review.owner.version + 1
+  keymap.invoke("y", { buffer = confirmation })
+  eq(#scene.host.requests, 0)
+  eq(vim.api.nvim_get_current_win(), scene.review.win)
 end
 
 T["winbar counts draft and saved change requests before help"] = function()

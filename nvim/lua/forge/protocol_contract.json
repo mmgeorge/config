@@ -1,5 +1,5 @@
 {
-  "version": 63,
+  "version": 64,
   "node": {
     "kind": [
       "exchange",
@@ -1174,6 +1174,12 @@
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
+    },
+    "session.plan.freshness": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
     },
     "session.plan.get": {
       "session_context": "required",

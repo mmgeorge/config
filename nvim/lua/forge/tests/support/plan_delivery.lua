@@ -56,5 +56,5 @@ local function encode(value)
 end
 
 return function(callback)
-  return function(value, failure) callback(encode(value), failure) end
+  return function(value, ...) callback(encode(value), ...) end
 end

@@ -557,6 +557,53 @@ async fn empty_change_request_is_refused_and_plan_stays_in_review() -> Result<()
     fixture.finish().await
 }
 
+/// Send ordinary review feedback and the occupied proposal path in the same revision input.
+#[tokio::test]
+async fn request_changes_sends_workspace_drift_with_review_feedback() -> Result<()> {
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let source = fixture.root.path().join("src/change.rs");
+    std::fs::create_dir_all(source.parent().context("source path has no parent")?)?;
+    std::fs::write(&source, "pub fn workspace_change() {}\n")?;
+    fixture
+        .script_prose_responses(usize::from(
+            plan.generation.budget.max_consecutive_no_progress,
+        ))
+        .await?;
+    fixture
+        .dispatch(
+            20,
+            "session.command.apply",
+            json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,
+                "comment":"Rename the callable","annotations":[
+                    {"start_line":1,"end_line":1,"body":"Clarify the objective"}]}),
+        )
+        .await?;
+    let response = fixture.response(20).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    fixture
+        .settled("revision with stale sources", |fixture| {
+            Ok(fixture.plan()?.is_some_and(|current| {
+                current.user_revision > plan.user_revision
+                    && current.state == crate::plan::PlanState::AwaitingReview
+            }))
+        })
+        .await?;
+    let turn = fixture
+        .submitted_turns()?
+        .into_iter()
+        .find(|turn| turn["kind"]["kind"] == "plan_review")
+        .context("planner did not receive the review decision")?;
+    let feedback = &turn["kind"]["review"]["feedback"];
+    assert_eq!(feedback["overall"], "Rename the callable");
+    let comments = feedback["comments"].as_str().context("missing comments")?;
+    assert!(comments.contains("Clarify the objective"), "{comments}");
+    assert!(comments.contains("src/change.rs"), "{comments}");
+    assert!(comments.contains("reconcile"), "{comments}");
+    assert!(comments.contains("resubmit"), "{comments}");
+    fixture.finish().await
+}
+
 /// A revision whose turns never resubmit returns the plan to review at its last submitted
 /// revision, records why the revision stopped, and keeps the review comments it was sent.
 #[tokio::test]
@@ -767,6 +814,41 @@ async fn automatic_acceptance_enabled_again_asks_again() -> Result<()> {
         .await?;
     fixture.assert_execution_started_once()?;
     assert_eq!(fixture.stopped_acceptance_notices(), 0);
+    fixture.finish().await
+}
+
+/// List stale paths before approval and preserve them if acceptance detects later drift.
+#[tokio::test]
+async fn acceptance_reports_stale_review_paths() -> Result<()> {
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let selection = json!({"plan_id":plan.id,"digest":plan.review_digest});
+    fixture
+        .dispatch(20, "session.plan.freshness", selection.clone())
+        .await?;
+    let fresh = fixture.response(20).await?;
+    assert_eq!(fresh["result"]["paths"], json!([]), "{fresh}");
+
+    std::fs::create_dir(fixture.root.path().join("src"))?;
+    std::fs::write(
+        fixture.root.path().join("src/change.rs"),
+        "pub fn existing() {}\n",
+    )?;
+    fixture
+        .dispatch(21, "session.plan.freshness", selection.clone())
+        .await?;
+    let stale = fixture.response(21).await?;
+    let paths = json!(["src/change.rs"]);
+    assert_eq!(stale["result"]["paths"], paths, "{stale}");
+
+    fixture.dispatch(22, "session.plan.accept", selection).await?;
+    let refused = fixture.response(22).await?;
+    assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
+    assert_eq!(refused["error"]["data"]["paths"], paths, "{refused}");
+    let current = fixture.plan()?.context("planning task disappeared")?;
+    assert_eq!(current.state, crate::plan::PlanState::AwaitingReview);
+    assert_eq!(current.user_revision, plan.user_revision);
+    assert!(current.review_questions().is_none());
     fixture.finish().await
 }
 

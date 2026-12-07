@@ -701,7 +701,11 @@ pub(crate) enum TaskCommandFailure {
     /// Task preparation refused the command for a domain reason the user can act on, such as a
     /// planning directory that changed after submission.
     #[error("task preparation failed: {reason}")]
-    PreparationRefused { reason: String },
+    PreparationRefused {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stale_paths: Vec<String>,
+    },
     /// The user stopped this command before it could commit.
     #[error("task preparation stopped")]
     PreparationStopped,
@@ -828,8 +832,20 @@ impl TaskCommandFailure {
 
     /// Refuse a preparation for the domain reason in `error`, so the editor can say why.
     pub(crate) fn preparation(error: &anyhow::Error) -> Self {
+        if let Some(refused @ Self::PreparationRefused { .. }) = error.downcast_ref::<Self>() {
+            return refused.clone();
+        }
         Self::PreparationRefused {
             reason: format!("{error:#}"),
+            stale_paths: Vec::new(),
+        }
+    }
+
+    /// Refuse execution against changed captures or occupied destinations.
+    pub(crate) fn stale_plan(stale_paths: Vec<String>, reason: String) -> Self {
+        Self::PreparationRefused {
+            reason,
+            stale_paths,
         }
     }
 
@@ -846,6 +862,7 @@ impl TaskCommandFailure {
             Self::PlanForeignWorkspace => "plan_foreign_workspace",
             Self::PlanRevisionUnavailable => "plan_revision_unavailable",
             Self::InvalidObjective => "task_objective_required",
+            Self::PreparationRefused { stale_paths, .. } if !stale_paths.is_empty() => "plan_stale",
             Self::PreparationUnavailable | Self::PreparationRefused { .. } => {
                 "task_preparation_unavailable"
             }

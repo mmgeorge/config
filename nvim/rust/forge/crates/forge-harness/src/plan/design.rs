@@ -15,6 +15,45 @@ pub(crate) struct CapturedSourceChanged {
     origin: String,
 }
 
+/// Records changed captures and occupied destinations against one source snapshot.
+pub(crate) struct PlanSourceDrift {
+    origin: &'static str,
+    changed: Vec<String>,
+    occupied: Vec<String>,
+}
+
+impl PlanSourceDrift {
+    /// Get every stale workspace path in display order.
+    pub(crate) fn paths(&self) -> Vec<String> {
+        let mut paths = self.changed.clone();
+        paths.extend_from_slice(&self.occupied);
+        paths.sort_unstable();
+        paths
+    }
+
+    /// Require captured sources to match, preserving the reason for any drift.
+    pub(crate) fn require_fresh(self) -> Result<()> {
+        let Self {
+            origin,
+            changed,
+            occupied,
+        } = self;
+        if !changed.is_empty() {
+            return Err(CapturedSourceChanged {
+                paths: changed,
+                origin: origin.into(),
+            }
+            .into());
+        }
+        ensure!(
+            occupied.is_empty(),
+            "{}: proposed destination already exists in the {origin}. Start a fresh design baseline.",
+            occupied.join(", ")
+        );
+        Ok(())
+    }
+}
+
 /// Retains the immutable declaration source and workspace content identity.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct DeclarationFile {
@@ -875,19 +914,22 @@ impl DeclarationDesign {
 
     /// Reject submission against changed workspace sources or newly occupied destinations.
     pub fn check_workspace(&self, workspace: &Path) -> Result<()> {
-        self.check_baseline_sources("workspace", |path| {
+        self.workspace_drift(workspace)?.require_fresh()
+    }
+
+    /// Inspect captures and destinations in the current workspace.
+    pub(crate) fn workspace_drift(&self, workspace: &Path) -> Result<PlanSourceDrift> {
+        self.baseline_drift("workspace", |path| {
             Ok(workspace_source(workspace, path)?.map(String::into_bytes))
         })
     }
 
-    /// Require every captured baseline to match the sources `read` returns, and every new file
-    /// to be absent from them. `origin` names those sources in the refusal, such as the live
-    /// workspace or the checkpoint an execution started from.
-    pub(crate) fn check_baseline_sources(
+    /// Compare plan baselines and destinations against the sources `read` returns.
+    pub(crate) fn baseline_drift(
         &self,
-        origin: &str,
+        origin: &'static str,
         read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
-    ) -> Result<()> {
+    ) -> Result<PlanSourceDrift> {
         let paths = if self.authoring_fingerprint.is_some() {
             self.baseline
                 .keys()
@@ -918,19 +960,11 @@ impl DeclarationDesign {
                 }
             }
         }
-        if !changed.is_empty() {
-            return Err(CapturedSourceChanged {
-                paths: changed,
-                origin: origin.into(),
-            }
-            .into());
-        }
-        ensure!(
-            occupied.is_empty(),
-            "{}: proposed destination already exists in the {origin}. Start a fresh design baseline.",
-            occupied.join(", ")
-        );
-        Ok(())
+        Ok(PlanSourceDrift {
+            origin,
+            changed,
+            occupied,
+        })
     }
 
     /// List project files represented by the plan without exposing internal metadata paths.

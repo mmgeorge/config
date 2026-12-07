@@ -114,6 +114,9 @@ pub enum RuntimeMethod {
     SessionPromptHistoryRecord,
     #[serde(rename = "session.plan.accept")]
     SessionPlanAccept,
+    /// Inspect whether a specific working review still matches the sources it applies to.
+    #[serde(rename = "session.plan.freshness")]
+    SessionPlanFreshness,
     #[serde(rename = "session.plan.entity.rename")]
     SessionPlanEntityRename,
     #[serde(rename = "session.plan.test.delete")]

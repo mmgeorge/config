@@ -278,7 +278,7 @@ function M.attach(options, callback)
   dispatch_operation = function(operation)
     trace_operation(operation, "dispatch")
     local request_started = perf.now()
-    local function complete(result, failure)
+    local function complete(result, failure, detail)
       trace_operation(operation, "response", { duration_ms = perf.elapsed_ms(request_started),
         status = failure and "failed" or "completed" })
       owner.annotation_saving, owner.submission_pending = false, false
@@ -292,7 +292,7 @@ function M.attach(options, callback)
       owner.active_edit_operation_id = operation.trace_started and operation.params.operation_id or nil
       local callback_started = perf.now()
       local received, callback_failure = pcall(function()
-        if operation.receive then operation.receive(result, failure)
+        if operation.receive then operation.receive(result, failure, detail)
         elseif failure and options.notice then options.notice(failure) end
       end)
       owner.active_edit_operation_id = nil
@@ -309,10 +309,10 @@ function M.attach(options, callback)
     end
     if operation.method then
       owner.submission_pending = true
-      client.request({ session_id = options.session_id, method = operation.method, params = operation.params }, function(result, failure)
+      client.request({ session_id = options.session_id, method = operation.method, params = operation.params }, function(result, failure, detail)
         if owner.generation ~= client.host_get_generation() or not client.host_is_accepting() then
           complete(nil, "Plan host is unavailable. The local draft remains in its buffer.")
-        else complete(result, failure) end
+        else complete(result, failure, detail) end
       end)
     else
       owner.annotation_saving, owner.saving = true, true

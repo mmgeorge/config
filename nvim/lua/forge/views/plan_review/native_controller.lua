@@ -293,18 +293,22 @@ local function action(review, name)
   review.owner.action(name, receive)
 end
 
-local function submit(review, method, params)
+local function submit(review, method, params, settle)
   if review.plan.historical_revision then return end
   local submitted_state = session.harness
   local controller = require("forge.views.harness.controller")
   controller.refresh_winbar()
-  local queued = review.owner.submit(method, params, function(result, failure)
+  review.owner.submit(method, params, function(result, failure, detail)
+    local handled = settle and settle(detail)
     if session.harness ~= submitted_state or not submitted_state.session
       or submitted_state.session.id ~= review.session_id then return end
     controller.refresh_winbar()
     -- The review stays open until the host answers, so a refusal leaves the reviewer where they
     -- were, with the reason.
-    if failure then report_refusal(tostring(failure)) return end
+    if failure then
+      if not handled then report_refusal(tostring(failure)) end
+      return
+    end
     local current = session.harness.plan_review
     local completed = current and current.buf == review.buf and current.plan.id == review.plan.id
       and current.plan.review_digest == review.plan.review_digest
@@ -373,8 +377,9 @@ local function delete_tests(review)
   end, nil, { title = "Delete planned tests" })
 end
 
-local function prompt_decision(review, method, title)
+local function decision_view(review)
   if review.plan.historical_revision or review.owner.closed then return end
+  if review.approval_pending or review.owner.submission_pending then return end
   if review.plan.state ~= "awaiting_review" then
     -- A revision in progress replaces this document, so a decision here would
     -- address a plan the reviewer has not seen.
@@ -385,29 +390,79 @@ local function prompt_decision(review, method, title)
     vim.api.nvim_set_current_win(review.decision_window)
     return
   end
+  return review.owner.current_view()
+end
+
+local function capture_decision(review)
+  local harness, owner = session.harness, review.owner
   local tick = vim.api.nvim_buf_get_changedtick(review.buf)
-  local digest, version = review.plan.review_digest, review.owner.version
+  local digest, version = review.plan.review_digest, owner.version
   local plan_id, revision = review.plan.id, review.plan.model_revision
-  local view = review.owner.current_view()
-  if not view then return end
   local generation = client.host_get_generation()
+  return function()
+    return session.harness == harness and harness.plan_review == review and review.owner == owner
+      and harness.session and harness.session.id == review.session_id
+      and client.host_get_generation() == generation and owner.attached()
+      and vim.api.nvim_buf_is_valid(review.buf) and tick == vim.api.nvim_buf_get_changedtick(review.buf)
+      and digest == review.plan.review_digest and version == owner.version
+      and plan_id == review.plan.id and revision == review.plan.model_revision
+      and not review.plan.historical_revision and review.plan.state == "awaiting_review"
+  end
+end
+
+local function prompt_decision(review, view, title, is_current, receive)
   review.decision_window = require("forge.views.plan_review.decision").open({
     title = title, parent_win = view.window,
   }, function(comment)
     review.decision_window = nil
-    if comment == nil then return end
-    if session.harness.plan_review ~= review or review.owner.closed
-      or client.host_get_generation() ~= generation or not session.harness.session
-      or session.harness.session.id ~= review.session_id
-      or not vim.api.nvim_buf_is_valid(review.buf)
-      or tick ~= vim.api.nvim_buf_get_changedtick(review.buf)
-      or digest ~= review.plan.review_digest or version ~= review.owner.version
-      or plan_id ~= review.plan.id or revision ~= review.plan.model_revision
-      or review.plan.historical_revision then
+    if comment ~= nil and not is_current() then
       notice("Plan changed while the review comment was open. Review it again before submitting.")
+      comment = nil
+    end
+    receive(comment and vim.trim(comment))
+  end)
+end
+
+local function approve(review)
+  local view = decision_view(review)
+  if not view then return end
+  local is_current = capture_decision(review)
+  if not is_current() then return end
+  review.approval_pending = true
+
+  local function settle()
+    review.approval_pending = nil
+  end
+  local function confirm_refresh(paths, comment)
+    local lines = vim.list_extend({}, paths)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Ask the planner to refresh and resubmit?"
+    require("forge.infra.confirm").open(lines, function()
+      if not is_current() then settle() return end
+      local request = "Refresh and resubmit the plan against the current workspace."
+      if comment and comment ~= "" then request = request .. "\n\n" .. comment end
+      submit(review, "session.plan.changes.request", { comment = request }, settle)
+    end, settle, { title = "Plan is stale" })
+  end
+
+  client.request({ session_id = review.session_id, method = "session.plan.freshness",
+    params = { plan_id = review.plan.id, digest = review.plan.review_digest } }, function(result, failure)
+    if not is_current() or vim.api.nvim_get_current_win() ~= view.window then
+      settle()
       return
     end
-    submit(review, method, { comment = vim.trim(comment) })
+    if failure then settle() report_refusal(tostring(failure)) return end
+    if #result.paths > 0 then confirm_refresh(result.paths) return end
+    prompt_decision(review, view, "Approval comment (optional)", is_current, function(comment)
+      if comment == nil then settle() return end
+      submit(review, "session.plan.accept", { comment = comment }, function(detail)
+        if detail and detail.code == "plan_stale" and type(detail.data) == "table" and vim.islist(detail.data.paths) then
+          if is_current() then confirm_refresh(detail.data.paths, comment) else settle() end
+          return true
+        end
+        settle()
+      end)
+    end)
   end)
 end
 
@@ -429,13 +484,19 @@ local function commands(review)
   end
   command_set.register(set, "save", function() if not review.plan.historical_revision then vim.cmd("write") end end)
   command_set.register(set, "accept", function()
-    prompt_decision(review, "session.plan.accept", "Approval comment (optional)")
+    approve(review)
   end)
   command_set.register(set, "abort_plan", function()
-    if not review.plan.historical_revision then submit(review, "session.plan.cancel", {}) end
+    if not review.plan.historical_revision and not review.approval_pending then
+      submit(review, "session.plan.cancel", {})
+    end
   end)
   command_set.register(set, "request_changes", function()
-    prompt_decision(review, "session.plan.changes.request", "Request changes comment (optional)")
+    local view = decision_view(review)
+    if not view then return end
+    prompt_decision(review, view, "Request changes comment (optional)", capture_decision(review), function(comment)
+      if comment ~= nil then submit(review, "session.plan.changes.request", { comment = comment }) end
+    end)
   end)
   local function change_effort(direction)
     local harness = review.harness
