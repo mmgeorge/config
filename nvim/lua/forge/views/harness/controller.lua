@@ -2550,6 +2550,11 @@ function M.submit()
     provider_usage.open(state, function() M.with_state(state, function() write_winbar(state) end) end)
     return
   end
+  if text == "/context" then
+    set_composer_text(state.composer_buf, "")
+    require("forge.views.harness.context").open(state, picker_host(state))
+    return
+  end
   if require("forge.views.harness.completion.command_source").queues_execution(text)
     and not admit_execution(state) then return end
   if text == "/artifacts" then
@@ -2917,7 +2922,10 @@ function M.steer_submit()
   local state = harness_state()
   local text = composer_text(state.composer_buf)
   local command = text:match("^%S+")
-  if not state.queue_edit and (command == "/autocompact" or command == "/usage") then M.submit() return end
+  if not state.queue_edit and (command == "/autocompact" or command == "/usage" or command == "/context") then
+    M.submit()
+    return
+  end
   if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   if not admit_execution(state) then return end

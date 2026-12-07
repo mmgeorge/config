@@ -33,7 +33,6 @@ globs:
 - Check local checkouts, source code, schemas, tests, and installed dependencies before fetching remote source.
 - Prefer the ast-grep MCP for structural code exploration, such as retrieving a function body by name or finding calls with specific arguments.
 - Use `rg` for literal and regex text searches and `rg --files` to find files.
-- For Forge checks, wait for `check_result`. Use `check_detail` only for a specific missing diagnostic, preferably by test ID. Never loop through check-log pages or fetch the same page twice. If a targeted lookup is inconclusive, report what remains unknown.
 - For remote repositories, issues, and pull requests, use the `github` MCP and prefer primary source code over secondary summaries.
 - Search the web when verifying external APIs, libraries, standards, or prior art, and cite the source for external claims.
 
@@ -44,6 +43,12 @@ globs:
 - **Semantic naming**: In new code, name types, functions, and variables by role, ownership, and scope—using singular roles for collections (TaskStore, TaskMap) and abbreviating only url, id, and config. Leave existing names unchanged unless renaming a type, in which case update matching variables too.
 - **No arbitrary size caps:** Get explicit approval before adding any memory size, line, or count limit that rejects or truncates valid content.
 - **Prefer LF.** Preserve existing files' encoding during ordinary edits. Normalize only when the task explicitly requests it.
+
+# Validation
+
+- Run targeted tests and type checks during implementation. Run formatters and linters, including their fix modes, only after source edits are settled and all other required checks that can run before the final build have passed. Run them just before the final build or handoff. If a fix changes the source, rerun the affected checks before building or handing off.
+- When the task requires a built executable, run one final build after the last edits and pre-build checks. Reuse that build for tests that launch the executable, manual verification, and handoff. Retry a failed or cancelled build if the executable is still needed. Repeat a successful build only if later changes make the executable stale. Treat line-only and formatting-only fixes as leaving the executable current and never rebuild solely for those fixes.
+- For Forge checks, wait for `check_result`. Use `check_detail` only for a specific missing diagnostic, preferably by test ID. Never loop through check-log pages or fetch the same page twice. If a targeted lookup is inconclusive, report what remains unknown.
 
 # Shell
 

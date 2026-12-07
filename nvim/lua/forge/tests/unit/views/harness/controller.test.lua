@@ -10,6 +10,31 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["context_command_opens_the_source_session_without_submitting"] = function()
+  local controller = require("forge.views.harness.controller")
+  local state = require("forge.session").harness
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  state.session = { id = "context-session" }
+  state.composer_buf = buffer.scratch({ "/context" })
+  state.composer_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_buf(state.composer_buf)
+  local opened = 0
+  stub(require("forge.views.harness.context"), "open", function(source, host)
+    eq(source == state, true)
+    eq(host.composer_win, state.composer_win)
+    eq(buffer.lines(state.composer_buf), { "" })
+    opened = opened + 1
+  end)
+  local requests = mock_client.record()
+  controller.submit()
+  buffer.set(state.composer_buf, { "/context" })
+  controller.steer_submit()
+  buffer.set(state.composer_buf, { "/context" })
+  controller.queue_submit()
+  eq(opened, 3)
+  eq(requests, {})
+end
+
 T["timeline_compact_uses_the_composer_command_and_keeps_the_draft"] = function()
   local controller = require("forge.views.harness.controller")
   local state = require("forge.session").harness

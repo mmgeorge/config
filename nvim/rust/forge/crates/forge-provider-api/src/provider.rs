@@ -360,6 +360,17 @@ pub trait Provider: Send + Sync + 'static {
         )))
     }
 
+    /// Inspect context accounting for the exact binding when the adapter supports it.
+    async fn context_breakdown(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<crate::context::ContextBreakdown>, ProviderError> {
+        let _ = binding;
+        context.check_admission(ProviderOperation::Inspect)?;
+        Ok(None)
+    }
+
     /// Read definitions, current readiness, or one server's tool details on the explicit target.
     /// Status reads may await a native status reply but never request tool inventories.
     /// Discovery cannot open or reconfigure a binding.

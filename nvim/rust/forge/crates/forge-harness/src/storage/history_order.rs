@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::exchange::{Exchange, ExchangeEntry, ExchangeNode, ToolClock};
+use crate::session::{ContextRead, ContextReadKind, HarnessSession};
 use crate::turn::{Turn, TurnItem};
 
 pub(crate) enum ReadEvidence<'event> {
@@ -27,6 +28,87 @@ pub(crate) struct CommittedReadRows {
     pub(crate) predecessor: Option<String>,
     pub(crate) rows: Vec<ExchangeNode>,
     pub(crate) elapsed_ms: u64,
+}
+
+/// Read file observations in timeline order from the normalized source chain and frozen fork entries.
+pub(super) fn context_reads(connection: &Connection, session_id: &str) -> Result<Vec<ContextRead>> {
+    let mut statement = connection.prepare_cached(
+        "WITH RECURSIVE
+         visible(exchange_id, ordinal, first_node) AS (
+             SELECT exchange.id, exchange.ordinal, source.first_node
+             FROM exchange_record AS exchange
+             JOIN exchange_source_order AS source ON source.exchange_id = exchange.id
+             WHERE exchange.session_id = ?1 AND exchange.agent_id = ?2
+               AND coalesce(json_extract(exchange.payload, '$.disposition'), 'current') = 'current'
+         ),
+         source_order(exchange_id, ordinal, node_id, position) AS (
+             SELECT exchange_id, ordinal, first_node, 0 FROM visible WHERE first_node IS NOT NULL
+             UNION ALL
+             SELECT ordered.exchange_id, ordered.ordinal, node.next_node, ordered.position + 1
+             FROM source_order AS ordered
+             JOIN exchange_source_node AS node
+               ON node.exchange_id = ordered.exchange_id AND node.node_id = ordered.node_id
+             WHERE node.next_node IS NOT NULL
+         ),
+         read_nodes AS (
+             SELECT 0 AS own, fork.ordinal AS exchange_order, node.key AS position,
+                    json_extract(fork.payload, '$.entry.exchange.ordinal') AS exchange_ordinal,
+                    node.value AS payload,
+                    (SELECT json_extract(turn.value, '$.provider.turn_id')
+                     FROM json_each(fork.payload, '$.entry.exchange.turn') AS turn
+                     WHERE json_extract(turn.value, '$.id') = json_extract(node.value, '$.turn_id'))
+                       AS native_turn
+             FROM fork_history_record AS fork
+             JOIN json_each(fork.payload, '$.entry.exchange.node_list') AS node
+             WHERE fork.session_id = ?1 AND json_extract(fork.payload, '$.entry.kind') = 'exchange'
+               AND coalesce(json_extract(fork.payload, '$.entry.exchange.disposition'), 'current') = 'current'
+             UNION ALL
+             SELECT 1, ordered.ordinal, ordered.position, ordered.ordinal, node.payload, turn.native_turn
+             FROM source_order AS ordered
+             JOIN exchange_source_node AS node
+               ON node.exchange_id = ordered.exchange_id AND node.node_id = ordered.node_id
+             LEFT JOIN exchange_turn_address AS turn
+               ON turn.exchange_id = ordered.exchange_id
+              AND turn.turn_id = json_extract(node.payload, '$.turn_id')
+             WHERE node.kind = 'source'
+         )
+         SELECT exchange_ordinal, payload, native_turn FROM read_nodes
+         WHERE json_extract(payload, '$.kind') IN ('instruction_read', 'skill_read')
+         ORDER BY own, exchange_order, position",
+    )?;
+    let primary = HarnessSession::primary_agent_id(session_id);
+    let mut rows = statement.query(params![session_id, primary])?;
+    let mut latest = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let payload: String = row.get(1)?;
+        let (kind, label, path, local_turn) = match super::decode(&payload)? {
+            ExchangeNode::InstructionRead { read, turn_id, .. } => (
+                ContextReadKind::Instruction,
+                read.file_name,
+                read.path,
+                turn_id,
+            ),
+            ExchangeNode::SkillRead { read, turn_id, .. } => {
+                (ContextReadKind::Skill, read.name, read.path, turn_id)
+            }
+            _ => unreachable!("query selects only read nodes"),
+        };
+        let turn_id = row
+            .get::<_, Option<String>>(2)?
+            .filter(|id| !id.is_empty())
+            .unwrap_or(local_turn);
+        latest.insert(
+            (kind, path.clone()),
+            ContextRead {
+                kind,
+                label,
+                path,
+                exchange_ordinal: u64::try_from(row.get::<_, i64>(0)?)?,
+                turn_id,
+            },
+        );
+    }
+    Ok(latest.into_values().collect())
 }
 
 /// Initialize the native item order, source chain, and durable tool ownership.

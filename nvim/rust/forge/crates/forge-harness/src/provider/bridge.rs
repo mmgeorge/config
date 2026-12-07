@@ -1966,6 +1966,49 @@ impl ProviderBridge {
         Ok(sources)
     }
 
+    /// Capture one live binding and its applied resource catalog for inspection.
+    pub(crate) async fn context_target(
+        &self,
+        request: &super::ProviderCatalogRequest,
+    ) -> Result<Option<(BindingId, Option<Arc<crate::settings::SessionResources>>)>, ProviderError>
+    {
+        let (query, resources) = self.catalog_binding(request).await?;
+        Ok(match query {
+            forge_provider_api::QueryContext::Binding(binding) => Some((binding, resources)),
+            forge_provider_api::QueryContext::Workspace(_) => None,
+        })
+    }
+
+    /// Read context accounting under the exact conversation's inspection lifetime.
+    pub(crate) async fn context_breakdown(
+        &self,
+        request: &super::ProviderCatalogRequest,
+        expected: &BindingId,
+    ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
+        let operation = ProviderOperation::Inspect;
+        self.ensure_admission(operation)?;
+        let owner = request.inspection_owner()?;
+        let (binding, observation) = self.observe_binding(operation, &owner).await?;
+        if &binding != expected {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        let context = OperationControl::fresh(operation)?.context();
+        self.register_binding_operation(&context, &binding).await?;
+        let native = self.native.clone();
+        let reading = tokio::spawn(async move {
+            let _observation = observation;
+            native.context_breakdown(context, &binding).await
+        })
+        .await
+        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        if self.query_context(request).await?
+            != forge_provider_api::QueryContext::Binding(expected.clone())
+        {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        reading
+    }
+
     /// Read configured definitions or observed readiness without hidden configuration writes.
     pub async fn mcp_list(
         &self,

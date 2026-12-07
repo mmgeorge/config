@@ -1099,6 +1099,19 @@ observed limits and estimated session cost on its stream. Codex and Copilot
 can report native session consumption when their runtime supplies it.
 Antigravity reports account quota by model group.
 
+Enter `/context` to inspect the current conversation's context window. The first
+line shows the provider and window usage. **Share** shows a row's percentage of
+the used tokens from the same provider report. Press Tab to expand a section or
+MCP server, Enter to open a known source file, and Escape to close the panel.
+Reopen the command to refresh.
+
+Claude can report loaded and deferred MCP tools and the cost of skill listing
+entries. Copilot can report attributed skills and MCP servers. An observed
+instruction load or skill read identifies its original exchange. Codex and
+Antigravity show their last reported window usage when available. Codex MCP
+schema estimates appear on the server row with a blank Share. Antigravity
+lists the selections Forge applied to the conversation.
+
 Live tool groups show a folded count heading until you expand them. Individual
 tool output stays behind each tool's own expansion control.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.

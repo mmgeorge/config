@@ -5,6 +5,7 @@ use super::provider::ClaudeProvider;
 use super::test_peer::{
     PeerHandler, PeerLauncher, lifecycle, result_interrupted, result_success, success, text_message,
 };
+use anyhow::Result;
 use async_trait::async_trait;
 use forge_provider_api::provider::Provider;
 use forge_provider_api::submission::InputReceipt;
@@ -483,6 +484,83 @@ async fn prompt_streams_text_and_completes_with_a_response() {
         json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}}),
     );
     provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Inspect a native context report without entering the user turn lifecycle.
+#[tokio::test]
+async fn context_inspection_preserves_claude_attribution() -> Result<()> {
+    use forge_provider_api::context::{
+        ContextCategoryKind, ContextPresence, ContextSection, ContextSource,
+    };
+    use std::path::Path;
+
+    let directory = tempfile::tempdir()?;
+    let launcher = PeerLauncher::new(|| {
+        Box::new(|frame| {
+            (frame["request"]["subtype"] == "get_context_usage").then(|| {
+                vec![success(frame["request_id"].clone(), json!({
+                    "totalTokens": 174, "maxTokens": 1000,
+                    "categories": [
+                        {"id":"messages", "name":"Localized messages", "tokens":120, "kind":"used"},
+                        {"name":"Memory files", "tokens":25},
+                        {"id":"skills", "name":"Skills", "tokens":9, "kind":"used"},
+                        {"id":"mcp_tools", "name":"MCP tools", "tokens":20, "kind":"used"},
+                        {"id":"mcp_tools_deferred", "name":"Deferred MCP tools", "tokens":81, "kind":"deferred"}
+                    ],
+                    "memoryFiles":[{"path":"CLAUDE.md","type":"Project","tokens":25}],
+                    "skills":{"skillFrontmatter":[{"name":"review","tokens":9}]},
+                    "mcpTools":[
+                        {"name":"read","serverName":"files","tokens":7,"isLoaded":true},
+                        {"name":"list","serverName":"files","tokens":13,"isLoaded":true},
+                        {"name":"search","serverName":"files","tokens":81,"isLoaded":false}
+                    ]
+                }))]
+            })
+        })
+    });
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let opened = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    let report = provider
+        .context_breakdown(operation_context(), &opened.binding.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((report.usage.used, report.usage.size), (174, 1000));
+    assert_eq!(report.categories[0].section, ContextSection::Conversation);
+    let instructions = &report.categories[1];
+    assert_eq!(instructions.section, ContextSection::CustomInstructions);
+    assert_eq!(instructions.entries[0].presence, ContextPresence::Loaded);
+    assert_eq!(
+        Path::new(instructions.entries[0].path.as_deref().unwrap()),
+        directory.path().join("CLAUDE.md"),
+    );
+    assert_eq!(
+        report.categories[2].entries[0].presence,
+        ContextPresence::ListingIncluded
+    );
+    let loaded = &report.categories[3].entries[0];
+    assert_eq!(
+        loaded.source,
+        ContextSource::McpServer {
+            name: "files".into()
+        }
+    );
+    assert_eq!(loaded.tokens, Some(20));
+    assert_eq!(loaded.entries.len(), 2);
+    let deferred = &report.categories[4];
+    assert_eq!(deferred.kind, ContextCategoryKind::Deferred);
+    assert_eq!(
+        deferred.entries[0].entries[0].presence,
+        ContextPresence::Deferred
+    );
+    assert_eq!(context_queries(&launcher), 1);
+    assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await?;
+    Ok(())
 }
 
 /// Startup discovery runs once, and callbacks must name a prompt in the active turn.

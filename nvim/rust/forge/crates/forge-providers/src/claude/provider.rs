@@ -2963,6 +2963,22 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         Ok(())
     }
 
+    async fn context_breakdown(
+        &self,
+        context: OperationContext,
+        binding: &forge_provider_api::BindingId,
+    ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        let session = self.binding(binding, OPERATION)?;
+        session.state.ensure_admission(OPERATION)?;
+        session
+            .conversation
+            .inspect_context(&context)
+            .await
+            .map(Some)
+    }
+
     async fn usage_read(
         &self,
         context: OperationContext,

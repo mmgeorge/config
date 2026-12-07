@@ -575,6 +575,13 @@ Repository generation prepares one spare through this same lifecycle. A worker o
 Native attachment encoders and resource-profile recipes live in `forge-providers`. Harness resolves retained objects into normalized file content and selects portable resources. `thread_configure` applies complete model, access, approval, and resource settings only to a settled binding. Private adapter replacement preserves the logical binding and event stream. Results include effective capabilities and an event watermark the owner consumes before dependent work. Fork requests carry the target owner, workspace, configuration, resources, and system instructions. `thread_fork` returns persisted history without opening the target, and the host opens that history separately.
 
 `mcp_list(Configured)` reads definitions without starting servers. The picker polls `Observed` on the exact live binding and Harness merges the reply into the configured rows, preserving selection and preparation errors. Copilot seeds its status map during selection verification and updates it from session events. Codex tracks startup events by native connection, thread and server alias. Claude awaits a fresh `mcp_status` control reply. A workspace without a live binding and a provider without a readiness signal report status unavailable. The host does not retain a second status snapshot. Expanding a connected row requests `Details` for that server separately, so a tool-list request cannot delay other rows' status reads.
+For `/context`, Claude maps `get_context_usage` into shared context sections.
+Copilot maps `session.metadata.getContextAttribution` into the same sections and
+can fall back to an independent `contextInfo` snapshot. Each snapshot carries
+its own window total and attribution. Codex and Antigravity use the latest
+normalized `Thread.ContextUsage` observation. The editor displays estimated
+catalog sizes without adding them to measured context usage.
+
 
 Capability inspection captures the validated owner and releases the published
 catalog snapshot before reading the bridge's live binding state. Resource

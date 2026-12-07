@@ -112,6 +112,11 @@ Wire version 65 adds `session.provider.usage.get`. The response carries the
 plan, account quotas and native session consumption that the selected binding
 reports. A successful null response means the binding has no usage reading.
 
+Wire version 66 adds `session.provider.context.get`. A snapshot request
+returns the session's window report and read evidence. A server request
+carries the snapshot's binding and MCP resource revision and returns tool
+names and any catalog size estimate for that server.
+
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
 ## Flow control

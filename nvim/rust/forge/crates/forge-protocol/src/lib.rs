@@ -14,7 +14,8 @@ pub mod outbound;
 pub mod snapshot;
 pub mod transfer;
 
-pub const WIRE_VERSION: u32 = 65;
+/// Wire version 66 includes the session provider context query.
+pub const WIRE_VERSION: u32 = 66;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

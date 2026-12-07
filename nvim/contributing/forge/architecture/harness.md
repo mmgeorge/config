@@ -1074,6 +1074,12 @@ moving its compaction record to the receiving exchange or session. Both
 foreground and idle dispatch preserve the observation's original owner.
 
 Provider usage normalizes into durable `ContextUsage`. `AutoCompaction` is a per-session policy with an enabled flag and a token threshold. It is off for ordinary sessions, and Background sessions enable it at 128,000 tokens. It runs after completed provider work and never estimates tokens from bytes. The threshold compares with `ContextUsage.used`, the latest request's context occupancy, not the summed input of every request in a turn, so a tool-using turn can report more input than the context holds without becoming due. `AutoCompaction::validate` rejects a threshold at or above the reported capacity, and `compaction_threshold.lua` offers only presets below that capacity so cycling past the smallest preset cannot wrap to an invalid one.
+The `/context` request reads outside prompt admission. The coordinator takes a
+committed history snapshot for window usage and read evidence, then releases the
+history handle before querying the exact live provider binding. MCP expansion
+carries that binding and the applied resource revision. A reply from a retired
+binding or superseded selection cannot add catalog details to the open panel.
+
 
 Indexed automatic compaction seeks the newest started turn in the latest local
 exchange. It checks current compaction metadata in that exchange and records

@@ -19,6 +19,10 @@ use super::wire::control::{
 use super::wire::stdin::UserInput;
 use super::wire::stdout::{ResultFrame, StdoutFrame};
 use async_trait::async_trait;
+use forge_provider_api::context::{
+    ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
+    ContextSection, ContextSource, ContextUsage,
+};
 use forge_provider_api::usage::{
     AdditionalUsage, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageGroup, UsageStatus,
     UsageWindow,
@@ -28,7 +32,8 @@ use forge_provider_api::{
     ProviderOperation, ProviderPhase,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -617,9 +622,28 @@ impl ClaudeConversation {
         cancellation: &CancellationToken,
     ) -> Option<forge_provider_api::context::ContextUsage> {
         let usage = self.context_accounting(cancellation).await?;
-        let used = usage["totalTokens"].as_u64()?;
-        let size = usage["maxTokens"].as_u64()?;
-        forge_provider_api::context::ContextUsage::reported(used, size)
+        context_window(&usage)
+    }
+
+    /// Read context accounting on the bound process without submitting a user message.
+    pub(super) async fn inspect_context(
+        &self,
+        context: &forge_provider_api::OperationContext,
+    ) -> Result<forge_provider_api::context::ContextBreakdown, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        tokio::select! {
+            biased;
+            interruption = context.interrupted() => Err(interruption.failure(
+                OPERATION,
+                ProviderPhase::Observation,
+                FailureDisposition::Unchanged,
+            )),
+            result = async {
+                let reply = self.request(OPERATION, OutboundControl::GetContextUsage {}).await?;
+                decode_context_breakdown(reply, &self.workspace().await)
+            } => result,
+        }
     }
 
     /// Return the native session's instruction-path base directory.
@@ -977,6 +1001,242 @@ pub(crate) async fn fork_session(
         unstarted.fork(target_id, fork_point);
     }
     Ok(())
+}
+
+fn context_window(reply: &Value) -> Option<ContextUsage> {
+    ContextUsage::reported(reply["totalTokens"].as_u64()?, reply["maxTokens"].as_u64()?)
+}
+
+fn decode_context_breakdown(
+    reply: Value,
+    workspace: &str,
+) -> Result<forge_provider_api::context::ContextBreakdown, ProviderError> {
+    let usage = context_window(&reply)
+        .ok_or_else(|| failure(ProviderOperation::Inspect, ProviderFailureKind::Protocol))?;
+    let categories = context_rows(&reply["categories"])
+        .filter_map(|row| {
+            let label = row["name"].as_str()?;
+            let key = row["id"].as_str().unwrap_or(label);
+            let section = match key {
+                "messages" | "Messages" => ContextSection::Conversation,
+                "system_prompt" | "System prompt" => ContextSection::SystemPrompt,
+                "memory_files" | "Memory files" => ContextSection::CustomInstructions,
+                "system_tools"
+                | "system_tools_deferred"
+                | "System tools"
+                | "Deferred system tools"
+                | "System tools (deferred)" => ContextSection::SystemTools,
+                "mcp_tools"
+                | "mcp_tools_deferred"
+                | "MCP tools"
+                | "Deferred MCP tools"
+                | "MCP tools (deferred)" => ContextSection::McpTools,
+                "mcp_instructions" | "MCP instructions" => ContextSection::System,
+                "skills" | "Skills" => ContextSection::Skills,
+                _ => ContextSection::Other,
+            };
+            let kind = match row["kind"].as_str() {
+                Some("deferred") => ContextCategoryKind::Deferred,
+                Some("buffer") => ContextCategoryKind::Reserved,
+                Some("free") => ContextCategoryKind::Free,
+                Some("used") => ContextCategoryKind::Used,
+                _ if row["isDeferred"] == true
+                    || key.ends_with("_deferred")
+                    || key.ends_with(" (deferred)")
+                    || key.starts_with("Deferred ") =>
+                {
+                    ContextCategoryKind::Deferred
+                }
+                _ => match key {
+                    "autocompact_buffer" | "compact_buffer" | "Autocompact buffer"
+                    | "Compact buffer" => ContextCategoryKind::Reserved,
+                    "free_space" | "Free space" => ContextCategoryKind::Free,
+                    "custom_agents" | "Custom agents" => ContextCategoryKind::Used,
+                    _ if section != ContextSection::Other => ContextCategoryKind::Used,
+                    _ => ContextCategoryKind::Unknown,
+                },
+            };
+            Some(ContextCategory {
+                section,
+                label: label.to_owned(),
+                kind,
+                tokens: row["tokens"].as_u64()?,
+                entries: claude_category_entries(key, kind, &reply, workspace),
+            })
+        })
+        .collect();
+    Ok(ContextBreakdown { usage, categories })
+}
+
+fn context_rows(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn claude_category_entries(
+    key: &str,
+    kind: ContextCategoryKind,
+    reply: &Value,
+    workspace: &str,
+) -> Vec<ContextEntry> {
+    use ContextPresence::{Attributed, Deferred, ListingIncluded, Loaded};
+    use ContextSource::{Instruction, Other, Skill};
+
+    let (rows, label_key, source, presence) = match key {
+        "system_prompt" | "System prompt" => {
+            (&reply["systemPromptSections"], "name", Other, Attributed)
+        }
+        "memory_files" | "Memory files" => (&reply["memoryFiles"], "path", Instruction, Loaded),
+        "system_tools_deferred" | "Deferred system tools" | "System tools (deferred)" => {
+            (&reply["deferredBuiltinTools"], "name", Other, Deferred)
+        }
+        "system_tools" | "System tools" => (&reply["systemTools"], "name", Other, Loaded),
+        "mcp_tools"
+        | "mcp_tools_deferred"
+        | "MCP tools"
+        | "Deferred MCP tools"
+        | "MCP tools (deferred)" => {
+            return claude_mcp_tool_entries(
+                &reply["mcpTools"],
+                kind == ContextCategoryKind::Deferred,
+            );
+        }
+        "mcp_instructions" | "MCP instructions" => {
+            (&reply["mcpInstructions"], "serverName", Other, Attributed)
+        }
+        "custom_agents" | "Custom agents" => (&reply["agents"], "agentType", Other, Attributed),
+        "skills" | "Skills" => (
+            &reply["skills"]["skillFrontmatter"],
+            "name",
+            Skill,
+            ListingIncluded,
+        ),
+        "messages" | "Messages" => return claude_message_entries(&reply["messageBreakdown"]),
+        _ => return Vec::new(),
+    };
+    context_rows(rows)
+        .filter_map(|row| {
+            let name = row[label_key].as_str()?;
+            let path = row["path"].as_str().map(|path| {
+                Path::new(workspace)
+                    .join(path)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let label = if source == Instruction {
+                Path::new(name)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(name)
+            } else {
+                name
+            };
+            let presence = if presence == Deferred && row["isLoaded"] == true {
+                Loaded
+            } else {
+                presence
+            };
+            let source = if label_key == "serverName" {
+                ContextSource::McpServer {
+                    name: name.to_owned(),
+                }
+            } else {
+                source.clone()
+            };
+            Some(ContextEntry {
+                source,
+                label: label.to_owned(),
+                path,
+                tokens: row["tokens"].as_u64(),
+                presence,
+                entries: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+fn claude_mcp_tool_entries(tools: &Value, deferred: bool) -> Vec<ContextEntry> {
+    let mut servers: BTreeMap<&str, Vec<ContextEntry>> = BTreeMap::new();
+    for tool in context_rows(tools) {
+        let (Some(server), Some(name)) = (tool["serverName"].as_str(), tool["name"].as_str())
+        else {
+            continue;
+        };
+        let presence = match tool["isLoaded"].as_bool() {
+            Some(true) => ContextPresence::Loaded,
+            Some(false) => ContextPresence::Deferred,
+            None => ContextPresence::Unknown,
+        };
+        if deferred != (presence == ContextPresence::Deferred) {
+            continue;
+        }
+        let name = name
+            .strip_prefix("mcp__")
+            .and_then(|name| name.strip_prefix(server))
+            .and_then(|name| name.strip_prefix("__"))
+            .unwrap_or(name);
+        servers.entry(server).or_default().push(ContextEntry {
+            source: ContextSource::McpTool {
+                server: server.to_owned(),
+                name: name.to_owned(),
+            },
+            label: name.to_owned(),
+            path: None,
+            tokens: tool["tokens"].as_u64(),
+            presence,
+            entries: Vec::new(),
+        });
+    }
+    servers
+        .into_iter()
+        .map(|(server, entries)| {
+            let tokens = entries.iter().try_fold(0u64, |total, entry| {
+                if entry.presence == ContextPresence::Unknown {
+                    return None;
+                }
+                total.checked_add(entry.tokens?)
+            });
+            ContextEntry {
+                source: ContextSource::McpServer {
+                    name: server.to_owned(),
+                },
+                label: server.to_owned(),
+                path: None,
+                tokens,
+                presence: if deferred {
+                    ContextPresence::Deferred
+                } else if tokens.is_some() {
+                    ContextPresence::Attributed
+                } else {
+                    ContextPresence::Unknown
+                },
+                entries,
+            }
+        })
+        .collect()
+}
+
+fn claude_message_entries(breakdown: &Value) -> Vec<ContextEntry> {
+    [
+        ("userMessageTokens", "User messages"),
+        ("assistantMessageTokens", "Assistant messages"),
+        ("toolCallTokens", "Tool calls"),
+        ("toolResultTokens", "Tool results"),
+        ("attachmentTokens", "Attachments"),
+        ("redirectedContextTokens", "Redirected context"),
+        ("unattributedTokens", "Unattributed"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        Some(ContextEntry {
+            source: ContextSource::Other,
+            label: label.to_owned(),
+            path: None,
+            tokens: Some(breakdown[key].as_u64()?),
+            presence: ContextPresence::Attributed,
+            entries: Vec::new(),
+        })
+    })
+    .collect()
 }
 
 /// Wait until the CLI reports that a command reached a delivery state.

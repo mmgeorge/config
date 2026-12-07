@@ -1,13 +1,21 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
+use forge_provider_api::InstructionRead;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     exchange::{Exchange, ExchangeNode, ExchangeState, ToolClock},
     provider::TurnAddress,
+    session::{ContextRead, ContextReadKind},
+    skill::SkillRead,
     storage::{CommittedReadRows, ReadEvidence, RetainedRead, SqliteStore},
 };
 
-use super::super::turn::{TurnOwner, addressed_owner, presentation_id};
+use super::super::{
+    lineage,
+    turn::{TurnOwner, addressed_owner, presentation_id},
+};
 use super::{ExchangeOwner, runtime, source};
 
 pub(in crate::storage::event_store) struct SourceRow {
@@ -19,6 +27,87 @@ pub(in crate::storage::event_store) struct SourceRow {
 }
 
 impl SqliteStore {
+    /// Inspect the latest committed read of each source kind and path in a session's visible history.
+    ///
+    /// Use a caller-owned read snapshot to keep lineage, openings, and reads consistent.
+    pub(crate) fn context_reads(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::session::ContextRead>> {
+        let connection = &self.connection;
+        if !self.uses_event_history() {
+            return crate::storage::history_order::context_reads(connection, session_id);
+        }
+        let ranges = lineage::visible_ranges(connection, session_id)?;
+        let mut openings = connection.prepare_cached(
+            "SELECT opened.exchange_id, json_extract(opened.details, '$.ordinal')
+             FROM session_event AS opened
+             WHERE opened.session_id = ?1 AND opened.kind = 'exchange_opened'
+               AND opened.event_id <= ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM session_event AS retired
+                   WHERE retired.exchange_id = opened.exchange_id AND retired.event_id <= ?2
+                     AND retired.kind IN ('exchange_rolled_back', 'exchange_retracted')
+               )",
+        )?;
+        let mut native_turn = connection.prepare_cached(
+            "SELECT json_extract(details, '$.native_turn_id') FROM session_event
+             WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
+               AND kind = 'turn_resolved' AND event_id <= ?4",
+        )?;
+        let mut latest = BTreeMap::<_, (i64, ContextRead)>::new();
+        for range in ranges {
+            let cutoff = range.through_event_id;
+            let rows = openings.query_map(params![range.session_id, cutoff], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for opening in rows {
+                let (exchange_id, exchange_ordinal) = opening?;
+                let exchange_ordinal = u64::try_from(exchange_ordinal)?;
+                let owner = ExchangeOwner {
+                    session_id: &range.session_id,
+                    exchange_id: &exchange_id,
+                };
+                for row in visible_rows(connection, owner, cutoff)? {
+                    let (kind, label, path) = row.context_source()?;
+                    let key = (kind, path.clone());
+                    if latest
+                        .get(&key)
+                        .is_some_and(|(position, _)| *position > row.position)
+                    {
+                        continue;
+                    }
+                    let turn_id = native_turn
+                        .query_row(
+                            params![
+                                owner.session_id,
+                                owner.exchange_id,
+                                row.local_turn_id,
+                                cutoff
+                            ],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(row.local_turn_id);
+                    latest.insert(
+                        key,
+                        (
+                            row.position,
+                            ContextRead {
+                                kind,
+                                label,
+                                path,
+                                exchange_ordinal,
+                                turn_id,
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(latest.into_values().map(|(_, read)| read).collect())
+    }
+
     /// Append late reads to their addressed turn even after it leaves the current timeline.
     pub(in crate::storage) fn save_event_retained_read_rows(
         &mut self,
@@ -198,6 +287,20 @@ pub(in crate::storage::event_store) fn visible_rows(
 }
 
 impl SourceRow {
+    fn context_source(&self) -> Result<(ContextReadKind, String, String)> {
+        match self.kind.as_str() {
+            "instruction_read" => {
+                let read: InstructionRead = crate::codec::from_str(&self.details)?;
+                Ok((ContextReadKind::Instruction, read.file_name, read.path))
+            }
+            "skill_read" => {
+                let read: SkillRead = crate::codec::from_str(&self.details)?;
+                Ok((ContextReadKind::Skill, read.name, read.path))
+            }
+            _ => anyhow::bail!("unexpected read introduction kind {}", self.kind),
+        }
+    }
+
     pub(in crate::storage::event_store) fn restore(self, exchange: &mut Exchange) -> Result<()> {
         let turn_id = exchange
             .turn
@@ -221,5 +324,180 @@ impl SourceRow {
         );
         exchange.append_content_node(node);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_provider_api::{TurnId, turn::TurnOutcome};
+
+    use crate::{
+        exchange::{ExchangeOutcome, HistoryDisposition},
+        session::SessionStore,
+        storage::test::{event_history, session},
+    };
+
+    use super::super::super::turn::{TurnFinish, TurnTiming};
+    use super::super::{Opening, OpeningInput, OpeningText};
+    use super::*;
+
+    #[test]
+    fn context_inspection_reads_only_visible_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = event_history(root.path())?;
+        store.save_session(&session("source", "/workspace"))?;
+        store.save_session(&session("fork", "/workspace"))?;
+        let transaction = store.connection.transaction()?;
+        let path = "/workspace/shared.md";
+        let earlier = open_turn(&transaction, "earlier", "local-earlier", 1)?;
+        instruction(&transaction, earlier, path, "earlier")?;
+        let selected = open_turn(&transaction, "selected", "local-selected", 2)?;
+        instruction(&transaction, selected, path, "at cutoff")?;
+        append(
+            &transaction,
+            selected,
+            &ExchangeNode::skill_read(
+                "selected:turn:1",
+                SkillRead {
+                    resource_id: "shared".into(),
+                    name: "Shared skill".into(),
+                    path: path.into(),
+                    tool_id: "skill-tool".into(),
+                },
+            ),
+            4,
+        )?;
+        let cutoff = selected.finish(
+            &transaction,
+            5,
+            &TurnFinish {
+                outcome: TurnOutcome::Interrupted,
+                checkpoint_id: None,
+                observed_duration_ms: None,
+                reported_duration_ms: None,
+                cause: None,
+            },
+        )?;
+        transaction.execute(
+            "UPDATE session SET parent_id = 'source', fork_event_id = ?1 WHERE id = 'fork'",
+            [cutoff],
+        )?;
+        let later = open_turn(&transaction, "later", "local-later", 3)?;
+        instruction(&transaction, later, path, "after cutoff")?;
+        let rolled_back = open_turn(&transaction, "rolled-back", "local-rolled-back", 4)?;
+        instruction(
+            &transaction,
+            rolled_back,
+            "/workspace/rolled-back.md",
+            "rolled back",
+        )?;
+        let owner = ExchangeOwner {
+            session_id: "source",
+            exchange_id: "rolled-back",
+        };
+        owner.close(
+            &transaction,
+            5,
+            ExchangeOutcome::Interrupted,
+            None,
+            Default::default(),
+        )?;
+        owner.record_rollback(&transaction, 6, HistoryDisposition::RolledBack)?;
+        let retracted = open_turn(&transaction, "retracted", "local-retracted", 5)?;
+        instruction(
+            &transaction,
+            retracted,
+            "/workspace/retracted.md",
+            "retracted",
+        )?;
+        transaction.execute(
+            "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
+             VALUES ('source', 'retracted', 'exchange_retracted', 5)",
+            [],
+        )?;
+        transaction.commit()?;
+
+        for (session, label, exchange_ordinal, turn_id) in [
+            ("source", "after cutoff", 3, "later"),
+            ("fork", "at cutoff", 2, "selected"),
+        ] {
+            let reads = store.context_reads(session)?;
+            let [instruction, skill] = reads.as_slice() else {
+                panic!("expected one read per kind from {session}, got {reads:?}");
+            };
+            assert_eq!(instruction.kind, ContextReadKind::Instruction);
+            assert_eq!(instruction.path, path);
+            assert_eq!(instruction.label, label);
+            assert_eq!(instruction.exchange_ordinal, exchange_ordinal);
+            assert_eq!(instruction.turn_id, turn_id);
+            assert_eq!(skill.kind, ContextReadKind::Skill);
+            assert_eq!(skill.path, path);
+            assert_eq!(skill.label, "Shared skill");
+            assert_eq!(skill.exchange_ordinal, 2);
+            assert_eq!(skill.turn_id, "selected");
+        }
+        Ok(())
+    }
+
+    fn open_turn<'owner>(
+        connection: &Connection,
+        exchange_id: &'owner str,
+        local_turn_id: &'owner str,
+        ordinal: u64,
+    ) -> Result<TurnOwner<'owner>> {
+        let owner = ExchangeOwner {
+            session_id: "source",
+            exchange_id,
+        };
+        owner.open_with_prompt(
+            connection,
+            1,
+            &Opening {
+                ordinal,
+                state: ExchangeState::Running,
+                prompt_id: None,
+                approval_mode: None,
+                access_label: None,
+                input: OpeningInput::UserText,
+            },
+            Some(OpeningText::Dispatched("Read the source")),
+        )?;
+        let turn = TurnOwner {
+            session_id: owner.session_id,
+            exchange_id,
+            turn_id: local_turn_id,
+        };
+        turn.request(connection, 2)?;
+        turn.resolve(connection, 3, &TurnId::new(exchange_id)?)?;
+        turn.observe_timing(
+            connection,
+            3,
+            TurnTiming {
+                native_started_at_ms: Some(3),
+                observed_duration_ms: None,
+                access_label: None,
+            },
+        )?;
+        Ok(turn)
+    }
+
+    fn instruction(
+        connection: &Connection,
+        turn: TurnOwner<'_>,
+        path: &str,
+        label: &str,
+    ) -> Result<()> {
+        append(
+            connection,
+            turn,
+            &ExchangeNode::instruction_read(
+                &presentation_id(connection, turn)?,
+                InstructionRead {
+                    path: path.into(),
+                    file_name: label.into(),
+                },
+            ),
+            4,
+        )
     }
 }

@@ -25,3 +25,124 @@ impl ContextUsage {
         })
     }
 }
+
+/// Context measurements produced together by one provider inspection.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    /// Window usage and capacity that apply to all the categories in this report.
+    pub usage: ContextUsage,
+    /// Provider-measured categories assigned to the shared context panel sections.
+    pub categories: Vec<ContextCategory>,
+}
+
+/// A category of context accounting and any provider-measured members.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContextCategory {
+    /// Fixed section that owns the category in the shared report.
+    pub section: ContextSection,
+    /// Display label for this category or named subcategory.
+    pub label: String,
+    /// Whether the measured tokens occupy the window.
+    pub kind: ContextCategoryKind,
+    /// Provider-reported token count for this category.
+    pub tokens: u64,
+    /// Itemized measurements underneath this category.
+    pub entries: Vec<ContextEntry>,
+}
+
+/// Assign a provider measurement to a shared section without relying on its display text.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSection {
+    /// Authored messages, model responses, and tool activity in conversation history.
+    Conversation,
+    /// System prompt, custom instructions, and other known system contributions.
+    System,
+    /// Base system prompt inside the System section.
+    SystemPrompt,
+    /// Project and user instructions inside the System section.
+    CustomInstructions,
+    /// Built-in and MCP tool definitions.
+    ToolDefinitions,
+    /// Non-MCP tool definitions inside the Tool definitions section.
+    SystemTools,
+    /// MCP tool definition counts and reported tools inside Tool definitions.
+    McpTools,
+    /// Skill listings and source-level skill attribution.
+    Skills,
+    /// Additional provider categories outside the common sections.
+    Other,
+}
+
+/// How the provider classifies a context category's tokens.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextCategoryKind {
+    /// The provider counts these tokens as used.
+    Used,
+    /// The provider defers these tokens until needed.
+    Deferred,
+    /// The provider reserves these tokens for compaction or other overhead.
+    Reserved,
+    /// The provider reports this capacity as free.
+    Free,
+    /// The runtime did not identify whether the count occupies the window.
+    Unknown,
+}
+
+/// A provider-reported contribution to a context category.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContextEntry {
+    /// Source identity used to join catalog and trace evidence.
+    pub source: ContextSource,
+    /// File, skill, agent, server, or tool name for display.
+    pub label: String,
+    /// Source path when the provider supplies one.
+    pub path: Option<String>,
+    /// Provider-reported token count, when available.
+    pub tokens: Option<u64>,
+    /// How the provider describes the entry's presence in context.
+    pub presence: ContextPresence,
+    /// Native attribution members in their parent-child relationship.
+    pub entries: Vec<ContextEntry>,
+}
+
+/// Identify the source of a measurement independently of its display label.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextSource {
+    /// A loaded instruction file, matched by its full source path.
+    Instruction,
+    /// A skill listing or attributed skill, matched by path or unique identity.
+    Skill,
+    /// The MCP server that owns an attribution or catalog row.
+    McpServer {
+        /// Name in the binding's MCP catalog.
+        name: String,
+    },
+    /// A particular MCP tool definition.
+    McpTool {
+        /// Name of the owning MCP server.
+        server: String,
+        /// Name of the tool within that server.
+        name: String,
+    },
+    /// A provider detail whose identity has no cross-provider mapping.
+    Other,
+}
+
+/// Evidence the provider supplies about an entry's presence.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPresence {
+    /// The provider attributes an occupied-window count to this source.
+    Attributed,
+    /// The provider reports this file or tool definition as loaded.
+    Loaded,
+    /// The provider reports a tool definition as deferred.
+    Deferred,
+    /// The provider reports a skill's listing entry as included.
+    ListingIncluded,
+    /// The report contains a measurement without establishing inclusion.
+    Unknown,
+}

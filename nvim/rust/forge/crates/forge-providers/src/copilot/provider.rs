@@ -2120,6 +2120,18 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         .await
     }
 
+    async fn context_breakdown(
+        &self,
+        context: OperationContext,
+        binding: &forge_provider_api::BindingId,
+    ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
+        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
+        context.check_admission(OPERATION)?;
+        let state = self.binding(binding, OPERATION).await?;
+        let session = state.session.read().await.clone();
+        session.inspect_context(&context).await
+    }
+
     async fn usage_read(
         &self,
         context: OperationContext,
@@ -5292,6 +5304,7 @@ mod callback_tests {
 #[cfg(test)]
 mod retained_recovery_tests {
     use super::*;
+    use anyhow::Result;
     use forge_provider_api::ProviderEvent;
     use forge_provider_api::provider::Provider;
     use sha2::Digest;
@@ -5798,6 +5811,111 @@ mod retained_recovery_tests {
         /// reports the abort and then runs the turn anyway, as Copilot does; an abort after the
         /// start ends the running turn as aborted.
         DeferredStart(Arc<std::sync::atomic::AtomicBool>),
+    }
+
+    /// Read the bound SDK session's attribution and use a complete fallback on older runtimes.
+    #[tokio::test]
+    async fn context_inspection_reads_copilot_attribution() -> Result<()> {
+        use forge_provider_api::context::{ContextPresence, ContextSection, ContextSource};
+
+        let (provider, opened, _root, peer) = opened_helper_fixture(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            AbortAcknowledgement::Success,
+            None,
+            HelperBehavior::CompleteTurn,
+        )
+        .await;
+        let binding = &opened.binding.id;
+        let report = provider
+            .context_breakdown(context("context-rich"), binding)
+            .await?
+            .expect("rich report");
+        assert_eq!((report.usage.used, report.usage.size), (174, 1000));
+        let category = |section| {
+            report
+                .categories
+                .iter()
+                .find(|category| category.section == section)
+                .unwrap()
+        };
+        assert_eq!(category(ContextSection::CustomInstructions).tokens, 14);
+        assert_eq!(category(ContextSection::SystemTools).tokens, 9);
+        let skills = category(ContextSection::Skills);
+        assert_eq!(skills.entries[0].source, ContextSource::Skill);
+        assert_eq!(skills.entries[0].presence, ContextPresence::Attributed);
+        let server = &category(ContextSection::McpTools).entries[0];
+        assert_eq!(
+            server.source,
+            ContextSource::McpServer {
+                name: "files".into()
+            }
+        );
+        let rollup = report
+            .categories
+            .iter()
+            .find(|category| category.label == "Native attribution")
+            .unwrap();
+        assert_eq!(rollup.entries[0].label, "Tools plugin");
+        assert_eq!(rollup.entries[0].entries[0].label, "Search");
+        assert_eq!(rollup.entries[0].entries[0].entries[0].tokens, Some(3));
+
+        for id in ["context-null", "context-unsupported"] {
+            let report = provider
+                .context_breakdown(context(id), binding)
+                .await?
+                .expect("aggregate report");
+            assert_eq!((report.usage.used, report.usage.size), (92, 800));
+            assert_eq!(report.categories[0].tokens, 42);
+            assert_eq!(report.categories[2].tokens, 19);
+            assert_eq!(report.categories[3].tokens, 6);
+            assert!(
+                report
+                    .categories
+                    .iter()
+                    .all(|category| category.entries.is_empty())
+            );
+        }
+        let requests = peer.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["method"] != "session.send")
+        );
+        let metadata: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request["method"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("session.metadata.")
+            })
+            .collect();
+        assert_eq!(
+            metadata
+                .iter()
+                .map(|request| request["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "session.metadata.getContextAttribution",
+                "session.metadata.getContextAttribution",
+                "session.metadata.contextInfo",
+                "session.metadata.getContextAttribution",
+                "session.metadata.contextInfo",
+            ]
+        );
+        let native = opened
+            .binding
+            .provider_session_id
+            .as_ref()
+            .expect("native session");
+        assert!(
+            metadata
+                .iter()
+                .all(|request| request["params"]["sessionId"] == native.as_str())
+        );
+        provider.shutdown(context("context-shutdown")).await?;
+        Ok(())
     }
 
     /// Both attempts translate the selected native event to the same exclusive successor.
@@ -6428,6 +6546,7 @@ mod retained_recovery_tests {
             .replace('\\', "/");
         let mut send_count = 0_usize;
         let mut compaction_count = 0_usize;
+        let mut context_query_count = 0_usize;
         let spill_directory = matches!(helper_behavior, HelperBehavior::CreatedFileWithSpill)
             .then(|| super::super::file_change::SpillDirectory::new().unwrap());
         let spill_path = spill_directory.as_ref().map(|directory| {
@@ -6446,6 +6565,40 @@ mod retained_recovery_tests {
                 "session.skills.list" => json!({"skills":[]}),
                 // A binding's first turn reads its instruction sources once.
                 "session.instructions.getSources" => json!({"sources":[]}),
+                "session.metadata.getContextAttribution" => {
+                    context_query_count += 1;
+                    match context_query_count {
+                        1 => json!({"contextAttribution": {
+                            "totalTokens":174,"limit":1000,"promptTokenLimit":950,
+                            "bufferTokens":50,"compactionThreshold":850,
+                            "modelId":"auto","modelSource":"selected","compactions":{"count":0},
+                            "categories":{"messages":120,"systemPrompt":21,"customInstructions":14,
+                                "systemTools":9,"mcpTools":10,"freeSpace":776,"buffer":50},
+                            "entries":[
+                                {"id":"skill:review","kind":"skill","label":"Review","tokens":8},
+                                {"id":"mcpServer:files","kind":"mcpServer","label":"Files","tokens":4},
+                                {"id":"plugin:tools","kind":"plugin","label":"Tools plugin","tokens":6},
+                                {"id":"mcpServer:search","kind":"mcpServer","label":"Search","tokens":6,"parentId":"plugin:tools"},
+                                {"id":"mcpTool:search:find","kind":"mcpTool","label":"Find","tokens":3,"parentId":"mcpServer:search"}
+                            ]
+                        }}),
+                        2 => json!({"contextAttribution":null}),
+                        _ => {
+                            return vec![json!({"jsonrpc":"2.0","id":request["id"],
+                            "error":{"code":-32601,"message":"Method not found"}})];
+                        }
+                    }
+                }
+                "session.metadata.contextInfo" => {
+                    assert_eq!(request["params"]["promptTokenLimit"], 0);
+                    assert_eq!(request["params"]["outputTokenLimit"], 0);
+                    json!({"contextInfo":{
+                        "totalTokens":92,"limit":800,"promptTokenLimit":750,
+                        "bufferTokens":50,"compactionThreshold":700,"modelName":"auto",
+                        "conversationTokens":42,"systemTokens":25,
+                        "toolDefinitionsTokens":25,"mcpToolsTokens":6
+                    }})
+                }
                 "session.create" | "session.resume" => {
                     if request["params"]["availableTools"]
                         .as_array()

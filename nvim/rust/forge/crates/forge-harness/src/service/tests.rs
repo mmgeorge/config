@@ -760,6 +760,376 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
     service.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
+/// Inspect one session independently of a running mock provider turn.
+#[tokio::test]
+async fn context_inspection_reports_fallback_without_submitting_input() -> Result<()> {
+    use crate::input::{InputAction, InputDraft, InputIntent, InputMessage, InputOperation};
+    use crate::provider::test_support::{
+        EventFixtureProvider, host_fixture_provider, native_result,
+    };
+    use crate::storage::HistoryReader;
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+
+    let fixture = tempfile::tempdir()?;
+    let service = service();
+    service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    service
+        .dispatch(
+            Some(session_id.clone()),
+            Request {
+                id: 2,
+                method: "session.new".into(),
+                params: json!({}),
+            },
+            &sink,
+        )
+        .await?;
+    let opened = response_for(&mut output, 2).await?;
+    let other_session = opened["result"]["session"]["id"]
+        .as_str()
+        .context("second session ID missing")?;
+    let snapshot = |id, session_id: &str| {
+        service.dispatch(
+            Some(session_id.to_owned()),
+            Request {
+                id,
+                method: "session.provider.context.get".into(),
+                params: json!({"kind":"snapshot"}),
+            },
+            &sink,
+        )
+    };
+    snapshot(3, &session_id).await?;
+    let missing = response_for(&mut output, 3).await?;
+    assert_eq!(missing["result"].get("last_usage"), Some(&Value::Null));
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let descriptor = forge_providers::registry::descriptor(
+        &forge_providers::registry::nonselectable_id().context("mock provider ID missing")?,
+    )?;
+    let native = EventFixtureProvider::new(descriptor, {
+        let release = release.clone();
+        move |request, sink, start, _| {
+            let release = release.clone();
+            async move {
+                start.observed(1).await?;
+                sink.send_wait(forge_provider_api::AdapterActivity::Thread {
+                    thread_id: request.thread_id.clone(),
+                    event: forge_provider_api::ThreadEvent::ContextUsage(
+                        forge_provider_api::context::ContextUsage::reported(40_000, 200_000)
+                            .expect("fixture context window has capacity"),
+                    ),
+                })
+                .await?;
+                sink.send_wait(forge_provider_api::AdapterActivity::Turn {
+                    thread_id: request.thread_id.clone(),
+                    turn_id: request.turn_id.clone(),
+                    event: forge_provider_api::event::TurnMetadataEvent::InstructionRead(
+                        forge_provider_api::InstructionRead {
+                            file_name: "AGENTS.md".into(),
+                            path: "/workspace/AGENTS.md".into(),
+                        },
+                    ),
+                })
+                .await?;
+                sink.send_wait(forge_provider_api::AdapterActivity::Turn {
+                    thread_id: request.thread_id.clone(),
+                    turn_id: request.turn_id.clone(),
+                    event: forge_provider_api::event::TurnMetadataEvent::ModelResolved(
+                        forge_provider_api::model::ResolvedModel {
+                            model_id: forge_provider_api::model::ModelId::new("fixture-model")
+                                .expect("fixture model ID is valid"),
+                            observed_at_ms: 2,
+                        },
+                    ),
+                })
+                .await?;
+                release.notified().await;
+                Ok(native_result(
+                    &request,
+                    TurnOutcome::Completed {
+                        stop_reason: TurnCompletionReason::Normal,
+                    },
+                ))
+            }
+        }
+    });
+    let provider = host_fixture_provider(
+        &controller.data_root,
+        controller.permission.clone(),
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
+    controller
+        .broker
+        .lock()
+        .await
+        .set_provider_for_test(provider);
+    controller.attach_input(&sink).await?;
+    controller.coordinator.submissions.apply(InputOperation {
+        id: "context-test-submit".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: "context-test-prompt".into(),
+                text: "Report usage and hold this turn".into(),
+                purpose: crate::input::InputPurpose::User,
+                intent: InputIntent::Auto,
+                attachments: vec![],
+                config: None,
+            })),
+        },
+    })?;
+
+    let history = HistoryReader::current(&controller.data_root)?;
+    let expected = crate::session::ContextUsage::reported(40_000, 200_000);
+    let scenario = tokio::time::timeout(Duration::from_secs(2), async {
+        let exchange = loop {
+            let session = history
+                .load_session(&session_id)?
+                .context("session missing")?;
+            if session.context_usage == expected && !history.context_reads(&session_id)?.is_empty()
+            {
+                break history
+                    .latest_exchange(&session_id)?
+                    .context("active exchange missing")?;
+            }
+            tokio::task::yield_now().await;
+        };
+        let broker = controller.broker.try_lock();
+        let input_count = controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .messages
+            .len();
+        snapshot(4, &session_id).await?;
+        let active = response_for(&mut output, 4).await?;
+        assert_eq!(active["result"]["session_id"], session_id);
+        assert_eq!(active["result"].get("breakdown"), Some(&Value::Null));
+        assert_eq!(active["result"]["reads"][0]["path"], "/workspace/AGENTS.md");
+        assert_eq!(
+            active["result"]["last_usage"],
+            serde_json::to_value(expected)?
+        );
+        snapshot(5, other_session).await?;
+        let other = response_for(&mut output, 5).await?;
+        assert_eq!(other["result"]["session_id"], other_session);
+        assert_eq!(other["result"].get("last_usage"), Some(&Value::Null));
+        assert_eq!(other["result"]["reads"], json!([]));
+        let after = history
+            .latest_exchange(&session_id)?
+            .context("active exchange missing")?;
+        assert_eq!(after.id, exchange.id);
+        assert!(!after.is_finished());
+        assert_eq!(
+            controller
+                .coordinator
+                .submissions
+                .snapshot()?
+                .messages
+                .len(),
+            input_count
+        );
+        drop(broker);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    release.notify_one();
+    scenario.context("context inspection did not complete while the turn was held")??;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        owner_transition::settle_exchanges(&controller, &session_id, 1),
+    )
+    .await
+    .context("context fixture turn did not settle after release")??;
+    service.shutdown(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+/// Reject server catalog details addressed to a different or retired binding.
+#[tokio::test]
+async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<()> {
+    use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider};
+    use forge_provider_api::catalog::{
+        McpDefinition, McpQuery, McpStatus, McpToolDefinition, McpTransportKind,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let fixture = tempfile::tempdir()?;
+    let rulesync = fixture.path().join(".rulesync");
+    std::fs::create_dir(&rulesync)?;
+    std::fs::write(
+        rulesync.join("mcp.json"),
+        r#"{"mcpServers":{"fixture-server":{"type":"http","url":"http://localhost/mcp"}}}"#,
+    )?;
+    let service = service();
+    service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let detail_count = Arc::new(AtomicUsize::new(0));
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let fixture_id =
+        forge_providers::registry::nonselectable_id().context("mock provider id missing")?;
+    let descriptor = forge_providers::registry::descriptor(&fixture_id)?;
+    let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
+        panic!("context inspection must not start a turn")
+    })
+    .with_mcp_answer({
+        let detail_count = detail_count.clone();
+        let reading = reading.clone();
+        let answer = answer.clone();
+        move |query| {
+            let detail_count = detail_count.clone();
+            let reading = reading.clone();
+            let answer = answer.clone();
+            async move {
+                let detail = if let McpQuery::Details { name, .. } = query {
+                    assert_eq!(name, "fixture-server");
+                    let index = detail_count.fetch_add(1, Ordering::AcqRel);
+                    if index == 2 {
+                        reading.notify_one();
+                        answer.notified().await;
+                    }
+                    Some(index)
+                } else {
+                    None
+                };
+                Ok(vec![McpDefinition {
+                    resource_id: None,
+                    scope: None,
+                    source_path: None,
+                    name: "fixture-server".into(),
+                    transport: McpTransportKind::Http,
+                    enabled: true,
+                    status: McpStatus::Connected,
+                    status_detail: None,
+                    token_count: detail.map(|_| 7000),
+                    token_estimated: detail == Some(0),
+                    tools: detail
+                        .map(|_| {
+                            vec![McpToolDefinition {
+                                name: "search".into(),
+                                description: None,
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    tool_error: None,
+                }])
+            }
+        }
+    });
+    let provider = host_fixture_provider(
+        &controller.data_root,
+        controller.permission.clone(),
+        controller.trace.clone(),
+        native,
+    );
+    *controller.provider.write().unwrap() = provider.clone();
+    controller
+        .broker
+        .lock()
+        .await
+        .set_provider_for_test(provider.clone());
+    let request = controller.broker.lock().await.provider_request(
+        crate::provider::ProviderInput::from_user_text(""),
+        crate::provider::PromptMode::Chat,
+    )?;
+    assert!(provider.thread_open(request).await?.is_some());
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let query = |id, params| {
+        service.dispatch(
+            Some(session_id.clone()),
+            Request {
+                id,
+                method: "session.provider.context.get".into(),
+                params,
+            },
+            &sink,
+        )
+    };
+
+    query(2, json!({"kind":"snapshot"})).await?;
+    let report = response_for(&mut output, 2).await?;
+    let catalog = &report["result"]["catalog"];
+    assert!(catalog.is_object(), "{report}");
+    assert!(
+        report["result"]["resources"]
+            .as_array()
+            .context("resource rows missing")?
+            .iter()
+            .any(|row| row["label"] == "fixture-server" && row["can_list_tools"] == true),
+        "{report}"
+    );
+
+    let expansion =
+        |target: &Value, name: &str| json!({"kind":"mcp_server","target":target,"name":name});
+    query(3, expansion(catalog, "fixture-server")).await?;
+    let details = response_for(&mut output, 3).await?;
+    assert_eq!(details["result"]["name"], "fixture-server");
+    assert_eq!(details["result"]["tools"], json!(["search"]));
+    assert_eq!(details["result"]["estimated_schema_tokens"], 7000);
+    query(7, expansion(catalog, "fixture-server")).await?;
+    let reported = response_for(&mut output, 7).await?;
+    assert_eq!(
+        reported["result"].get("estimated_schema_tokens"),
+        Some(&Value::Null)
+    );
+    let unselected = query(4, expansion(catalog, "unselected-server"))
+        .await
+        .unwrap_err();
+    assert!(
+        unselected.to_string().contains("not selected"),
+        "{unselected}"
+    );
+
+    let mut stale_catalog = catalog.clone();
+    stale_catalog["binding"] = json!("retired-fixture-binding");
+    let stale = query(5, expansion(&stale_catalog, "fixture-server"))
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("changed"), "{stale}");
+
+    let catalog_request = controller.catalog_request.read().await.clone();
+    let owner = catalog_request.inspection_owner()?;
+    assert_eq!(detail_count.load(Ordering::Acquire), 2);
+    let retire = async {
+        reading.notified().await;
+        let (closed, ()) = tokio::join!(provider.session_close_owner(&owner), async {
+            while matches!(
+                provider.query_context(&catalog_request).await,
+                Ok(forge_provider_api::QueryContext::Binding(_))
+            ) {
+                tokio::task::yield_now().await;
+            }
+            answer.notify_one();
+        });
+        closed
+    };
+    let (retired_query, closed) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(query(6, expansion(catalog, "fixture-server")), retire)
+    })
+    .await
+    .context("catalog inspection and retirement did not settle")?;
+    closed?;
+    retired_query.expect_err("a retired binding published a late catalog");
+    assert_eq!(detail_count.load(Ordering::Acquire), 3);
+    service.shutdown(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
 /// Recall authored drafts across sessions in order, preserving each selected file span.
 #[tokio::test]
 async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {

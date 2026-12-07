@@ -276,6 +276,31 @@ pub trait SessionStore {
 
 pub use forge_provider_api::approval::ApprovalMode;
 
+/// Latest observed read of a source visible to the inspected conversation.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ContextRead {
+    /// Type of source read.
+    pub(crate) kind: ContextReadKind,
+    /// Display name recorded by the original read.
+    pub(crate) label: String,
+    /// Full source path recorded by the original read.
+    pub(crate) path: String,
+    /// Exchange ordinal in the originating transcript.
+    pub(crate) exchange_ordinal: u64,
+    /// Native turn identity, or the local turn identity when no native identity was retained.
+    pub(crate) turn_id: String,
+}
+
+/// Distinguish skill bodies from instruction sources in the retained transcript.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContextReadKind {
+    /// An instruction file the provider reported reading.
+    Instruction,
+    /// A selected skill body Forge observed being read.
+    Skill,
+}
+
 /// Retain the session's latest context window with Harness's derived remaining capacity.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ContextUsage {

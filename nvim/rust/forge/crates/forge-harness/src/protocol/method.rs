@@ -213,6 +213,9 @@ pub enum RuntimeMethod {
     SettingsSkillSetEnabled,
     #[serde(rename = "session.provider.mcp.list")]
     SessionProviderMcpList,
+    /// Inspect an active session's context and retained observation metadata.
+    #[serde(rename = "session.provider.context.get")]
+    SessionProviderContextGet,
     #[serde(rename = "settings.mcp.set_enabled")]
     SettingsMcpSetEnabled,
 }

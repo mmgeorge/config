@@ -442,6 +442,17 @@ impl EventFixtureProvider {
     }
 
     /// Advertise a normalized catalog without provider identity dispatch.
+    pub(crate) fn with_mcp_answer<F, Fut>(self: &Arc<Self>, answer: F) -> Arc<Self>
+    where
+        F: Fn(McpQuery) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<McpDefinition>, ProviderError>> + Send + 'static,
+    {
+        *self.mcp.write().expect("fixture MCP lock is not poisoned") =
+            Some(Arc::new(move |query| Box::pin(answer(query))));
+        self.clone()
+    }
+
+    /// Advertise a normalized model catalog without provider identity dispatch.
     pub fn with_models(self: &Arc<Self>, models: Vec<ProviderModel>) -> Arc<Self> {
         *self
             .models

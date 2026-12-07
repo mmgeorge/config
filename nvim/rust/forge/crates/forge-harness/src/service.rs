@@ -38,6 +38,9 @@ mod cancellation;
 mod check_completion;
 mod command;
 mod compaction;
+
+/// Own the read-only context inspection for an open Harness session.
+mod context;
 mod fork_boundary;
 mod generation;
 mod inherited_model_settings;
@@ -2997,6 +3000,10 @@ async fn route_request(
             .send_response(Response::success(request.id, result?)?)
             .await?;
         return Ok(());
+    }
+    if method == RuntimeMethod::SessionProviderContextGet {
+        drop(admission.take());
+        return context::respond(&controller, request, message_sink).await;
     }
     if method == RuntimeMethod::SessionPlanFreshness {
         return task_state::respond_plan_freshness(&controller, request, message_sink).await;

@@ -3993,6 +3993,7 @@ impl HarnessBroker {
             | RuntimeMethod::SessionProviderSkillList
             | RuntimeMethod::SettingsSkillSetEnabled
             | RuntimeMethod::SessionProviderMcpList
+            | RuntimeMethod::SessionProviderContextGet
             | RuntimeMethod::SessionProviderCapabilitiesGet
             | RuntimeMethod::SettingsGet
             | RuntimeMethod::SettingsUpdate
