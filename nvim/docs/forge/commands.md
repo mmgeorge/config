@@ -495,6 +495,11 @@ match the full path without regard to case, or `@src/` to favor direct children
 of directories named `src`. The menu shortens long labels, but selecting a match
 inserts its full path relative to Neovim's launch directory. Directory paths end in `/`.
 
+Press Backspace in Insert mode directly after an accepted path to delete it in
+one edit, including the leading `@`. In Normal mode, use `x` or a key mapped
+directly to `x` while the cursor is on the path's last character. The delete
+keys behave normally elsewhere, including on an unfinished `@` query.
+
 Start with `@../` to browse files and directories one level above Neovim's
 launch directory, or `@../../` to go up two levels. Parent browsing lists
 direct children only. Select `@../sibling/`, then type `rea` to fuzzy-match

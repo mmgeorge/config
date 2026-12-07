@@ -87,6 +87,58 @@ T["at_completion_searches_files_and_directories_without_git"] = function()
   eq(#matches("", 2).items, 3)
 end
 
+T["at_completion_paths_delete_as_one_edit_with_backspace_or_normal_delete"] = function()
+  vim.keymap.set("n", "q", "x")
+  local composer = require("forge.views.harness.layout").create_composer_buffer("completion-deletion")
+  vim.api.nvim_set_current_buf(composer)
+  vim.opt.backspace = { "indent", "eol", "start" }
+  local source = require("forge.views.harness.completion.file_source").new()
+  local path = "source/café menu.é"
+  local label = "@" .. path
+  local function accept(prefix, suffix)
+    buffer.set(composer, prefix .. "@ca" .. suffix)
+    local first = #prefix
+    source:execute({ bufnr = composer }, {
+      data = { root = vim.fn.getcwd(), path = path },
+      textEdit = { newText = label, range = {
+        start = { line = 0, character = first }, ["end"] = { line = 0, character = first + 3 },
+      } },
+    }, function() end, function()
+      vim.api.nvim_buf_set_text(composer, 0, first, 0, first + 3, { label })
+    end)
+  end
+
+  accept("see ", "")
+  keymap.feed("A<BS><Esc>")
+  eq(vim.api.nvim_get_current_line(), "see ")
+  keymap.feed("u")
+  eq(vim.api.nvim_get_current_line(), "see " .. label)
+  keymap.feed("A<Esc>q")
+  eq(vim.api.nvim_get_current_line(), "see ")
+  keymap.feed("u")
+  eq(vim.api.nvim_get_current_line(), "see " .. label)
+  keymap.feed("Aq<Esc>")
+  eq(vim.api.nvim_get_current_line(), "see " .. label .. "q")
+  keymap.feed("q")
+  eq(vim.api.nvim_get_current_line(), "see " .. label)
+  keymap.feed("x")
+  eq(vim.api.nvim_get_current_line(), "see ")
+
+  local input = require("forge.text.input")
+  stub(require("forge.text.service"), "initialize", function() end)
+  input.attach(composer, { kind = "prompt", root = vim.fn.getcwd() })
+  MiniTest.finally(function() pcall(input.detach, composer) end)
+  accept("open ", " please")
+  keymap.feed("0iNow <Esc>")
+  vim.api.nvim_win_set_cursor(0, { 1, #("Now open " .. label) })
+  keymap.feed("i<BS>it<Esc>")
+  eq(vim.api.nvim_get_current_line(), "Now open it please")
+
+  buffer.set(composer, "see @draft")
+  keymap.feed("A<BS>q<Esc>")
+  eq(vim.api.nvim_get_current_line(), "see @drafq")
+end
+
 T["at_completion_pages_large_workspaces_without_losing_matches"] = function()
   local search = require("forge.views.harness.completion.file_search")
   local walks, pending = 0, nil

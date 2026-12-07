@@ -133,11 +133,13 @@ function FileSource:get_completions(context, callback)
   return cancel
 end
 
----@param item { data: { root: string, path: string } }
+---@param context { bufnr: integer }
+---@param item { data: { root: string, path: string }, textEdit: lsp.TextEdit }
 ---@param callback fun()
 ---@param default_implementation fun()
-function FileSource:execute(_, item, callback, default_implementation)
+function FileSource:execute(context, item, callback, default_implementation)
   default_implementation()
+  require("forge.views.harness.completion.accepted_path").mark(context.bufnr, item.textEdit)
   local root, path = item.data.root, item.data.path
   local recent = self.recent[root] or {}
   self.recent[root] = recent

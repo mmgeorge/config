@@ -156,6 +156,13 @@ draft saves settle before a new recall starts. Replies apply only while the same
 session owner, composer buffer, and browsing action still hold their authority.
 Each submitted prompt retains its original text and attachment placements for recall.
 
+The completion source marks each accepted `@` path's inserted range with a
+buffer extmark. Insert-mode Backspace uses that range from immediately after
+the path. In Normal mode, the composer extends Vim's character-delete command
+`x` and direct mappings to it when the cursor is on the path's final character.
+The composer installs Backspace before the filetype event so text correction
+can wrap the mapping and delegate to it.
+
 `forge/editable.lua` owns region anchors and locally pending text. Native `on_bytes` validates the change, shifts later anchors, records the field, and suspends generated text synchronously, but it never sends an edit request.
 
 Explicit save and submit actions call `capture_draft` for an immutable capture of the document, region, base revision, sequence, and exact text. `saved_capture` advances accepted revisions and clears only pending values whose sequence matches, so newer typing stays dirty. Generated patches wait while drafts remain, and closing a dirty buffer hides it instead of discarding it.

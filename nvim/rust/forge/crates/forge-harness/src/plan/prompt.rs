@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Builds the Harness-owned planning and execution inputs.
 pub struct PlanPrompt;
 
-const PLANNING_CONTRACT: &str = include_str!("prompts/planning.md");
+const PLANNING_CONTRACT: &str = include_str!("../prompts/planning.md");
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -214,6 +214,10 @@ function M.create_composer_buffer(timeline_key)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
+  if vim.bo[buf].filetype ~= "ForgeHarnessInput" then
+    -- Text correction wraps the composer's Backspace mapping during FileType.
+    require("forge.views.harness.completion.accepted_path").attach(buf)
+  end
   vim.bo[buf].filetype = "ForgeHarnessInput"
   vim.bo[buf].modifiable = true
   keep_normal_on_entry(buf, "Keep Harness input in Normal mode when focused")

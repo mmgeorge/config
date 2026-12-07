@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub(crate) const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../plan/prompts/system.md");
+pub(crate) const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../prompts/system.md");
 
 /// Represents one prompt sent across a provider boundary.
 #[derive(Clone, Debug, Deserialize, Serialize)]
