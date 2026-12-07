@@ -43,7 +43,7 @@ T["status_transitions_preserve_transcript_rows_and_reserve_idle_space"] = functi
   local before = vim.fn.line("w0", window)
   for _, case in ipairs({
     { { "Working" }, { "", "  Working" }, 1 },
-    { { "Working", "Check one" }, { "  Working", "  Check one" }, 0 },
+    { { "Working", "└ Check one" }, { "  Working", "└ Check one" }, 0 },
     { { "Working" }, { "", "  Working" }, 1 },
     { {}, { "", "" } },
     { { "Questions", "Choose a model" }, { "  Questions", "  Choose a model" } },
@@ -117,11 +117,11 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
     alive = function() return true end, notice = error, recover = function() end,
   })
   MiniTest.finally(function() pcall(status.close, status) end)
-  local prefix = "   ├─ "
+  local prefix = "  ├ "
   local function snapshot(completed)
     return { block = { { text = {
-      "Working · 1s", "└─ Checking · 0/2 finished", prefix .. (completed and "✓ first" or "⠋ first"),
-      "   └─ ⠋ second", "      └─ literal ⠋ output",
+      "Working · 1s", "└ Checking · 0/2 finished", prefix .. (completed and "✓ first" or "⠋ first"),
+      "  └ ⠋ second", "    └ literal ⠋ output",
     }, metadata = {
       status = { row = 0, animated = true, hint = "working" },
       decoration = {
@@ -143,7 +143,7 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   local initial = marks()
   eq(#initial, 3)
   eq(initial[2][2], 2)
-  eq(initial[2][3], #prefix + 2)
+  eq(initial[2][3], #prefix)
   eq(initial[2][4].virt_text_pos, "overlay")
   eq(initial[2][4].virt_text[1][2], "ForgeStatusHint")
   eq(initial[1][4].virt_text[1][2], "ForgeTimelineStatusSpinner")
@@ -282,8 +282,8 @@ T["harness_status_view"] = function()
   vim.api.nvim_set_current_win(composer_window)
   view:render(question_context, commands)
   assert(view.window ~= nil and #view.content.lines == 5)
-  eq(view.content.lines[3]:find("  │  ", 1, true), 1)
-  eq(view.content.lines[5]:find("     ", 1, true), 1)
+  eq(view.content.lines[3]:find("│ ", 1, true), 1)
+  eq(view.content.lines[5]:find("  ", 1, true), 1)
   local narrow_preview = view.content.lines[2]
   vim.api.nvim_win_set_width(preview_neighbor, 20)
   view:resize()

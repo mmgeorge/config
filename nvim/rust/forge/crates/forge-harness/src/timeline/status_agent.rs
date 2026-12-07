@@ -21,8 +21,8 @@ pub struct StatusAgent {
     pub depth: usize,
     /// Child task name.
     pub label: String,
-    /// Resolved provider, model, and speed suffix, empty when no selection is known.
-    pub selection_label: String,
+    /// Resolved model with its speed suffix, when a selection is known.
+    pub model_label: Option<String>,
     /// Whether the child exchange is still waiting to start.
     pub starting: bool,
     /// The child exchange's active execution clock.
@@ -31,15 +31,10 @@ pub struct StatusAgent {
     pub(crate) tool_timing: ToolTiming,
     /// Successfully completed tool calls in the child exchange.
     pub tool_completed: usize,
-    /// Tool calls a permission decision refused before they ran.
-    pub tool_denied: usize,
     /// Every tool call in the child exchange, including running and failed calls.
     pub tool_total: usize,
     /// Newest readable reasoning summary of the child's running turn, when shown.
     pub reasoning_summary: Option<String>,
-    /// Informational messages the child has not read yet: a running child cannot take one into
-    /// its turn, so each waits in its inbox until the child's next task.
-    pub waiting_message_count: usize,
 }
 
 impl StatusAgent {
@@ -68,23 +63,11 @@ impl StatusAgent {
     }
 
     pub(super) fn refresh_tools(&mut self, exchange: &Exchange) -> bool {
-        let before = (
-            self.tool_timing,
-            self.tool_completed,
-            self.tool_denied,
-            self.tool_total,
-        );
+        let before = (self.tool_timing, self.tool_completed, self.tool_total);
         self.tool_timing = exchange.metrics.tool_timing();
         self.tool_completed = exchange.tool_counter.completed;
-        self.tool_denied = exchange.tool_counter.denied;
         self.tool_total = exchange.tool_counter.total;
-        before
-            != (
-                self.tool_timing,
-                self.tool_completed,
-                self.tool_denied,
-                self.tool_total,
-            )
+        before != (self.tool_timing, self.tool_completed, self.tool_total)
     }
 }
 
@@ -180,20 +163,17 @@ pub(super) fn snapshot(
         exchange_id: exchange.id.clone(),
         depth,
         label: run.label().to_owned(),
-        selection_label: crate::buffer::projection::agent_selection_label(run),
+        model_label: run
+            .selection
+            .as_ref()
+            .map(crate::buffer::projection::agent_model_label),
         starting: exchange.state() == ExchangeState::Queued,
         clock: exchange.clock,
         tool_timing: exchange.metrics.tool_timing(),
         tool_completed: exchange.tool_counter.completed,
-        tool_denied: exchange.tool_counter.denied,
         tool_total: exchange.tool_counter.total,
         reasoning_summary: status_thoughts
             .then(|| exchange.latest_reasoning_summary().map(str::to_owned))
             .flatten(),
-        waiting_message_count: run
-            .inbox
-            .iter()
-            .filter(|message| message.delivery == crate::agent::MessageDelivery::Queued)
-            .count(),
     }
 }

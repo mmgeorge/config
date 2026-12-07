@@ -137,6 +137,10 @@ return {
           Snacks.picker.files({
             finder = "files",
             format = "file",
+            transform = vim.fn.has("win32") == 1 and function(item)
+              item.text = item.text:gsub("\\", "/")
+              item.file = item.text
+            end or nil,
             show_empty = true,
             hidden = true,
             ignored = false,

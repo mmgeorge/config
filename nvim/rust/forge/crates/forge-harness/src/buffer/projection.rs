@@ -5392,20 +5392,24 @@ impl<'source> DelegatedAgent<'source> {
     }
 }
 
-/// Format a child's resolved provider, model, and speed as ` · provider · model +`.
-pub(crate) fn agent_selection_label(run: &crate::agent::Agent) -> String {
+/// Format a child's resolved model and speed as `model +`.
+pub(crate) fn agent_model_label(selection: &crate::agent::AgentSelection) -> String {
+    let speed = match selection.service_tier {
+        crate::provider::ServiceTier::Standard => "",
+        crate::provider::ServiceTier::Fast => " +",
+        crate::provider::ServiceTier::Ultrafast => " ++",
+    };
+    format!("{}{speed}", selection.model)
+}
+
+fn agent_selection_label(run: &crate::agent::Agent) -> String {
     run.selection
         .as_ref()
         .map(|selection| {
-            let speed = match selection.service_tier {
-                crate::provider::ServiceTier::Standard => "",
-                crate::provider::ServiceTier::Fast => " +",
-                crate::provider::ServiceTier::Ultrafast => " ++",
-            };
             format!(
-                " · {} · {}{speed}",
+                " · {} · {}",
                 selection.provider.as_str(),
-                selection.model
+                agent_model_label(selection)
             )
         })
         .unwrap_or_default()
@@ -5618,12 +5622,14 @@ fn agent_result_label(now_ms: i64, delegated: &DelegatedAgent<'_>) -> String {
         ExchangeState::Interrupted => ("✗", "Interrupted"),
         _ => ("✗", "Failed"),
     };
-    let heading = format!(
-        "{marker} {}{} · {outcome} {}s",
-        delegated.run.label(),
-        agent_selection_label(delegated.run),
+    let mut heading = format!(
+        "{marker} {outcome} {}s · {}",
         exchange.elapsed(now_ms) / 1000,
+        delegated.run.label(),
     );
+    if let Some(selection) = &delegated.run.selection {
+        heading.push_str(&format!(" · {}", agent_model_label(selection)));
+    }
     agent_metrics_summary(exchange, now_ms, heading, delegated.retained_files)
 }
 
@@ -6318,8 +6324,7 @@ pub(super) fn exchange_speed(interaction: &Exchange) -> Option<String> {
 
 /// Format an exchange's successful and total tool calls with their union execution time.
 ///
-/// The Thought heading, the Agents summary, and running-agent status rows share this label so a
-/// child's tool progress reads the same wherever it appears.
+/// The Thought heading and the Agents summary share this label.
 pub(super) fn exchange_tool_label(interaction: &Exchange, now_ms: i64) -> Option<String> {
     tool_count_label(
         ToolTally::from(interaction.tool_counter),
@@ -7735,11 +7740,12 @@ pub(crate) mod tests {
         assert!(rows.contains(&"Agents · 1/3 completed · 4s"), "{rows:#?}");
         assert!(
             rows.iter()
-                .any(|row| row.starts_with("✓ explorer-done · Ran "))
+                .any(|row| row.starts_with("✓ Ran ") && row.ends_with(" · explorer-done"))
         );
         assert!(
-            rows.iter()
-                .any(|row| row.starts_with("✗ explorer-cancelled · Cancelled "))
+            rows.iter().any(
+                |row| row.starts_with("✗ Cancelled ") && row.ends_with(" · explorer-cancelled")
+            )
         );
         assert!(
             !rows
@@ -7806,8 +7812,24 @@ pub(crate) mod tests {
             let mut child = crate::storage::test::running_exchange(&delegation.child_exchange_id);
             child.created_at_ms = 50 + index;
             child.finish(ExchangeOutcome::Complete, completed_at_ms)?;
+            child.tool_counter.completed = 2;
+            child.tool_counter.total = 3;
             child_exchange.push(child);
         }
+        let mut run = child_agent("child-0", "explorer");
+        run.selection = Some(crate::agent::AgentSelection {
+            profile: "code-explorer".into(),
+            instructions: String::new(),
+            builtin: None,
+            provider: crate::provider::ProviderId::new("codex")?,
+            forked: false,
+            model: "gpt-6-luna".into(),
+            reasoning_effort: String::new(),
+            context_window: None,
+            service_tier: crate::provider::ServiceTier::Fast,
+            access: Default::default(),
+            approval_mode: Default::default(),
+        });
         let entry = TimelineEntry::Exchange {
             id: parent.id.clone(),
             created_at_ms: parent.created_at_ms,
@@ -7816,7 +7838,7 @@ pub(crate) mod tests {
                 TimelineEntry::AgentLifecycle {
                     id: "child-0".into(),
                     created_at_ms: 50,
-                    run: Box::new(child_agent("child-0", "explorer")),
+                    run: Box::new(run),
                     exchange: child_exchange,
                     agent: Vec::new(),
                 },
@@ -7837,10 +7859,13 @@ pub(crate) mod tests {
         );
         let leaves = rows
             .iter()
-            .filter(|row| row.starts_with("✓ explorer · Ran "))
+            .filter(|row| row.starts_with("✓ Ran "))
             .collect::<Vec<_>>();
         assert_eq!(leaves.len(), 1, "{rows:#?}");
-        assert!(leaves[0].starts_with("✓ explorer · Ran 4s"), "{rows:#?}");
+        assert!(
+            leaves[0].starts_with("✓ Ran 4s · explorer · gpt-6-luna + │ 2/3 tools"),
+            "{rows:#?}"
+        );
         Ok(())
     }
 
@@ -7998,7 +8023,8 @@ pub(crate) mod tests {
         let leaf_names = |rows: &[String]| -> Vec<String> {
             rows.iter()
                 .filter(|row| row.starts_with("✓ ") || row.starts_with("✗ "))
-                .filter_map(|row| row[4..].split(" · ").next().map(str::to_owned))
+                .filter_map(|row| row.split(" │ ").next()?.split(" · ").nth(1))
+                .map(str::to_owned)
                 .collect()
         };
         let heading_seconds = |rows: &[String]| -> u64 {

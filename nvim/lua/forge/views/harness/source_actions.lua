@@ -2,6 +2,7 @@ local notifications = require("forge.infra.notifications")
 
 local M = {}
 local severity_types = { error = "E", warning = "W", info = "I", hint = "I" }
+local windows = vim.fn.has("win32") == 1
 
 ---@class ForgeHarnessSourceAction
 ---@field path string Absolute or workspace-relative source file.
@@ -18,11 +19,13 @@ local severity_types = { error = "E", warning = "W", info = "I", hint = "I" }
 
 ---@param workspace string
 ---@param path string
----@return string
+---@return string path
+---@return boolean absolute Whether the destination was already absolute.
 local function source_path(workspace, path)
+  if windows then path = path:gsub("^/(%a:[/\\])", "%1") end
   local normalized = vim.fs.normalize(path, { expand_env = false })
-  if vim.fs.abspath(normalized) == normalized then return normalized end
-  return vim.fs.joinpath(workspace, path)
+  if vim.fs.abspath(normalized) == normalized then return normalized, true end
+  return vim.fs.joinpath(workspace, path), false
 end
 
 ---Follow a rendered Markdown destination without opening another editor tab.
@@ -51,9 +54,19 @@ function M.open_link(workspace, destination, column)
     notifications.warn("Invalid file link: " .. destination, "Forge link")
     return
   end
-  path = source_path(workspace, path)
-  if vim.fn.filereadable(path) ~= 1 then
-    notifications.warn("Source file is no longer available: " .. path, "Forge link")
+  local resolved, absolute = source_path(workspace, path)
+  local readable = vim.fn.filereadable(resolved) == 1
+  if not readable and absolute and not line then
+    local file, suffix = path:match("^(.+):(%d+)$")
+    if file then
+      local target = source_path(workspace, file)
+      if vim.fn.filereadable(target) == 1 then
+        resolved, line, readable = target, suffix, true
+      end
+    end
+  end
+  if not readable then
+    notifications.warn("Source file is no longer available: " .. resolved, "Forge link")
     return
   end
   local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
@@ -61,7 +74,7 @@ function M.open_link(workspace, destination, column)
   vim.cmd("normal! m'")
   vim.wo[window].winfixbuf = false
   local opened, failure = pcall(vim.api.nvim_cmd, {
-    cmd = "edit", args = { path }, mods = { keepjumps = true }, magic = { file = false, bar = false },
+    cmd = "edit", args = { resolved }, mods = { keepjumps = true }, magic = { file = false, bar = false },
   }, {})
   if not opened then
     vim.wo[window].winfixbuf = pinned

@@ -56,6 +56,9 @@ return {
       status_cursor_prewarm = true,
       status_cursor_prewarm_max_hunks = 2,
       walkthrough_inventory = "sem",
+      keymaps = {
+        harness = { delete_completed_path = "q" },
+      },
     },
     config = function(_, opts)
       local forge = require("forge")

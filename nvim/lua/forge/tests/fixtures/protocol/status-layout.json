@@ -6,10 +6,10 @@
       "id": "status",
       "text": [
         "Working · 18s · 2/4 checks finished",
-        "├─ ✓ format · 1s · passed",
-        "├─ ✗ lint · 2s · failed · unknown field",
-        "├─ ⠋ tests · 15s · Building · test targets · Running session tests",
-        "└─ ○ Lua host tests · case · 1 · queued",
+        "├ ✓ format · 1s · passed",
+        "├ ✗ lint · 2s · failed · unknown field",
+        "├ ⠋ tests · 15s · Building · test targets · Running session tests",
+        "└ ○ Lua host tests · case · 1 · queued",
         "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
       ],
       "metadata": {
@@ -44,11 +44,11 @@
             "range": {
               "start": {
                 "row": 3,
-                "column": 7
+                "column": 4
               },
               "end": {
                 "row": 3,
-                "column": 10
+                "column": 7
               }
             },
             "capture": "ForgeTimelineStatusSpinner",

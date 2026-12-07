@@ -73,6 +73,24 @@ T["markdown_source_link_jumps_in_place_and_returns_to_the_label"] = function()
   eq(vim.wo[window].winfixbuf, true)
 end
 
+T["absolute_markdown_source_links_accept_line_suffixes_and_windows_drive_prefixes"] = function()
+  local workspace = temp.directory("source-link-workspace")
+  local path = temp.file("source file.rs", { "one", "two", "three" })
+  local escaped = path:gsub(" ", "%%20")
+  local destinations = { escaped .. "#L2", escaped .. ":2" }
+  if vim.fn.has("win32") == 1 then
+    local drive_path = escaped:gsub("^%a:", string.lower)
+    vim.list_extend(destinations, { drive_path .. ":2", "/" .. drive_path .. ":2", "/" .. escaped .. "#L2" })
+  end
+  local actions = require("forge.views.harness.source_actions")
+  for _, destination in ipairs(destinations) do
+    vim.cmd.enew()
+    actions.open_link(workspace, destination)
+    eq(vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)), vim.uv.fs_realpath(path), { fail_reason = destination })
+    eq(vim.api.nvim_win_get_cursor(0), { 2, 0 }, { fail_reason = destination })
+  end
+end
+
 T["source_and_quickfix_failures_are_reported"] = function()
   local notifications = require("forge.infra.notifications")
   local actions = require("forge.views.harness.source_actions")

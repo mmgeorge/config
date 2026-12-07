@@ -460,6 +460,10 @@ session. Open `/config` from the editor to change the default for new sessions.
 Markdown links in the transcript appear in light blue and underlined. Move the
 cursor onto a link and press `.` or `Enter`. HTTP and HTTPS links open in your
 default browser. File links open in the current window at the linked line.
+Markdown file links accept workspace-relative paths and absolute paths, such
+as `/home/me/project/src/lib.rs#L42`. Absolute links also accept a line suffix
+such as `D:/project/src/lib.rs:42` or `/D:/project/src/lib.rs:42` on Windows.
+
 Agents can also link code excerpts with a fence header such as
 `` ```rust src/lib.rs#L42-L48 ``. Include both endpoints, repeating the number
 for a single line. Press `.` or `Enter` on verified code to open the source at
@@ -496,9 +500,9 @@ of directories named `src`. The menu shortens long labels, but selecting a match
 inserts its full path relative to Neovim's launch directory. Directory paths end in `/`.
 
 Press Backspace in Insert mode directly after an accepted path to delete it in
-one edit, including the leading `@`. In Normal mode, use `x` or a key mapped
-directly to `x` while the cursor is on the path's last character. The delete
-keys behave normally elsewhere, including on an unfinished `@` query.
+one edit, including the leading `@`. The Normal-mode equivalent is unbound by
+default. Set `keymaps.harness.delete_completed_path = "q"` to bind it to `q` in
+the composer. It acts when the cursor is on the last character of an accepted path.
 
 Start with `@../` to browse files and directories one level above Neovim's
 launch directory, or `@../../` to go up two levels. Parent browsing lists
@@ -798,11 +802,11 @@ Loaded skills appear as `≡ Skill · name`, aligned with commentary rather than
 
 The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
-Child agents appear in three places. Each spawn adds a `◇ Spawned name · provider · model` row to the thought that started it. While a child runs, the status area shows its row with elapsed time, name, model, tool summary, and newest reasoning summary; a child that reports no reasoning summary leaves that column empty. Once children finish, an **Agents** summary beside **Checks** lists each finished child with its outcome, tool counts, and token usage. Enter on a spawn row or a summary row opens that child's own transcript, also while running children keep changing the transcript.
+Child agents appear in three places. Each spawn adds a `◇ Spawned name · provider · model` row to the thought that started it. While a child runs, the status area shows its elapsed time, name, model, tool counts, tool time, and newest reasoning summary when available. Middle dots separate the fields. The status area aligns the **Agents** heading with **Working** and uses the same compact branches for checks and pending questions. Once children finish, an **Agents** summary beside **Checks** lists each finished child's outcome and elapsed time first, followed by its name, model, and metrics. Enter on a spawn row or a summary row opens that child's own transcript, also while running children keep changing the transcript.
 
 A child's transcript names the child in its winbar: the child's own provider, model, and thinking level, then its name, since its profile can choose them independently of the session. A child's edits belong to the exchange that started it, which shows them under its own **Edits**, so a child's transcript shows no Edits row.
 
-The agents picker (`og` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its task ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. A message sent with `Ctrl-G` waits in the child's inbox until its next task, because a running child cannot take it into its current turn; while it waits, the child's status row ends with `1 message waiting`. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
+The agents picker (`og` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its task ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. A message sent with `Ctrl-G` waits in the child's inbox until its next task, because a running child cannot take it into its current turn. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
 
 Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in the child timeline to return to the parent timeline at the position you left.
 

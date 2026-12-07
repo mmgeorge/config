@@ -134,7 +134,7 @@ function FileSource:get_completions(context, callback)
 end
 
 ---@param context { bufnr: integer }
----@param item { data: { root: string, path: string }, textEdit: lsp.TextEdit }
+---@param item { data: { root: string, path: string }, textEdit: ForgePathCompletionEdit }
 ---@param callback fun()
 ---@param default_implementation fun()
 function FileSource:execute(context, item, callback, default_implementation)

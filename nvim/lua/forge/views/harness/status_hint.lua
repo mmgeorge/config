@@ -68,9 +68,9 @@ function M.compose(snapshot, context, commands, width)
     end
     return table.concat(text, " · ")
   end
-  local function append(text, capture)
+  local function append(text, capture, inset)
     for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
-      content.lines[#content.lines + 1] = "  " .. line
+      content.lines[#content.lines + 1] = (inset or "  ") .. line
       content.highlights[#content.highlights + 1] = { row = #content.lines - 1, capture = capture }
     end
   end
@@ -78,16 +78,16 @@ function M.compose(snapshot, context, commands, width)
   local function append_questions()
     if questions_drawn or #pending_questions == 0 then return end
     questions_drawn = true
-    local preview_width = math.max(1, (width or vim.o.columns) - 2)
+    local preview_width = math.max(1, width or vim.o.columns)
     for index, question in ipairs(pending_questions) do
       local last = index == #pending_questions
-      local prefix = last and "└─ " or "├─ "
-      local continuation = last and "   " or "│  "
+      local prefix = last and "└ " or "├ "
+      local continuation = last and "  " or "│ "
       local lines = display_text.wrap(question.content.question:gsub("%s+", " "), preview_width, prefix, continuation)
       if #lines > 2 then
         lines[2] = display_text.take_prefix(lines[2], preview_width - 1).prefix:gsub("%s+$", "") .. "…"
       end
-      for line_index = 1, math.min(2, #lines) do append(lines[line_index], "ForgeStatusHint") end
+      for line_index = 1, math.min(2, #lines) do append(lines[line_index], "ForgeStatusHint", "") end
     end
   end
   local notice = context.status_notice
@@ -125,7 +125,9 @@ function M.compose(snapshot, context, commands, width)
           if line == "Queued follow-up inputs" then line = line .. " · paused" end
           if line == "Queued follow-up inputs · paused" and pause_hint ~= "" then line = line .. " · " .. pause_hint end
         end
-        append(line, "ForgeTimelineStatus")
+        local inset = type(status) == "table" and index > status.row + 1 and "" or "  "
+        column_shift[row] = #inset
+        append(line, "ForgeTimelineStatus", inset)
         if type(status) == "table" and index == status.row + 1 then
           content.phase_row = row
           if status.animated then content.animated = row else content.waiting = row end
@@ -152,16 +154,16 @@ function M.compose(snapshot, context, commands, width)
     if type(status) == "table" and #pending_questions > 0 and not questions_drawn then
       local final_branch
       for index, line in ipairs(block.text) do
-        if rendered_rows[index] and line:sub(1, #"└─ ") == "└─ " then final_branch = index end
+        if rendered_rows[index] and vim.startswith(line, "└ ") then final_branch = index end
       end
       if final_branch then
         local row = rendered_rows[final_branch]
-        content.lines[row + 1] = content.lines[row + 1]:gsub("^  └─ ", "  ├─ ", 1)
+        content.lines[row + 1] = content.lines[row + 1]:gsub("^└ ", "├ ", 1)
         for index = final_branch + 1, #block.text do
           local child_row = rendered_rows[index]
-          if child_row and block.text[index]:sub(1, 3) == "   " then
-            content.lines[child_row + 1] = content.lines[child_row + 1]:gsub("^     ", "  │  ", 1)
-            column_shift[child_row] = #"│" - 1
+          if child_row and vim.startswith(block.text[index], "  ") then
+            content.lines[child_row + 1] = content.lines[child_row + 1]:gsub("^  ", "│ ", 1)
+            column_shift[child_row] = column_shift[child_row] + #"│" - 1
           end
         end
       end
@@ -171,11 +173,11 @@ function M.compose(snapshot, context, commands, width)
       local index = thought.start.row + 1
       local row = rendered_rows[index]
       if row then
-        local column = thought.start.column + 2 + (column_shift[row] or 0)
+        local column = thought.start.column + column_shift[row]
         local head = content.lines[row + 1]:sub(1, column)
         local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(head)
         if available <= vim.fn.strdisplaywidth("…") then
-          content.lines[row + 1] = head:gsub(" │ $", "")
+          content.lines[row + 1] = head:gsub(" · $", "")
         else
           content.lines[row + 1] = head
           local text = block.text[index]:sub(thought.start.column + 1, thought["end"].column)
@@ -187,7 +189,7 @@ function M.compose(snapshot, context, commands, width)
       if decoration.capture == "ForgeTimelineStatusSpinner" then
         local rendered_row = rendered_rows[decoration.range.start.row + 1]
         if rendered_row then
-          local column = decoration.range.start.column + 2 + (column_shift[rendered_row] or 0)
+          local column = decoration.range.start.column + column_shift[rendered_row]
           content.spinners[#content.spinners + 1] = { row = rendered_row, column = column }
         end
       end

@@ -550,7 +550,7 @@ fn append_checks(
     let mut running_rows = Vec::new();
     while let Some(command) = commands.next() {
         let last = last_group && commands.peek().is_none();
-        let branch = if last { "└─" } else { "├─" };
+        let branch = if last { "└" } else { "├" };
         let (marker, outcome) = match command.state {
             CheckState::Pending => ("○", " · queued"),
             CheckState::Running => ("⠋", ""),
@@ -651,10 +651,9 @@ fn append_checks(
             command.title
         ));
         if let Some(path) = &command.file {
-            let stem = if last { "   " } else { "│  " };
+            let stem = if last { "  " } else { "│ " };
             let layout = LayoutWidth::from(width);
-            // The editor adds a two-cell inset to every status row.
-            let bullet = file_bullet(layout.inset(2 + layout.cells(stem, 0)?), path)?;
+            let bullet = file_bullet(layout.inset(layout.cells(stem, 0)?), path)?;
             lines.push(format!("{stem}{bullet}"));
         }
     }
@@ -735,8 +734,8 @@ fn append_agents(
         .collect::<Vec<_>>();
     let start = rows.len();
     let root = if heading {
-        rows.push(format!("└─ {}", agents_heading(agents)));
-        "   "
+        rows.push(format!("└ {}", agents_heading(agents)));
+        "  "
     } else {
         ""
     };
@@ -745,32 +744,27 @@ fn append_agents(
             .iter()
             .take_while(|later| later.depth >= agent.depth)
             .all(|later| later.depth > agent.depth);
-        let branch = if last { "└─" } else { "├─" };
-        let indent = "   ".repeat(agent.depth);
+        let branch = if last { "└" } else { "├" };
+        let indent = "  ".repeat(agent.depth);
         let elapsed = if agent.starting {
             "starting".to_owned()
         } else {
             elapsed_label(agent.elapsed_ms(now_ms) / 1000)
         };
         let prefix = format!("{root}{indent}{branch} ");
-        let mut row = format!(
-            "{prefix}⠋ {elapsed} {}{}",
-            agent.label, agent.selection_label
-        );
+        let mut row = format!("{prefix}⠋ {elapsed} · {}", agent.label);
+        if let Some(model) = &agent.model_label {
+            row.push_str(&format!(" · {model}"));
+        }
         if let Some(tools) = super::projection::tool_count_label(
             super::projection::ToolTally {
                 successful: agent.tool_completed,
-                denied: agent.tool_denied,
                 total: agent.tool_total,
+                ..Default::default()
             },
             agent.tool_ms(now_ms),
         ) {
-            row.push_str(&format!(" │ {tools}"));
-        }
-        match agent.waiting_message_count {
-            0 => {}
-            1 => row.push_str(" │ 1 message waiting"),
-            count => row.push_str(&format!(" │ {count} messages waiting")),
+            row.push_str(&format!(" · {tools}"));
         }
         let spinner = prefix.len();
         block.metadata.decoration.push(Decoration {
@@ -797,7 +791,7 @@ fn append_agents(
                 width,
             )?
         {
-            row.push_str(" │ ");
+            row.push_str(" · ");
             let column = row.len();
             row.push_str(
                 thought
@@ -976,9 +970,9 @@ mod tests {
             }],
         };
         for (state, heading) in [
-            (CheckState::Pending, "└─ ○ vitest · File · queued"),
-            (CheckState::Running, "└─ ⠋ vitest · File"),
-            (CheckState::Passed, "└─ ✓ vitest · File · passed"),
+            (CheckState::Pending, "└ ○ vitest · File · queued"),
+            (CheckState::Running, "└ ⠋ vitest · File"),
+            (CheckState::Passed, "└ ✓ vitest · File · passed"),
         ] {
             checks.command_list[0].state = state;
             let rendered = StatusView {
@@ -997,7 +991,7 @@ mod tests {
             )?;
             assert_eq!(
                 &rendered.block.unwrap().text.wire_rows()[1..],
-                [heading, "     • …/layers/ParquetLayer.spec.ts"]
+                [heading, "    • …/layers/ParquetLayer.spec.ts"]
             );
         }
         Ok(())
@@ -1204,7 +1198,7 @@ mod tests {
                 block.text.wire_rows(),
                 [
                     "Working · 2s · 0/1 checks finished".to_owned(),
-                    format!("└─ ⠋ Formatting · 2s{expected}"),
+                    format!("└ ⠋ Formatting · 2s{expected}"),
                 ]
             );
         }
@@ -1278,7 +1272,7 @@ mod tests {
                 rendered.block.unwrap().text.wire_rows(),
                 [
                     "Working · 27s · 0/1 checks finished".to_owned(),
-                    format!("└─ ⠋ Run Rust tests · 27s{expected}"),
+                    format!("└ ⠋ Run Rust tests · 27s{expected}"),
                 ]
             );
         }
@@ -1363,10 +1357,10 @@ mod tests {
             &block.text.wire_rows()[..5],
             &[
                 "Working · 18s · 2/4 checks finished",
-                "├─ ✓ format · 1s · passed",
-                "├─ ✗ lint · 2s · failed · unknown field",
-                "├─ ⠋ tests · 15s · Building · test targets · Running session tests",
-                "└─ ○ Lua host tests · case · 1 · queued",
+                "├ ✓ format · 1s · passed",
+                "├ ✗ lint · 2s · failed · unknown field",
+                "├ ⠋ tests · 15s · Building · test targets · Running session tests",
+                "└ ○ Lua host tests · case · 1 · queued",
             ]
         );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
@@ -1416,10 +1410,10 @@ mod tests {
         );
         assert_eq!(
             rows.last().copied(),
-            Some("└─ ⠋ Lua host tests · case · 1 · 3s · 1/1 tests · 1 failed"),
+            Some("└ ⠋ Lua host tests · case · 1 · 3s · 1/1 tests · 1 failed"),
         );
         assert!(
-            text.contains("├─ ⠋ tests · 15s · Building · test targets"),
+            text.contains("├ ⠋ tests · 15s · Building · test targets"),
             "{rows:#?}"
         );
         let markers = block
@@ -1451,7 +1445,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             block.text.wire_rows().last().copied(),
-            Some("└─ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
+            Some("└ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
         );
         let context = run.commands[3].context.as_mut().unwrap();
         let crate::checks::CheckSelection::Explicit { invocation } = &mut context.selection else {
@@ -1483,7 +1477,7 @@ mod tests {
             exchange_id: format!("{label}:exchange"),
             depth,
             label: label.into(),
-            selection_label: " · codex · gpt-6-luna +".into(),
+            model_label: Some("gpt-6-luna +".into()),
             starting: false,
             clock: crate::exchange::ExchangeClock::Running {
                 elapsed_ms: 0,
@@ -1491,10 +1485,8 @@ mod tests {
             },
             tool_timing: metrics.tool_timing(),
             tool_completed: tools.0,
-            tool_denied: 0,
             tool_total: tools.1,
             reasoning_summary: reasoning.map(str::to_owned),
-            waiting_message_count: 0,
         }
     }
 
@@ -1535,10 +1527,10 @@ mod tests {
             &rows[..5],
             &[
                 "Working · 44s",
-                "└─ Agents · 3 running",
-                "   ├─ ⠋ 43s code-explorer-1 · codex · gpt-6-luna + │ 6/6 tools · 2s │ Tracing reservation admission",
-                "   └─ ⠋ 43s code-explorer-2 · codex · gpt-6-luna + │ 12/13 tools · 2s",
-                "      └─ ⠋ 43s nested-reviewer · codex · gpt-6-luna +",
+                "└ Agents · 3 running",
+                "  ├ ⠋ 43s · code-explorer-1 · gpt-6-luna + · 6/6 tools · 2s · Tracing reservation admission",
+                "  └ ⠋ 43s · code-explorer-2 · gpt-6-luna + · 12/13 tools · 2s",
+                "    └ ⠋ 43s · nested-reviewer · gpt-6-luna +",
             ]
         );
         let thoughts = &block.metadata.thought;
@@ -1620,9 +1612,9 @@ mod tests {
             block.text.wire_rows(),
             [
                 "Working · 3s · 0/1 checks finished",
-                "├─ ⠋ format · 3s",
-                "└─ Agents · 1 running",
-                "   └─ ⠋ 2s explorer · codex · gpt-6-luna + │ 1/1 tools · 2s",
+                "├ ⠋ format · 3s",
+                "└ Agents · 1 running",
+                "  └ ⠋ 2s · explorer · gpt-6-luna + · 1/1 tools · 2s",
             ]
         );
         Ok(())
@@ -1651,26 +1643,21 @@ mod tests {
             .unwrap();
             assert_eq!(
                 block.text.wire_rows(),
-                [heading, "└─ ⠋ 2s explorer · codex · gpt-6-luna +"]
+                [heading, "└ ⠋ 2s · explorer · gpt-6-luna +"]
             );
             assert!(block.metadata.status.as_ref().unwrap().animated);
         }
         Ok(())
     }
 
-    /// A message sent to a running child waits in its inbox until the child's next task, and
-    /// its row says so: the message once appeared nowhere while it waited.
     #[test]
-    fn running_child_row_counts_its_waiting_messages() -> Result<()> {
-        let mut one = running_agent("explorer", 0, (0, 0), None);
-        one.waiting_message_count = 1;
-        let mut two = running_agent("reviewer", 0, (0, 0), None);
-        two.waiting_message_count = 2;
-        let agents = vec![one, two];
+    fn running_child_row_omits_unknown_model_and_empty_tool_metrics() -> Result<()> {
+        let mut agent = running_agent("explorer", 0, (0, 0), None);
+        agent.model_label = None;
         let block = StatusView {
             id: "status",
             status: &SessionPhase::Idle,
-            agents: &agents,
+            agents: &[agent],
             status_thoughts: false,
             checks: None,
         }
@@ -1679,11 +1666,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             block.text.wire_rows(),
-            [
-                "Agents · 2 running",
-                "├─ ⠋ 2s explorer · codex · gpt-6-luna + │ 1 message waiting",
-                "└─ ⠋ 2s reviewer · codex · gpt-6-luna + │ 2 messages waiting",
-            ]
+            ["Agents · 1 running", "└ ⠋ 2s · explorer"]
         );
         Ok(())
     }
@@ -1770,8 +1753,8 @@ mod tests {
             error: None,
         })?;
         let children = [
-            "├─ ⠋ 2s code-explorer-5 · codex · gpt-6-luna +",
-            "└─ ⠋ 2s code-explorer-6 · codex · gpt-6-luna +",
+            "├ ⠋ 2s · code-explorer-5 · gpt-6-luna +",
+            "└ ⠋ 2s · code-explorer-6 · gpt-6-luna +",
         ];
         assert_eq!(waiting.text.wire_rows()[1..], children);
         assert_eq!(stopping.text.wire_rows()[0], "Stopped");

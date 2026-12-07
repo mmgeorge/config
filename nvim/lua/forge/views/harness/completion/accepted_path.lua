@@ -4,6 +4,8 @@ local delete_path = "<Plug>(ForgeHarnessDeleteAcceptedPath)"
 local insert_delete_keys = vim.keycode("<C-g>u" .. delete_path .. "<C-g>u")
 local backspace = vim.keycode("<BS>")
 
+---@alias ForgePathCompletionEdit { newText: string, range: { start: { line: integer, character: integer } } }
+
 ---@param buffer integer
 ---@param normal boolean
 local function path_at_cursor(buffer, normal)
@@ -38,25 +40,9 @@ local function remove_path(buffer, normal)
   vim.api.nvim_win_set_cursor(window, { first_row + 1, first_column })
 end
 
-local function attach_normal_delete(buffer)
-  local effective = { x = { rhs = "x", expr = 0, noremap = 1 } }
-  for _, mappings in ipairs({ vim.api.nvim_get_keymap("n"), vim.api.nvim_buf_get_keymap(buffer, "n") }) do
-    for _, mapping in ipairs(mappings) do
-      effective[mapping.lhs] = mapping
-    end
-  end
-
-  local current_x = effective.x
-  local direct_x = current_x.rhs == "x" and current_x.expr == 0 and current_x.noremap == 1
-  for key, mapping in pairs(effective) do
-    if mapping.rhs == "x" and mapping.expr == 0 and (mapping.noremap == 1 or direct_x) then
-      vim.keymap.set("n", key, function()
-        return path_at_cursor(buffer, true) and delete_path or "x"
-      end, { buffer = buffer, expr = true, nowait = mapping.nowait == 1, silent = mapping.silent == 1,
-        desc = "Delete an accepted @ path or the character under the cursor" })
-    end
-  end
-  vim.keymap.set("n", delete_path, function() remove_path(buffer, true) end, { buffer = buffer })
+---Delete the accepted path ending under the Normal-mode cursor.
+function M.delete_at_cursor()
+  remove_path(vim.api.nvim_get_current_buf(), true)
 end
 
 ---@param buffer integer
@@ -65,12 +51,11 @@ function M.attach(buffer)
   vim.keymap.set("i", "<BS>", function()
     return path_at_cursor(buffer, false) and insert_delete_keys or backspace
   end, { buffer = buffer, expr = true, replace_keycodes = false, desc = "Delete an accepted @ path or Backspace" })
-  attach_normal_delete(buffer)
 end
 
 ---Track the byte range installed by the completion's text edit.
 ---@param buffer integer
----@param edit lsp.TextEdit
+---@param edit ForgePathCompletionEdit
 function M.mark(buffer, edit)
   local first = edit.range.start
   local lines = vim.split(edit.newText, "\n", { plain = true })

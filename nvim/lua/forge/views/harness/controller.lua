@@ -3732,6 +3732,10 @@ function M.composer_command_set()
   command_set.register(set, "history_next", function()
     if not navigate_composer_completion("select_next") then prompt_history.next() end
   end)
+  command_set.register(set, "delete_completed_path", function()
+    require("forge.views.harness.completion.accepted_path").delete_at_cursor()
+  end)
+  command_set.register(set, "help", function() keymaps.show_view_help("harness", set, "ForgeHarness") end)
   return set
 end
 

@@ -11044,19 +11044,19 @@ mod tests {
             [
                 (
                     "Working · 0s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · 0s".to_owned()
+                    "└ ⠋ ESLint · 0s".to_owned()
                 ),
                 (
                     "Working · 1s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · 0s".to_owned()
+                    "└ ⠋ ESLint · 0s".to_owned()
                 ),
                 (
                     "Working · 2s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · 1s".to_owned()
+                    "└ ⠋ ESLint · 1s".to_owned()
                 ),
                 (
                     "Working · 3s · 1/2 checks finished".to_owned(),
-                    "└─ ⠋ ESLint · 2s".to_owned()
+                    "└ ⠋ ESLint · 2s".to_owned()
                 ),
             ]
         );

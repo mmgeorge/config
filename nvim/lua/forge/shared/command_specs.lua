@@ -168,6 +168,7 @@ M.view_specs = {
     { id = "next_prompt", label = "next", desc = "Jump to the next user prompt", modes = "n", pinned = false },
     { id = "history_previous", label = "history-", desc = "Select the previous completion or browse history from an empty prompt", modes = { "n", "i" }, pinned = false },
     { id = "history_next", label = "history+", desc = "Select the next completion or move forward through prompt history", modes = { "n", "i" }, pinned = false },
+    { id = "delete_completed_path", label = "delete path", desc = "Delete the completed @ path ending under the cursor", modes = "n", pinned = false },
     { id = "toggle_activity", label = "activity", desc = "Toggle complete tool output", modes = "n", pinned = false },
     { id = "open_active", label = "active session", desc = "Toggle the active session in the timeline, or open it from the composer", modes = "n", pinned = false },
     { id = "open_artifact", label = "artifacts", desc = "Open a session artifact", modes = "n", pinned = false,

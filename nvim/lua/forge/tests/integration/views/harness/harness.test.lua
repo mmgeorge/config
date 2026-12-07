@@ -87,11 +87,16 @@ T["at_completion_searches_files_and_directories_without_git"] = function()
   eq(#matches("", 2).items, 3)
 end
 
-T["at_completion_paths_delete_as_one_edit_with_backspace_or_normal_delete"] = function()
-  vim.keymap.set("n", "q", "x")
+T["at_completion_paths_delete_as_one_edit_with_backspace_or_opt_in_binding"] = function()
   local composer = require("forge.views.harness.layout").create_composer_buffer("completion-deletion")
   vim.api.nvim_set_current_buf(composer)
   vim.opt.backspace = { "indent", "eol", "start" }
+  local commands = require("forge.views.harness.controller").composer_command_set()
+  local keymaps = require("forge.shared.keymaps")
+  keymaps.setup_view_keymaps(composer, "harness", commands)
+  eq(keymap.find("q", { buffer = composer }), nil)
+  stub(require("forge.infra.config").options.keymaps.harness, "delete_completed_path", "q")
+  keymaps.setup_view_keymaps(composer, "harness", commands)
   local source = require("forge.views.harness.completion.file_source").new()
   local path = "source/café menu.é"
   local label = "@" .. path
@@ -120,8 +125,10 @@ T["at_completion_paths_delete_as_one_edit_with_backspace_or_normal_delete"] = fu
   keymap.feed("Aq<Esc>")
   eq(vim.api.nvim_get_current_line(), "see " .. label .. "q")
   keymap.feed("q")
-  eq(vim.api.nvim_get_current_line(), "see " .. label)
+  eq(vim.api.nvim_get_current_line(), "see " .. label .. "q")
   keymap.feed("x")
+  eq(vim.api.nvim_get_current_line(), "see " .. label)
+  keymap.feed("q")
   eq(vim.api.nvim_get_current_line(), "see ")
 
   local input = require("forge.text.input")
@@ -453,9 +460,12 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
     eq(failure, nil)
   end
   local url = "https://example.com/reference?q=rust#types"
+  local absolute = path:gsub(" ", "%%20")
+  if vim.fn.has("win32") == 1 then absolute = "/" .. absolute end
   request("session.provider.mock_response", { operation = "script", script = { steps = {
     { kind = "unclassified_message_start", item = "excerpt",
       text = "[Rust reference](" .. url .. ") and [`source`](source.rs#L2).\n\n" ..
+        "[Absolute file](" .. absolute .. ":2).\n\n" ..
         "```rust source%20excerpt.rs#L3-L4\n        run();\n" .. parse },
     { kind = "barrier", id = "inside-fence" },
     { kind = "message_delta", item = "excerpt", text = "\n```" },
@@ -556,6 +566,13 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   end, "period did not open the file destination")
   eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
 
+  vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
+  eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
+  activate("Absolute file")
+  wait_until(function()
+    return vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)) == vim.uv.fs_realpath(path)
+  end, "period did not open the absolute file destination", { errors = diagnostics })
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 0 })
   vim.cmd.normal({ args = { vim.keycode("<C-o>") }, bang = true })
   eq(vim.api.nvim_get_current_buf(), state.transcript_buf)
   local source_errors = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
@@ -1215,10 +1232,10 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   eq(applied, true)
   eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
   eq(status.content.lines[1]:find("<C-c> cancel · oe answer questions │ ", 1, true) ~= nil, true)
-  eq(status.content.lines[2], "  ├─ ✓ format · 1s · passed")
-  eq(status.content.lines[5], "  ├─ ○ Lua host tests · case · 1 · queued")
+  eq(status.content.lines[2], "├ ✓ format · 1s · passed")
+  eq(status.content.lines[5], "├ ○ Lua host tests · case · 1 · queued")
   eq(table.concat(status.content.lines, "\n"):find("nvim/lua/forge/tests", 1, true), nil)
-  eq(status.content.lines[#status.content.lines], "  └─ Should this apply to all sessions?")
+  eq(status.content.lines[#status.content.lines], "└ Should this apply to all sessions?")
   eq(table.concat(status.content.lines, "\n"):find("unknown field", 1, true) ~= nil, true)
   eq(vim.api.nvim_get_current_win(), composer_window)
   eq(vim.api.nvim_buf_line_count(composer_buffer) > 0, true)
@@ -1259,11 +1276,11 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   eq(applied, true)
   local lines = status.content.lines
   eq(lines[1]:find(" │ Waiting on the explorers", 1, true) ~= nil, true)
-  eq(lines[2], "  ├─ Agents · 3 running")
-  eq(lines[3], "  │  ├─ ⠋ 43s code-explorer-1 · codex · gpt-6-luna + │ 6/6 tools · 2s │ Tracing reservation admission")
-  eq(lines[4], "  │  └─ ⠋ 43s code-explorer-2 · codex · gpt-6-luna + │ 12/13 tools · 2s")
-  eq(lines[5], "  │     └─ ⠋ 43s nested-reviewer · codex · gpt-6-luna +")
-  eq(lines[#lines], "  └─ Should this apply to all sessions?")
+  eq(lines[2], "├ Agents · 3 running")
+  eq(lines[3], "│ ├ ⠋ 43s · code-explorer-1 · gpt-6-luna + · 6/6 tools · 2s · Tracing reservation admission")
+  eq(lines[4], "│ └ ⠋ 43s · code-explorer-2 · gpt-6-luna + · 12/13 tools · 2s")
+  eq(lines[5], "│   └ ⠋ 43s · nested-reviewer · gpt-6-luna +")
+  eq(lines[#lines], "└ Should this apply to all sessions?")
   local thought = vim.iter(status.content.highlights):find(function(highlight)
     return highlight.capture == "ForgeHarnessAgentThought"
   end)
@@ -2433,7 +2450,7 @@ do
   } }
   controller.refresh_winbar()
   assert(table.concat(state.presentation.status_view.content.lines, "\n"):find(
-    "└─ Which behavior should the function provide?", 1, true), "controller omitted pending questions from status")
+    "└ Which behavior should the function provide?", 1, true), "controller omitted pending questions from status")
   assert(not vim.wo[state.transcript_win].winbar:find("question", 1, true), "question status remained in the winbar")
   state.questions = nil
   controller.refresh_winbar()

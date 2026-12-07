@@ -102,6 +102,7 @@
 ---@field next_prompt ForgeKeymap
 ---@field history_previous ForgeKeymap
 ---@field history_next ForgeKeymap
+---@field delete_completed_path ForgeKeymap
 ---@field toggle_activity ForgeKeymap
 ---@field open_artifact ForgeKeymap
 ---@field compact ForgeKeymap
@@ -363,6 +364,7 @@ M.defaults = {
       next_prompt = "<C-z>",
       history_previous = { "<Up>", "<M-Up>" },
       history_next = { "<Down>", "<M-Down>" },
+      delete_completed_path = false,
       open_active = "oa",
       toggle_activity = "<Tab>",
       open_artifact = "op",

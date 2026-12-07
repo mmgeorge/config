@@ -26,12 +26,12 @@ end
 T["status_omits_running_terminal_counts"] = function()
   local commands = require("forge.shared.view_command_set").new()
   local hint = require("forge.views.harness.status_hint")
-  local snapshot = { block = { { text = { "Working · 42s", "└─ Checking" },
+  local snapshot = { block = { { text = { "Working · 42s", "└ Checking" },
     metadata = { status = { row = 0, animated = true } } } } }
   local inventory = { supported = true, terminal = { { id = "a" }, { id = "b" }, { id = "c" } } }
   local context = { background_terminals = inventory }
   MiniTest.expect.equality(hint.compose(snapshot, context, commands).lines,
-    { "  Working · 42s", "  └─ Checking" })
+    { "  Working · 42s", "└ Checking" })
   inventory.terminal = { { id = "a" } }
   MiniTest.expect.equality(hint.compose({ block = {} }, context, commands).lines, {})
 end
@@ -40,8 +40,10 @@ end
 T["agent_thought_stays_on_its_row_and_clips_to_width"] = function()
   local commands = require("forge.shared.view_command_set").new()
   local hint = require("forge.views.harness.status_hint")
-  local row = "└─ ⠋ 4s explorer │ 2/2 tools · 1.0 s │ Reading 界界界 the admission queue"
-  local column = #"└─ ⠋ 4s explorer │ 2/2 tools · 1.0 s │ "
+  local head = "└ ⠋ 4s · explorer · 2/2 tools · 1.0 s"
+  local prefix = head .. " · "
+  local row = prefix .. "Reading 界界界 the admission queue"
+  local column = #prefix
   local snapshot = { block = { { text = { "Agents · 1 running", row, "Root preview" }, metadata = {
     status = { row = 0, animated = true },
     thought = {
@@ -52,20 +54,19 @@ T["agent_thought_stays_on_its_row_and_clips_to_width"] = function()
   local full = hint.compose(snapshot, {}, commands, 200)
   MiniTest.expect.equality(full.lines, {
     "  Agents · 1 running │ Root preview",
-    "  " .. row,
+    row,
   })
   local agent_highlight = vim.iter(full.highlights):find(function(highlight)
     return highlight.capture == "ForgeHarnessAgentThought"
   end)
   MiniTest.expect.equality({ agent_highlight.row, agent_highlight.column, agent_highlight.end_column },
-    { 1, column + 2, #full.lines[2] })
-  local head = "  └─ ⠋ 4s explorer │ 2/2 tools · 1.0 s │ "
-  local width = vim.fn.strdisplaywidth(head .. "Reading 界…")
+    { 1, column, #full.lines[2] })
+  local width = vim.fn.strdisplaywidth(prefix .. "Reading 界…")
   local narrow = hint.compose(snapshot, {}, commands, width)
-  MiniTest.expect.equality(narrow.lines[2], head .. "Reading 界…")
+  MiniTest.expect.equality(narrow.lines[2], prefix .. "Reading 界…")
   MiniTest.expect.equality(vim.fn.strdisplaywidth(narrow.lines[2]), width)
-  local cramped = hint.compose(snapshot, {}, commands, vim.fn.strdisplaywidth(head))
-  MiniTest.expect.equality(cramped.lines[2], "  └─ ⠋ 4s explorer │ 2/2 tools · 1.0 s")
+  local cramped = hint.compose(snapshot, {}, commands, vim.fn.strdisplaywidth(prefix))
+  MiniTest.expect.equality(cramped.lines[2], head)
 end
 
 T["notice_follows_the_status_row_below_staged_input"] = function()
@@ -98,7 +99,7 @@ T["clipped_thought_preserves_inline_styles"] = function()
   block.text[3] = block.text[3]:sub(1, child.start.column) .. "界" .. block.text[3]:sub(child.start.column + 4)
   local commands = require("forge.shared.view_command_set").new()
   require("forge.shared.view_command_set").register(commands, "cancel", function() end)
-  local head = "  " .. block.text[3]:sub(1, child.start.column)
+  local head = block.text[3]:sub(1, child.start.column)
   local width = vim.fn.strdisplaywidth(head .. "界…")
   local content = require("forge.views.harness.status_hint").compose(snapshot, {}, commands, width)
   local phase = "  Working · 44s · <C-c> cancel │ "
