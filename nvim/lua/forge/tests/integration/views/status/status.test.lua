@@ -539,6 +539,7 @@ T["quit_finishes_accepted_index_writes_after_editor_exit"] = function()
     vim.opt.runtimepath:prepend(%q)
     require("forge.builder").ensure = function(cb) cb({ ok = true, path = %q }) end
     local client = require("forge.client")
+    client._host_set_launcher_for_test(vim.system)
     local function request(params)
       local done, result, failure
       client.request({ method = "repository.status.document", params = params }, function(r, f) result, failure, done = r, f, true end)
@@ -775,10 +776,19 @@ T["stash_drop_confirms_and_removes_only_highlighted_stashes"] = function()
     vim.fn.writefile({ name }, repository.path .. "/source.txt")
     repository.run({ "stash", "push", "-m", name })
   end
+  local untracked = repository.path .. "/keep-file.txt"
+  vim.fn.writefile({ "keep this file" }, untracked)
   local state, errors = open_stash_status(repository)
   local buf = state.replica.buffer
   local kept = state.replica.stash[1].target.object
   local oldest = assert(buffer.find_row(buf, "oldest selection"))
+  local newest = assert(buffer.find_row(buf, "newest stays"))
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(buf, "keep-file.txt")), 0 })
+  vim.cmd("normal! V" .. newest .. "G")
+  keymap.feed("j")
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
+  MiniTest.expect.equality(buffer.find_row(0, "keep-file.txt") ~= nil, true)
+  keymap.feed("n")
   vim.api.nvim_win_set_cursor(0, { oldest, 0 })
   keymap.feed("<CR>")
   keymap.feed("VgkJ")
@@ -786,11 +796,18 @@ T["stash_drop_confirms_and_removes_only_highlighted_stashes"] = function()
   MiniTest.expect.equality(buffer.find_row(0, "middle selection") ~= nil, true)
   MiniTest.expect.equality(buffer.find_row(0, "oldest selection") ~= nil, true)
   MiniTest.expect.equality(buffer.find_row(0, "newest stays"), nil)
+  keymap.feed("n")
+  MiniTest.expect.equality(#state.replica.stash, 3)
+  vim.api.nvim_win_set_cursor(0, { oldest, 0 })
+  keymap.feed("Vgkj")
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
+  MiniTest.expect.equality(vim.api.nvim_get_current_line(), "Drop 2 stashes?")
   keymap.feed("y")
   wait_until(function() return #state.replica.stash == 1 end,
-    "J did not drop the highlighted stashes", { errors = errors })
+    "Discard did not drop the highlighted stashes", { errors = errors })
   MiniTest.expect.equality(state.replica.active_stash, nil)
   MiniTest.expect.equality(vim.trim(repository.run({ "stash", "list", "--format=%H" })), kept)
+  MiniTest.expect.equality(vim.fn.readfile(untracked), { "keep this file" })
 end
 
 -- requires-forge-host

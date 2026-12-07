@@ -199,6 +199,7 @@ diff. Saved new files appear under **Unstaged changes**.
 | `z a` | Apply the stash under the cursor and keep it |
 | `zp` | Pop the stash under the cursor |
 | `J` | Confirm and drop the stash under the cursor or the highlighted stash headings |
+| `j` | Use Discard to drop the stash under the cursor or a selection of stash headings after confirmation |
 | `z u` | Move a file, hunk, or Visual selection from an unfolded stash into the checkout |
 
 The active row shows `[active]`. If there is no active stash, `Z` opens the Forge

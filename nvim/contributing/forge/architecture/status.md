@@ -226,8 +226,9 @@ and pop use the captured object with index restoration. Pop drops the entry
 only after Git applies it successfully.
 
 Drop captures the visible stash headings in the cursor or Visual selection and
-sends them in one request after confirmation. The writer validates every
-captured position and object under the Git locks before changing the stack.
+sends them in one request after confirmation. Discard uses the same flow when
+the only action targets are stash headings. The writer validates every captured
+position and object under the Git locks before changing the stack.
 
 ## Mutation admission
 

@@ -39,7 +39,7 @@ M.specs = {
   { id = "stash_pop", label = "pop stash", desc = "Restore the stash under the cursor and remove it on success", modes = "n", views = { status = true } },
   { id = "stash_drop", label = "drop stash", desc = "Drop the stash under the cursor or highlighted stashes", modes = { "n", "x" }, visual = true, views = { status = true } },
   { id = "stash_restore", label = "put back", desc = "Move selected changes from a stash back to the checkout", modes = { "n", "x" }, visual = true, views = { status = true } },
-  { id = "discard", label = "discard", desc = "Discard hunk/file/selection", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
+  { id = "discard", label = "discard", desc = "Discard changes or drop selected stash headings", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "ask", label = "ask", desc = "Ask about the diff or follow up in a question card", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "request_changes", label = "changes", desc = "Ask the Harness session to make changes based on the diff or thread", modes = { "n", "x" }, visual = true, pinned = true, views = { status = true } },
   { id = "commit", label = "commit", desc = "Commit", modes = "n", pinned = true, views = { status = true } },

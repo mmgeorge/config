@@ -2,6 +2,8 @@
   "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/permissions-schema.json",
   "permission": {
     "bash": {
+      "= agy --help": "allow",
+      "= copilot --version": "allow",
       "= git --version": "allow",
       "= rulesync generate --help": "allow",
       "= rustup target list --installed": "allow",
@@ -97,6 +99,7 @@
       "ack *": "allow",
       "ag": "allow",
       "ag *": "allow",
+      "agy usage *": "allow",
       "arp": "allow",
       "arp *": "allow",
       "awk *": "deny",
