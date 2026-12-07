@@ -1527,6 +1527,37 @@ async fn interrupted_task_start_keeps_its_exchange(command: &str) -> Result<crat
         .load_exchange(&started.id)?
         .context("the interrupt deleted the exchange that started the task")?;
     assert_eq!(exchange.state(), crate::exchange::ExchangeState::Cancelled);
+    let width = forge_buffer::width::WidthProfile {
+        columns: 20,
+        ..Default::default()
+    };
+    let summary = store
+        .indexed_transcript_summary(&session_id, &started.id, &width)?
+        .context("the task start has no settled transcript")?;
+    let opening = summary
+        .entry
+        .block
+        .iter()
+        .find(|block| block.id.0.ends_with(":start"))
+        .context("the settled transcript has no task opening")?;
+    let rows = opening.text.wire_rows();
+    assert!(rows.len() > 1 && rows[1].starts_with("  "), "{rows:?}");
+    for fold in &opening.metadata.fold {
+        assert_eq!(fold.start.row, rows.len(), "the fold hides a heading row");
+    }
+    assert_eq!(
+        opening
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
+            .map(|marker| marker.text.as_str()),
+        Some(if opening.metadata.fold.is_empty() {
+            "◇"
+        } else {
+            "▸"
+        })
+    );
     let task = controller
         .task_controller
         .current()?

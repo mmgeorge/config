@@ -3505,11 +3505,11 @@ fn render_indexed_summary(
 ) -> Result<bool> {
     use super::projection::MarkdownRole;
 
-    let Some(history) = open
-        .history
-        .as_ref()
-        .filter(|_| identity.starts_with("history-event:"))
-    else {
+    let Some(history) = open.history.as_ref().filter(|_| {
+        identity.starts_with("history-event:")
+            || identity.ends_with(":start")
+            || identity.ends_with(":origin")
+    }) else {
         return Ok(false);
     };
     let heading_id = BlockId(identity.to_owned());

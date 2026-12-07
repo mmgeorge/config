@@ -1373,6 +1373,10 @@ without a copy. A Stop while a steering message is still unanswered keeps that m
 queued as a `delivery unknown` copy, because Antigravity does not say which message its
 output answers.
 
+Task start and continuation headings keep their alignment when an exchange
+settles. Wrapped headings stay visible. `◇` marks a notice without details,
+`▸` marks folded details, and `▾` marks open details.
+
 Stopping the first turn of a goal or plan preserves its start row. A goal or plan
 stopped before its first turn begins has no row yet, and the row appears when you
 resume it. Resuming a task sends its instruction again, even when the stopped

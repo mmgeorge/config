@@ -757,12 +757,24 @@ impl ExchangeSummary {
             OpeningDisplay::Task {
                 label,
                 continuation,
-            } => (
-                if *continuation { "origin" } else { "start" },
-                format!("◇ {label}"),
-                None,
-                self.opening.is_some(),
-            ),
+            } => {
+                let (suffix, heading) = if *continuation {
+                    ("origin", TranscriptRenderer::continuation_heading(label))
+                } else {
+                    ("start", label.as_str())
+                };
+                let id = BlockId(format!("{exchange_id}:{suffix}"));
+                let mut heading = renderer.notice_heading(id.clone(), heading)?;
+                heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                let mut entry = ProjectedEntry::retained_block(heading, width, true)?;
+                if self.opening.as_ref().is_some_and(|body| body.byte_end > 0) {
+                    retain_indexed_summary(&mut entry, &id.0)?;
+                    let heading = &mut entry.entry.block[0];
+                    TranscriptRenderer::fold_marker(heading);
+                    TranscriptRenderer::resolve_marker(heading)?;
+                }
+                return Ok(entry);
+            }
             OpeningDisplay::Answers {
                 question_id,
                 answered,

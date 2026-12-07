@@ -365,6 +365,29 @@ impl<'profile> TranscriptRenderer<'profile> {
         Ok(block)
     }
 
+    /// Render the visible heading of a notice, with wrapped rows aligned under its label.
+    pub(crate) fn notice_heading(&self, id: BlockId, label: &str) -> Result<BufferBlock> {
+        let mut block = self.literal(id, &format!("◇ {label}"), 2)?;
+        Self::heading_marker(&mut block, "Normal");
+        Ok(block)
+    }
+
+    /// Present the action before the reason without changing the recorded continuation.
+    pub(crate) fn continuation_heading(reason: &str) -> &str {
+        match reason {
+            "The planning exchange ended without submitting a plan" => {
+                "Continuing plan: The previous exchange ended without submitting a plan"
+            }
+            "The active task requires another exchange" => "Continuing goal",
+            "The accepted plan requires another execution phase" => {
+                "Continuing execution: The accepted plan requires another phase"
+            }
+            "The task was resumed" => "Task resumed",
+            "The selected workflow was continued" => "Continuing selected workflow",
+            _ => reason,
+        }
+    }
+
     pub fn heading_marker(block: &mut BufferBlock, capture: &str) {
         if let Some(marker) = block.text.row(0).and_then(|row| {
             HEADING_MARKERS
@@ -396,7 +419,7 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     /// Assigns a fold affordance while preserving tool dots and diff hunk labels.
-    pub(super) fn fold_marker(block: &mut BufferBlock) {
+    pub(crate) fn fold_marker(block: &mut BufferBlock) {
         let layout = block.metadata.layout.get_or_insert(ContentLayout {
             indent: 2,
             source_indent: 0,
@@ -479,8 +502,8 @@ impl<'profile> TranscriptRenderer<'profile> {
         Self::fold_marker(block);
     }
 
-    /// Resolves bodyless headings to events without shifting their byte coordinates.
-    pub(super) fn resolve_marker(block: &mut BufferBlock) -> Result<()> {
+    /// Synchronize the source glyph with the fold marker without shifting byte coordinates.
+    pub(crate) fn resolve_marker(block: &mut BufferBlock) -> Result<()> {
         let Some(marker) = block
             .metadata
             .layout

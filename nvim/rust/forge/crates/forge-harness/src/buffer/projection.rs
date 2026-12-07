@@ -3234,7 +3234,11 @@ impl<'profile> TimelineRenderer<'profile> {
                 // The decision is the opening prompt, not a second notice above the same input.
                 self.prompt.push(BlockId(request.id().to_owned()));
             } else {
-                self.task_notice(&format!("{id}:origin"), reason, &interaction.prompt)?;
+                self.task_notice(
+                    &format!("{id}:origin"),
+                    TranscriptRenderer::continuation_heading(reason),
+                    &interaction.prompt,
+                )?;
             }
         }
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
@@ -4847,20 +4851,18 @@ Action",
         body: &str,
         action: Option<TranscriptAction>,
     ) -> Result<()> {
-        let heading = format!("◇ {heading}");
-        let heading_rows = TranscriptRenderer::new(self.content_width())?
-            .literal(BlockId(identity.into()), &heading, 2)?
-            .text
-            .row_count();
-        let text = if body.is_empty() {
-            heading
-        } else {
-            format!("{heading}\n{body}")
-        };
-        self.literal(identity, &text, action)?;
-        if let Some(block) = self.block.last_mut() {
-            block.heading_rows = heading_rows;
+        let renderer = TranscriptRenderer::new(self.content_width())?;
+        let mut block = renderer.notice_heading(BlockId(identity.into()), heading)?;
+        let heading_rows = block.text.row_count();
+        if !body.trim().is_empty() {
+            block.text = renderer
+                .literal(block.id.clone(), &format!("◇ {heading}\n{body}"), 2)?
+                .text;
         }
+        self.literal_action(&mut block, action);
+        let mut block = RenderBlock::new(block);
+        block.heading_rows = heading_rows;
+        self.block.push(block);
         Ok(())
     }
 
@@ -5162,8 +5164,14 @@ Action",
         let mut block =
             TranscriptRenderer::new(self.content_width())?.literal(BlockId(id.into()), text, 2)?;
         TranscriptRenderer::heading_marker(&mut block, "Normal");
+        self.literal_action(&mut block, action);
+        self.push(block)
+    }
+
+    /// Bind an action to the complete literal, including its wrapped rows.
+    fn literal_action(&mut self, block: &mut BufferBlock, action: Option<TranscriptAction>) {
         if let Some(action) = action {
-            let target = TargetId(id.into());
+            let target = TargetId(block.id.0.clone());
             block.metadata.target.push(TargetRange {
                 id: target.clone(),
                 range: TextRange {
@@ -5176,7 +5184,6 @@ Action",
             });
             self.action.insert(target, action);
         }
-        self.push(block)
     }
 
     fn push(&mut self, block: BufferBlock) -> Result<()> {

@@ -95,6 +95,11 @@ historical fold removes its materialized detail rows from Neovim and releases
 the corresponding loaded detail in Rust. Re-expansion loads the addressed fold
 again from the live detail cache or SQLite.
 
+Live and settled task openings use the same heading layout. The fold starts
+after the last wrapped heading row and covers only the opening's detail.
+A notice without detail has no fold. Settled openings load their detail from
+the recorded opening on demand.
+
 Forks start with a derived origin row followed by child-local exchanges. Provider
 lineage and explicit history inspection still follow the saved checkpoint and
 ancestor cutoff. A transcript notice with a causal exchange stays with that
