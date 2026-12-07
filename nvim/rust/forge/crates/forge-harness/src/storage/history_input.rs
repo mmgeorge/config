@@ -672,7 +672,10 @@ pub(super) fn retain_accepted_input(
     };
     let gap = match edit {
         AcceptedInputSourceEdit::Insert(gap) => gap,
-        AcceptedInputSourceEdit::Replace { anchor, destination } => {
+        AcceptedInputSourceEdit::Replace {
+            anchor,
+            destination,
+        } => {
             unlink_input_anchor(connection, exchange, scope, receipt, &anchor)?;
             destination.unwrap_or(anchor.adjacent)
         }

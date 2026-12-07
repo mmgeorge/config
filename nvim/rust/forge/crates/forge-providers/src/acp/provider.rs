@@ -13,6 +13,7 @@ use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Sto
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
 };
+use forge_provider_api::usage::{ProviderUsage, UsageGroup, UsageSource, UsageWindow};
 use forge_provider_api::{FailureDisposition, OperationContext, OperationId, ProviderPhase};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use std::{
@@ -220,6 +221,7 @@ struct AcpOperations {
         forge_provider_api::InputRetractOutcome,
     >,
     shutdown: Store<(), ()>,
+    usage: Store<BindingId, Option<ProviderUsage>>,
     models:
         Store<forge_provider_api::catalog::QueryContext, Vec<forge_provider_api::ProviderModel>>,
     skills: Store<
@@ -252,6 +254,7 @@ impl AcpOperations {
             retract: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
+            usage: Store::registered(identities.clone()),
             skills: Store::registered(identities.clone()),
             mcp: Store::registered(identities.clone()),
             terminals: Store::registered(identities.clone()),
@@ -302,6 +305,9 @@ impl AcpOperations {
             failures.push(error);
         }
         if let Err(error) = self.models.join_all_except(id).await {
+            failures.push(error);
+        }
+        if let Err(error) = self.usage.join_all_except(id).await {
             failures.push(error);
         }
         if let Err(error) = self.skills.join_all_except(id).await {
@@ -2196,6 +2202,40 @@ impl forge_provider_api::provider::Provider for AcpProvider {
             .await
     }
 
+    async fn usage_read(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        let work_context = context.clone();
+        let operation = ProviderOperation::UsageRead;
+        self.operations
+            .usage
+            .observe(
+                context,
+                operation,
+                binding.clone(),
+                async move {
+                    provider
+                        .read_antigravity_usage(&work_context, &binding)
+                        .await
+                },
+                move |interruption| {
+                    Interruption::new(
+                        interruption.failure(
+                            operation,
+                            ProviderPhase::Observation,
+                            FailureDisposition::Unchanged,
+                        ),
+                        async { Ok(()) },
+                    )
+                },
+            )
+            .await
+    }
+
     async fn skill_list(
         &self,
         context: OperationContext,
@@ -2934,6 +2974,202 @@ fn runtime_unavailable(operation: ProviderOperation, error: anyhow::Error) -> Pr
     }
 }
 
+impl AcpProvider {
+    /// Read usage from the profile and metadata of the exact live binding.
+    async fn read_antigravity_usage(
+        &self,
+        context: &OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let operation = ProviderOperation::UsageRead;
+        let session = self.binding(binding, operation)?;
+        context.check_admission(operation)?;
+        session.state.ensure_admission(operation)?;
+        let plan = session.conversation.usage_plan();
+        if let Some(launch) = session.conversation.usage_launch()
+            && let Some(output) = launch
+                .query(context, session.state.admission_closed(), &session.cleanup)
+                .await?
+        {
+            let catalog = session.state.catalog().await;
+            let models = super::conversation::decode_model_catalog(&catalog, false);
+            let mut selected = models.iter().filter(|model| model.is_default);
+            let model = match (selected.next(), selected.next()) {
+                (Some(model), None) => model.label.as_deref(),
+                _ => None,
+            };
+            session.state.ensure_admission(operation)?;
+            return decode_antigravity_usage(&output, plan, model).map(Some);
+        }
+        session.state.ensure_admission(operation)?;
+        Ok(plan.map(|name| ProviderUsage {
+            plan: Some(name.to_owned()),
+            ..ProviderUsage::default()
+        }))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityUsageReply {
+    status: String,
+    command: AntigravityUsageCommand,
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityUsageCommand {
+    name: String,
+    data: AntigravityUsageData,
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityUsageData {
+    groups: Vec<AntigravityUsageGroup>,
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityUsageGroup {
+    name: String,
+    description: Option<String>,
+    buckets: Vec<AntigravityUsageBucket>,
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityUsageBucket {
+    id: String,
+    name: String,
+    window: String,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<serde_json::Value>,
+}
+
+/// Decode only the CLI's structured usage result and mark an exact, unique model match.
+fn decode_antigravity_usage(
+    output: &[u8],
+    plan: Option<&str>,
+    model: Option<&str>,
+) -> Result<ProviderUsage, ProviderError> {
+    let protocol_failure = || failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol);
+    let reply: AntigravityUsageReply =
+        serde_json::from_slice(output).map_err(|_| protocol_failure())?;
+    if reply.status != "SUCCESS" || reply.command.name != "usage" {
+        return Err(protocol_failure());
+    }
+    let observed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
+    let mut groups: Vec<_> = reply
+        .command
+        .data
+        .groups
+        .into_iter()
+        .map(|group| UsageGroup {
+            label: Some(group.name),
+            active: model.is_some_and(|model| {
+                group
+                    .description
+                    .as_deref()
+                    .and_then(|description| description.strip_prefix("Models within this group: "))
+                    .is_some_and(|members| members.split(", ").any(|member| member == model))
+            }),
+            windows: group
+                .buckets
+                .into_iter()
+                .map(|bucket| UsageWindow {
+                    id: bucket.id,
+                    label: bucket.name,
+                    duration_minutes: match bucket.window.as_str() {
+                        "weekly" => Some(7 * 24 * 60),
+                        "5h" => Some(5 * 60),
+                        _ => None,
+                    },
+                    remaining_fraction: bucket
+                        .remaining_fraction
+                        .filter(|fraction| (0.0..=1.0).contains(fraction)),
+                    balance: None,
+                    status: None,
+                    resets_at: bucket
+                        .reset_time
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(antigravity_reset_time),
+                    reset_estimated: false,
+                    observed_at,
+                    additional_usage: None,
+                })
+                .collect(),
+        })
+        .collect();
+    if groups.iter().filter(|group| group.active).count() > 1 {
+        for group in &mut groups {
+            group.active = false;
+        }
+    }
+    Ok(ProviderUsage {
+        plan: plan.map(str::to_owned),
+        source: UsageSource::Queried,
+        observed_at,
+        groups,
+        session_usage: Vec::new(),
+        earned_resets: None,
+    })
+}
+
+/// Convert the CLI's UTC reset timestamp, omitting epoch or invalid dates.
+fn antigravity_reset_time(value: &str) -> Option<i64> {
+    let (date, clock) = value.strip_suffix('Z')?.split_once('T')?;
+    let [year, month, day]: [&str; 3] = date.split('-').collect::<Vec<_>>().try_into().ok()?;
+    let [hour, minute, seconds]: [&str; 3] =
+        clock.split(':').collect::<Vec<_>>().try_into().ok()?;
+    let second = match seconds.split_once('.') {
+        Some((seconds, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|digit| digit.is_ascii_digit()) =>
+        {
+            seconds
+        }
+        Some(_) => return None,
+        None => seconds,
+    };
+    let parse = |field: &str, width| {
+        (field.len() == width && field.bytes().all(|digit| digit.is_ascii_digit()))
+            .then(|| field.parse::<i64>().ok())
+            .flatten()
+    };
+    let (year, month, day) = (parse(year, 4)?, parse(month, 2)?, parse(day, 2)?);
+    let (hour, minute, second) = (parse(hour, 2)?, parse(minute, 2)?, parse(second, 2)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let month = usize::try_from(month.checked_sub(1)?).ok()?;
+    if year < 1970
+        || !(1..=*months.get(month)?).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
+    let leap_days = |year: i64| year / 4 - year / 100 + year / 400;
+    let days = 365 * (year - 1970) + leap_days(year - 1) - leap_days(1969)
+        + months[..month].iter().sum::<i64>()
+        + day
+        - 1;
+    let time = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    (time > 0).then_some(time)
+}
+
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
     ProviderError::Failure(ProviderFailure::new(operation, kind))
 }
@@ -3122,6 +3358,47 @@ fn with_operation(operation: ProviderOperation, error: ProviderError) -> Provide
 
 #[cfg(test)]
 mod tests {
+    /// Preserve reported quota while omitting placeholders and ambiguous membership.
+    #[test]
+    fn usage_ignores_antigravity_epoch_reset_placeholder() {
+        let reply = serde_json::json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": { "groups": [
+                    { "name": "Gemini Models",
+                      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                      "buckets": [
+                          { "id": "gemini-weekly", "name": "Weekly Limit Remaining",
+                            "window": "weekly", "remaining_fraction": 0.75,
+                            "reset_time": "1970-01-01T00:00:00Z" },
+                          { "id": "gemini-5h", "name": "Five Hour Limit Remaining",
+                            "window": "5h", "remaining_fraction": 0.5,
+                            "reset_time": "2026-01-01T00:00:00Z" }
+                      ] },
+                    { "name": "Other Models",
+                      "description": "Models within this group: Gemini 4 Neon Plus, Shared",
+                      "buckets": [{ "id": "other-5h", "name": "Five Hour Limit Remaining",
+                                    "window": "5h", "reset_time": 0 }] },
+                    { "name": "More Models",
+                      "description": "Models within this group: Shared",
+                      "buckets": [] }
+                ] }
+            }
+        });
+        let response = serde_json::to_vec(&reply).unwrap();
+        let usage =
+            super::decode_antigravity_usage(&response, Some("Pro"), Some("Gemini 4 Neon")).unwrap();
+        assert_eq!(usage.plan.as_deref(), Some("Pro"));
+        assert!(usage.groups[0].active);
+        assert!(!usage.groups[1].active);
+        assert_eq!(usage.groups[0].windows[0].remaining_fraction, Some(0.75));
+        assert_eq!(usage.groups[0].windows[0].resets_at, None);
+        assert_eq!(usage.groups[0].windows[1].resets_at, Some(1_767_225_600));
+        assert_eq!(usage.groups[1].windows[0].resets_at, None);
+        let ambiguous = super::decode_antigravity_usage(&response, None, Some("Shared")).unwrap();
+        assert!(ambiguous.groups.iter().all(|group| !group.active));
+    }
     use super::*;
     use forge_provider_api::provider::Provider;
 

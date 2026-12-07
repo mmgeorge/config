@@ -99,10 +99,13 @@ pub(super) fn normalize_descriptor(
         .map_or(name, |descriptor| descriptor.name.as_str());
     let title = previous
         .filter(|_| matches!(title.as_str(), "tool" | "command" | "file changes"))
-        .map_or(Cow::Owned(title), |descriptor| Cow::Borrowed(descriptor.title.as_str()));
+        .map_or(Cow::Owned(title), |descriptor| {
+            Cow::Borrowed(descriptor.title.as_str())
+        });
     let retained_arguments = previous.filter(|_| !arguments_supplied);
-    let effective_arguments = retained_arguments
-        .map_or(arguments.as_ref(), |descriptor| descriptor.arguments.value());
+    let effective_arguments = retained_arguments.map_or(arguments.as_ref(), |descriptor| {
+        descriptor.arguments.value()
+    });
     let effective_semantics =
         retained_arguments.map_or(&semantics, |descriptor| &descriptor.semantics);
     if previous.is_some_and(|descriptor| {
@@ -167,7 +170,8 @@ mod tests {
             NativeToolKind::Command,
             "workspace",
             None,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(descriptor.title, script);
         assert_eq!(
             descriptor.semantics,

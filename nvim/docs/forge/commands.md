@@ -1087,6 +1087,18 @@ input, cached share, output, and throughput from those headings. The setting
 defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
+Enter `/usage` to inspect the active provider's account limits and native
+session consumption. It works during a turn. The panel shows available quota
+windows, reset countdowns, and earned resets with their reported expiry dates.
+Copilot AI credits used include an approximate dollar equivalent. The
+transcript winbar shows a compact quota summary after a reading. Open
+`/usage` again to refresh it. Press Escape to close the panel.
+
+The provider determines which data is available. Claude Code reports the last
+observed limits and estimated session cost on its stream. Codex and Copilot
+can report native session consumption when their runtime supplies it.
+Antigravity reports account quota by model group.
+
 Live tool groups show a folded count heading until you expand them. Individual
 tool output stays behind each tool's own expansion control.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
@@ -1116,8 +1128,8 @@ the stopped work includes child agents or background terminals, or a prompt the
 provider had not yet started. A prompt you send in the meantime waits for the
 provider. Checks can still be closing. A paused task stops automatic continuation.
 Prompts you send can still request work with the session's current permissions.
-Use `/task resume` to resume the task workflow. **Paused** appears while the
-session has no foreground work.
+Use `/task resume` or its alias `/plan resume` to resume the task workflow.
+**Paused** appears while the session has no foreground work.
 On Windows, a Stop that ends the provider's processes on a Codex, Claude Code, or
 Antigravity turn also ends a shell command's own processes when the provider ran it through the Microsoft Store build of
 PowerShell, which Windows keeps outside the provider's process group. A command such as
@@ -1887,7 +1899,7 @@ and planned exports, and asks for confirmation before applying; a name that alre
 exists in the scope is refused. Turning a check off and back on, or a planner that writes
 Windows line endings, does not count as a change to the plan.
 Every new Plan task starts with automatic acceptance off.
-Forge gives automated plan resolution ten seconds. If it expires, the agent receives a Harness bug diagnostic asking it to stop and report the error. Your draft stays available. Time spent reviewing a submitted revision is outside this limit.
+Forge gives automated plan resolution one minute. If it expires, the agent receives a Harness bug diagnostic asking it to stop and report the error. Your draft stays available. Time spent reviewing a submitted revision is outside this limit.
 Use `/plan accept on` or `/plan accept off` at any time during a Plan or Implement task
 to change automatic acceptance without interrupting the agent. The winbar appends `pa`
 while it is on. Turning it on while a plan awaits review accepts that revision at once;

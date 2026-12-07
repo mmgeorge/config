@@ -7,12 +7,25 @@ local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local host = dofile("nvim/lua/forge/tests/support/host.lua")
 local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
 local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 local check_tool_path = vim.fs.normalize(vim.fn.fnamemodify("nvim/lua/forge/tests/fixtures/check_tool.lua", ":p"))
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+local function stub_file_walk(root, skip, paths)
+  local search = require("forge.views.harness.completion.file_search")
+  stub(search, "walk", function(index, actual_skip)
+    eq(index.root, vim.fs.normalize(root))
+    eq(actual_skip, skip)
+    index.paths = table.concat(paths, "\0") .. "\0"
+    local ready = index.ready
+    index.ready = nil
+    ready(index.paths)
+  end)
+end
 
 T["source_opened_from_transcript_or_composer_keeps_editor_gutter"] = function()
   local root = temp.directory("harness-gutter")
@@ -33,12 +46,7 @@ end
 T["at_completion_searches_files_and_directories_without_git"] = function()
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local root = temp.directory("completion")
-  vim.fn.mkdir(root .. "/source/empty", "p")
-  vim.fn.mkdir(root .. "/node_modules", "p")
-  vim.fn.mkdir(root .. "/generated", "p")
-  vim.fn.writefile({}, root .. "/source/café menu.lua")
-  vim.fn.writefile({}, root .. "/node_modules/dependency")
-  vim.fn.writefile({}, root .. "/generated/output")
+  stub_file_walk(root, { ".git", "node_modules", "generated" }, { "source/", "source/empty/", "source/café menu.lua" })
   local other = temp.directory("other-completion")
   vim.fn.writefile({}, other .. "/outside-launch-root")
   local previous = vim.fn.getcwd()
@@ -82,7 +90,6 @@ end
 T["at_completion_pages_large_workspaces_without_losing_matches"] = function()
   local search = require("forge.views.harness.completion.file_search")
   local walks, pending = 0, nil
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(search, "walk", function(index)
     walks, pending = walks + 1, index
     index.stop = function() end
@@ -125,6 +132,7 @@ T["at_completion_browses_explicit_parent_paths"] = function()
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local ancestor = temp.directory("completion-ancestor")
   local root = ancestor .. "/parent/launch"
+  stub_file_walk(root, { ".git", "node_modules" }, { "local-empty/" })
   vim.fn.mkdir(root .. "/local-empty", "p")
   vim.fn.mkdir(ancestor .. "/parent/sibling/subempty", "p")
   vim.fn.mkdir(ancestor .. "/parent/node_modules", "p")
@@ -6455,6 +6463,145 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
   eq(buffer.find_row(state.transcript_buf, first_prompt) ~= nil, true)
   eq(buffer.find_row(state.transcript_buf, "Third rollback prompt"), nil)
   eq(buffer.line(state.composer_buf, 1), "Third rollback prompt")
+end
+
+local function usage_fixture(provider)
+  local session = require("forge.session")
+  local state = session.new_harness_state()
+  require("forge.infra.config").setup({})
+  vim.o.columns = 150
+  state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win =
+    require("forge.views.harness.layout").open("usage")
+  state.session = { id = "usage-session", provider = provider, model = "default" }
+  state.activity = { revision = 1, phase = "working", foreground_id = "existing-turn" }
+  state.command_set = { order = {}, action_by_id = {} }
+  session.select_harness(state)
+  vim.api.nvim_set_current_win(state.composer_win)
+  MiniTest.finally(function()
+    if state.provider_usage_panel then pcall(state.provider_usage_panel.close) end
+  end)
+  buffer.set(state.composer_buf, { "/usage" })
+  require("forge.views.harness.controller").submit()
+  return state, vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+end
+
+T["usage_draws_quota_and_earned_reset_counts"] = function()
+  local now = os.time()
+  local expiry = os.time({ year = 2030, month = 1, day = 5, hour = 12 })
+  local requests = mock_client.respond({
+    ["session.provider.usage.get"] = {
+      plan = "ChatGPT Pro",
+      source = "queried",
+      session_usage = { { amount = "12.4", unit = "credits", estimated = true } },
+      groups = { { active = true, windows = {
+        { label = "5-hour", duration_minutes = 300, remaining_fraction = 0.73, resets_at = now + 7200 },
+        { label = "Weekly", duration_minutes = 10080, resets_at = now + 172800 },
+        { label = "Monthly", remaining_fraction = 0.42 },
+        { label = "Elapsed", remaining_fraction = 0.84, resets_at = now - 60 },
+      } } },
+      earned_resets = { available_count = 3, expiries = { expiry, vim.NIL, expiry + 3600 } },
+    },
+  })
+  local state, panel_win, panel_buf = usage_fixture("codex")
+  eq(requests[1].spec.session_id, "usage-session")
+  eq(#requests, 1)
+  eq(buffer.text(state.composer_buf), "")
+  eq(#state.pending_submit, 0)
+  eq(state.activity.foreground_id, "existing-turn")
+  eq(buffer.lines(panel_buf)[1], "Codex usage · ChatGPT Pro")
+  eq(buffer.find_row(panel_buf, "This session   12.4 credits used · Provider estimate")
+    < buffer.find_row(panel_buf, "Account limits"), true)
+  for _, text in ipairs({
+    "███████░░░  73% left", "Percentage unavailable", "Reset time unavailable", "Awaiting refresh",
+    "Earned resets available   3", "2 expire", "1 with expiry unavailable",
+  }) do
+    eq(buffer.find_row(panel_buf, text) ~= nil, true)
+  end
+  local winbar = vim.wo[state.transcript_win].winbar
+  eq(winbar:find("5h 73%%", 1, true) ~= nil, true)
+  eq(winbar:find("3 resets available", 1, true) ~= nil, true)
+  eq(winbar:find("84%%", 1, true), nil)
+  keymap.invoke("<Esc>", { window = panel_win, buffer = panel_buf })
+  eq(vim.api.nvim_win_is_valid(panel_win), false)
+  eq(vim.api.nvim_get_current_win(), state.composer_win)
+end
+
+T["usage_formats_copilot_credit_equivalents"] = function()
+  mock_client.respond({
+    ["session.provider.usage.get"] = {
+      source = "queried",
+      session_usage = {
+        { amount = "6.8", unit = "ai_credits" },
+        { amount = "2", unit = "premium_requests" },
+      },
+      groups = { { windows = {
+        {
+          label = "Monthly",
+          remaining_fraction = 0.72,
+          balance = { used = "420", allowance = "1500", remaining = "1080", unit = "AI credits" },
+          additional_usage = { balance = { used = "0.75", unit = "AI credits" } },
+        },
+        { label = "Legacy", balance = { used = "5", unit = "premium requests" } },
+      } } },
+    },
+  })
+  local _, _, panel_buf = usage_fixture("copilot")
+  eq(buffer.lines(panel_buf)[2], "This session   6.8 AI credits used (~$0.07) · 2 premium requests used")
+  for _, text in ipairs({
+    "  420 of 1500 AI credits used (~$4.20) · 1080 left",
+    "  Additional usage   0.75 AI credits used (<$0.01)",
+    "  5 premium requests used",
+  }) do
+    local row = buffer.find_row(panel_buf, text)
+    eq(row ~= nil, true)
+    eq(buffer.lines(panel_buf)[row], text)
+  end
+end
+
+T["usage_ignores_late_reply_after_session_switch"] = function()
+  local requests = mock_client.record()
+  local state, panel_win = usage_fixture("codex")
+  local session = require("forge.session")
+  local other = session.new_harness_state()
+  other.session = { id = "other-session", provider = "copilot" }
+  session.select_harness(other)
+  eq(vim.api.nvim_win_is_valid(panel_win), false)
+  requests[1].callback({
+    source = "queried",
+    session_usage = {},
+    groups = { { windows = { { label = "Weekly", remaining_fraction = 0.87 } } } },
+  })
+  eq(state.provider_usage, nil)
+  eq(other.provider_usage, nil)
+  eq(vim.api.nvim_win_is_valid(panel_win), false)
+  eq(vim.wo[state.transcript_win].winbar:find("87%%", 1, true), nil)
+end
+
+-- requires-forge-host
+T["plan_resume_uses_the_task_resume_command"] = function()
+  host.start({ config = true })
+  require("forge").setup({ harness = { provider = "mock" } })
+  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
+  vim.fn.chdir(temp.directory("plan-resume"))
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  require("forge").open_harness()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  wait_until(function() return state.session and state.presentation and state.presentation.ready end,
+    "Harness did not open", { errors = errors })
+
+  buffer.set(state.composer_buf, "/task resume")
+  controller.submit()
+  wait_until(function() return errors[1] end, "Resuming without a task did not report an error")
+  local resume_failure = errors[1].message
+  errors:clear()
+
+  buffer.set(state.composer_buf, "/plan resume")
+  controller.submit()
+  wait_until(function() return errors[1] or require("forge.views.harness.task").current(state) end,
+    "The alias neither resumed nor started a task")
+  eq(require("forge.views.harness.task").current(state), nil)
+  eq(errors:messages(), { resume_failure })
 end
 
 return T

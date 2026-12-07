@@ -210,7 +210,9 @@ impl ReviewDocument {
         let operation = draft
             .get("batched_operation")
             .and_then(serde_json::Value::as_str);
-        let capture = draft.get("batched_capture").filter(|value| !value.is_null());
+        let capture = draft
+            .get("batched_capture")
+            .filter(|value| !value.is_null());
         ensure!(
             operation.is_some() == capture.is_some(),
             "stored review submission operation and capture differ"

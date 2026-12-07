@@ -1238,6 +1238,104 @@ async fn retired_lane_returns_undispatched_steering_to_the_queue() -> Result<()>
     Ok(())
 }
 
+/// Keep a native turn running while the host reads unsupported account quota.
+#[tokio::test]
+async fn provider_usage_routes_outside_the_prompt_queue() -> Result<()> {
+    use crate::input::{InputAction, InputDraft, InputIntent, InputMessage, InputOperation};
+    use crate::provider::mock_response::MockResponseCommand;
+
+    let fixture = tempfile::tempdir()?;
+    let service = service();
+    service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
+    let registry = service.registry().await?;
+    let session_id = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session_id).await?;
+    let control = controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock provider response control")?;
+    let held = control
+        .dispatch(
+            &session_id,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let held_id = held["id"].as_str().context("held turn id")?.to_owned();
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller.attach_input(&sink).await?;
+    controller.coordinator.submissions.apply(InputOperation {
+        id: "usage-test-submit".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: "active".into(),
+                text: "Hold this turn".into(),
+                purpose: crate::input::InputPurpose::User,
+                intent: InputIntent::Auto,
+                attachments: vec![],
+                config: None,
+            })),
+        },
+    })?;
+    control
+        .dispatch(
+            &session_id,
+            MockResponseCommand::Wait {
+                id: held_id.clone(),
+            },
+        )
+        .await?;
+    let catalog = controller.catalog_request.read().await.clone();
+    assert!(matches!(
+        controller.provider_handle().query_context(&catalog).await?,
+        forge_provider_api::QueryContext::Binding(_)
+    ));
+    let history = SqliteStore::read_only(&controller.data_root)?;
+    let before = history
+        .latest_exchange(&session_id)?
+        .context("active exchange")?;
+    let input_before = controller.coordinator.submissions.snapshot()?;
+
+    service
+        .dispatch(
+            Some(session_id.clone()),
+            Request {
+                id: 2,
+                method: "session.provider.usage.get".into(),
+                params: json!({}),
+            },
+            &sink,
+        )
+        .await?;
+    let reply = response_for(&mut output, 2).await?;
+    assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+    assert!(reply.get("error").is_none(), "{reply}");
+    let after = history
+        .latest_exchange(&session_id)?
+        .context("active exchange")?;
+    assert_eq!(after.id, before.id);
+    assert!(!after.is_finished());
+    assert_eq!(
+        controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .messages
+            .len(),
+        input_before.messages.len(),
+    );
+    control
+        .dispatch(&session_id, MockResponseCommand::Release { id: held_id })
+        .await?;
+    Ok(())
+}
+
 /// An unlocked broker does not mean its foreground owner has settled.
 #[tokio::test]
 async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> Result<()> {

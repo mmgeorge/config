@@ -616,7 +616,12 @@ impl Provider for MockProvider {
         if source.binding.provider_session_id.as_ref() != Some(history) {
             return Ok(false);
         }
-        Ok(self.control.histories.lock().unwrap().get(&source.owner)
+        Ok(self
+            .control
+            .histories
+            .lock()
+            .unwrap()
+            .get(&source.owner)
             .is_some_and(|checkpoints| checkpoints.contains(checkpoint)))
     }
 
@@ -1362,15 +1367,25 @@ impl MockProvider {
                     .cloned()
                     .unwrap_or_default()
             }
-            session::ForkSource::BindingCheckpoint { binding, provider_session_id, checkpoint } => {
+            session::ForkSource::BindingCheckpoint {
+                binding,
+                provider_session_id,
+                checkpoint,
+            } => {
                 let source = self.binding(binding, ProviderOperation::ThreadFork).await?;
                 let _admission = source.admission.lock().await;
                 ensure_open(&source, ProviderOperation::ThreadFork)?;
                 if source.binding.provider_session_id.as_ref() != Some(provider_session_id) {
-                    return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::HistoryConflict));
+                    return Err(failure(
+                        ProviderOperation::ThreadFork,
+                        ProviderFailureKind::HistoryConflict,
+                    ));
                 }
                 if source.active.lock().await.is_some() {
-                    return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::ExecutionActive));
+                    return Err(failure(
+                        ProviderOperation::ThreadFork,
+                        ProviderFailureKind::ExecutionActive,
+                    ));
                 }
                 self.checkpoint_history(&source.owner, checkpoint)?
             }
@@ -1413,10 +1428,16 @@ impl MockProvider {
         Ok(result)
     }
 
-    fn checkpoint_history(&self, owner: &ThreadId, checkpoint: &CheckpointId) -> Result<Vec<CheckpointId>, ProviderError> {
+    fn checkpoint_history(
+        &self,
+        owner: &ThreadId,
+        checkpoint: &CheckpointId,
+    ) -> Result<Vec<CheckpointId>, ProviderError> {
         let histories = self.control.histories.lock().unwrap();
         let source_history = histories.get(owner).map(Vec::as_slice).unwrap_or(&[]);
-        let index = source_history.iter().position(|retained| retained == checkpoint)
+        let index = source_history
+            .iter()
+            .position(|retained| retained == checkpoint)
             .ok_or_else(|| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected))?;
         Ok(source_history[..=index].to_vec())
     }
@@ -3420,8 +3441,7 @@ async fn run_prompt_inner(
                 finishes_after_cancel,
             } => {
                 let cancellation = finishes_after_cancel.then_some(&mut cancelled);
-                run_native_subagent(&session, &sink, &turn, name, text, cancellation)
-                    .await?;
+                run_native_subagent(&session, &sink, &turn, name, text, cancellation).await?;
                 if finishes_after_cancel {
                     retain_terminal(
                         &session,

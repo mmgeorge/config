@@ -76,6 +76,8 @@ M.empty_diff_rows = {}
 ---@field ready boolean
 ---@field unsubscribe? fun()
 ---@field switching_provider? boolean
+---@field provider_usage? ForgeProviderUsageReading
+---@field provider_usage_panel? ForgeProviderUsagePanel
 ---@field switch_notice? string Status text while a provider switch or reconnect replaces this view's host.
 ---@field pending_switch? table A switch of this view's panes to another session, prepared out of sight.
 ---@field pending_rebuild? ForgeHarnessPresentationRebuild The new host's presentation of this view's own
@@ -283,9 +285,13 @@ end
 --- Select the user-visible session independently of temporary callback/rendering scopes.
 ---@param state ForgeHarnessPresentationState
 function M.select_harness(state)
+  local previous = selected_harness
   M.harness = state
   selected_harness = state
   harness_selection = harness_selection + 1
+  if previous ~= state and previous.provider_usage_panel then
+    previous.provider_usage_panel.close()
+  end
 end
 
 --- The presentation the user last selected, whatever presentation a callback is scoped to now.

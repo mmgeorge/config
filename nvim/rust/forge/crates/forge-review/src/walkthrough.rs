@@ -220,7 +220,11 @@ impl WalkthroughService {
         document.admission.check()?;
         let change = document.views.prepare_open(view.clone(), width)?;
         let patch = if document.views.changes_profile(&change) {
-            let profile = document.views.profile_after(&change).cloned().unwrap_or_default();
+            let profile = document
+                .views
+                .profile_after(&change)
+                .cloned()
+                .unwrap_or_default();
             reflow(&mut document, profile)?
         } else {
             None
@@ -234,7 +238,11 @@ impl WalkthroughService {
         let mut document = owner.lock().expect("walkthrough document");
         let change = document.views.prepare_close(view);
         let patch = if document.views.changes_profile(&change) {
-            let profile = document.views.profile_after(&change).cloned().unwrap_or_default();
+            let profile = document
+                .views
+                .profile_after(&change)
+                .cloned()
+                .unwrap_or_default();
             reflow(&mut document, profile)?
         } else {
             None
@@ -448,7 +456,11 @@ impl WalkthroughService {
                 &annotation.content,
                 &annotation.anchor,
                 annotation.stale,
-                &annotation.views.profile_after(&change).cloned().unwrap_or_default(),
+                &annotation
+                    .views
+                    .profile_after(&change)
+                    .cloned()
+                    .unwrap_or_default(),
             )?;
             if let Some(review) = &annotation.review {
                 review.prepend(&mut blocks)?;

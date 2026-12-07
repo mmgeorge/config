@@ -11,6 +11,7 @@ local layout = require("forge.views.harness.layout")
 local session = require("forge.session")
 local prompt_history = require("forge.views.harness.prompt_history")
 local provider_picker = require("forge.views.harness.provider_picker")
+local provider_usage = require("forge.views.harness.provider_usage")
 local context_status = require("forge.views.harness.context_status")
 local model_picker = require("forge.views.harness.model_picker")
 local snapshot = require("forge.views.harness.snapshot")
@@ -462,6 +463,7 @@ local function write_winbar(state)
   tabline.refresh()
   local policy = active_session and state.capability and state.capability.native_compact and active_session.auto_compaction
   local right_status = context_status.segment(active_session and active_session.context_usage, policy or nil) or {}
+  local usage = provider_usage.winbar(state)
   local speed = active_session and state.presentation and state.presentation.exchange_speed
   if speed then
     if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
@@ -484,9 +486,22 @@ local function write_winbar(state)
   if state.transcript_win then window[state.transcript_win] = true end
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
   local status = status_text()
+  local with_usage
+  local usage_width
+  if #usage > 0 then
+    with_usage = vim.list_extend({}, right_status)
+    if #with_usage > 0 then with_usage[#with_usage + 1] = keymaps.winbar_separator end
+    vim.list_extend(with_usage, usage)
+    usage_width = 7
+    for _, segments in ipairs({ status, with_usage }) do
+      for _, segment in ipairs(segments) do usage_width = usage_width + vim.fn.strdisplaywidth(segment.text) end
+    end
+  end
   for attached in pairs(window) do
+    local show_usage = usage_width and vim.api.nvim_win_is_valid(attached)
+      and usage_width <= vim.api.nvim_win_get_width(attached)
     keymaps.apply_view_winbar(attached, "", "harness", state.command_set, status,
-      { diff_view = state.presentation and state.presentation.diff_view }, right_status)
+      { diff_view = state.presentation and state.presentation.diff_view }, show_usage and with_usage or right_status)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
@@ -2530,6 +2545,11 @@ function M.submit()
   end
   local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
   if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
+  if text == "/usage" then
+    set_composer_text(state.composer_buf, "")
+    provider_usage.open(state, function() M.with_state(state, function() write_winbar(state) end) end)
+    return
+  end
   if require("forge.views.harness.completion.command_source").queues_execution(text)
     and not admit_execution(state) then return end
   if text == "/artifacts" then
@@ -2572,7 +2592,7 @@ function M.submit()
   end
   local task_action = ({ ["/task resume"] = "resume", ["/task pause"] = "pause", ["/task clear"] = "clear",
     ["/goal resume"] = "resume", ["/goal pause"] = "pause", ["/goal clear"] = "clear",
-    ["/plan cancel"] = "clear", ["/plan retry"] = "resume" })[text]
+    ["/plan cancel"] = "clear", ["/plan resume"] = "resume", ["/plan retry"] = "resume" })[text]
   local task_kind, task_text = text:match("^/(%a+)%s+(.+)$")
   if task_action or (task_kind == "plan" and task_text ~= "cancel" and task_text ~= "retry") or task_kind == "goal" or text == "/execute last" then
     local action = task_action and { action = task_action }
@@ -2897,7 +2917,8 @@ end
 function M.steer_submit()
   local state = harness_state()
   local text = composer_text(state.composer_buf)
-  if not state.queue_edit and text:match("^%s*(%S+)") == "/autocompact" then M.submit() return end
+  local command = text:match("^%S+")
+  if not state.queue_edit and (command == "/autocompact" or command == "/usage") then M.submit() return end
   if handle_activation_command(state, text) then return end
   if not admit_composer_input(state) then return end
   if not admit_execution(state) then return end

@@ -59,6 +59,9 @@ pub enum RuntimeMethod {
     SessionTraceClear,
     #[serde(rename = "session.provider.model.list")]
     SessionProviderModelList,
+    /// Read usage for the selected session's active provider binding.
+    #[serde(rename = "session.provider.usage.get")]
+    SessionProviderUsageGet,
     #[serde(rename = "session.provider.mock_response")]
     SessionProviderMockResponse,
     #[serde(rename = "session.provider.capabilities.get")]

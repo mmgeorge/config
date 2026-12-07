@@ -2103,7 +2103,11 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
         .await
         .unwrap();
     let error = service.open_pr(remote, target()).await.unwrap_err();
-    assert!(error.to_string().contains("decode saved PR review progress"));
+    assert!(
+        error
+            .to_string()
+            .contains("decode saved PR review progress")
+    );
 }
 
 #[tokio::test]

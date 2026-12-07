@@ -1055,7 +1055,7 @@ impl ClaudeSessionState {
             StdoutFrame::Result(result) => self.result(result).await,
             StdoutFrame::System(system) => self.system(system).await,
             StdoutFrame::CommandLifecycle(lifecycle) => self.command_lifecycle(lifecycle).await,
-            StdoutFrame::Recognized { .. } => Ok(()),
+            StdoutFrame::Recognized { .. } | StdoutFrame::RateLimit(_) => Ok(()),
             StdoutFrame::Unknown { kind, .. } => self.unsupported(&kind).await,
             StdoutFrame::ControlRequest(_)
             | StdoutFrame::ControlResponse(_)

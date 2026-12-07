@@ -94,7 +94,8 @@ impl SourceDocumentService {
                 };
                 let (object, model) = saved_worker(diff.analysis_pool(), 0, move || {
                     Ok((model.identity(), model))
-                }).await?;
+                })
+                .await?;
                 let mut buffer = BufferDocument::new(document_id, Vec::new())?;
                 let prepared = prepare_saved(model, SavedChange::Demand(None), diff, syntax)
                     .await
@@ -336,17 +337,20 @@ impl SourceDocumentService {
                     document.buffer.revision() == base,
                     "saved source changed during projection preparation"
                 );
-                ensure!(document.saved.is_some(), "saved source projection disappeared");
+                ensure!(
+                    document.saved.is_some(),
+                    "saved source projection disappeared"
+                );
                 let count = document.buffer.block_count();
                 let patch = document.buffer.splice(0..count, prepared.blocks)?;
                 if let Some(request) = request {
-                    let view = document.diff_view.as_mut().expect("validated saved controls");
+                    let view = document
+                        .diff_view
+                        .as_mut()
+                        .expect("validated saved controls");
                     assert!(view.commit(request), "validated saved diff request");
                 }
-                let saved = document
-                    .saved
-                    .as_mut()
-                    .expect("validated saved projection");
+                let saved = document.saved.as_mut().expect("validated saved projection");
                 saved.model = prepared.model;
                 saved.target = prepared.target;
                 let more = saved.model.more();

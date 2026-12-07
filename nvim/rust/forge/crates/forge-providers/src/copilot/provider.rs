@@ -15,6 +15,7 @@ use forge_provider_api::session::{
     SessionBinding, SessionRequest, SteeringAcceptance, SteeringRequest,
 };
 use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
+use forge_provider_api::usage::ProviderUsage;
 use forge_provider_api::{
     CancelRequest, CompactionResult, ConfiguredSession, ForkSource, InputReconcileRequest,
     InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
@@ -89,6 +90,7 @@ struct Operations {
         McpQuery,
         Vec<forge_provider_api::catalog::McpDefinition>,
     >,
+    usage: forge_provider_api::retained_operation::Store<BindingId, Option<ProviderUsage>>,
     terminals: forge_provider_api::retained_operation::Store<
         BindingId,
         forge_provider_api::terminal::TerminalInventory,
@@ -123,6 +125,7 @@ impl Operations {
             models: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             skills: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             mcp: forge_provider_api::retained_operation::Store::registered(identities.clone()),
+            usage: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             terminals: forge_provider_api::retained_operation::Store::registered(
                 identities.clone(),
             ),
@@ -179,6 +182,9 @@ impl Operations {
             failures.push(error);
         }
         if let Err(error) = self.mcp.join_all_except(excluded).await {
+            failures.push(error);
+        }
+        if let Err(error) = self.usage.join_all_except(excluded).await {
             failures.push(error);
         }
         if let Err(error) = self.terminals.join_all_except(excluded).await {
@@ -377,9 +383,7 @@ impl CallbackRouter {
             ));
         }
         self.running_callbacks.fetch_add(1, Ordering::AcqRel);
-        Ok(NativeCallbackGuard {
-            router: self,
-        })
+        Ok(NativeCallbackGuard { router: self })
     }
 
     /// Revoke native effect admission without waiting for network or callback completion.
@@ -648,9 +652,12 @@ impl CallbackRouter {
                 .is_some_and(|closed| closed.load(Ordering::Acquire));
             if closed
                 || !self.permits_effect()
-                || !self.active.read().await.values().any(|registration| {
-                    matches!(registration.phase, CallbackPhase::Foreground)
-                })
+                || !self
+                    .active
+                    .read()
+                    .await
+                    .values()
+                    .any(|registration| matches!(registration.phase, CallbackPhase::Foreground))
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
@@ -1141,7 +1148,11 @@ impl crate::turn_runner::NativeTurnDriver for CopilotTurnDriver {
         if let Some(shell) = self.state.callbacks.shell() {
             shell.settle_revoked_launches().await;
         }
-        let callbacks = self.state.callbacks.retire_all(&self.state.binding.id).await;
+        let callbacks = self
+            .state
+            .callbacks
+            .retire_all(&self.state.binding.id)
+            .await;
         match (history, callbacks) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -2028,7 +2039,12 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<(), ProviderError> {
         let records = &self.operations;
         operations
-            .release(&records.open, &records.models, &records.submit, &records.close)
+            .release(
+                &records.open,
+                &records.models,
+                &records.submit,
+                &records.close,
+            )
             .await?;
         if let Some(binding) = operations.binding {
             self.closed_bindings
@@ -2100,6 +2116,24 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             payload,
             resource,
             async move { provider.mcp(query).await },
+        )
+        .await
+    }
+
+    async fn usage_read(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        self.observe(
+            &self.operations.usage,
+            context,
+            ProviderOperation::UsageRead,
+            binding.clone(),
+            InterruptedResource::Observe,
+            async move { provider.read_copilot_usage(&binding).await },
         )
         .await
     }
@@ -2210,6 +2244,7 @@ impl CopilotProvider {
                         | ProviderOperation::ModelList
                         | ProviderOperation::SkillList
                         | ProviderOperation::McpList
+                        | ProviderOperation::UsageRead
                         | ProviderOperation::TerminalList
                         | ProviderOperation::TerminalTerminate => {
                             forge_provider_api::ProviderPhase::Observation
@@ -2484,6 +2519,17 @@ impl CopilotProvider {
         }
     }
 
+    async fn read_copilot_usage(
+        &self,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let state = self.binding(binding, ProviderOperation::UsageRead).await?;
+        let session = state.session.read().await.clone();
+        session.client().ensure_healthy()?;
+        super::operation::check()?;
+        super::usage::read(&session.inner).await
+    }
+
     async fn models(
         &self,
         context: QueryContext,
@@ -2491,7 +2537,11 @@ impl CopilotProvider {
         super::operation::check()?;
         match context {
             QueryContext::Workspace(context) => {
-                self.runtime.client(&context.workspace).await?.models().await
+                self.runtime
+                    .client(&context.workspace)
+                    .await?
+                    .models()
+                    .await
             }
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::ModelList).await?;
@@ -3664,7 +3714,9 @@ impl CopilotProvider {
             match super::operation::wait(self.sessions.retire(&state.owner)).await {
                 Ok(Ok(())) => {
                     if self.generation_only {
-                        self.sessions.clear_retired_temporary_slot(&state.owner).await;
+                        self.sessions
+                            .clear_retired_temporary_slot(&state.owner)
+                            .await;
                     }
                     state.native_retired.store(true, Ordering::Release);
                 }
@@ -3832,8 +3884,14 @@ impl CopilotProvider {
             if self.generation_only {
                 self.collect_failed_runtime(&runtime).await?;
                 self.sessions.retire(thread).await.map_err(|error| {
-                    super::handle::log_native_failure(ProviderOperation::ThreadClose, error.as_ref());
-                    failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
+                    super::handle::log_native_failure(
+                        ProviderOperation::ThreadClose,
+                        error.as_ref(),
+                    );
+                    failure(
+                        ProviderOperation::ThreadClose,
+                        ProviderFailureKind::Transport,
+                    )
                 })?;
                 self.sessions.clear_retired_temporary_slot(thread).await;
             } else {

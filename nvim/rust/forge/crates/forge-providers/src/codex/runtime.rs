@@ -147,6 +147,28 @@ impl CodexRuntime {
         }
     }
 
+    /// Open an inspection socket on the exact running app-server without starting a replacement.
+    pub(super) async fn connect_for_usage(
+        &self,
+        rpc: &super::rpc::NativeRpc,
+    ) -> Result<Option<CodexConnection>> {
+        let (endpoint, models) = {
+            let mut server = self.server.lock().await;
+            let Some(server) = server.as_mut() else {
+                return Ok(None);
+            };
+            if !server.models.same_runtime(rpc.model_catalog())
+                || server.child.try_wait()?.is_some()
+            {
+                return Ok(None);
+            }
+            (server.endpoint.clone(), server.models.clone())
+        };
+        let mut connection = CodexConnection::connect(&endpoint).await?;
+        connection.models = models;
+        Ok(Some(connection))
+    }
+
     /// Connect one session channel without starting another app-server.
     pub async fn connect(&self) -> Result<CodexConnection> {
         let started = Instant::now();

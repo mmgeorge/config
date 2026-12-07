@@ -238,6 +238,153 @@ pub struct AcpLaunch<'a> {
     pub profile: Option<&'a Path>,
 }
 
+/// Retain the process context needed to query the same account as the ACP session.
+pub(super) struct AcpUsageLaunch {
+    command: Vec<String>,
+    environment: BTreeMap<String, String>,
+    workspace: String,
+    profile: std::path::PathBuf,
+    process_owner: Option<Arc<dyn forge_shell::process::ProcessOwner>>,
+}
+
+/// Fence quota launch against removal of the profile it needs.
+#[derive(Default)]
+struct AcpUsageProcess {
+    process: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
+    collected: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::resource_cleanup::NativeResource for AcpUsageProcess {
+    async fn shutdown(&self) -> Result<(), forge_provider_api::ProviderError> {
+        let mut process = self.process.lock().await;
+        if let Some(child) = process.as_mut() {
+            Box::into_pin(child.kill()).await.map_err(|source| {
+                crate::error::acp(
+                    AcpConnectionError::Process {
+                        operation: "collect ACP quota query",
+                        source,
+                    },
+                    forge_provider_api::ProviderOperation::UsageRead,
+                )
+            })?;
+            *process = None;
+        }
+        self.collected.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_collected(&self) -> bool {
+        self.collected.load(Ordering::Acquire)
+    }
+}
+
+impl AcpLaunch<'_> {
+    /// Prepare a quota launch only for the bundled CLI with recognized ACP arguments.
+    pub(super) fn usage_spec(&self) -> Option<AcpUsageLaunch> {
+        let [program, acp, options @ ..] = self.command else {
+            return None;
+        };
+        let executable = Path::new(program).file_name()?.to_str()?;
+        if !(executable.eq_ignore_ascii_case("agy") || executable.eq_ignore_ascii_case("agy.exe"))
+            || acp != "acp"
+            || !(options.is_empty() || options == ["--process-per-session"])
+        {
+            return None;
+        }
+        Some(AcpUsageLaunch {
+            command: vec![program.clone(), "usage".into(), "--json".into()],
+            environment: self.environment.clone(),
+            workspace: self.workspace.to_owned(),
+            profile: self.profile?.to_owned(),
+            process_owner: self.process_owner.clone(),
+        })
+    }
+}
+
+impl AcpUsageLaunch {
+    /// Read quota with the original profile, retaining collection on interruption or failure.
+    pub(super) async fn query(
+        &self,
+        context: &forge_provider_api::OperationContext,
+        binding_closed: impl Future<Output = ()>,
+        cleanup: &crate::resource_cleanup::ResourceCleanup,
+    ) -> Result<Option<Vec<u8>>, forge_provider_api::ProviderError> {
+        use crate::resource_cleanup::NativeResource;
+        use forge_provider_api::{
+            FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation,
+            ProviderPhase,
+        };
+        let operation = ProviderOperation::UsageRead;
+        let runtime_failure = || ProviderFailure::new(operation, ProviderFailureKind::Runtime);
+        let binding_closed_failure =
+            || ProviderFailure::new(operation, ProviderFailureKind::BindingClosed);
+        let mut command = forge_shell::process::command(&self.command[0], &self.command[1..]);
+        profile_arguments(&mut command, &self.profile);
+        command
+            .envs(&self.environment)
+            .current_dir(&self.workspace)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let resources = Arc::new(AcpUsageProcess::default());
+        let mut process = resources.process.lock().await;
+        // Register while holding the slot so cleanup sees either the admitted child or no launch.
+        cleanup.retain_native(resources.clone());
+
+        let output = async {
+            context.check_admission(operation)?;
+            if !cleanup.is_admitting() {
+                return Err(binding_closed_failure().into());
+            }
+            let child = match &self.process_owner {
+                Some(owner) => owner.spawn(command),
+                None => forge_shell::process::spawn_owned(command),
+            }
+            .map_err(|_| runtime_failure())?;
+            let child = process.insert(child);
+            let mut stdout = child.stdout().take().ok_or_else(runtime_failure)?;
+            let mut stderr = child.stderr().take().ok_or_else(runtime_failure)?;
+            let mut response = Vec::new();
+            let mut diagnostics = Vec::new();
+            let (status, _, _) = tokio::try_join!(
+                child.wait(),
+                stdout.read_to_end(&mut response),
+                stderr.read_to_end(&mut diagnostics),
+            )
+            .map_err(|_| runtime_failure())?;
+            process.take();
+            if status.success() {
+                return Ok(Some(response));
+            }
+            let diagnostics = String::from_utf8_lossy(&diagnostics);
+            if diagnostics.lines().any(|line| {
+                [
+                    "flags provided but not defined: -gemini-dir",
+                    "flags provided but not defined: -cli_dir_name",
+                    "flags provided but not defined: -agent",
+                ]
+                .iter()
+                .any(|message| line.ends_with(message))
+            }) {
+                return Ok(None);
+            }
+            Err(runtime_failure().into())
+        };
+        let result = tokio::select! {
+            biased;
+            interruption = context.interrupted() => Err(interruption.failure(
+                operation, ProviderPhase::Observation, FailureDisposition::Unchanged,
+            )),
+            _ = binding_closed => Err(binding_closed_failure().into()),
+            result = output => result,
+        };
+        drop(process);
+        resources.shutdown().await?;
+        result
+    }
+}
+
 /// Retain reader collection across cancelled waiters and process-cleanup retries.
 enum DriverState {
     Starting,
@@ -345,13 +492,7 @@ fn spawn_provider_process(
     let mut command = forge_shell::process::command(program, options);
     command.envs(launch.environment);
     if let Some(profile) = launch.profile {
-        command
-            .arg("--gemini-dir")
-            .arg(profile)
-            .arg("--cli_dir_name")
-            .arg(super::profile::cli_data_argument())
-            .arg("--agent")
-            .arg(super::profile::agent_name(profile));
+        profile_arguments(&mut command, profile);
     }
     command
         .args(trailing)
@@ -367,6 +508,17 @@ fn spawn_provider_process(
         operation: "launch ACP provider",
         source,
     })
+}
+
+/// Select the same private settings and CLI data for every operation using this profile.
+fn profile_arguments(command: &mut tokio::process::Command, profile: &Path) {
+    command
+        .arg("--gemini-dir")
+        .arg(profile)
+        .arg("--cli_dir_name")
+        .arg(super::profile::cli_data_argument())
+        .arg("--agent")
+        .arg(super::profile::agent_name(profile));
 }
 
 /// Drain stderr without retaining native text past a diagnostic's fixed prefix.

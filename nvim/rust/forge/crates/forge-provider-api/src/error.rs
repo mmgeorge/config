@@ -28,6 +28,8 @@ pub enum ProviderOperation {
     InputRetract,
     /// Read provider catalogs, versions, or baseline support without mutation.
     Inspect,
+    /// Read subscription quota and session usage for an open binding.
+    UsageRead,
     /// Collect all provider-owned work and shared runtimes.
     Shutdown,
     /// Read normalized opaque model choices.

@@ -8,6 +8,7 @@ use forge_provider_api::{
     catalog::{McpDefinition, McpQuery, QueryContext, SkillDefinition},
     retained_operation::{IdentityRegistry, Store},
     terminal::{TerminalId, TerminalInventory},
+    usage::ProviderUsage,
 };
 use std::{
     future::Future,
@@ -47,6 +48,8 @@ pub(super) struct Records {
     pub(super) shutdown: Store<(), ()>,
     /// Retain read-only opaque model choices.
     pub(super) models: Store<QueryContext, Vec<ProviderModel>>,
+    /// Retain one result for each admitted account quota read.
+    pub(super) usage: Store<BindingId, Option<ProviderUsage>>,
     /// Retain read-only skill catalog observations.
     pub(super) skills: Store<QueryContext, Vec<SkillDefinition>>,
     /// Retain configured or observed MCP query results.
@@ -75,6 +78,7 @@ impl Records {
             rewind: Store::registered(registry.clone()),
             shutdown: Store::registered(registry.clone()),
             models: Store::registered(registry.clone()),
+            usage: Store::registered(registry.clone()),
             skills: Store::registered(registry.clone()),
             mcp: Store::registered(registry.clone()),
             terminals: Store::registered(registry.clone()),
@@ -89,7 +93,7 @@ impl Records {
         macro_rules! collect { ($($store:ident),*) => { $(if let Err(error) = self.$store.join_all_except(id).await { failures.push(error); })* }; }
         collect!(
             open, configure, fork, compact, close, cancel, submit, steer, reconcile, retract,
-            rewind, models, skills, mcp, terminals, terminate
+            rewind, models, usage, skills, mcp, terminals, terminate
         );
         match failures.split_first() {
             None => Ok(()),

@@ -19,6 +19,7 @@ local command_list = {
   { label = "/checks edit off", detail = "Disable check editing without sending a prompt" },
   { label = "/config", detail = "Configure Harness settings" },
   { label = "/capabilities", detail = "Inspect supported and unsupported provider capabilities" },
+  { label = "/usage", detail = "Show this session's usage and provider account limits" },
   { label = "/log", detail = "Select the logging severity threshold" },
   { label = "/log open", detail = "Open the current session debug log" },
   { label = "/log none", detail = "Disable logging" },
@@ -36,6 +37,7 @@ local command_list = {
   { label = "/agents spawn", detail = "Create a fresh child from a profile" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/plan", detail = "Browse plans, or create a planning task with a prompt" },
+  { label = "/plan resume", detail = "Alias for /task resume" },
   { label = "/plan accept on", detail = "Automatically accept full submissions for the current task" },
   { label = "/plan accept off", detail = "Require review of full submissions for the current task" },
   { label = "/task", detail = "List current and previous tasks" },
@@ -109,6 +111,9 @@ function CommandSource.accepts_prompt(text)
   end
   if trimmed:match("^/artifacts%s") then
     return false, "Use /artifacts to browse session artifacts."
+  end
+  if trimmed:match("^/usage%s") then
+    return false, "Use /usage to show provider usage."
   end
   if trimmed == "/plan accept" or trimmed:match("^/plan%s+accept%s+") then
     if trimmed ~= "/plan accept on" and trimmed ~= "/plan accept off" then

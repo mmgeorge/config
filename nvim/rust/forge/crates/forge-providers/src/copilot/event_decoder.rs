@@ -455,9 +455,10 @@ impl CopilotEventDecoder {
                     let address = TurnAddress {
                         scope: self.scope.clone(),
                         thread_id: self.scope.thread_id.clone(),
-                        turn_id: self.scope.turn_id().map_err(|_| {
-                            Self::protocol("Copilot host turn identity is invalid")
-                        })?,
+                        turn_id: self
+                            .scope
+                            .turn_id()
+                            .map_err(|_| Self::protocol("Copilot host turn identity is invalid"))?,
                     };
                     self.turn.insert(
                         thread.clone(),
@@ -1136,7 +1137,9 @@ impl CopilotEventDecoder {
             && event.data.pointer("/result/detailedContent").is_none();
         let denial = super::decode::denial_reason(&event.data);
         let failure_message = if complete && !succeeded && denial.is_none() {
-            event.data.pointer("/error/message")
+            event
+                .data
+                .pointer("/error/message")
                 .and_then(Value::as_str)
                 .map(strip_ansi_escapes::strip_str)
                 .filter(|message| !message.trim().is_empty())
@@ -1144,9 +1147,9 @@ impl CopilotEventDecoder {
             None
         };
         let final_output = text.as_deref().filter(|_| !retain_streamed_output);
-        let additional_error = failure_message.as_deref().filter(|message| {
-            !final_output.is_some_and(|output| output.contains(message))
-        });
+        let additional_error = failure_message
+            .as_deref()
+            .filter(|message| !final_output.is_some_and(|output| output.contains(message)));
         let has_output =
             final_output.is_some_and(|output| !output.is_empty()) || retain_streamed_output;
         if let Some(text) = text.filter(|_| !retain_streamed_output) {
@@ -1211,7 +1214,9 @@ impl CopilotEventDecoder {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tracker.observe(
-                    &tool.address.activity(tool_start(tool.kind, tool.descriptor.clone())),
+                    &tool
+                        .address
+                        .activity(tool_start(tool.kind, tool.descriptor.clone())),
                     &self.workspace,
                 );
                 tracker.observe(&activity, &self.workspace)
@@ -1680,20 +1685,37 @@ mod native_agent_replay_tests {
             ..Default::default()
         };
         let cause = "file/query.rs: declaration projection failed";
-        let start = native("start", "input", "assistant.turn_start", None, json!({"turnId":"0"}));
+        let start = native(
+            "start",
+            "input",
+            "assistant.turn_start",
+            None,
+            json!({"turnId":"0"}),
+        );
         decoder.decode(&start, &mut output, &writer).await?;
         for (call, body, message, expected) in [
             ("error-only", None, Some(cause), cause.to_owned()),
-            ("both", Some("partial report"), Some(cause), format!("partial report\n{cause}")),
+            (
+                "both",
+                Some("partial report"),
+                Some(cause),
+                format!("partial report\n{cause}"),
+            ),
             ("duplicate", Some(cause), Some(cause), cause.to_owned()),
             ("no-reason", None, None, String::new()),
         ] {
             let request = json!({"toolCallId":call,"name":"plan_capture_file","arguments":{"path":"file/query.rs"}});
             decoder.request_tool("native", &request, &writer).await?;
-            let event = native(call, "start", "tool.execution_complete", None, json!({
-                "toolCallId":call, "success":false, "result":{"content":body},
-                "error":{"code":"execution","message":message}
-            }));
+            let event = native(
+                call,
+                "start",
+                "tool.execution_complete",
+                None,
+                json!({
+                    "toolCallId":call, "success":false, "result":{"content":body},
+                    "error":{"code":"execution","message":message}
+                }),
+            );
             decoder.decode(&event, &mut output, &writer).await?;
             let mut text = String::new();
             let mut failure = None;
@@ -1702,12 +1724,15 @@ mod native_agent_replay_tests {
                     continue;
                 };
                 match event {
-                    ItemEvent::Tool { event: ToolItemEvent::Output(update) } => match update {
+                    ItemEvent::Tool {
+                        event: ToolItemEvent::Output(update),
+                    } => match update {
                         TextUpdate::Replace(body) => text = body,
                         TextUpdate::Append(body) => text.push_str(&body),
                     },
                     ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-                        outcome: ToolOutcome::Failed { diagnostic }, ..
+                        outcome: ToolOutcome::Failed { diagnostic },
+                        ..
                     })) => failure = Some(diagnostic),
                     _ => {}
                 }
@@ -1715,7 +1740,10 @@ mod native_agent_replay_tests {
             assert_eq!(text, expected, "{call}");
             let diagnostic = failure.expect("the tool must remain failed");
             assert_eq!(
-                diagnostic.message.as_str().contains("without an error message"),
+                diagnostic
+                    .message
+                    .as_str()
+                    .contains("without an error message"),
                 message.is_none(),
                 "{call}",
             );
@@ -1724,7 +1752,8 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn descriptor_updates_share_normalized_arguments_with_retained_tool() -> anyhow::Result<()> {
+    async fn descriptor_updates_share_normalized_arguments_with_retained_tool() -> anyhow::Result<()>
+    {
         use forge_provider_api::events::{EventDeliveryError, EventObserver};
 
         #[derive(Default)]
@@ -1736,9 +1765,10 @@ mod native_agent_replay_tests {
                 event: &forge_provider_api::ProviderEvent,
             ) -> Result<(), EventDeliveryError> {
                 if let forge_provider_api::ProviderEvent::Item {
-                    event: ItemEvent::Tool {
-                        event: ToolItemEvent::DescriptorUpdated(descriptor),
-                    },
+                    event:
+                        ItemEvent::Tool {
+                            event: ToolItemEvent::DescriptorUpdated(descriptor),
+                        },
                     ..
                 } = event
                 {
@@ -1785,12 +1815,16 @@ mod native_agent_replay_tests {
         };
         assert!(before.arguments.value().is_null());
 
-        let request = json!({"toolCallId":CALL,"name":"custom_tool","arguments":"{\"query\":\"new\"}"});
+        let request =
+            json!({"toolCallId":CALL,"name":"custom_tool","arguments":"{\"query\":\"new\"}"});
         decoder.request_tool("native", &request, &writer).await?;
         let updated = stream.try_next()?.expect("descriptor update");
         let forge_provider_api::ProviderEvent::Item {
             item_id: updated_item,
-            event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) },
+            event:
+                ItemEvent::Tool {
+                    event: ToolItemEvent::DescriptorUpdated(descriptor),
+                },
             ..
         } = updated.event
         else {
@@ -1799,7 +1833,12 @@ mod native_agent_replay_tests {
         let retained = &decoder.tool[&("native".into(), CALL.into())].descriptor;
         assert_eq!(updated_item, item_id);
         assert_eq!(descriptor.arguments.value(), &json!({"query":"new"}));
-        let published = observer.0.lock().unwrap().take().expect("pre-encoding descriptor");
+        let published = observer
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pre-encoding descriptor");
         assert_eq!(descriptor.arguments, published);
         assert!(std::ptr::eq(published.value(), retained.arguments.value()));
         decoder.request_tool("native", &request, &writer).await?;
@@ -2033,12 +2072,16 @@ mod native_agent_replay_tests {
     #[tokio::test]
     async fn native_child_events_do_not_enter_the_root_stream() -> anyhow::Result<()> {
         let published = replay(recorded_search_subagent()).await?;
-        assert!(!published.iter().any(|event| matches!(
-            event, forge_provider_api::ProviderEvent::Agent { .. }
-        )));
-        assert!(published.iter().any(|event| matches!(
-            event, forge_provider_api::ProviderEvent::Item { .. }
-        )));
+        assert!(
+            !published
+                .iter()
+                .any(|event| matches!(event, forge_provider_api::ProviderEvent::Agent { .. }))
+        );
+        assert!(
+            published
+                .iter()
+                .any(|event| matches!(event, forge_provider_api::ProviderEvent::Item { .. }))
+        );
         assert!(!published.iter().any(|event| matches!(
             event,
             forge_provider_api::ProviderEvent::Thread {

@@ -6,6 +6,22 @@ Each provider reports identities, phases, tools, and failures differently, and a
 
 [Harness](harness.md) covers the session lifecycle, [Permissions](permissions.md) covers approvals, and [Provider configuration](provider-configuration.md) covers settings, resources, and models. Input delivery is in [Provider submissions](../provider-submissions.md).
 
+## Account usage
+
+`Provider::usage_read` reads an exact native binding without entering its
+turn lifecycle. The adapter separates account quota windows from consumption
+reported for the native conversation. Both use the provider's units. The
+adapter preserves missing fields and marks cached or estimated values before
+the editor renders them.
+
+Codex reads rate limits and, where supported, thread usage from the active
+app-server. Claude reads observations retained by the serving process from
+its initialize reply, quota events, and cumulative result estimates. Copilot
+queries quota and session metrics through the bound SDK session. Antigravity
+uses its structured local quota command when the executable and profile
+match the active binding. The one-shot command uses the binding's process
+owner for collection.
+
 ## Instruction reads
 
 Adapters disable provider-managed memory on native session creation and resumption: Claude receives `autoMemoryEnabled: false`, Copilot receives `MemoryConfiguration::disabled()`, and Codex receives both `memories.use_memories = false` and `memories.generate_memories = false` through its shared thread policy. Existing stored memories remain on disk or in the provider service, and ordinary file tools can still read a memory file when explicitly requested.

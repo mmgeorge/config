@@ -115,15 +115,23 @@ impl ReviewService {
                             previous.identity == file.identity,
                             "review source changed during control preparation"
                         );
-                        if !document.viewed_file.partial(&file.summary.path) && let Some(projection) = projection.as_mut()
-                            && let Some(changed) =
-                                file_patch(projection, file, previous.rows.published_count, document.mode == crate::review::ReviewMode::Batched)?
+                        if !document.viewed_file.partial(&file.summary.path)
+                            && let Some(projection) = projection.as_mut()
+                            && let Some(changed) = file_patch(
+                                projection,
+                                file,
+                                previous.rows.published_count,
+                                document.mode == crate::review::ReviewMode::Batched,
+                            )?
                         {
                             patch.push(changed);
                         }
                     }
                     for (commit, view) in &mut prepared_commit {
-                        ensure!(document.commit_view.contains_key(commit), "commit diff disappeared");
+                        ensure!(
+                            document.commit_view.contains_key(commit),
+                            "commit diff disappeared"
+                        );
                         if let Some(projection) = projection.as_mut() {
                             patch.extend(super::commit::commit_patches(projection, view)?);
                         }

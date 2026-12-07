@@ -170,7 +170,9 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     let mut host = Host::start().await;
     let initialized = host.request(2, "session.initialize", params.clone()).await;
     let session = initialized["result"]["session"]["id"].as_str().unwrap();
-    let mut steps = vec![json!({"kind":"message", "content":{"reasoning":"summary"}, "text":"Inspect each input"})];
+    let mut steps = vec![
+        json!({"kind":"message", "content":{"reasoning":"summary"}, "text":"Inspect each input"}),
+    ];
     for ordinal in 1..=65 {
         let item = format!("call-{ordinal}");
         steps.extend([
@@ -183,15 +185,35 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
         ]);
     }
     steps.push(json!({"kind":"message", "content":"response", "text":"Inspection completed"}));
-    let script = host.request_for(session, 3, "session.provider.mock_response", json!({
-        "operation":"script", "script":{"steps":steps, "terminal":"completed"}
-    })).await;
+    let script = host
+        .request_for(
+            session,
+            3,
+            "session.provider.mock_response",
+            json!({
+                "operation":"script", "script":{"steps":steps, "terminal":"completed"}
+            }),
+        )
+        .await;
     assert!(script.get("error").is_none(), "{script}");
-    let admitted = host.request_for(session, 4, "session.prompt.submit", json!({"text":"Inspect the fixtures"})).await;
+    let admitted = host
+        .request_for(
+            session,
+            4,
+            "session.prompt.submit",
+            json!({"text":"Inspect the fixtures"}),
+        )
+        .await;
     assert!(admitted.get("error").is_none(), "{admitted}");
     for request in 5.. {
-        let exchanges = host.request_for(session, request, "session.exchange.list", json!({})).await;
-        let Some(exchange) = exchanges["result"].as_array().expect("exchange list").first() else {
+        let exchanges = host
+            .request_for(session, request, "session.exchange.list", json!({}))
+            .await;
+        let Some(exchange) = exchanges["result"]
+            .as_array()
+            .expect("exchange list")
+            .first()
+        else {
             continue;
         };
         match exchange["state"].as_str() {
@@ -210,10 +232,26 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     let document = host.request_for(session, 3, "session.document", json!({
         "operation":"open", "document":"large-thought", "view":"thought-view", "width":WidthProfile::default()
     })).await;
-    assert_eq!(document["result"]["history_has_older"], false, "open should include all collapsed exchanges");
-    let mut snapshot: BufferSnapshot = serde_json::from_value(document["result"]["transcript"].clone()).unwrap();
-    for (index, kind) in [NodeKind::Exchange, NodeKind::Thought, NodeKind::ToolGroup].into_iter().enumerate() {
-        let node = snapshot.block.iter().find_map(|block| block.metadata.node.as_ref().filter(|node| node.kind == kind))
+    assert_eq!(
+        document["result"]["history_has_older"], false,
+        "open should include all collapsed exchanges"
+    );
+    let mut snapshot: BufferSnapshot =
+        serde_json::from_value(document["result"]["transcript"].clone()).unwrap();
+    for (index, kind) in [NodeKind::Exchange, NodeKind::Thought, NodeKind::ToolGroup]
+        .into_iter()
+        .enumerate()
+    {
+        let node = snapshot
+            .block
+            .iter()
+            .find_map(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .filter(|node| node.kind == kind)
+            })
             .unwrap_or_else(|| panic!("missing {kind:?} heading"));
         let request = 4 + 2 * index as u64;
         let expanded = host.request_for(session, request, "session.document", json!({
@@ -222,37 +260,70 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             "rows":48, "width":WidthProfile::default()
         })).await;
         assert!(expanded.get("error").is_none(), "{expanded}");
-        let document = host.request_for(session, request + 1, "session.document", json!({
-            "operation":"snapshot", "document":"large-thought"
-        })).await;
+        let document = host
+            .request_for(
+                session,
+                request + 1,
+                "session.document",
+                json!({
+                    "operation":"snapshot", "document":"large-thought"
+                }),
+            )
+            .await;
         snapshot = serde_json::from_value(document["result"].clone()).unwrap();
     }
-    let call_order = |snapshot: &BufferSnapshot| snapshot.block.iter().flat_map(|block| block.text.rows())
-        .filter_map(|row| row.split_once("Inspect fixture "))
-        .map(|(_, suffix)| suffix[..3].parse::<u32>().unwrap())
-        .collect::<Vec<_>>();
+    let call_order = |snapshot: &BufferSnapshot| {
+        snapshot
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .filter_map(|row| row.split_once("Inspect fixture "))
+            .map(|(_, suffix)| suffix[..3].parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+    };
     let expected = (1..=65).collect::<Vec<_>>();
     assert_eq!(call_order(&snapshot), expected);
     for (request, sequence, expand) in [(10, 4, false), (12, 5, true)] {
-        let tools = snapshot.block.iter().find_map(|block| {
-            block.metadata.node.as_ref().filter(|node| node.kind == NodeKind::ToolGroup)
-        }).expect("the tool group remains addressable while collapsed");
+        let tools = snapshot
+            .block
+            .iter()
+            .find_map(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .filter(|node| node.kind == NodeKind::ToolGroup)
+            })
+            .expect("the tool group remains addressable while collapsed");
         let changed = host.request_for(session, request, "session.document", json!({
             "operation":"node", "document":"large-thought", "view":"thought-view", "sequence":sequence,
             "node":tools.id.0, "generation":tools.generation, "action":"set_expansion", "expanded":expand,
             "rows":48, "width":WidthProfile::default()
         })).await;
         assert!(changed.get("error").is_none(), "{changed}");
-        let document = host.request_for(session, request + 1, "session.document", json!({
-            "operation":"snapshot", "document":"large-thought"
-        })).await;
+        let document = host
+            .request_for(
+                session,
+                request + 1,
+                "session.document",
+                json!({
+                    "operation":"snapshot", "document":"large-thought"
+                }),
+            )
+            .await;
         snapshot = serde_json::from_value(document["result"].clone()).unwrap();
-        assert_eq!(call_order(&snapshot), if expand { expected.as_slice() } else { &[] });
+        assert_eq!(
+            call_order(&snapshot),
+            if expand { expected.as_slice() } else { &[] }
+        );
     }
     let legacy_sync = host.request_for(session, 14, "session.document", json!({
         "operation":"history_older", "document":"large-thought", "revision":snapshot.revision
     })).await;
-    assert_eq!(legacy_sync["result"]["history_has_older"], false, "{legacy_sync}");
+    assert_eq!(
+        legacy_sync["result"]["history_has_older"], false,
+        "{legacy_sync}"
+    );
     assert_eq!(legacy_sync["result"]["patch"], json!([]));
     host.stop().await;
 }
@@ -301,17 +372,27 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         let mut request_id = 3;
         for (ordinal, (text, reply)) in conversation.into_iter().enumerate() {
             let scripted = host
-                .request_for(session_id, request_id, "session.provider.mock_response", json!({
-                    "operation":"script", "script":{
-                        "steps":[{"kind":"message","content":"response","text":reply}],
-                        "terminal":"completed",
-                    },
-                }))
+                .request_for(
+                    session_id,
+                    request_id,
+                    "session.provider.mock_response",
+                    json!({
+                        "operation":"script", "script":{
+                            "steps":[{"kind":"message","content":"response","text":reply}],
+                            "terminal":"completed",
+                        },
+                    }),
+                )
                 .await;
             assert!(scripted.get("error").is_none(), "{scripted}");
             request_id += 1;
             let admitted = host
-                .request_for(session_id, request_id, "session.prompt.submit", json!({"text":text}))
+                .request_for(
+                    session_id,
+                    request_id,
+                    "session.prompt.submit",
+                    json!({"text":text}),
+                )
                 .await;
             assert!(admitted.get("error").is_none(), "{admitted}");
             // Wait for the admitted exchange to close before sending another prompt or opening it.
@@ -353,7 +434,8 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             "opening":{"kind":"user","content":{"kind":"user_text","text":prompt}},
             "created_at_ms":1, "completed_at_ms":2,
             "attributed_matches_checkpoint":false, "node_list":[]
-        })).unwrap();
+        }))
+        .unwrap();
         let mut store = forge_harness::storage::SqliteStore::open(data.path()).unwrap();
         store.save_exchange(&exchange).unwrap();
     }
@@ -368,24 +450,35 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         .await;
     let open_ms = opened_at.elapsed().as_secs_f64() * 1000.0;
     let open_bytes = serde_json::to_vec(&document).unwrap().len();
-    let snapshot: BufferSnapshot =
-        serde_json::from_value(document["result"]["transcript"].clone())
-            .expect("history document response");
+    let snapshot: BufferSnapshot = serde_json::from_value(document["result"]["transcript"].clone())
+        .expect("history document response");
     let preview = snapshot
         .block
         .iter()
-        .find(|block| if indexed {
-            block.metadata.node.as_ref().is_some_and(|node| node.display == NodeDisplay::Preview)
-                && block.text.rows().any(|row| row.contains("Saved history "))
-        } else {
-            block.id.0 == "large-history:prompt"
+        .find(|block| {
+            if indexed {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.display == NodeDisplay::Preview)
+                    && block.text.rows().any(|row| row.contains("Saved history "))
+            } else {
+                block.id.0 == "large-history:prompt"
+            }
         })
         .expect("reopened prompt preview");
     assert!(preview.text.row_count() <= 3);
     let node = preview.metadata.node.as_ref().expect("prompt node");
     assert_eq!(node.display, NodeDisplay::Preview);
-    let transcript_rows: usize = snapshot.block.iter().map(|block| block.text.row_count()).sum();
-    println!("history.open elapsed_ms={open_ms:.3} response_bytes={open_bytes} transcript_rows={transcript_rows}");
+    let transcript_rows: usize = snapshot
+        .block
+        .iter()
+        .map(|block| block.text.row_count())
+        .sum();
+    println!(
+        "history.open elapsed_ms={open_ms:.3} response_bytes={open_bytes} transcript_rows={transcript_rows}"
+    );
     if indexed {
         assert_replies(&snapshot);
         assert!(open_bytes < forge_protocol::MAX_SNAPSHOT_PART_BYTES);
@@ -411,32 +504,52 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     let mut sequence = 1;
     let mut previous_bytes = 0;
     let (displayed, expanded_response_bytes) = loop {
-        let document = host.request_for(
-            session_id, 30 + sequence * 2 - 1, "session.document",
-            json!({"operation":"snapshot", "document":"large-history"}),
-        ).await;
+        let document = host
+            .request_for(
+                session_id,
+                30 + sequence * 2 - 1,
+                "session.document",
+                json!({"operation":"snapshot", "document":"large-history"}),
+            )
+            .await;
         let snapshot: BufferSnapshot = serde_json::from_value(document["result"].clone())
             .expect("expanded history document response");
-        let block = snapshot.block.iter().find(|block| block.id == prompt_block)
+        let block = snapshot
+            .block
+            .iter()
+            .find(|block| block.id == prompt_block)
             .expect("reopened prompt block");
         let node = block.metadata.node.as_ref().expect("retained prompt node");
         if sequence == 1 && indexed {
             assert!(node.more, "opening the prompt must retain a continuation");
         }
         if !indexed || !node.more {
-            break (block.text.wire_rows().join("\n"), serde_json::to_vec(&document).unwrap().len());
+            break (
+                block.text.wire_rows().join("\n"),
+                serde_json::to_vec(&document).unwrap().len(),
+            );
         }
-        assert!(node.loaded_bytes > previous_bytes, "each demand must extend the retained prompt");
+        assert!(
+            node.loaded_bytes > previous_bytes,
+            "each demand must extend the retained prompt"
+        );
         previous_bytes = node.loaded_bytes;
         sequence += 1;
-        let more = host.request_for(
-            session_id, 30 + sequence * 2 - 2, "session.document", node_request(sequence, node, "load_more"),
-        ).await;
+        let more = host
+            .request_for(
+                session_id,
+                30 + sequence * 2 - 2,
+                "session.document",
+                node_request(sequence, node, "load_more"),
+            )
+            .await;
         assert!(more.get("error").is_none(), "{more}");
     };
     // An indexed native start can add an access label before the authored text.
     let displayed = if indexed {
-        &displayed[displayed.find("Saved history ").expect("retained prompt prefix")..]
+        &displayed[displayed
+            .find("Saved history ")
+            .expect("retained prompt prefix")..]
     } else {
         displayed.as_str()
     };

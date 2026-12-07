@@ -1877,6 +1877,41 @@ impl ProviderBridge {
         tracing::Instrument::instrument(self.native.model_list(context, query), span).await
     }
 
+    /// Read account and session usage only from the current native binding.
+    pub(crate) async fn usage_read(
+        &self,
+        request: &super::ProviderCatalogRequest,
+    ) -> Result<Option<forge_provider_api::usage::ProviderUsage>, ProviderError> {
+        let operation = ProviderOperation::UsageRead;
+        self.ensure_admission(operation)?;
+        let forge_provider_api::QueryContext::Binding(expected) =
+            self.query_context(request).await?
+        else {
+            return Ok(None);
+        };
+        let owner = request
+            .owner()
+            .map_err(|_| failure(operation, ProviderFailureKind::Rejected))?;
+        let (binding, observation) = self.observe_binding(operation, &owner).await?;
+        if binding != expected {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        let context = OperationControl::fresh(operation)?.context();
+        self.register_binding_operation(&context, &binding).await?;
+        let native = self.native.clone();
+        let reading = tokio::spawn(async move {
+            let _observation = observation;
+            native.usage_read(context, &binding).await
+        })
+        .await
+        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
+        {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        reading
+    }
+
     /// Read skill choices without changing enablement.
     pub async fn skill_list(
         &self,

@@ -74,21 +74,36 @@ impl CommitFile {
 impl RetainedCommit {
     /// Borrow targets from their individual commit file owners.
     pub(super) fn targets(&self) -> impl Iterator<Item = (&TargetId, &ReviewTarget)> {
-        self.file.iter().filter_map(CommitFile::target).flat_map(|target| target.iter())
+        self.file
+            .iter()
+            .filter_map(CommitFile::target)
+            .flat_map(|target| target.iter())
     }
 
     /// Capture source and raw file bodies independently for a complete document reflow.
-    pub(super) fn capture_rows(&self, projection: Option<&BufferDocument>) -> Result<Vec<Vec<BufferBlock>>> {
-        let mut start = projection.and_then(|document| document.block_index(&self.anchor)).map(|index| index + 1);
-        self.file.iter().map(|file| {
-            let rows = file.rows().capture(projection, start)?;
-            start = start.map(|index| index + file.rows().published_count);
-            Ok(rows)
-        }).collect()
+    pub(super) fn capture_rows(
+        &self,
+        projection: Option<&BufferDocument>,
+    ) -> Result<Vec<Vec<BufferBlock>>> {
+        let mut start = projection
+            .and_then(|document| document.block_index(&self.anchor))
+            .map(|index| index + 1);
+        self.file
+            .iter()
+            .map(|file| {
+                let rows = file.rows().capture(projection, start)?;
+                start = start.map(|index| index + file.rows().published_count);
+                Ok(rows)
+            })
+            .collect()
     }
 
     /// Adopt the new layout or keep the captured rows with their file if the heading vanished.
-    pub(super) fn adopt_reflow(&mut self, counts: Vec<usize>, detached: Option<Vec<Vec<BufferBlock>>>) {
+    pub(super) fn adopt_reflow(
+        &mut self,
+        counts: Vec<usize>,
+        detached: Option<Vec<Vec<BufferBlock>>>,
+    ) {
         if let Some(detached) = detached {
             for (file, rows) in self.file.iter_mut().zip(detached) {
                 file.rows_mut().detach(rows);
@@ -101,9 +116,15 @@ impl RetainedCommit {
     }
 
     /// Keep target actions from unchanged file projections in the document's action table.
-    pub(super) fn update_targets(&self, previous: Option<&Self>, targets: &mut BTreeMap<TargetId, ReviewTarget>) {
+    pub(super) fn update_targets(
+        &self,
+        previous: Option<&Self>,
+        targets: &mut BTreeMap<TargetId, ReviewTarget>,
+    ) {
         for (index, current) in self.file.iter().enumerate() {
-            let Some(current) = current.target() else { continue };
+            let Some(current) = current.target() else {
+                continue;
+            };
             if let Some(prior) = previous.and_then(|previous| previous.file[index].target()) {
                 if Arc::ptr_eq(prior, current) {
                     continue;
@@ -112,7 +133,11 @@ impl RetainedCommit {
                     targets.remove(id);
                 }
             }
-            targets.extend(current.iter().map(|(id, action)| (id.clone(), action.clone())));
+            targets.extend(
+                current
+                    .iter()
+                    .map(|(id, action)| (id.clone(), action.clone())),
+            );
         }
     }
 }
@@ -300,7 +325,10 @@ impl ReviewService {
         match acquired {
             Ok(mut file) => {
                 render_commit_file(&mut file, status)?;
-                Ok(CommitFile::Source { status: status.into(), file: Box::new(file) })
+                Ok(CommitFile::Source {
+                    status: status.into(),
+                    file: Box::new(file),
+                })
             }
             Err(failure) => {
                 let started = Instant::now();
@@ -364,12 +392,15 @@ impl ReviewService {
                     .file
                     .iter_mut()
                     .find_map(|entry| match entry {
-                        CommitFile::Source { file, status } if file.summary.path == path => Some((file, status)),
+                        CommitFile::Source { file, status } if file.summary.path == path => {
+                            Some((file, status))
+                        }
                         _ => None,
                     })
                     .context("commit source is no longer retained")?;
                 let (selected, status) = selected;
-                let mut changed = super::file::prepare_file_view(pool, (**selected).clone(), change).await?;
+                let mut changed =
+                    super::file::prepare_file_view(pool, (**selected).clone(), change).await?;
                 render_commit_file(&mut changed, status)?;
                 **selected = changed;
                 let mut document = owner.document.lock().expect("review document poisoned");
@@ -408,10 +439,20 @@ pub(super) async fn prepare_commit_view(
 
 fn render_commit_file(file: &mut RetainedFile, status: &str) -> Result<()> {
     use forge_buffer::block::{ContentLayout, TargetRange};
-    let commit = file.commit.as_ref().context("commit source scope is missing")?;
-    let mut rows = file.rows.take_pending().context("commit file body was not prepared")?;
+    let commit = file
+        .commit
+        .as_ref()
+        .context("commit source scope is missing")?;
+    let mut rows = file
+        .rows
+        .take_pending()
+        .context("commit file body was not prepared")?;
     for block in &mut rows {
-        block.metadata.layout = Some(ContentLayout { indent: 6, marker: None, source_indent: 0 });
+        block.metadata.layout = Some(ContentLayout {
+            indent: 6,
+            marker: None,
+            source_indent: 0,
+        });
     }
     rows.insert(0, file_block(commit, &file.summary.path, status)?);
     if file.summary.more {
@@ -419,7 +460,11 @@ fn render_commit_file(file: &mut RetainedFile, status: &str) -> Result<()> {
         let target = TargetId(id.clone());
         Arc::make_mut(&mut file.target).insert(
             target.clone(),
-            ReviewTarget::CommitSource { commit: commit.clone(), path: file.summary.path.clone(), declaration: None },
+            ReviewTarget::CommitSource {
+                commit: commit.clone(),
+                path: file.summary.path.clone(),
+                declaration: None,
+            },
         );
         rows.push(BufferBlock {
             id: BlockId(id),
@@ -489,19 +534,28 @@ fn publish_commit(
         .section_revision
         .checked_add(1)
         .context("review section revision exhausted")?;
-    let projection = document.projection.as_mut().context("review presentation disappeared")?;
+    let projection = document
+        .projection
+        .as_mut()
+        .context("review presentation disappeared")?;
     ensure!(
         projection.block_index(&view.anchor).is_some(),
         "commit presentation anchor disappeared"
     );
     let mut splices = commit_splices(projection, &mut view).into_iter();
     let change = splices.next();
-    ensure!(splices.next().is_none(), "commit expansion prepared unrelated file ranges");
+    ensure!(
+        splices.next().is_none(),
+        "commit expansion prepared unrelated file ranges"
+    );
     let patch = match change {
         Some((range, rows)) => projection.splice(range, rows)?,
         None => None,
     };
-    view.update_targets(document.commit_view.get(&commit), &mut document.projection_target);
+    view.update_targets(
+        document.commit_view.get(&commit),
+        &mut document.projection_target,
+    );
     document.commit_view.insert(commit, view);
     document.section_revision = next;
     Ok(patch)
@@ -520,7 +574,8 @@ mod tests {
                 metadata: BlockMetadata::default(),
             })
         };
-        let mut document = BufferDocument::new(DocumentId("review".into()), vec![row("commit", "commit")?])?;
+        let mut document =
+            BufferDocument::new(DocumentId("review".into()), vec![row("commit", "commit")?])?;
         let mut view = RetainedCommit {
             anchor: BlockId("commit".into()),
             file: vec![
@@ -530,14 +585,28 @@ mod tests {
             ],
         };
         assert_eq!(commit_patches(&mut document, &mut view)?.len(), 1);
-        view.file[0].rows_mut().prepare(vec![row("first", "updated")?, row("added", "added")?]);
-        view.file[2].rows_mut().prepare(vec![row("last", "updated last")?]);
+        view.file[0]
+            .rows_mut()
+            .prepare(vec![row("first", "updated")?, row("added", "added")?]);
+        view.file[2]
+            .rows_mut()
+            .prepare(vec![row("last", "updated last")?]);
         assert_eq!(commit_patches(&mut document, &mut view)?.len(), 2);
         let rows = view.capture_rows(Some(&document))?;
-        assert_eq!(rows[0].iter().map(|block| block.id.0.as_str()).collect::<Vec<_>>(), ["first", "added"]);
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|block| block.id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "added"]
+        );
         assert_eq!(rows[1][0].text.row(0), Some("unchanged"));
         assert_eq!(rows[2][0].text.row(0), Some("updated last"));
-        assert!(view.file.iter_mut().all(|file| file.rows_mut().take_pending().is_none()));
+        assert!(
+            view.file
+                .iter_mut()
+                .all(|file| file.rows_mut().take_pending().is_none())
+        );
         Ok(())
     }
 }

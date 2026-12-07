@@ -382,7 +382,10 @@ mod tests {
         let updated = "diff --git a/notes/wave.txt b/notes/wave.txt\n--- a/notes/wave.txt\n+++ b/notes/wave.txt\n@@ -1,1 +1,3 @@\n wave\n+crest\n+\n";
         let changes = from_output(updated, "")?;
         assert_eq!(changes.files()[0].kind, ProviderChangeKind::Update);
-        assert_eq!(changes.files()[0].diff, "@@ -1,1 +1,3 @@\n wave\n+crest\n+\n");
+        assert_eq!(
+            changes.files()[0].diff,
+            "@@ -1,1 +1,3 @@\n wave\n+crest\n+\n"
+        );
 
         let empty = "diff --git a/notes/empty.txt b/notes/empty.txt\ncreate file mode 100644\n--- a/dev/null\n+++ b/notes/empty.txt\n@@ -1,0 +1,1 @@\n+\n";
         let changes = from_output(empty, "")?;

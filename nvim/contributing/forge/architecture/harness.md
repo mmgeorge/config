@@ -132,6 +132,14 @@ Reconnect responses carry admitted events and a state snapshot with independent 
 
 ## Commands and operations
 
+`session.provider.usage.get` reads quota and native session consumption
+outside the exchange owner's command queue. The service releases request
+admission before waiting for the provider. The bridge pins the exact binding
+through the read and checks its identity before returning the observation.
+The service also checks the provider generation when the reply arrives.
+Quota data stays in memory. The editor scopes replies to the requesting view
+and can redraw reset countdowns without issuing another usage request.
+
 With indexed history, the session owner retains command order and progress in memory. The owner publishes progress for input or task mutations after their domain transaction commits. Provider and command diagnostics go to tracing. Recovery uses the prompt, task, and execution records committed by the relevant handler.
 
 The exchange opening retains the session-local ordinal used by task and turn addresses. History readers use the opening event ID for ordering and fork cutoffs. Hydration restores the ordinal assigned at admission so task authorities still address the same turn after reopening.

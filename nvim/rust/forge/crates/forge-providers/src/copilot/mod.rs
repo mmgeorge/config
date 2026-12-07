@@ -26,6 +26,7 @@ mod shell_session;
 mod shell_tools;
 mod terminal;
 mod turn;
+mod usage;
 
 mod compaction_metrics;
 mod tool_semantics;

@@ -775,9 +775,9 @@ pub(crate) async fn run_nvim(runtime: Arc<ForgeRuntime>) -> NvimRunOutcome {
 }
 
 async fn reclaim_after_editor_exit(root: std::path::PathBuf) {
-    let reclamation = tokio::task::spawn_blocking(move || {
-        forge_harness::storage::reclaim_pending_objects(&root)
-    }).await;
+    let reclamation =
+        tokio::task::spawn_blocking(move || forge_harness::storage::reclaim_pending_objects(&root))
+            .await;
     match reclamation {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => tracing::warn!(

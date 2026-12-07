@@ -94,7 +94,10 @@ pub async fn run(
         match sources {
             Ok(result) => {
                 for source in result.sources {
-                    if owned_session.disabled_instruction_sources.contains(&source.id) {
+                    if owned_session
+                        .disabled_instruction_sources
+                        .contains(&source.id)
+                    {
                         continue;
                     }
                     available.push(source.source_path.clone());

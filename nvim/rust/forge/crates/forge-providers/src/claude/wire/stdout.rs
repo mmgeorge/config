@@ -19,6 +19,8 @@ pub(crate) enum StdoutFrame {
     Result(ResultFrame),
     System(SystemFrame),
     StreamEvent(StreamEventFrame),
+    /// Usage information observed by the process's stdout reader.
+    RateLimit(Value),
     ControlRequest(InboundControlRequest),
     ControlResponse(ControlResponse),
     ControlCancelRequest {
@@ -40,7 +42,6 @@ pub(crate) enum StdoutFrame {
 /// Frame kinds the CLI schema names that carry nothing Harness normalizes.
 const RECOGNIZED_KINDS: &[&str] = &[
     "keep_alive",
-    "rate_limit_event",
     "tool_progress",
     "tool_use_summary",
     "auth_status",
@@ -105,6 +106,7 @@ impl StdoutFrame {
             "result" => Self::Result(serde_json::from_value(value).map_err(invalid)?),
             "system" => Self::System(SystemFrame::from_value(value).map_err(invalid)?),
             "stream_event" => Self::StreamEvent(serde_json::from_value(value).map_err(invalid)?),
+            "rate_limit_event" => Self::RateLimit(value),
             "control_request" => {
                 Self::ControlRequest(InboundControlRequest::from_value(value).map_err(invalid)?)
             }
@@ -166,6 +168,9 @@ pub(crate) struct UserFrame {
 /// The end of one CLI turn, which begins when a queued user input starts.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ResultFrame {
+    /// Cumulative estimated conversation cost, when the CLI reports a number.
+    #[serde(default, deserialize_with = "optional_cost")]
+    pub total_cost_usd: Option<f64>,
     pub subtype: String,
     #[serde(default)]
     pub is_error: bool,
@@ -192,6 +197,13 @@ pub(crate) struct ResultFrame {
     pub uuid: String,
     #[serde(default)]
     pub session_id: Option<String>,
+}
+
+/// Decode optional usage cost without making result delivery depend on it.
+fn optional_cost<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    Ok(Value::deserialize(deserializer)?.as_f64())
 }
 
 impl ResultFrame {

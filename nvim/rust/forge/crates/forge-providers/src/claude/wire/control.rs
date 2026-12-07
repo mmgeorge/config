@@ -265,6 +265,9 @@ pub(crate) struct Initialize {
 /// Initialize response fields this adapter reads.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub(crate) struct InitializeResponse {
+    /// Subscription metadata for this process's account.
+    #[serde(default, deserialize_with = "optional_account")]
+    pub account: Option<AccountUsageInfo>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
     #[serde(default)]
@@ -275,6 +278,23 @@ pub(crate) struct InitializeResponse {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub claude_code_version: Option<String>,
+}
+
+/// Account metadata needed to display tier or billing mode.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountUsageInfo {
+    /// Provider-reported subscription label.
+    pub subscription_type: Option<String>,
+    /// Whether the CLI reports an API-key source.
+    pub api_key_source: Option<String>,
+}
+
+/// Decode optional account metadata without failing the initialize handshake.
+fn optional_account<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AccountUsageInfo>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 /// One model the CLI can run.

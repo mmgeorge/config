@@ -333,6 +333,7 @@ struct Operations {
         forge_provider_api::InputRetractOutcome,
     >,
     shutdown: Store<(), ()>,
+    usage: Store<BindingId, Option<forge_provider_api::usage::ProviderUsage>>,
     models:
         Store<forge_provider_api::catalog::QueryContext, Vec<forge_provider_api::ProviderModel>>,
     skills: Store<
@@ -363,6 +364,7 @@ impl Operations {
             reconcile: Store::registered(identities.clone()),
             retract: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
+            usage: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
             skills: Store::registered(identities.clone()),
             mcp: Store::registered(identities.clone()),
@@ -390,6 +392,7 @@ impl Operations {
             self.steer.join_all_except(id).await,
             self.reconcile.join_all_except(id).await,
             self.retract.join_all_except(id).await,
+            self.usage.join_all_except(id).await,
             self.models.join_all_except(id).await,
             self.skills.join_all_except(id).await,
             self.mcp.join_all_except(id).await,
@@ -2958,6 +2961,45 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
             )
             .await?;
         Ok(())
+    }
+
+    async fn usage_read(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<forge_provider_api::usage::ProviderUsage>, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        self.operations
+            .usage
+            .observe(
+                context,
+                ProviderOperation::UsageRead,
+                binding.clone(),
+                async move {
+                    let session = provider
+                        .bindings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&binding)
+                        .cloned();
+                    match session {
+                        Some(session) => Ok(session.conversation.usage_snapshot().await),
+                        None => Ok(None),
+                    }
+                },
+                |interruption| {
+                    Interruption::new(
+                        interruption.failure(
+                            ProviderOperation::UsageRead,
+                            ProviderPhase::Observation,
+                            FailureDisposition::Unchanged,
+                        ),
+                        async { Ok(()) },
+                    )
+                },
+            )
+            .await
     }
 
     async fn model_list(

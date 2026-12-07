@@ -1,7 +1,7 @@
 use super::{
     normalization::CodexNormalization,
     resources::CodexResources,
-    rpc::{NativeRpc, PendingRequest, RpcHandle},
+    rpc::{MethodReply, NativeRpc, PendingRequest, RpcHandle},
     runtime::CodexRuntime,
     security::CodexSecurity,
 };
@@ -19,7 +19,12 @@ use forge_provider_api::{
         BindingId, InputAcceptance, ModelSelection, PromptRequest, SessionBinding, SessionRequest,
         SteeringAcceptance, SteeringRequest,
     },
+    usage::{
+        EarnedResets, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageBalance,
+        UsageGroup, UsageSource, UsageStatus, UsageWindow,
+    },
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -297,12 +302,14 @@ impl CodexProvider {
         let runtime = if self.generation_only {
             self.runtime.clone()
         } else {
-            Arc::new(CodexRuntime::new(self.command.clone()).owner_bind(
-                request
-                    .resource_lease
-                    .as_ref()
-                    .and_then(|lease| lease.process_owner()),
-            ))
+            Arc::new(
+                CodexRuntime::new(self.command.clone()).owner_bind(
+                    request
+                        .resource_lease
+                        .as_ref()
+                        .and_then(|lease| lease.process_owner()),
+                ),
+            )
         };
         let pending = Arc::new(PendingOpen {
             operation_id: operation_id.clone(),
@@ -446,6 +453,12 @@ impl CodexProvider {
             workspace: request.workspace,
             model: Mutex::new(request.configuration.model.clone()),
             native_confirmation: Mutex::new(native_model_confirmation(&result)?),
+            native_model_provider: Mutex::new(
+                result
+                    .get("modelProvider")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
             runtime: Mutex::new(runtime),
             rpc: RpcHandle::from_shared(rpc),
             sink,
@@ -865,16 +878,13 @@ impl CodexProvider {
         let collector = tokio::spawn(async move {
             collect_invocation(collector_session, collector_scope, task).await
         });
-        self.operations
-            .lock()
-            .await
-            .push((
-                session.binding.id.clone(),
-                Arc::new(crate::retained_task::RetainedTask::new(
-                    ProviderOperation::TurnStart,
-                    collector,
-                )),
-            ));
+        self.operations.lock().await.push((
+            session.binding.id.clone(),
+            Arc::new(crate::retained_task::RetainedTask::new(
+                ProviderOperation::TurnStart,
+                collector,
+            )),
+        ));
         started.started().await?;
         dispatched.confirm();
         Ok(InputAcceptance {
@@ -1038,23 +1048,25 @@ impl CodexProvider {
             let next_id = applied.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Protocol))?;
             let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned()).map_err(|_| failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Protocol))?;
             if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id { return Err(failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::HistoryConflict)); }
-            Ok::<_, ProviderError>((model, access, approval, next_id, native_model_confirmation(&applied)?))
+            let model_provider = applied.get("modelProvider").and_then(Value::as_str).map(str::to_owned);
+            Ok::<_, ProviderError>((model, access, approval, next_id, native_model_confirmation(&applied)?, model_provider))
         }
         .await;
-        let (model, access, approval, next_history, native_confirmation) = match resumed {
-            Ok(settings) => settings,
-            Err(error) => {
-                let primary = invalidate_configuration(
-                    &session,
-                    error,
-                    forge_provider_api::ProviderPhase::Preparation,
-                );
-                return Err(match next_rpc.close().await {
-                    Ok(()) => primary,
-                    Err(cleanup) => combine_primary(primary, cleanup),
-                });
-            }
-        };
+        let (model, access, approval, next_history, native_confirmation, model_provider) =
+            match resumed {
+                Ok(settings) => settings,
+                Err(error) => {
+                    let primary = invalidate_configuration(
+                        &session,
+                        error,
+                        forge_provider_api::ProviderPhase::Preparation,
+                    );
+                    return Err(match next_rpc.close().await {
+                        Ok(()) => primary,
+                        Err(cleanup) => combine_primary(primary, cleanup),
+                    });
+                }
+            };
 
         let old_rpc = session.rpc.replace_shared(next_rpc.clone()).await;
         session
@@ -1077,6 +1089,7 @@ impl CodexProvider {
         *session.resources.lock().await = next_resources;
         *session.model.lock().await = model;
         *session.native_confirmation.lock().await = native_confirmation;
+        *session.native_model_provider.lock().await = model_provider;
         *session.access.lock().await = access;
         *session.approval.lock().await = approval;
         *session.configuration.lock().await = configuration.clone();
@@ -1947,18 +1960,22 @@ impl CodexProvider {
                 let thread = session.history_id();
                 (thread, None, Some(session))
             }
-            forge_provider_api::ForkSource::BindingCheckpoint { binding, provider_session_id, checkpoint } => {
+            forge_provider_api::ForkSource::BindingCheckpoint {
+                binding,
+                provider_session_id,
+                checkpoint,
+            } => {
                 let session = self.binding(binding).await?;
-                (provider_session_id.clone(), Some(checkpoint.clone()), Some(session))
+                (
+                    provider_session_id.clone(),
+                    Some(checkpoint.clone()),
+                    Some(session),
+                )
             }
             forge_provider_api::ForkSource::Checkpoint {
                 provider_session_id,
                 checkpoint,
-            } => (
-                provider_session_id.clone(),
-                Some(checkpoint.clone()),
-                None,
-            ),
+            } => (provider_session_id.clone(), Some(checkpoint.clone()), None),
         };
         let admission = match session.as_ref() {
             Some(session) => Some(session.admission.lock().await),
@@ -1967,7 +1984,10 @@ impl CodexProvider {
         if let Some(session) = &session {
             session.check_input_admission(ProviderOperation::ThreadFork)?;
             if session.history_id() != thread_id {
-                return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::HistoryConflict));
+                return Err(failure(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::HistoryConflict,
+                ));
             }
             collect_settled_execution(session).await?;
             if session.active.lock().await.is_some() {
@@ -1977,9 +1997,18 @@ impl CodexProvider {
                 ));
             }
             if let Some(checkpoint) = &checkpoint
-                && !session.contains_history_checkpoint(&thread_id, checkpoint, ProviderOperation::ThreadFork).await?
+                && !session
+                    .contains_history_checkpoint(
+                        &thread_id,
+                        checkpoint,
+                        ProviderOperation::ThreadFork,
+                    )
+                    .await?
             {
-                return Err(failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected));
+                return Err(failure(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::Rejected,
+                ));
             }
         }
         let rpc = match &session {
@@ -2208,6 +2237,113 @@ impl CodexProvider {
             .expect("shutdown retains its first cleanup failure"))
     }
 
+    /// Read quota against the native thread's current owner and reject a replacement during the read.
+    async fn read_codex_usage(
+        &self,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let operation = ProviderOperation::UsageRead;
+        let session = self.binding(binding).await?;
+        let (rpc, runtime, thread, model_provider) = {
+            let _admission = session.admission.lock().await;
+            super::operations::check()?;
+            session.check_input_admission(operation)?;
+            (
+                session.rpc.lock().await.shared(),
+                session.runtime.lock().await.clone(),
+                session.history_id(),
+                session.native_model_provider.lock().await.clone(),
+            )
+        };
+        // A legacy parameter rejection may lack a request ID. Keep it away from turn waiters.
+        let Some(connection) = runtime
+            .connect_for_usage(&rpc)
+            .await
+            .map_err(|_| failure(operation, ProviderFailureKind::Transport))?
+        else {
+            return Ok(None);
+        };
+        let inspection = NativeRpc::new(connection);
+        // Keep the optional estimate from consuming the budget for quota and socket collection.
+        let estimate_budget = super::operations::current()
+            .and_then(|native| native.context.remaining())
+            .map(|remaining| remaining / 2);
+        let usage = async {
+            let native = initialize_connection(&inspection, &self.command, operation).await?;
+            read_codex_quota(
+                &inspection,
+                thread.as_str(),
+                model_provider.as_deref(),
+                &session.workspace,
+                native.version(),
+            )
+            .await
+        };
+        let estimate = async {
+            let Some(connection) = runtime.connect_for_usage(&rpc).await.ok().flatten() else {
+                return Vec::new();
+            };
+            let estimate_rpc = NativeRpc::new(connection);
+            let read = async {
+                initialize_connection(&estimate_rpc, &self.command, operation).await?;
+                estimate_rpc
+                    .method_request(
+                        "account/usage/read",
+                        json!({"threadId":thread.as_str()}),
+                        operation,
+                    )
+                    .await
+            };
+            let reply = match estimate_budget {
+                Some(budget) => tokio::time::timeout(budget, read)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => read.await.ok(),
+            };
+            let cleanup = estimate_rpc.close().await;
+            match (reply, cleanup) {
+                (Some(MethodReply::Answered(reply)), Ok(())) => {
+                    decode_codex_session_usage(&reply, thread.as_str(), now_ms() / 1000)
+                }
+                _ => Vec::new(),
+            }
+        };
+        // Legacy rejections can arrive without an ID, so quota and estimates use separate sockets.
+        let (usage, amounts) = tokio::join!(usage, estimate);
+        let cleanup = inspection.close().await;
+        let mut reading = match (usage, cleanup) {
+            (Ok(reading), Ok(())) => reading,
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+            (Err(error), Err(cleanup)) => return Err(combine_primary(error, cleanup)),
+        };
+        let _admission = session.admission.lock().await;
+        super::operations::check()?;
+        session.check_input_admission(operation)?;
+        if session.history_id() != thread || !Arc::ptr_eq(&rpc, &session.rpc.lock().await.shared())
+        {
+            return Ok(None);
+        }
+        if !runtime
+            .owns_connection(&rpc)
+            .await
+            .map_err(|_| failure(operation, ProviderFailureKind::Transport))?
+        {
+            return Ok(None);
+        }
+        if !amounts.is_empty() {
+            let observed_at = amounts.first().and_then(|amount| amount.observed_at);
+            let reading = reading.get_or_insert_with(|| ProviderUsage {
+                source: UsageSource::Queried,
+                observed_at,
+                ..ProviderUsage::default()
+            });
+            reading.observed_at = reading.observed_at.max(observed_at);
+            reading.session_usage = amounts;
+        }
+        Ok(reading)
+    }
+
     /// Read model catalog state without configuring or opening a binding.
     async fn read_models(
         &self,
@@ -2418,6 +2554,7 @@ impl CodexProvider {
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
                 ProviderOperation::Inspect
+                | ProviderOperation::UsageRead
                 | ProviderOperation::InputReconcile
                 | ProviderOperation::ModelList
                 | ProviderOperation::SkillList
@@ -2929,8 +3066,11 @@ impl Provider for CodexProvider {
             let source = self.binding(binding).await?;
             let _admission = source.admission.lock().await;
             source.check_input_admission(OPERATION)?;
-            source.contains_history_checkpoint(history, checkpoint, OPERATION).await
-        }).await
+            source
+                .contains_history_checkpoint(history, checkpoint, OPERATION)
+                .await
+        })
+        .await
     }
 
     async fn thread_compact(
@@ -3306,7 +3446,12 @@ impl Provider for CodexProvider {
     ) -> Result<(), ProviderError> {
         let records = &self.records;
         operations
-            .release(&records.open, &records.models, &records.submit, &records.close)
+            .release(
+                &records.open,
+                &records.models,
+                &records.submit,
+                &records.close,
+            )
             .await?;
         if let Some(binding) = operations.binding {
             let collector = {
@@ -3322,6 +3467,40 @@ impl Provider for CodexProvider {
             self.closed_bindings.lock().await.remove(&binding);
         }
         Ok(())
+    }
+
+    async fn usage_read(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+    ) -> Result<Option<ProviderUsage>, ProviderError> {
+        let operation = ProviderOperation::UsageRead;
+        let native = super::operations::NativeContext::new(context.clone(), operation);
+        let binding = binding.clone();
+        let provider = self.clone();
+        let cleanup_provider = self.clone();
+        let worker_native = native.clone();
+        self.records
+            .usage
+            .observe(
+                context,
+                operation,
+                binding.clone(),
+                async move {
+                    super::operations::scope(worker_native, async move {
+                        super::operations::check()?;
+                        provider
+                            .read_codex_usage(&binding)
+                            .await
+                            .map_err(|error| operation_error(error, operation))
+                    })
+                    .await
+                },
+                move |reason| {
+                    cleanup_provider.operation_interruption(native, CleanupTarget::None, reason)
+                },
+            )
+            .await
     }
 
     async fn model_list(
@@ -3497,6 +3676,440 @@ impl Provider for CodexProvider {
     }
 }
 
+async fn read_codex_quota(
+    rpc: &NativeRpc,
+    thread: &str,
+    model_provider: Option<&str>,
+    workspace: &str,
+    version: &semver::Version,
+) -> Result<Option<ProviderUsage>, ProviderError> {
+    let operation = ProviderOperation::UsageRead;
+    let method = "account/rateLimits/read";
+    let known_legacy = version <= &semver::Version::new(0, 174, 0);
+    let account_scope =
+        model_provider == Some("openai") && same_codex_account(rpc, workspace).await?;
+    if known_legacy && !account_scope {
+        return Ok(None);
+    }
+    if !known_legacy && !account_scope {
+        // Old parsers can silently ignore threadId. Require proof that the selector is parsed
+        // before trusting limits on a thread whose account differs from the server default.
+        let probe = rpc
+            .method_request(method, json!({"threadId":"invalid"}), operation)
+            .await?;
+        if !matches!(probe, MethodReply::InvalidUsageThread) {
+            return Ok(None);
+        }
+    }
+    let params = if known_legacy {
+        Value::Null
+    } else {
+        json!({"threadId":thread})
+    };
+    let mut reply = rpc.method_request(method, params, operation).await?;
+    if !known_legacy && account_scope && matches!(reply, MethodReply::LegacyUsageParameters) {
+        reply = rpc.method_request(method, Value::Null, operation).await?;
+    }
+    match reply {
+        MethodReply::Answered(reply) => decode_codex_usage(reply),
+        MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
+        MethodReply::LegacyUsageParameters | MethodReply::InvalidUsageThread => {
+            Err(failure(operation, ProviderFailureKind::Protocol))
+        }
+    }
+}
+
+async fn same_codex_account(rpc: &NativeRpc, workspace: &str) -> Result<bool, ProviderError> {
+    let operation = ProviderOperation::UsageRead;
+    let defaults = rpc.request("config/read", json!({}), operation).await?;
+    let project = rpc
+        .request("config/read", json!({"cwd":workspace}), operation)
+        .await?;
+    let configs = [defaults.get("config"), project.get("config")];
+    Ok(configs.iter().all(|config| {
+        config.is_some_and(|config| {
+            matches!(config.get("model_provider"), Some(Value::Null))
+                || config.get("model_provider").and_then(Value::as_str) == Some("openai")
+        }) && config.is_some_and(|config| {
+            config.get("openai_base_url").is_none_or(Value::is_null)
+                && config.get("chatgpt_base_url").is_none_or(Value::is_null)
+                && config
+                    .pointer("/model_providers/openai")
+                    .is_none_or(Value::is_null)
+        })
+    }) && defaults.pointer("/config/forced_chatgpt_workspace_id")
+        == project.pointer("/config/forced_chatgpt_workspace_id"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexQuotaReply {
+    ordinary_usage_allowed: Option<bool>,
+    rate_limits: Option<CodexQuota>,
+    rate_limits_by_limit_id: Option<std::collections::BTreeMap<String, CodexQuota>>,
+    rate_limit_reset_credits: Option<CodexResetCredits>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexQuota {
+    limit_id: Option<String>,
+    limit_name: Option<String>,
+    primary: Option<CodexWindow>,
+    secondary: Option<CodexWindow>,
+    credits: Option<CodexCredits>,
+    individual_limit: Option<CodexSpendCap>,
+    spend_control_reached: Option<bool>,
+    plan_type: Option<String>,
+    rate_limit_reached_type: Option<CodexReachedLimit>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CodexReachedLimit {
+    RateLimitReached,
+    WorkspaceOwnerCreditsDepleted,
+    WorkspaceMemberCreditsDepleted,
+    WorkspaceOwnerUsageLimitReached,
+    WorkspaceMemberUsageLimitReached,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexWindow {
+    used_percent: Option<f64>,
+    window_duration_mins: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexCredits {
+    has_credits: Option<bool>,
+    unlimited: Option<bool>,
+    balance: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexSpendCap {
+    unit: Option<CodexSpendUnit>,
+    limit: Option<String>,
+    used: Option<String>,
+    remaining_percent: Option<f64>,
+    resets_at: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CodexSpendUnit {
+    Credit,
+    Usd,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexResetCredits {
+    available_count: u64,
+    credits: Option<Vec<CodexResetCredit>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexResetCredit {
+    status: Option<CodexResetStatus>,
+    expires_at: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CodexResetStatus {
+    Available,
+    #[serde(other)]
+    Other,
+}
+
+fn decode_codex_usage(reply: Value) -> Result<Option<ProviderUsage>, ProviderError> {
+    let reply: CodexQuotaReply = serde_json::from_value(reply)
+        .map_err(|_| failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol))?;
+    let observed_at = now_ms() / 1000;
+    let primary_id = reply
+        .rate_limits
+        .as_ref()
+        .and_then(|row| row.limit_id.as_deref());
+    let mut buckets = reply.rate_limits_by_limit_id.unwrap_or_default();
+    let mut plan = reply
+        .rate_limits
+        .as_ref()
+        .and_then(|row| row.plan_type.clone());
+    let primary_id = primary_id.unwrap_or("codex").to_owned();
+    if buckets.is_empty()
+        && let Some(legacy) = reply.rate_limits
+    {
+        buckets.insert(primary_id.clone(), legacy);
+    }
+    let mut groups = Vec::new();
+    if let Some(primary) = buckets.remove(&primary_id) {
+        plan = primary.plan_type.clone().or(plan);
+        if let Some(group) = codex_quota_group(primary, reply.ordinary_usage_allowed, observed_at) {
+            groups.push(group);
+        }
+    }
+    for (id, mut bucket) in buckets {
+        if bucket.limit_name.is_none() {
+            bucket.limit_name = Some(id);
+        }
+        if plan.is_none() {
+            plan.clone_from(&bucket.plan_type);
+        }
+        if let Some(group) = codex_quota_group(bucket, None, observed_at) {
+            groups.push(group);
+        }
+    }
+    let earned_resets = reply.rate_limit_reset_credits.map(|summary| EarnedResets {
+        available_count: summary.available_count,
+        expiries: summary.credits.map(|credits| {
+            credits
+                .into_iter()
+                .filter(|credit| matches!(credit.status, Some(CodexResetStatus::Available)))
+                .map(|credit| credit.expires_at.filter(|expiry| *expiry > 0))
+                .collect()
+        }),
+    });
+    if groups.is_empty() && earned_resets.is_none() && plan.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ProviderUsage {
+        plan: plan
+            .as_deref()
+            .filter(|plan| !plan.is_empty())
+            .map(codex_plan_name),
+        session_usage: Vec::new(),
+        source: UsageSource::Queried,
+        observed_at: Some(observed_at),
+        groups,
+        earned_resets,
+    }))
+}
+
+fn codex_plan_name(plan: &str) -> String {
+    let title = plan
+        .split('_')
+        .map(|word| {
+            let mut characters = word.chars();
+            let mut title = characters
+                .next()
+                .unwrap_or_default()
+                .to_uppercase()
+                .to_string();
+            title.push_str(characters.as_str());
+            title
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("ChatGPT {title}")
+}
+
+fn codex_quota_group(
+    quota: CodexQuota,
+    ordinary_usage_allowed: Option<bool>,
+    observed_at: i64,
+) -> Option<UsageGroup> {
+    let mut windows = Vec::new();
+    for (id, window) in [("primary", quota.primary), ("secondary", quota.secondary)] {
+        if let Some(window) = window {
+            let remaining_fraction = codex_percentage(window.used_percent).map(|used| 1.0 - used);
+            let status = match (ordinary_usage_allowed, remaining_fraction) {
+                (Some(true), Some(remaining)) if remaining > 0.0 => Some(UsageStatus::Available),
+                (Some(false), Some(remaining))
+                    if remaining == 0.0
+                        && matches!(
+                            quota.rate_limit_reached_type,
+                            Some(CodexReachedLimit::RateLimitReached)
+                        ) =>
+                {
+                    Some(UsageStatus::Exhausted)
+                }
+                _ => None,
+            };
+            let duration = window.window_duration_mins.filter(|minutes| *minutes > 0);
+            let label = match duration {
+                Some(10_080) => "Weekly".to_owned(),
+                Some(1_440) => "Daily".to_owned(),
+                Some(minutes) if minutes % 60 == 0 => format!("{}h", minutes / 60),
+                Some(minutes) => format!("{minutes}m"),
+                None if id == "primary" => "Primary".to_owned(),
+                None => "Secondary".to_owned(),
+            };
+            windows.push(UsageWindow {
+                id: id.to_owned(),
+                label,
+                duration_minutes: duration,
+                remaining_fraction,
+                balance: None,
+                status,
+                resets_at: window.resets_at.filter(|reset| *reset > 0),
+                reset_estimated: false,
+                observed_at: Some(observed_at),
+                additional_usage: None,
+            });
+        }
+    }
+    if let Some(credits) = quota.credits {
+        let status = match (
+            credits.unlimited,
+            credits.has_credits,
+            &quota.rate_limit_reached_type,
+        ) {
+            (Some(true), _, _) => Some(UsageStatus::Unlimited),
+            (_, Some(true), _) => Some(UsageStatus::Available),
+            (
+                _,
+                _,
+                Some(
+                    CodexReachedLimit::WorkspaceOwnerCreditsDepleted
+                    | CodexReachedLimit::WorkspaceMemberCreditsDepleted,
+                ),
+            ) => Some(UsageStatus::Exhausted),
+            (_, Some(false), _) => Some(UsageStatus::Exhausted),
+            _ => None,
+        };
+        windows.push(UsageWindow {
+            id: "credits".to_owned(),
+            label: "Credits".to_owned(),
+            duration_minutes: None,
+            remaining_fraction: None,
+            balance: Some(UsageBalance {
+                remaining: credits.balance,
+                allowance: None,
+                used: None,
+                unit: "credits".to_owned(),
+            }),
+            status,
+            resets_at: None,
+            reset_estimated: false,
+            observed_at: Some(observed_at),
+            additional_usage: None,
+        });
+    }
+    if let Some(cap) = quota.individual_limit {
+        let unlimited = cap.limit.as_deref() == Some("unlimited");
+        let status = if unlimited {
+            Some(UsageStatus::Unlimited)
+        } else if matches!(
+            quota.rate_limit_reached_type,
+            Some(
+                CodexReachedLimit::WorkspaceOwnerUsageLimitReached
+                    | CodexReachedLimit::WorkspaceMemberUsageLimitReached
+            )
+        ) {
+            Some(UsageStatus::Exhausted)
+        } else {
+            quota.spend_control_reached.map(|reached| {
+                if reached {
+                    UsageStatus::Exhausted
+                } else {
+                    UsageStatus::Available
+                }
+            })
+        };
+        let unit = match cap.unit {
+            Some(CodexSpendUnit::Usd) => Some("USD"),
+            Some(CodexSpendUnit::Credit) | None => Some("credits"),
+            Some(CodexSpendUnit::Unknown) => None,
+        };
+        windows.push(UsageWindow {
+            id: "spend_cap".to_owned(),
+            label: "Spend cap".to_owned(),
+            duration_minutes: None,
+            remaining_fraction: if unlimited {
+                None
+            } else {
+                codex_percentage(cap.remaining_percent)
+            },
+            balance: unit.map(|unit| UsageBalance {
+                remaining: None,
+                allowance: cap.limit.filter(|_| !unlimited),
+                used: cap.used,
+                unit: unit.to_owned(),
+            }),
+            status,
+            resets_at: cap.resets_at.filter(|reset| *reset > 0),
+            reset_estimated: false,
+            observed_at: Some(observed_at),
+            additional_usage: None,
+        });
+    }
+    (!windows.is_empty()).then_some(UsageGroup {
+        label: quota.limit_name,
+        active: false,
+        windows,
+    })
+}
+
+fn codex_percentage(percent: Option<f64>) -> Option<f64> {
+    percent
+        .filter(|percent| (0.0..=100.0).contains(percent))
+        .map(|percent| percent / 100.0)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexThreadUsage {
+    thread_id: String,
+    estimated_usage_credits_micros: Option<u64>,
+    estimated_usage_usd_micros: Option<u64>,
+    native_usage_usd_micros: Option<u64>,
+}
+
+fn decode_codex_session_usage(
+    reply: &Value,
+    thread_id: &str,
+    observed_at: i64,
+) -> Vec<SessionUsageAmount> {
+    let Some(usage) = reply
+        .get("threadUsage")
+        .and_then(|usage| CodexThreadUsage::deserialize(usage).ok())
+        .filter(|usage| usage.thread_id == thread_id)
+    else {
+        return Vec::new();
+    };
+    [
+        (
+            usage.estimated_usage_credits_micros,
+            SessionUsageUnit::Credits,
+            true,
+        ),
+        (
+            usage.estimated_usage_usd_micros,
+            SessionUsageUnit::Usd,
+            true,
+        ),
+        (usage.native_usage_usd_micros, SessionUsageUnit::Usd, false),
+    ]
+    .into_iter()
+    .filter_map(|(micros, unit, estimated)| {
+        let micros = micros?;
+        let whole = micros / 1_000_000;
+        let fractional = micros % 1_000_000;
+        let amount = format!("{whole}.{fractional:06}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned();
+        Some(SessionUsageAmount {
+            amount,
+            unit,
+            estimated,
+            observed_at: Some(observed_at),
+        })
+    })
+    .collect()
+}
+
 /// Preserve a model positively reported by native startup rather than inferring a configured default.
 fn native_model_confirmation(
     snapshot: &Value,
@@ -3577,10 +4190,12 @@ impl crate::turn_runner::NativeTurnDriver for CodexTurnDriver {
         &self,
         start: forge_provider_api::NativeTurnStart,
     ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-        start.observed_with_native_id(
-            self.started_at_ms,
-            forge_provider_api::TurnId::new(self.native_address.turn_id.as_str())?,
-        ).await?;
+        start
+            .observed_with_native_id(
+                self.started_at_ms,
+                forge_provider_api::TurnId::new(self.native_address.turn_id.as_str())?,
+            )
+            .await?;
         let instructions = self
             .session
             .normalization
@@ -3730,6 +4345,7 @@ struct CodexBinding {
     workspace: String,
     model: Mutex<ModelSelection>,
     native_confirmation: Mutex<Option<forge_provider_api::ResolvedModel>>,
+    native_model_provider: Mutex<Option<String>>,
     runtime: Mutex<Arc<CodexRuntime>>,
     rpc: RpcHandle,
     sink: ProviderEventSink,
@@ -3794,15 +4410,27 @@ impl CodexBinding {
         if &self.history_id() != history {
             return Ok(false);
         }
-        let reply = self.rpc.lock().await.request(
-            "thread/read",
-            json!({"threadId":history.as_str(),"includeTurns":true}),
-            operation,
-        ).await?;
-        Ok(reply.pointer("/thread/id").and_then(Value::as_str) == Some(history.as_str())
-            && reply.pointer("/thread/turns").and_then(Value::as_array).is_some_and(|turns| {
-                turns.iter().any(|turn| turn.get("id").and_then(Value::as_str) == Some(checkpoint.as_str()))
-            }))
+        let reply = self
+            .rpc
+            .lock()
+            .await
+            .request(
+                "thread/read",
+                json!({"threadId":history.as_str(),"includeTurns":true}),
+                operation,
+            )
+            .await?;
+        Ok(
+            reply.pointer("/thread/id").and_then(Value::as_str) == Some(history.as_str())
+                && reply
+                    .pointer("/thread/turns")
+                    .and_then(Value::as_array)
+                    .is_some_and(|turns| {
+                        turns.iter().any(|turn| {
+                            turn.get("id").and_then(Value::as_str) == Some(checkpoint.as_str())
+                        })
+                    }),
+        )
     }
 
     /// Preserve the exact reason new input cannot use a revoked generation.
@@ -4635,11 +5263,12 @@ async fn release_temporary_thread(
     rpc: &NativeRpc,
     thread: &forge_provider_api::ProviderSessionId,
 ) -> Result<(), ProviderError> {
-    if runtime
-        .owns_connection(rpc)
-        .await
-        .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport))?
-    {
+    if runtime.owns_connection(rpc).await.map_err(|_| {
+        failure(
+            ProviderOperation::ThreadClose,
+            ProviderFailureKind::Transport,
+        )
+    })? {
         release_native_thread_writer(rpc, thread, ProviderOperation::ThreadClose).await?;
     }
     Ok(())
@@ -5659,12 +6288,21 @@ async fn handle_native_request(
         .and_then(Value::as_str)
         .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
     let params = message.get("params").unwrap_or(&Value::Null);
-    if session.normalization.lock().await.validate_callback(params, &request.scope).is_err() {
+    if session
+        .normalization
+        .lock()
+        .await
+        .validate_callback(params, &request.scope)
+        .is_err()
+    {
         return session.rpc.lock().await.reject_request(&id).await;
     }
     let response = match method {
         "item/tool/call" => {
-            let params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+            let params = message
+                .get_mut("params")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
             let mut call = super::decode::dynamic_tool_call(params).map_err(|_| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
             })?;
@@ -5686,8 +6324,7 @@ async fn handle_native_request(
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::registry::select("codex").expect("Codex is registered"),
-                    subject: callback_subject(session, request, Some(call.id.as_str()))
-                        .await,
+                    subject: callback_subject(session, request, Some(call.id.as_str())).await,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
                         name: name.to_owned(),
@@ -5696,14 +6333,20 @@ async fn handle_native_request(
                 if let PermissionSubject::Tool(item) = &permission.subject {
                     call.item_id = Some(item.clone());
                 }
-                let authorization = request.permissions.authorize(&request.scope, permission).await;
+                let authorization = request
+                    .permissions
+                    .authorize(&request.scope, permission)
+                    .await;
                 match authorization {
                     PermissionResponse::Allow => {
                         if session.is_fenced() {
                             return session.rpc.lock().await.reject_request(&id).await;
                         }
                         session.normalization.lock().await.replay_sensitive = true;
-                        let result = request.provider_tools.call_reply(&request.scope, call).await;
+                        let result = request
+                            .provider_tools
+                            .call_reply(&request.scope, call)
+                            .await;
                         match result {
                             // A refused host call reports `success: false` with its reason, so
                             // Codex and the timeline show a failed call rather than a success.
@@ -5732,15 +6375,17 @@ async fn handle_native_request(
         | "item/fileChange/requestApproval"
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
-            let subject =
-                callback_subject(session, request, params["itemId"].as_str()).await;
+            let subject = callback_subject(session, request, params["itemId"].as_str()).await;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
                 .map_err(|_| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                 })?;
-            let decision = request.permissions.authorize(&request.scope, prepared.request.clone()).await;
+            let decision = request
+                .permissions
+                .authorize(&request.scope, prepared.request.clone())
+                .await;
             if session.is_fenced() {
                 return session.rpc.lock().await.reject_request(&id).await;
             }
@@ -6135,6 +6780,7 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
         (ProviderOperation::TurnInterrupt, _) => (Phase::Interruption, Disposition::Uncertain),
         (ProviderOperation::ThreadConfigure, _) => (Phase::Preparation, Disposition::Invalidated),
         (ProviderOperation::ThreadCompact, _) => (Phase::Observation, Disposition::Invalidated),
+        (ProviderOperation::UsageRead, _) => (Phase::Observation, Disposition::Unchanged),
         (
             ProviderOperation::InputRetract
             | ProviderOperation::ThreadFork
@@ -6171,6 +6817,119 @@ fn now_ms() -> i64 {
 /// Apply documented controls for a temporary text conversation.
 fn isolated_config() -> Value {
     json!({"web_search":"disabled", "project_doc_max_bytes":0})
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn usage_groups_codex_resets_without_counting_legacy_buckets() {
+        let codex = json!({
+            "limitId":"codex",
+            "planType":"pro",
+            "primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1_800_000_000},
+            "secondary":{"usedPercent":35,"windowDurationMins":10080},
+            "credits":{"hasCredits":true,"unlimited":false,"balance":"8.25"}
+        });
+        let usage = decode_codex_usage(json!({
+            "ordinaryUsageAllowed":true,
+            "rateLimits":codex,
+            "rateLimitsByLimitId":{
+                "codex":codex,
+                "gateway":{
+                    "limitName":"Gateway",
+                    "individualLimit":{"unit":"usd","limit":"20","used":"4.25","remainingPercent":79},
+                    "spendControlReached":false
+                }
+            },
+            "rateLimitResetCredits":{
+                "availableCount":4,
+                "credits":[
+                    {"status":"available","expiresAt":1_800_100_000},
+                    {"status":"available","expiresAt":null},
+                    {"status":"redeemed","expiresAt":1_800_200_000},
+                    {"status":"unknown","expiresAt":1_800_300_000}
+                ]
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(usage.plan.as_deref(), Some("ChatGPT Pro"));
+        assert_eq!(usage.source, UsageSource::Queried);
+        assert_eq!(usage.groups.len(), 2);
+        let [primary, secondary, credits] = usage.groups[0].windows.as_slice() else {
+            panic!("expected two rolling windows and a credit balance");
+        };
+        assert_eq!(primary.label, "5h");
+        assert_eq!(primary.duration_minutes, Some(300));
+        assert_eq!(primary.remaining_fraction, Some(0.8));
+        assert_eq!(primary.status, Some(UsageStatus::Available));
+        assert_eq!(primary.resets_at, Some(1_800_000_000));
+        assert_eq!(secondary.duration_minutes, Some(10_080));
+        assert_eq!(secondary.label, "Weekly");
+        assert_eq!(
+            credits.balance.as_ref().unwrap().remaining.as_deref(),
+            Some("8.25")
+        );
+        let cap = &usage.groups[1].windows[0];
+        assert_eq!(cap.balance.as_ref().unwrap().unit, "USD");
+        assert_eq!(cap.balance.as_ref().unwrap().used.as_deref(), Some("4.25"));
+        assert_eq!(
+            usage.earned_resets,
+            Some(EarnedResets {
+                available_count: 4,
+                expiries: Some(vec![Some(1_800_100_000), None]),
+            })
+        );
+        let legacy = decode_codex_usage(json!({"rateLimits":codex}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.groups.len(), 1);
+        assert_eq!(legacy.groups[0].windows.len(), 3);
+    }
+
+    #[test]
+    fn usage_accepts_only_exact_codex_thread_estimates() {
+        let reply = json!({
+            "summary":{"lifetimeTokens":999},
+            "threadUsage":{
+                "threadId":"active",
+                "estimatedUsageCreditsMicros":1_234_567,
+                "estimatedUsageUsdMicros":42,
+                "nativeUsageUsdMicros":0
+            }
+        });
+        let amounts = decode_codex_session_usage(&reply, "active", 5);
+        assert_eq!(
+            amounts,
+            vec![
+                SessionUsageAmount {
+                    amount: "1.234567".to_owned(),
+                    unit: SessionUsageUnit::Credits,
+                    estimated: true,
+                    observed_at: Some(5),
+                },
+                SessionUsageAmount {
+                    amount: "0.000042".to_owned(),
+                    unit: SessionUsageUnit::Usd,
+                    estimated: true,
+                    observed_at: Some(5),
+                },
+                SessionUsageAmount {
+                    amount: "0".to_owned(),
+                    unit: SessionUsageUnit::Usd,
+                    estimated: false,
+                    observed_at: Some(5),
+                },
+            ]
+        );
+        assert!(decode_codex_session_usage(&reply, "foreign", 5).is_empty());
+        assert!(
+            decode_codex_session_usage(&json!({"summary":{"lifetimeTokens":999}}), "active", 5)
+                .is_empty()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6363,6 +7122,7 @@ mod continuation_tests {
             workspace: String::new(),
             model: Mutex::new(ModelSelection::default()),
             native_confirmation: Mutex::new(None),
+            native_model_provider: Mutex::new(None),
             runtime: Mutex::new(Arc::new(CodexRuntime::new(vec![
                 "unused-binding-fixture-command".into(),
             ]))),
@@ -6638,7 +7398,10 @@ mod continuation_tests {
             input.configuration.access.sandbox = sandbox;
             input.configuration.access.write_access = write_access;
             input.configuration.access.writable_directory = vec!["/other-workspace".into()];
-            let roots = input.configuration.access.writable_roots(&session.workspace);
+            let roots = input
+                .configuration
+                .access
+                .writable_roots(&session.workspace);
             let submitted = provider.turn_start(context(), &session.binding.id, input);
             let wire = async {
                 if index == 0 {
@@ -6648,12 +7411,23 @@ mod continuation_tests {
                     }]}})).await;
                 }
                 // Reject before admission so the next case uses the same idle binding.
-                answer_native_request(&mut socket, "turn/start", json!({"error":{"code":-32602,"message":"test reply"}})).await
+                answer_native_request(
+                    &mut socket,
+                    "turn/start",
+                    json!({"error":{"code":-32602,"message":"test reply"}}),
+                )
+                .await
             };
             let (result, start) = tokio::join!(submitted, wire);
-            assert!(matches!(result, Err(ProviderError::PreparationFailed(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(ProviderError::PreparationFailed(_))),
+                "{result:?}"
+            );
             assert_eq!(start["params"]["threadId"], "compaction-thread");
-            assert_eq!(start["params"]["runtimeWorkspaceRoots"], json!([session.workspace]));
+            assert_eq!(
+                start["params"]["runtimeWorkspaceRoots"],
+                json!([session.workspace])
+            );
             assert_eq!(start["params"]["sandboxPolicy"]["type"], mode);
             let native_roots = &start["params"]["sandboxPolicy"]["writableRoots"];
             if mode == "workspaceWrite" {
@@ -7136,7 +7910,8 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
     }
 
     #[tokio::test]
-    async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history() -> anyhow::Result<()> {
+    async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history()
+    -> anyhow::Result<()> {
         use futures_util::StreamExt;
         let (provider, session, _events, mut socket) =
             compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
@@ -7155,7 +7930,12 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             (foreign_reply, false),
         ] {
             let (found, request) = tokio::join!(
-                provider.thread_contains_checkpoint(context(), &session.binding.id, &history, &checkpoint),
+                provider.thread_contains_checkpoint(
+                    context(),
+                    &session.binding.id,
+                    &history,
+                    &checkpoint
+                ),
                 answer_native_request(&mut socket, "thread/read", reply),
             );
             assert_eq!(request["params"]["threadId"], history.as_str());
@@ -7176,22 +7956,43 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
             },
         };
         let wire = async {
-            answer_native_request(&mut socket, "thread/read", thread_history(&[checkpoint.as_str()])).await;
+            answer_native_request(
+                &mut socket,
+                "thread/read",
+                thread_history(&[checkpoint.as_str()]),
+            )
+            .await;
             answer_native_request(&mut socket, "model/list", json!({"result":{"data":[{
                 "model":"native-model","isDefault":true,
                 "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"
             }]}})).await;
-            let copied = answer_native_request(&mut socket, "thread/fork",
-                json!({"result":{"thread":{"id":"inherited-fork-target"}}})).await;
+            let copied = answer_native_request(
+                &mut socket,
+                "thread/fork",
+                json!({"result":{"thread":{"id":"inherited-fork-target"}}}),
+            )
+            .await;
             assert_eq!(copied["params"]["threadId"], history.as_str());
             assert_eq!(copied["params"]["lastTurnId"], checkpoint.as_str());
-            let released = answer_native_request(&mut socket, "thread/unsubscribe",
-                json!({"result":{"status":"unsubscribed"}})).await;
+            let released = answer_native_request(
+                &mut socket,
+                "thread/unsubscribe",
+                json!({"result":{"status":"unsubscribed"}}),
+            )
+            .await;
             assert_eq!(released["params"]["threadId"], "inherited-fork-target");
-            answer_native_request(&mut socket, "thread/loaded/list", json!({"result":{"data":[]}})).await;
+            answer_native_request(
+                &mut socket,
+                "thread/loaded/list",
+                json!({"result":{"data":[]}}),
+            )
+            .await;
         };
         let (forked, ()) = tokio::join!(provider.thread_fork(context(), request), wire);
-        assert_eq!(forked?.provider_session_id.as_str(), "inherited-fork-target");
+        assert_eq!(
+            forked?.provider_session_id.as_str(),
+            "inherited-fork-target"
+        );
         let _ = session.rpc.lock().await.close().await;
         Ok(())
     }
@@ -7373,15 +8174,28 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         request.provider_tools = Arc::new(UnreachableChildCallbacks);
         {
             let mut normalization = session.normalization.lock().await;
-            normalization.admit_turn("compaction-thread", "parent", &request.scope).unwrap();
+            normalization
+                .admit_turn("compaction-thread", "parent", &request.scope)
+                .unwrap();
             let message = json!({"method":"item/completed","params":{"threadId":"compaction-thread","turnId":"parent","item":{"type":"subAgentActivity","id":"delegation","kind":"started","agentThreadId":"native-child"}}});
             let mut output = super::super::normalization::CodexOutput::default();
-            normalization.normalize(&message, &mut output, None, "").await.unwrap();
-            assert!(!output.event.iter().any(|event| matches!(event, AdapterActivity::Agent { .. })));
+            normalization
+                .normalize(&message, &mut output, None, "")
+                .await
+                .unwrap();
+            assert!(
+                !output
+                    .event
+                    .iter()
+                    .any(|event| matches!(event, AdapterActivity::Agent { .. }))
+            );
         }
         let message = json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"child-call","tool":"lsp_rename","arguments":{}}});
-        handle_native_request(&session, &Arc::new(request), message).await.unwrap();
-        let response: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        handle_native_request(&session, &Arc::new(request), message)
+            .await
+            .unwrap();
+        let response: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert!(response.get("error").is_some());
         session.rpc.lock().await.close().await.unwrap();
     }

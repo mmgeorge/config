@@ -320,6 +320,19 @@ pub trait Provider: Send + Sync + 'static {
         Err(UnsupportedCapability(ProviderFeature::ModelSelection).into())
     }
 
+    /// Read account and native session usage through an exact open binding.
+    ///
+    /// Return an empty observation when the provider exposes no reading. A read
+    /// can run during a turn and may not open or reconfigure a conversation.
+    async fn usage_read(
+        &self,
+        context: OperationContext,
+        _binding: &BindingId,
+    ) -> Result<Option<crate::usage::ProviderUsage>, ProviderError> {
+        context.check_admission(ProviderOperation::UsageRead)?;
+        Ok(None)
+    }
+
     /// Read normalized native skill definitions and availability for the explicit query target.
     /// Keep enablement writes exclusively in thread_configure; reading cannot mutate an active
     /// binding. Unsupported discovery rejects rather than claiming an empty successful catalog.

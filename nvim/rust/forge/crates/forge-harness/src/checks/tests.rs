@@ -119,10 +119,7 @@ async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
     let (second, second_result) = runner.launch_owned(second_run, None, None)?;
     assert_ne!(first, second);
     assert_eq!(
-        runner.active_summaries()?["runs"]
-            .as_array()
-            .unwrap()
-            .len(),
+        runner.active_summaries()?["runs"].as_array().unwrap().len(),
         2
     );
     let conflict = MutationReservation::acquire(data.path(), workspace.path()).unwrap_err();

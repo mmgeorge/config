@@ -81,7 +81,8 @@ pub(crate) struct RetainedFile {
     pub old_syntax: Option<SyntaxHandle>,
     pub new_syntax: Option<SyntaxHandle>,
     pub(super) rows: ReviewRows,
-    pub(super) target: Arc<std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>>,
+    pub(super) target:
+        Arc<std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>>,
     pub(super) changes: Arc<std::collections::HashMap<BlockId, forge_buffer::change::ChangeScope>>,
     pub(super) source_anchor: Arc<Vec<forge_buffer::block::SourceAnchor>>,
     pub source_projection: Option<Arc<forge_diff::source_projection::SourceDiffProjection>>,
@@ -163,17 +164,18 @@ pub(super) async fn prepare_file_view(
                     project_next(&mut file)?;
                 }
                 FileViewChange::Declaration { identity, expanded } => {
-                    let projection = file.source_projection
+                    let projection = file
+                        .source_projection
                         .as_mut()
                         .context("source projection is missing")?;
                     Arc::make_mut(projection).declaration(
-                            &identity,
-                            expanded,
-                            forge_diff::display::ChunkLimits {
-                                rows: 128,
-                                ..Default::default()
-                            },
-                        )?;
+                        &identity,
+                        expanded,
+                        forge_diff::display::ChunkLimits {
+                            rows: 128,
+                            ..Default::default()
+                        },
+                    )?;
                     project_current(&mut file)?;
                 }
                 FileViewChange::Options(options) => {
@@ -214,8 +216,12 @@ pub(super) fn publish_file(
         .section_revision
         .checked_add(1)
         .context("review section revision exhausted")?;
-    let previous = document.file.get(&path).map_or(0, |file| file.rows.published_count);
-    let split = document.viewed_comparison.as_ref() == document.comparison() && document.viewed_file.partial(&path);
+    let previous = document
+        .file
+        .get(&path)
+        .map_or(0, |file| file.rows.published_count);
+    let split = document.viewed_comparison.as_ref() == document.comparison()
+        && document.viewed_file.partial(&path);
     let batched = document.mode == crate::review::ReviewMode::Batched;
     let patch = match document.projection.as_mut().filter(|_| !split) {
         Some(projection) => file_patch(projection, &mut file, previous, batched)?,
@@ -232,7 +238,10 @@ pub(super) fn publish_file(
 }
 
 /// Replace the file owner and its action entries following successful publication.
-pub(super) fn publish_file_targets(document: &mut crate::review::ReviewDocument, file: RetainedFile) {
+pub(super) fn publish_file_targets(
+    document: &mut crate::review::ReviewDocument,
+    file: RetainedFile,
+) {
     let path = file.summary.path.clone();
     if let Some(previous) = document.file.insert(path.clone(), file) {
         for target in previous.target.keys() {
@@ -240,7 +249,8 @@ pub(super) fn publish_file_targets(document: &mut crate::review::ReviewDocument,
         }
     }
     document.projection_target.extend(
-        document.file[&path].target
+        document.file[&path]
+            .target
             .iter()
             .map(|(id, target)| (id.clone(), target.clone())),
     );
@@ -253,14 +263,18 @@ pub(super) fn file_patch(
     batched: bool,
 ) -> Result<Option<forge_buffer::patch::BufferPatch>> {
     let path = &file.summary.path;
-    let Some(anchor) = projection.block_index(&file_anchor(path))
-    else {
+    let Some(anchor) = projection.block_index(&file_anchor(path)) else {
         file.rows.published_count = 0;
         return Ok(None);
     };
-    let mut changed = file.rows.take_pending().context("review file body was not prepared")?;
+    let mut changed = file
+        .rows
+        .take_pending()
+        .context("review file body was not prepared")?;
     if batched {
-        for block in &mut changed {block.metadata.change_scope=file.changes.get(&block.id).cloned();}
+        for block in &mut changed {
+            block.metadata.change_scope = file.changes.get(&block.id).cloned();
+        }
     }
     let count = changed.len();
     let patch = projection.splice(anchor + 1..anchor + 1 + previous, changed)?;
@@ -678,20 +692,23 @@ pub(crate) fn continuation_block(path: &str) -> Result<BufferBlock> {
 
 fn project_next(file: &mut RetainedFile) -> Result<()> {
     if file.source_projection.is_none() {
-        file.source_projection = Some(Arc::new(forge_diff::source_projection::SourceDiffProjection::new(
-            file.diff.clone(),
-            file.old_syntax.clone(),
-            file.new_syntax.clone(),
-            Default::default(),
-        )));
+        file.source_projection = Some(Arc::new(
+            forge_diff::source_projection::SourceDiffProjection::new(
+                file.diff.clone(),
+                file.old_syntax.clone(),
+                file.new_syntax.clone(),
+                Default::default(),
+            ),
+        ));
     }
-    let projection = file.source_projection
+    let projection = file
+        .source_projection
         .as_mut()
         .expect("initialized source projection");
     Arc::make_mut(projection).demand(forge_diff::display::ChunkLimits {
-            rows: 128,
-            ..Default::default()
-        })?;
+        rows: 128,
+        ..Default::default()
+    })?;
     project_current(file)
 }
 
@@ -712,15 +729,27 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
     let mut scopes = std::collections::HashMap::new();
     let mut block = projection.render(&prefix, |element, block| {
         if file.commit.is_none() {
-            use forge_buffer::change::{ChangeScope,ChangeTarget};
-            scopes.insert(block.id.clone(), ChangeScope {file:path.clone(), target:match &element {
-                SourceDiffElement::Hunk(group) => changes.group(&group.raw_ids),
-                SourceDiffElement::Row(row) => changes.row(row),
-                SourceDiffElement::Declaration(_) => {
-                    let anchor = block.metadata.source_anchor.as_ref().expect("declaration source bounds");
-                    ChangeTarget::Group {ranges: changes.within(anchor)}
-                }
-            }});
+            use forge_buffer::change::{ChangeScope, ChangeTarget};
+            scopes.insert(
+                block.id.clone(),
+                ChangeScope {
+                    file: path.clone(),
+                    target: match &element {
+                        SourceDiffElement::Hunk(group) => changes.group(&group.raw_ids),
+                        SourceDiffElement::Row(row) => changes.row(row),
+                        SourceDiffElement::Declaration(_) => {
+                            let anchor = block
+                                .metadata
+                                .source_anchor
+                                .as_ref()
+                                .expect("declaration source bounds");
+                            ChangeTarget::Group {
+                                ranges: changes.within(anchor),
+                            }
+                        }
+                    },
+                },
+            );
         }
         let action = match element {
             SourceDiffElement::Hunk(_) => None,
@@ -775,7 +804,12 @@ pub(super) fn project_current(file: &mut RetainedFile) -> Result<()> {
         .checked_add(1)
         .context("review source presentation revision exhausted")?;
     if file.commit.is_none() {
-        file.source_anchor = Arc::new(block.iter().filter_map(|block| block.metadata.source_anchor.clone()).collect());
+        file.source_anchor = Arc::new(
+            block
+                .iter()
+                .filter_map(|block| block.metadata.source_anchor.clone())
+                .collect(),
+        );
     }
     file.rows.prepare(block);
     file.target = Arc::new(target);

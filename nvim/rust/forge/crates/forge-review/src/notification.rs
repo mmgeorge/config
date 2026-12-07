@@ -579,7 +579,10 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
         } else {
             (records.as_slice(), None)
         };
-        let ordered = primary.iter().copied().chain(completed.into_iter().flatten());
+        let ordered = primary
+            .iter()
+            .copied()
+            .chain(completed.into_iter().flatten());
         let mut category_count = 0;
         for record in ordered {
             let saved = local.saved.contains_key(&record.id);
@@ -700,7 +703,9 @@ fn reproject(document: &mut NotificationDocument) -> Result<Option<BufferPatch>>
     }
     document.identity.retain(|id, _| seen.contains(id.as_str()));
     document.detail.retain(|id, _| seen.contains(id.as_str()));
-    document.diagnostic.retain(|id, _| seen.contains(id.as_str()));
+    document
+        .diagnostic
+        .retain(|id, _| seen.contains(id.as_str()));
     document.expanded.retain(|id| seen.contains(id.as_str()));
     drop(local);
     if document.cursor.is_some() {

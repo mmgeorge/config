@@ -2984,6 +2984,20 @@ async fn route_request(
         drop(admission.take());
         return reconnect::respond(&controller, request, message_sink).await;
     }
+    if method == RuntimeMethod::SessionProviderUsageGet {
+        drop(admission.take());
+        let provider = controller.provider_handle();
+        let catalog = controller.catalog_request.read().await.clone();
+        let result = provider.usage_read(&catalog).await;
+        ensure!(
+            Arc::ptr_eq(&provider, &controller.provider_handle()),
+            "Provider changed while reading usage"
+        );
+        message_sink
+            .send_response(Response::success(request.id, result?)?)
+            .await?;
+        return Ok(());
+    }
     if method == RuntimeMethod::SessionPlanFreshness {
         return task_state::respond_plan_freshness(&controller, request, message_sink).await;
     }

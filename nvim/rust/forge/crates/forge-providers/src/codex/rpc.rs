@@ -21,6 +21,12 @@ pub(super) enum MethodReply {
     Answered(Value),
     /// The runtime predates the method and rejected its name before reading the request.
     UnknownMethod,
+    /// An older rate-limit method requires an account-wide request without parameters.
+    LegacyUsageParameters,
+    /// The rate-limit method parsed and rejected an invalid thread selector.
+    InvalidUsageThread,
+    /// The provider explicitly has no quota for the requested account or thread.
+    UsageUnavailable,
 }
 
 /// Share native RPC methods without serializing their independent send and receive paths.
@@ -76,7 +82,9 @@ type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderE
 
 /// Share one successful model catalog among sockets attached to the same app-server.
 #[derive(Clone)]
-pub(super) struct ModelCatalog(watch::Sender<Arc<OnceCell<Vec<forge_provider_api::ProviderModel>>>>);
+pub(super) struct ModelCatalog(
+    watch::Sender<Arc<OnceCell<Vec<forge_provider_api::ProviderModel>>>>,
+);
 
 impl Default for ModelCatalog {
     fn default() -> Self {
@@ -356,7 +364,12 @@ impl NativeRpc {
     ) -> Result<Value, ProviderError> {
         match self.method_request(method, params, operation).await? {
             MethodReply::Answered(result) => Ok(result),
-            MethodReply::UnknownMethod => Err(failure(operation, ProviderFailureKind::Rejected)),
+            MethodReply::UnknownMethod
+            | MethodReply::LegacyUsageParameters
+            | MethodReply::InvalidUsageThread
+            | MethodReply::UsageUnavailable => {
+                Err(failure(operation, ProviderFailureKind::Rejected))
+            }
         }
     }
 
@@ -401,7 +414,12 @@ impl NativeRpc {
     ) -> Result<Value, ProviderError> {
         match self.wait_reply(request, operation).await? {
             MethodReply::Answered(result) => Ok(result),
-            MethodReply::UnknownMethod => Err(failure(operation, ProviderFailureKind::Rejected)),
+            MethodReply::UnknownMethod
+            | MethodReply::LegacyUsageParameters
+            | MethodReply::InvalidUsageThread
+            | MethodReply::UsageUnavailable => {
+                Err(failure(operation, ProviderFailureKind::Rejected))
+            }
         }
     }
 
@@ -438,6 +456,12 @@ impl NativeRpc {
         let result = response.map_err(|_| failure(operation, ProviderFailureKind::Transport))??;
         if unknown_method(&result, &method) {
             return Ok(MethodReply::UnknownMethod);
+        }
+        if method == "account/rateLimits/read"
+            && result.get("result").is_none()
+            && let Some(reply) = usage_rejection(&result)
+        {
+            return Ok(reply);
         }
         decode_result(&result, operation, &method).map(MethodReply::Answered)
     }
@@ -480,6 +504,8 @@ impl NativeRpc {
                 | "thread/items/list"
                 | "mcpServerStatus/list"
                 | "thread/backgroundTerminals/list"
+                | "account/rateLimits/read"
+                | "account/usage/read"
         );
         let id = self
             .next_id
@@ -643,6 +669,36 @@ fn response_id(message: &Value) -> Option<u64> {
     message.get("id").and_then(Value::as_u64)
 }
 
+fn usage_rejection(message: &Value) -> Option<MethodReply> {
+    let code = message.pointer("/error/code")?.as_i64()?;
+    let detail = message.pointer("/error/message").and_then(Value::as_str);
+    if code == -32600 {
+        if message
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str)
+            == Some("usageUnavailable")
+            || matches!(
+                detail,
+                Some(
+                    "codex account authentication required to read rate limits"
+                        | "chatgpt authentication required to read rate limits"
+                )
+            )
+        {
+            return Some(MethodReply::UsageUnavailable);
+        }
+        if detail.is_some_and(|detail| detail.starts_with("invalid thread id: ")) {
+            return Some(MethodReply::InvalidUsageThread);
+        }
+    }
+    if matches!(code, -32600 | -32602)
+        && detail.is_some_and(|detail| detail.contains("invalid type: map, expected unit"))
+    {
+        return Some(MethodReply::LegacyUsageParameters);
+    }
+    None
+}
+
 fn decode_result(
     message: &Value,
     operation: ProviderOperation,
@@ -653,9 +709,17 @@ fn decode_result(
     }
     if message.get("error").is_some() {
         let error = &message["error"];
+        let detail = if operation == ProviderOperation::UsageRead {
+            "Native usage request failed"
+        } else {
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Native error response omitted its message")
+        };
         tracing::error!(target: "forge::provider", event_name = "provider.rpc.failed", provider = "codex",
             operation = ?operation, method, code = error.get("code").and_then(serde_json::Value::as_i64),
-            error = error.get("message").and_then(serde_json::Value::as_str).unwrap_or("Native error response omitted its message"));
+            error = detail);
         if matches!(method, "thread/resume" | "thread/fork")
             && error.get("code").and_then(Value::as_i64) == Some(-32600)
             && error
@@ -714,10 +778,11 @@ fn decode_result(
 }
 
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    let disposition = if matches!(
-        kind,
-        ProviderFailureKind::Rejected | ProviderFailureKind::ResourceConflict
-    ) {
+    let disposition = if operation == ProviderOperation::UsageRead
+        || matches!(
+            kind,
+            ProviderFailureKind::Rejected | ProviderFailureKind::ResourceConflict
+        ) {
         forge_provider_api::error::FailureDisposition::Unchanged
     } else {
         forge_provider_api::error::FailureDisposition::Uncertain

@@ -90,7 +90,7 @@ impl CopilotMessageStore {
             .entry((thread.into(), id.into()))
             .or_insert_with(|| CopilotMessageState {
                 phase: CopilotPhaseMetadata::Missing,
-                    text: Arc::default(),
+                text: Arc::default(),
                 published: false,
                 completed: false,
                 order,

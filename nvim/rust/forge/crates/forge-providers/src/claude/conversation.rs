@@ -17,16 +17,21 @@ use super::wire::control::{
     InboundControlRequest, Initialize, InitializeResponse, OutboundControl,
 };
 use super::wire::stdin::UserInput;
-use super::wire::stdout::StdoutFrame;
+use super::wire::stdout::{ResultFrame, StdoutFrame};
 use async_trait::async_trait;
+use forge_provider_api::usage::{
+    AdditionalUsage, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageGroup, UsageStatus,
+    UsageWindow,
+};
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderModel,
     ProviderOperation, ProviderPhase,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -112,6 +117,8 @@ impl UnstartedSessions {
 /// returns that failure to its caller, which may launch another process for the same
 /// conversation, so the exit must not invalidate the session state both processes share.
 struct ProcessFrames {
+    usage: Arc<Mutex<ClaudeUsage>>,
+    session_id: Option<String>,
     state: Arc<ClaudeSessionState>,
     serving: AtomicBool,
     /// The errors of a `result` the CLI printed before it served the conversation.
@@ -136,13 +143,29 @@ impl ProcessFrames {
 #[async_trait]
 impl FrameHandler for ProcessFrames {
     async fn frame(&self, frame: StdoutFrame) {
-        if !self.serving.load(Ordering::Acquire)
-            && let StdoutFrame::Result(result) = &frame
-        {
-            self.startup_errors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(result.errors.iter().cloned());
+        match &frame {
+            StdoutFrame::RateLimit(event) => {
+                self.usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe_limits(&event["rate_limit_info"], unix_now());
+                return;
+            }
+            StdoutFrame::Result(result) if !self.serving.load(Ordering::Acquire) => {
+                self.startup_errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(result.errors.iter().cloned());
+            }
+            StdoutFrame::Result(result) => {
+                if let Some(session_id) = &self.session_id {
+                    self.usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observe_cost(session_id, result, unix_now());
+                }
+            }
+            _ => {}
         }
         FrameHandler::frame(&*self.state, frame).await;
     }
@@ -177,8 +200,242 @@ pub(crate) struct ConversationOptions {
 
 /// The process currently serving a conversation.
 struct LiveProcess {
+    usage: Arc<Mutex<ClaudeUsage>>,
     transport: Arc<ClaudeTransport>,
     initialized: InitializeResponse,
+}
+
+/// Native windows and cumulative cost seen by a single process.
+#[derive(Default)]
+struct ClaudeUsage {
+    windows: HashMap<&'static str, UsageWindow>,
+    cost: Option<SessionUsageAmount>,
+    limits_observed_at: Option<i64>,
+}
+
+/// Decode valid, independently optional fields on a native quota bucket.
+#[derive(Default)]
+struct LimitFields {
+    resets_at: Option<i64>,
+    remaining: Option<f64>,
+    status: Option<UsageStatus>,
+}
+
+impl LimitFields {
+    /// Read valid fields independently so unsupported values cannot discard a window.
+    fn decode(value: &Value) -> Self {
+        Self {
+            resets_at: unix_reset(&value["resetsAt"]),
+            remaining: value["utilization"]
+                .as_f64()
+                .filter(|used| (0.0..=1.0).contains(used))
+                .map(|used| 1.0 - used),
+            status: limit_status(&value["status"]),
+        }
+    }
+}
+
+impl ClaudeUsage {
+    /// Merge fields from unified windows and the event's explicit subject.
+    fn observe_limits(&mut self, event: &Value, now: i64) {
+        let subject = event["rateLimitType"].as_str();
+        for (id, label, duration_minutes) in [
+            ("five_hour", "5-hour", Some(300)),
+            ("seven_day", "Weekly", Some(10_080)),
+            ("seven_day_opus", "Weekly (Opus)", Some(10_080)),
+            ("seven_day_sonnet", "Weekly (Sonnet)", Some(10_080)),
+            ("overage", "Extra usage", None),
+        ] {
+            let mut fields = LimitFields::decode(&event["unifiedWindows"][id]);
+            if subject == Some(id) {
+                let subject = LimitFields::decode(event);
+                if let (Some(subject_reset), Some(unified_reset)) =
+                    (subject.resets_at, fields.resets_at)
+                    && subject_reset != unified_reset
+                {
+                    fields = subject;
+                } else {
+                    fields.resets_at = subject.resets_at.or(fields.resets_at);
+                    fields.remaining = subject.remaining.or(fields.remaining);
+                    fields.status = subject.status.or(fields.status);
+                }
+            }
+            let mut overage_status = None;
+            let mut in_use = None;
+            if id == "overage" {
+                overage_status = limit_status(&event["overageStatus"]);
+                in_use = event["isUsingOverage"].as_bool();
+                if let Some(reset) = unix_reset(&event["overageResetsAt"]) {
+                    if fields.resets_at.is_some_and(|previous| previous != reset) {
+                        fields.remaining = None;
+                        fields.status = None;
+                    }
+                    fields.resets_at = Some(reset);
+                }
+                fields.status = overage_status.or(fields.status);
+            }
+            if fields.resets_at.is_none()
+                && fields.remaining.is_none()
+                && fields.status.is_none()
+                && in_use.is_none()
+            {
+                continue;
+            }
+            self.limits_observed_at = Some(now);
+            let window = self.window_merge(id, label, duration_minutes, fields, now);
+            if id == "overage" {
+                let additional = window.additional_usage.get_or_insert(AdditionalUsage {
+                    allowed: None,
+                    in_use: None,
+                    balance: None,
+                    resets_at: None,
+                });
+                additional.allowed = overage_status
+                    .map(|status| status != UsageStatus::Exhausted)
+                    .or(additional.allowed);
+                additional.in_use = in_use.or(additional.in_use);
+            }
+        }
+    }
+
+    /// Preserve a prior percentage only while the named window is still current.
+    fn window_merge(
+        &mut self,
+        id: &'static str,
+        label: &str,
+        duration_minutes: Option<u64>,
+        fields: LimitFields,
+        now: i64,
+    ) -> &mut UsageWindow {
+        let window = self.windows.entry(id).or_insert_with(|| UsageWindow {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            duration_minutes,
+            remaining_fraction: None,
+            balance: None,
+            status: None,
+            resets_at: None,
+            reset_estimated: false,
+            observed_at: None,
+            additional_usage: None,
+        });
+        let changed_reset = fields.resets_at.is_some() && fields.resets_at != window.resets_at;
+        let elapsed = window.resets_at.is_some_and(|reset| reset <= now);
+        if changed_reset || elapsed {
+            window.remaining_fraction = None;
+            window.status = None;
+            window.additional_usage = None;
+        }
+        window.resets_at = fields.resets_at.or(window.resets_at);
+        window.status = fields.status.or(window.status);
+        if let Some(remaining) = fields.remaining {
+            window.remaining_fraction = Some(remaining);
+            window.observed_at = Some(now);
+        } else if window.remaining_fraction.is_none() {
+            window.observed_at = Some(now);
+        }
+        window
+    }
+
+    /// Retain a valid cumulative estimate from an already serving native conversation.
+    fn observe_cost(&mut self, session_id: &str, result: &ResultFrame, now: i64) {
+        let Some(cost) = result.total_cost_usd else {
+            return;
+        };
+        if result.session_id.as_deref() != Some(session_id)
+            || !cost.is_finite()
+            || cost < 0.0
+            || (cost == 0.0
+                && (result.is_error || result.subtype != "success" || !result.errors.is_empty()))
+        {
+            return;
+        }
+        self.cost = Some(SessionUsageAmount {
+            amount: cost.to_string(),
+            unit: SessionUsageUnit::Usd,
+            estimated: true,
+            observed_at: Some(now),
+        });
+    }
+
+    /// Project the latest observation, retaining elapsed reset times for display.
+    fn snapshot(
+        &self,
+        plan: Option<String>,
+        selected_model: Option<&str>,
+        now: i64,
+    ) -> Option<ProviderUsage> {
+        if plan.is_none() && self.cost.is_none() && self.windows.is_empty() {
+            return None;
+        }
+        let mut groups = Vec::new();
+        for (ids, family) in [
+            (&["five_hour", "seven_day", "overage"][..], None),
+            (&["seven_day_opus"][..], Some("opus")),
+            (&["seven_day_sonnet"][..], Some("sonnet")),
+        ] {
+            let windows: Vec<_> = ids
+                .iter()
+                .filter_map(|id| self.windows.get(id).cloned())
+                .map(|mut window| {
+                    if window.resets_at.is_some_and(|reset| reset <= now) {
+                        window.remaining_fraction = None;
+                        window.status = None;
+                    }
+                    window
+                })
+                .collect();
+            if !windows.is_empty() {
+                groups.push(UsageGroup {
+                    label: None,
+                    active: family
+                        .zip(selected_model)
+                        .is_some_and(|(family, model)| model_matches_family(model, family)),
+                    windows,
+                });
+            }
+        }
+        Some(ProviderUsage {
+            plan,
+            session_usage: self.cost.iter().cloned().collect(),
+            groups,
+            observed_at: self.limits_observed_at,
+            ..ProviderUsage::default()
+        })
+    }
+}
+
+/// Match a known model family alias or a family named in a native model id.
+fn model_matches_family(model: &str, family: &str) -> bool {
+    model == family
+        || model
+            .strip_prefix("claude-")
+            .and_then(|name| name.strip_prefix(family))
+            .is_some_and(|suffix| suffix.starts_with('-'))
+}
+
+/// Decode the recognized native rate limit states.
+fn limit_status(value: &Value) -> Option<UsageStatus> {
+    match value.as_str()? {
+        "allowed" => Some(UsageStatus::Available),
+        "allowed_warning" => Some(UsageStatus::NearLimit),
+        "rejected" => Some(UsageStatus::Exhausted),
+        _ => None,
+    }
+}
+
+/// Decode a provider reset expressed in Unix seconds.
+fn unix_reset(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|reset| *reset > 0)
+}
+
+/// Get the wall-clock time used to label an observation.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or_default()
 }
 
 /// Own the conversation's process and native session id.
@@ -192,6 +449,33 @@ pub(crate) struct ClaudeConversation {
 }
 
 impl ClaudeConversation {
+    /// Read the live process's plan and latest quota and cost observations.
+    pub(crate) async fn usage_snapshot(&self) -> Option<ProviderUsage> {
+        let selected_model = self.state.selected_model().await;
+        let live = self.live.read().await;
+        if live.transport.is_closed() {
+            return None;
+        }
+        let plan = live.initialized.account.as_ref().and_then(|account| {
+            account
+                .subscription_type
+                .as_deref()
+                .filter(|tier| !tier.is_empty())
+                .or_else(|| {
+                    account
+                        .api_key_source
+                        .as_deref()
+                        .filter(|source| !source.is_empty() && *source != "none")
+                        .map(|_| "API key")
+                })
+                .map(str::to_owned)
+        });
+        live.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(plan, selected_model.as_deref(), unix_now())
+    }
+
     /// Launch a process for the conversation and initialize it.
     pub(crate) async fn open(
         launcher: Arc<dyn ClaudeLauncher>,
@@ -565,7 +849,17 @@ async fn launch(
     }
     let spec = launch_spec(options, start)?;
     let io = launcher.launch(&spec)?;
+    let session_id = match &spec.start {
+        SessionStart::Fresh { session_id } | SessionStart::Resume { session_id, .. } => {
+            Some(session_id.clone())
+        }
+        SessionStart::Fork { target_id, .. } => Some(target_id.clone()),
+        SessionStart::Ephemeral => None,
+    };
+    let usage = Arc::new(Mutex::new(ClaudeUsage::default()));
     let frames = Arc::new(ProcessFrames {
+        usage: usage.clone(),
+        session_id,
         state: state.clone(),
         serving: AtomicBool::new(false),
         startup_errors: std::sync::Mutex::new(Vec::new()),
@@ -627,6 +921,7 @@ async fn launch(
         return Err(initialization_failure(TransportFailure::Closed));
     }
     Ok(LiveProcess {
+        usage,
         transport,
         initialized,
     })
@@ -900,4 +1195,97 @@ pub(crate) fn input_blocks(
             .map(|text| InputBlock::Text { text }),
     );
     blocks
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn usage_merges_claude_partial_observations_by_window() {
+        let mut usage = ClaudeUsage::default();
+        usage.observe_limits(
+            &json!({
+                "overageStatus": "rejected",
+                "isUsingOverage": false
+            }),
+            10,
+        );
+        assert_eq!(
+            usage.windows.keys().copied().collect::<Vec<_>>(),
+            ["overage"]
+        );
+        usage.observe_limits(
+            &json!({
+                "rateLimitType": "five_hour",
+                "status": "allowed",
+                "resetsAt": 100,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.25, "resetsAt": 100},
+                    "seven_day": {"utilization": 0.5, "resetsAt": 200},
+                    "seven_day_opus": {"utilization": 0.75, "resetsAt": 200},
+                    "seven_day_sonnet": {"utilization": -1, "status": 1}
+                }
+            }),
+            20,
+        );
+        usage.observe_limits(
+            &json!({"rateLimitType": "five_hour", "status": "allowed_warning", "resetsAt": 100}),
+            30,
+        );
+        let reading = usage.snapshot(None, Some("claude-opus-4-6"), 30).unwrap();
+        let short = &reading.groups[0].windows[0];
+        let weekly = &reading.groups[0].windows[1];
+        assert_eq!(short.remaining_fraction, Some(0.75));
+        assert_eq!(short.status, Some(UsageStatus::NearLimit));
+        assert_eq!(short.observed_at, Some(20));
+        assert_eq!(weekly.remaining_fraction, Some(0.5));
+        assert_eq!(weekly.observed_at, Some(20));
+        assert_eq!(reading.observed_at, Some(30));
+        assert_eq!(reading.groups.len(), 2);
+        assert!(reading.groups[1].active);
+
+        let elapsed = usage.snapshot(None, None, 100).unwrap();
+        assert_eq!(elapsed.groups[0].windows[0].remaining_fraction, None);
+        assert_eq!(elapsed.groups[0].windows[0].resets_at, Some(100));
+        assert_eq!(elapsed.groups[0].windows[1].remaining_fraction, Some(0.5));
+        usage.observe_limits(&json!({"rateLimitType": "five_hour", "resetsAt": 170}), 110);
+        let refreshed = usage.snapshot(None, None, 110).unwrap();
+        assert_eq!(refreshed.groups[0].windows[0].remaining_fraction, None);
+        assert_eq!(refreshed.groups[0].windows[0].resets_at, Some(170));
+    }
+
+    #[test]
+    fn usage_keeps_latest_claude_cost_without_summing_results() {
+        let result = |session_id: &str, cost: Value, crash: bool| {
+            let StdoutFrame::Result(result) = StdoutFrame::from_value(json!({
+                "type": "result",
+                "subtype": if crash { "error_during_execution" } else { "success" },
+                "uuid": "fixture",
+                "is_error": crash,
+                "total_cost_usd": cost,
+                "session_id": session_id
+            }))
+            .unwrap() else {
+                panic!("expected a result frame");
+            };
+            result
+        };
+        let mut usage = ClaudeUsage::default();
+        usage.observe_cost("active", &result("active", json!(0.12), false), 10);
+        usage.observe_cost("active", &result("active", json!(0.13), false), 20);
+        usage.observe_cost("active", &result("other", json!(14), false), 30);
+        usage.observe_cost("active", &result("active", json!(0), true), 40);
+        usage.observe_cost("active", &result("active", json!("invalid"), false), 50);
+        let amounts = usage.snapshot(None, None, 60).unwrap().session_usage;
+        assert_eq!(
+            amounts,
+            [SessionUsageAmount {
+                amount: "0.13".to_owned(),
+                unit: SessionUsageUnit::Usd,
+                estimated: true,
+                observed_at: Some(20)
+            }]
+        );
+    }
 }

@@ -415,6 +415,11 @@ impl AcpSessionState {
                 .is_none_or(|admission| admission.load(Ordering::Acquire))
     }
 
+    /// Wait for this binding to revoke new native work.
+    pub(super) async fn admission_closed(&self) {
+        self.admission_revocation.cancelled().await;
+    }
+
     /// Close native admission before any asynchronous cleanup boundary.
     pub(super) fn close_admission(&self) {
         self.admission.store(false, Ordering::Release);

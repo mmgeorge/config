@@ -119,6 +119,7 @@ pub(crate) fn operation_timeout(operation: ProviderOperation) -> Option<Duration
         ProviderOperation::ThreadOpen
         | ProviderOperation::ThreadConfigure
         | ProviderOperation::Inspect
+        | ProviderOperation::UsageRead
         | ProviderOperation::ModelList
         | ProviderOperation::SkillList
         | ProviderOperation::McpList
@@ -407,6 +408,7 @@ pub(super) async fn observe_owned<T>(
                     forge_provider_api::FailureDisposition::Invalidated
                 }
                 ProviderOperation::Inspect
+                | ProviderOperation::UsageRead
                 | ProviderOperation::ModelList
                 | ProviderOperation::SkillList
                 | ProviderOperation::McpList

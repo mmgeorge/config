@@ -83,6 +83,15 @@ impl TurnContextDelivery {
                 *self = Self::Unsupported;
                 false
             }
+            MethodReply::LegacyUsageParameters
+            | MethodReply::InvalidUsageThread
+            | MethodReply::UsageUnavailable => {
+                return Err(forge_provider_api::ProviderFailure::new(
+                    ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderFailureKind::Protocol,
+                )
+                .into());
+            }
         })
     }
 }

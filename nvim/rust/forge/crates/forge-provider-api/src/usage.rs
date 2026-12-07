@@ -65,3 +65,147 @@ impl TokenUsage {
             .then(|| ((cached as f64 / input as f64) * 100.0).round() as u64)
     }
 }
+
+/// Account quota exposed through an exact, open provider conversation.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ProviderUsage {
+    /// Display name of the reported subscription tier or authentication mode.
+    pub plan: Option<String>,
+    /// Amounts reported for the active native conversation.
+    pub session_usage: Vec<SessionUsageAmount>,
+    /// Origin of the values in this reading.
+    pub source: UsageSource,
+    /// Time of the newest known quota observation in Unix seconds.
+    pub observed_at: Option<i64>,
+    /// Provider quota groups and their windows in display order.
+    pub groups: Vec<UsageGroup>,
+    /// Available earned reset credits when the provider exposes them.
+    pub earned_resets: Option<EarnedResets>,
+}
+
+/// Identify the provider denomination of a session usage amount.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionUsageUnit {
+    /// Codex credits.
+    Credits,
+    /// GitHub Copilot AI credits.
+    AiCredits,
+    /// US dollars.
+    Usd,
+    /// GitHub Copilot legacy premium-request equivalents.
+    PremiumRequests,
+}
+
+/// One provider-reported amount scoped to the active native conversation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionUsageAmount {
+    /// Decimal amount encoded in its original unit.
+    pub amount: String,
+    /// Provider denomination.
+    pub unit: SessionUsageUnit,
+    /// Whether the provider describes the amount as an estimate.
+    pub estimated: bool,
+    /// Time of the read or emitted observation in Unix seconds.
+    pub observed_at: Option<i64>,
+}
+
+/// Distinguish provider reads from session observations and cache fallbacks.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    /// Report values fetched by the current quota query.
+    Queried,
+    /// Report the latest quota event seen by the active conversation.
+    #[default]
+    Observed,
+    /// Report runtime-cached data whose observation time may be unknown.
+    Cached,
+}
+
+/// Account or model group sharing provider quota.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct UsageGroup {
+    /// Optional provider label displayed for the shared quota group.
+    pub label: Option<String>,
+    /// Whether this group is confirmed to apply to the selected model.
+    pub active: bool,
+    /// Quota or spend windows that apply to this group.
+    pub windows: Vec<UsageWindow>,
+}
+
+/// An observed quota bucket, including partially reported or unlimited buckets.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct UsageWindow {
+    /// Stable native bucket identifier within the group.
+    pub id: String,
+    /// Human-readable window or allowance label.
+    pub label: String,
+    /// Window duration in minutes when known.
+    pub duration_minutes: Option<u64>,
+    /// Validated fraction of included quota remaining.
+    pub remaining_fraction: Option<f64>,
+    /// Absolute balance where the provider reports compatible units.
+    pub balance: Option<UsageBalance>,
+    /// Provider-confirmed admission status for the bucket.
+    pub status: Option<UsageStatus>,
+    /// Next valid quota reset in Unix seconds.
+    pub resets_at: Option<i64>,
+    /// Whether the provider explicitly marks the reset as estimated.
+    pub reset_estimated: bool,
+    /// Observation time of this bucket in Unix seconds when known.
+    pub observed_at: Option<i64>,
+    /// Overage state and amount where applicable.
+    pub additional_usage: Option<AdditionalUsage>,
+}
+
+/// Exact decimal amounts and their provider-reported unit.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct UsageBalance {
+    /// Retain the supplied remaining quantity when known.
+    pub remaining: Option<String>,
+    /// Retain the supplied entitlement when known.
+    pub allowance: Option<String>,
+    /// Retain the supplied consumed quantity when known.
+    pub used: Option<String>,
+    /// Display unit, for example AI credits, requests, or USD.
+    pub unit: String,
+}
+
+/// Explain provider-confirmed quota availability.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStatus {
+    /// The provider reports that requests can use this allowance.
+    Available,
+    /// The provider issued a warning for this allowance.
+    NearLimit,
+    /// The provider reports the allowance reached its limit.
+    Exhausted,
+    /// The provider disabled this allowance.
+    Disabled,
+    /// The provider reports an unlimited entitlement.
+    Unlimited,
+}
+
+/// Report the provider's policy and usage after included quota runs out.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AdditionalUsage {
+    /// Whether the provider permits additional usage.
+    pub allowed: Option<bool>,
+    /// Whether the provider reports that additional usage is active.
+    pub in_use: Option<bool>,
+    /// The provider's reported additional amount used or budget.
+    pub balance: Option<UsageBalance>,
+    /// The additional-usage window's reported reset in Unix seconds.
+    pub resets_at: Option<i64>,
+}
+
+/// Available reset credits with optional detail supplied by the provider.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EarnedResets {
+    /// Authoritative count of available reset credits.
+    pub available_count: u64,
+    /// Optional expiry for each supplied credit detail, in Unix seconds.
+    pub expiries: Option<Vec<Option<i64>>>,
+}

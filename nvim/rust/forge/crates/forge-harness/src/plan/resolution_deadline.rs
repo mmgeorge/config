@@ -4,12 +4,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Bound automated resolution across the tool and the broker that prepares the revision.
-pub(crate) const LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const LIMIT: Duration = Duration::from_secs(60);
 
 /// Identify an internal processing failure separately from an invalid authored plan.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Harness encountered a bug: plan resolution exceeded 10 seconds. Stop working and report this error to the user."
+    "Harness encountered a bug: plan resolution exceeded {limit} seconds. Stop working and report this error to the user.",
+    limit = LIMIT.as_secs()
 )]
 pub(crate) struct ResolutionTimeout;
 
@@ -117,7 +118,7 @@ mod tests {
     async fn resolution_timeout_uses_the_remaining_budget_and_requests_a_bug_report() -> Result<()>
     {
         let tool = ResolutionDeadline::new(LIMIT);
-        tokio::time::advance(Duration::from_secs(7)).await;
+        tokio::time::advance(Duration::from_secs(57)).await;
         let remaining = tool.remaining()?;
         tokio::time::advance(Duration::from_secs(20)).await;
         let owner = ResolutionDeadline::new(remaining);

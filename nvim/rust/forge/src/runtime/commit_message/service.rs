@@ -235,7 +235,10 @@ impl GenerationService {
                 "PR generation requires the captured head"
             );
             ensure!(
-                request.input.as_ref().is_some_and(|input| !input.trim().is_empty()),
+                request
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.trim().is_empty()),
                 "PR generation input cannot be empty"
             );
             ensure!(

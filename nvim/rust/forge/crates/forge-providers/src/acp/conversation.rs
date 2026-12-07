@@ -42,6 +42,8 @@ pub(super) enum ConfigurationOutcome {
 
 /// Own the connection, negotiated capabilities, and native session configuration.
 pub struct AcpConversation {
+    usage_launch: Option<super::connection::AcpUsageLaunch>,
+    usage_plan: Option<String>,
     id: String,
     transport: AcpConnection,
     state: Arc<AcpSessionState>,
@@ -61,12 +63,13 @@ impl AcpConversation {
     ) -> Result<Self, ProviderError> {
         let requirement = runtime_requirement(options.kind, launch.command);
         let profile = launch.profile;
+        let usage_launch = launch.usage_spec();
         let transport = AcpConnection::launch_retained(launch, state.clone(), cleanup)
             .await
             .map_err(|source| {
                 launch_failure(&requirement, ProviderOperation::ThreadOpen, source)
             })?;
-        let result: Result<(String, Value, ModelSelection, InstructionDelivery)> = async {
+        let result: Result<(String, Value, ModelSelection, InstructionDelivery, Option<String>)> = async {
         let initialized = initialize(&transport, &requirement, ProviderOperation::ThreadOpen).await?;
         let mut servers = Vec::new();
         if let Some(endpoint) = &options.control_endpoint {
@@ -113,11 +116,18 @@ impl AcpConversation {
                 .unwrap_or_default(),
             ..Default::default()
         };
+        let usage_plan = response
+            .pointer("/_meta/antigravity/tier/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
         state.update_catalog(response).await;
-        Ok((id, initialized, initial_model, instructions))
+        Ok((id, initialized, initial_model, instructions, usage_plan))
         }.await;
         match result {
-            Ok((id, initialized, initial_model, instructions)) => Ok(Self {
+            Ok((id, initialized, initial_model, instructions, usage_plan)) => Ok(Self {
+                usage_launch,
+                usage_plan,
                 transcript: profile.and_then(|profile| super::transcript::path(profile, &id)),
                 id,
                 transport,
@@ -148,6 +158,16 @@ impl AcpConversation {
                 }
             }
         }
+    }
+
+    /// Get the quota launch associated with the authenticated conversation.
+    pub(super) fn usage_launch(&self) -> Option<&super::connection::AcpUsageLaunch> {
+        self.usage_launch.as_ref()
+    }
+
+    /// Get the subscription label reported by this conversation.
+    pub(super) fn usage_plan(&self) -> Option<&str> {
+        self.usage_plan.as_deref()
     }
 
     /// Get the negotiated provider conversation identity.

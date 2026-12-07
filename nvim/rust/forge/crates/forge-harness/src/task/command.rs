@@ -359,9 +359,11 @@ impl SessionCommand {
             }
             "/goal pause" => SessionAction::Pause,
             "/goal clear" | "/plan cancel" => SessionAction::Clear,
-            "/goal resume" | "/plan retry" => SessionAction::Resume {
-                request: ResumeRequest::default(),
-            },
+            "/task resume" | "/goal resume" | "/plan resume" | "/plan retry" => {
+                SessionAction::Resume {
+                    request: ResumeRequest::default(),
+                }
+            }
             "/goal continue" => SessionAction::ReserveContinuation {
                 completed_turn: None,
             },
