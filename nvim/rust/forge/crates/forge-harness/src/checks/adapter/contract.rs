@@ -45,7 +45,10 @@ pub enum AdapterError {
     #[error("adapter command exceeded its execution deadline")]
     Timeout,
     /// No check output or progress arrived before the inactivity deadline.
-    #[error("critical timeout: check produced no output or progress for 60 seconds")]
+    #[error(
+        "critical timeout: check produced no output or progress for {seconds} seconds",
+        seconds = super::super::watchdog::INACTIVITY_LIMIT.as_secs()
+    )]
     InactivityTimeout,
     /// The owner cancelled execution.
     #[error("adapter run cancelled")]

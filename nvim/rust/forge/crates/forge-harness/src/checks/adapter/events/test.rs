@@ -862,7 +862,7 @@ mod tests {
         assert_eq!(
             result.error.as_deref(),
             Some(
-                "critical timeout: check produced no output or progress for 60 seconds\nrunner teardown failed"
+                "critical timeout: check produced no output or progress for 300 seconds\nrunner teardown failed"
             )
         );
     }

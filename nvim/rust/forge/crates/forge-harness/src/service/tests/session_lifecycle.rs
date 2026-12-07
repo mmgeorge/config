@@ -15,8 +15,12 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 /// Create and resume another provider's roots while the first provider owns a live turn.
-#[tokio::test]
-async fn cross_provider_root_open_preserves_running_turn() -> Result<()> {
+#[test]
+fn cross_provider_root_open_preserves_running_turn() -> Result<()> {
+    run_on_host_worker(verify_cross_provider_root_open())
+}
+
+async fn verify_cross_provider_root_open() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());
     let host = service();
@@ -75,15 +79,9 @@ async fn cross_provider_root_open_preserves_running_turn() -> Result<()> {
     crate::broker::test::install_root_provider_fixture(&registry.runtime, native.registration());
 
     let data_root = std::path::Path::new(&registry.initialize.data_root);
-    let mut saved = prepare_new_session(
-        data_root,
-        &registry.initialize.client_id,
-        "mock",
-        false,
-        &source,
-        &json!({"name": "saved alternate provider"}),
-        0,
-    )?;
+    let mut saved =
+        crate::storage::test::session("saved-alternate", &registry.initialize.workspace);
+    saved.name = "saved alternate provider".into();
     saved.provider = alternate.to_string();
     saved.provider_label = descriptor.label;
     SqliteStore::open(data_root)?.save_session(&saved)?;
@@ -231,7 +229,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         (7, "session.resume", json!({"session_id":saved.id}), true),
         (8, "session.list", json!({"scope":"all"}), true),
     ] {
-        host.dispatch(
+        Box::pin(host.dispatch(
             (method == "session.resume").then(|| source.clone()),
             Request {
                 id: request_id,
@@ -239,7 +237,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
                 params,
             },
             &sink,
-        )
+        ))
         .await?;
         let response = response_for(&mut output, request_id).await?;
         assert!(response.get("error").is_none(), "{response}");
@@ -272,17 +270,16 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     let mut options = initialize(&fixture, "mock");
     options.session_id = Some(source.clone());
     restarted.open_session(9, options).await?;
-    restarted
-        .dispatch(
-            Some(source),
-            Request {
-                id: 10,
-                method: "session.list".into(),
-                params: json!({"scope":"all"}),
-            },
-            &sink,
-        )
-        .await?;
+    Box::pin(restarted.dispatch(
+        Some(source),
+        Request {
+            id: 10,
+            method: "session.list".into(),
+            params: json!({"scope":"all"}),
+        },
+        &sink,
+    ))
+    .await?;
     let response = response_for(&mut output, 10).await?;
     let entries = response["result"]
         .as_array()
@@ -356,13 +353,17 @@ async fn session_list_includes_a_session_new_created() -> Result<()> {
 /// Stop a live session, preserve its paused queue, and require an explicit resume to reopen it.
 #[test]
 fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {
-    // Exercise provider cancellation on a worker with the same stack as the Forge host.
+    run_on_host_worker(verify_session_stop())
+}
+
+fn run_on_host_worker(test: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+    // Poll provider futures on a worker with the same stack as the Forge host.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
-    runtime.block_on(runtime.spawn(verify_session_stop()))?
+    runtime.block_on(runtime.spawn(test))?
 }
 
 async fn verify_session_stop() -> Result<()> {

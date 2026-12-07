@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
-const INACTIVITY_LIMIT: Duration = Duration::from_secs(60);
+/// Maximum time between observations of check output or progress.
+pub(super) const INACTIVITY_LIMIT: Duration = Duration::from_secs(300);
 
 /// Track the deadline shared by a check's output readers and progress reporter.
 #[derive(Clone)]
@@ -78,9 +79,10 @@ mod tests {
         let result = clock.supervise(operation, &stop);
         tokio::pin!(result);
         assert!(futures_util::poll!(&mut result).is_pending());
-        tokio::time::advance(Duration::from_secs(59)).await;
+        let before_expiry = Duration::from_secs(299);
+        tokio::time::advance(before_expiry).await;
         clock.update();
-        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::advance(before_expiry).await;
         assert!(futures_util::poll!(&mut result).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
         clock.update();

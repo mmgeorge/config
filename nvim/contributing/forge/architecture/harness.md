@@ -396,6 +396,11 @@ The session encoder borrows the active session inside its versioned envelope.
 Reads validate the format before decoding the owned session and checking its
 task artifacts.
 
+State version 107 activates the indexed history schema in `state/v107/`. It
+stores ordered events, content streams, and settled exchange summaries. Older
+hosts can keep using their versioned directories and share persistent settings
+with the new host.
+
 The indexed reader derives saved session preview rows from collapsed local summaries,
 the fork origin marker when present, and eligible standalone notices. Live recovery
 selects the locally owned unfinished exchange. A command that selects a historical

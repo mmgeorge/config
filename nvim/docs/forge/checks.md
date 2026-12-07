@@ -44,7 +44,7 @@ for earlier tool checks to finish, and later checks wait for the fix. Each call
 returns its run ID as soon as Forge accepts the request into the queue.
 `check_list` includes queued and running checks. Use `check_status` to inspect
 the run, `check_cancel` to cancel it while it is queued or running, and
-`check_detail` to inspect the collected result. The 60-second inactivity timer
+`check_detail` to inspect the collected result. The five-minute inactivity timer
 starts at execution, after the queue wait.
 A returned test report describes observed cases.
 When no case report is available, a command's exit code reports only the
