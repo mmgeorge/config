@@ -457,16 +457,10 @@ impl SqliteStore {
         }
         if let Some((_, presentation)) = preview
             && let Some(opening) = transcript::local_unfinished_opening(&self.connection, session_id)?
-            && let Some((root, mut page)) = transcript::local_activity(
+            && let Some((root, page)) = transcript::local_activity(
                 &self.connection, session_id, opening, transcript::SourcePosition::at(opening), None, |_| Ok(true),
             )?
         {
-            let exchange_id = root.exchange_id.as_deref().context("preview opening has no owning exchange")?;
-            let owner = exchange::ExchangeOwner { session_id, exchange_id };
-            page.restart_access = exchange::restart_access::page(
-                &self.connection, owner, root.cutoff, None, usize::MAX,
-            )?.entries;
-            page.has_restart_access = !page.restart_access.is_empty();
             let page = project_exchange(&self.connection, opening, page)?;
             let source = SessionPage {
                 entries: vec![SessionEntry::Exchange { root, continued: false, page }],
@@ -673,7 +667,9 @@ fn project_document(
                     .transpose()?.flatten().map(|(_, at)| at).or(next_at);
                 let mut exchange = match prompt {
                     Some(mut prompt) => {
-                        prompt.access_label = turn::opening_access(connection, &root.owner, exchange_id, root.cutoff)?;
+                        prompt.access_label = turn::opening_access(
+                            connection, &root.owner, exchange_id, root.cutoff, root.event.details.as_deref(),
+                        )?;
                         retained_text(prompt, &renderer, opening, exchange_id, width)?
                     }
                     None => {
@@ -682,16 +678,10 @@ fn project_document(
                         ProjectedEntry::retained_block(header, width, false)?
                     }
                 };
-                for access in page.restart_access.into_iter().rev() {
-                    let id = TranscriptRenderer::restarted_turn_id(exchange_id, &access.presentation_turn_id);
-                    let mut marker = renderer.restarted_turn(id, &access.label)?;
-                    marker.metadata.transcript_exchange = Some(exchange_id.to_owned());
-                    exchange.retain_rows([ProjectedEntry::retained_block(marker, width, false)?]);
-                }
                 let mut fold_start = 0;
                 if !continued && root.event.details.is_some() {
                     // The prompt owns a message node even when its entire body is loaded.
-                    if has_prompt || page.has_restart_access || split {
+                    if has_prompt || split {
                         fold_start = exchange.entry.block.len();
                     }
                     exchange.retain_rows([retained_exchange_heading(
@@ -1664,8 +1654,6 @@ pub(super) struct ExchangePage {
     pub(super) preceding_boundary: Option<transcript::Event>,
     preceding_follow_up: Option<transcript::Event>,
     following_follow_up_at_ms: Option<i64>,
-    restart_access: Vec<exchange::restart_access::RestartAccess>,
-    has_restart_access: bool,
     /// Exclusive cursor for the next page of earlier introductions.
     pub(super) next_before_event_id: Option<transcript::SourcePosition>,
 }
@@ -2127,8 +2115,6 @@ fn project_exchange(
         preceding_boundary: page.preceding_boundary,
         preceding_follow_up: page.preceding_follow_up,
         following_follow_up_at_ms: page.following_follow_up_at_ms,
-        restart_access: page.restart_access,
-        has_restart_access: page.has_restart_access,
         next_before_event_id: page.display.next_before_event_id,
     })
 }

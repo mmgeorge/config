@@ -337,10 +337,20 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
         1,
         &exchange::Opening {
             ordinal: 1, state: ExchangeState::Running, prompt_id: None,
-            approval_mode: None, input: exchange::OpeningInput::UserText,
+            approval_mode: None, access_label: Some("rx".into()), input: exchange::OpeningInput::UserText,
         },
         Some(exchange::OpeningText::Dispatched(&prompt)),
     )?;
+    transaction.commit()?;
+
+    let width = WidthProfile::default();
+    let preview = store.indexed_session_preview("source", 8, &width)?.context("opening preview is missing")?;
+    let opening_prompt = preview.entries.iter().flat_map(|entry| &entry.entry.block)
+        .find(|block| block.text.rows().any(|row| row.starts_with("● prompt beginning")))
+        .context("preview is missing the admitted prompt")?;
+    assert_eq!(opening_prompt.metadata.marker_highlight.as_deref(), Some("ForgeHarnessReadOnlyPrompt"));
+
+    let transaction = store.connection.transaction()?;
     event(&transaction, "steering_confirmed", Some("earlier"), Some("earlier"))?;
     content::append(&transaction, "earlier", 0, "Earlier steering")?;
     let turn = TurnOwner { session_id: "source", exchange_id: "exchange", turn_id: "turn" };
@@ -368,7 +378,6 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
 
     let document = DocumentId("paged-authored".into());
     let view = ViewId("paged-authored-view".into());
-    let width = WidthProfile::default();
     let mut presentation = SessionPresentation::new("source".into());
     let opened = presentation.open_with_history(&store, document.clone(), view.clone(), width.clone())?;
     let prompt_id = forge_buffer::identity::BlockId("exchange:prompt".into());
@@ -382,7 +391,7 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
     assert!(!merged.block.iter().flat_map(|block| block.text.rows()).any(|row| row.contains("Earlier steering")));
     let prompt_block = merged.block.iter().find(|block| block.id == prompt_id).context("missing retained prompt")?;
     assert_eq!(prompt_block.metadata.fold[0].end.block, prompt_id);
-    assert!(prompt_block.text.rows().any(|row| row.contains("(rx) prompt beginning")));
+    assert!(prompt_block.text.rows().any(|row| row.starts_with("● prompt beginning")));
     assert_eq!(prompt_block.metadata.marker_highlight.as_deref(), Some("ForgeHarnessReadOnlyPrompt"));
     assert!(!merged.block.iter().flat_map(|block| block.text.rows()).any(|row| row.contains("response end")));
 
@@ -415,7 +424,7 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
     assert!(contains(&response_id, "Ã°Å¸â„¢â€š response end"));
     assert!(!contains(&response_id, "replacement response"));
     assert!(contains(&prompt_id, "Ã°Å¸â„¢â€š prompt end"));
-    assert!(contains(&prompt_id, "(rx) prompt beginning"));
+    assert!(contains(&prompt_id, "● prompt beginning"));
     let prompt_block = complete.block.iter().find(|block| block.id == prompt_id).context("expanded prompt is missing")?;
     assert_eq!(prompt_block.metadata.marker_highlight.as_deref(), Some("ForgeHarnessReadOnlyPrompt"));
     Ok(())
@@ -851,7 +860,7 @@ fn indexed_history_projects_interrupted_exchange_and_exchange_compaction() -> Re
 }
 
 #[test]
-fn indexed_restart_access_preview_keeps_the_start_cutoff_and_activity_order() -> Result<()> {
+fn indexed_restarted_turns_keep_the_prompt_and_activity_without_restart_rows() -> Result<()> {
     use forge_provider_api::{
         AgentMessageRole, ItemId, MessageClassification, ProviderEvent, TurnAddress, TurnEvent,
         TurnResult, turn::{TurnCompletionReason, TurnStarted},
@@ -943,9 +952,6 @@ fn indexed_restart_access_preview_keeps_the_start_cutoff_and_activity_order() ->
 
     let reopened = event_history(directory.path())?;
     let width = WidthProfile::default();
-    let first = ("restart-access:restart:restart-access:turn:2", "(rx) Turn restarted");
-    let second = ("restart-access:restart:restart-access:turn:4", "(r) Turn restarted");
-    let local_markers = [first, second];
     for session_id in ["before-start", "after-start"] {
         let page = reopened.indexed_session_preview(session_id, 8, &width)?
             .context("indexed fork preview is unavailable")?;
@@ -957,28 +963,16 @@ fn indexed_restart_access_preview_keeps_the_start_cutoff_and_activity_order() ->
         .context("indexed local preview is unavailable")?;
     let [entry] = local.entries.as_slice() else { panic!("expected local exchange"); };
     let blocks = &entry.entry.block;
-    let opening = blocks.iter().position(|block| block.text.rows().any(|row| row.contains("(rxw) work")))
-        .context("opening prompt lost the original access label")?;
+    let opening = blocks.iter().position(|block| block.text.rows().any(|row| row.starts_with("● work")))
+        .context("missing opening prompt")?;
     let activity = blocks.iter().position(|block| block.id.0.ends_with(":activity"))
         .context("missing exchange activity heading")?;
-    let mut markers = blocks.iter().enumerate().filter(|(_, block)| block.id.0.starts_with("restart-access:restart:"));
-    for (id, label) in local_markers {
-        let (position, block) = markers.next().context("missing local restarted access marker")?;
-        assert_eq!(block.id.0, id);
-        assert!(opening < position && position < activity);
-        assert!(block.text.rows().any(|row| row.contains(label)));
-    }
-    assert!(markers.next().is_none());
+    assert!(opening < activity);
+    assert!(blocks.iter().all(|block| !block.id.0.starts_with("restart-access:restart:")));
 
     let newest = reopened.indexed_transcript_page("session", None, 2, &width)?.context("missing initial page")?;
-    let activity = reopened.indexed_transcript_page("session", Some(newest.next.context("missing activity cursor")?), 1, &width)?
-        .context("missing activity page")?;
     let activity_id = super::block_id(item);
-    assert!(activity.entries.iter().flat_map(|entry| &entry.entry.block).any(|block| block.id == activity_id));
-    let prefix = reopened.indexed_transcript_page("session", Some(activity.next.context("missing restart cursor")?), 1, &width)?
-        .context("missing restart prefix page")?;
-    assert_eq!(prefix.next, None);
-    assert_eq!(prefix.entries[0].entry.block.iter().map(|block| block.id.0.as_str()).collect::<Vec<_>>(), [first.0]);
+    assert!(newest.entries.iter().flat_map(|entry| &entry.entry.block).any(|block| block.id == activity_id));
 
     Ok(())
 }

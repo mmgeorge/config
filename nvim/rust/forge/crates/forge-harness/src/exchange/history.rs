@@ -551,6 +551,7 @@ impl<'source> ConversationSection<'source> {
             session_id: source.session_id.clone(),
             ordinal: source.ordinal,
             prompt,
+            opening_access_label: self.opening.is_none().then(|| source.opening_access_label.clone()).flatten(),
             approval_mode: source.approval_mode,
             phase,
             checkpoint_before: if self.opening.is_none() {

@@ -840,6 +840,7 @@ T["check_completion_with_gitlink"] = function()
     end)
     local boundary = table.concat({ method, params.operation or "", params.id or "" }, " ")
     wait_until(function() return done end, vim.trim(boundary) .. " did not finish", {
+      timeout_ms = 4000,
       context = function() return "Retained host and repository evidence " .. evidence.path end,
     })
     eq(failure, nil)
@@ -4029,6 +4030,7 @@ T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
     end
     request({ operation = "script", script = { acceptance = scenario.acceptance,
       steps = steps, terminal = "completed" } })
+    local previous_foreground = state.activity and state.activity.last_foreground_id
     vim.api.nvim_set_current_win(state.composer_win)
     buffer.set(state.composer_buf, vim.split(scenario.prompt, "\n", { plain = true }))
     keymap.invoke("<C-s>")
@@ -4037,6 +4039,10 @@ T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
       wait_until(function() return buffer.text(state.transcript_buf):find(started, 1, true) ~= nil end,
         "The turn's output did not render")
     end
+    wait_until(function()
+      local foreground = state.activity and state.activity.foreground_id
+      return foreground and foreground ~= previous_foreground
+    end, "The turn did not become the editor's active foreground", { errors = warnings })
     if scenario.newer then buffer.set(state.composer_buf, { scenario.newer }) end
     local status_kinds = {}
     local unsubscribe = client.session_events_subscribe(function(event, payload)
@@ -4051,7 +4057,7 @@ T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
     wait_until(function()
       return state.stop_request_id == nil and state.status.kind == "idle"
         and #state.input.confirmed == 0
-    end, "Stop did not settle its status and input")
+    end, "Stop did not settle its status and input", { errors = warnings })
     eq(vim.tbl_contains(status_kinds, "stopping"), false)
     eq(buffer.text(state.composer_buf), scenario.newer or "")
     eq(state.input.suspended, true)
@@ -5159,7 +5165,7 @@ local function verify_answered_question_group(batched)
   end
   local initialized, initialization_error
   client.session_initialize(function(result, failure) initialized, initialization_error = result, failure end)
-  wait_until(function() return initialized or initialization_error end, "Harness did not initialize")
+  wait_until(function() return initialized or initialization_error end, "Harness did not initialize", { timeout_ms = 4000 })
   eq(initialization_error, nil)
   session_id = initialized.session.id
   local completed
@@ -5342,8 +5348,7 @@ end
 T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
   local workspace = temp.directory("prompt-rendering")
   vim.fn.writefile({ vim.json.encode({ checks = vim.empty_dict() }) }, workspace .. "/.forge.json")
-  host.start({ config = true })
-  local mock_provider = dofile("nvim/lua/forge/tests/support/mock_provider.lua")
+  local client = host.start({ config = true }).client
   vim.fn.chdir(workspace)
   require("forge").setup({ diff_logging = false, harness = { provider = "mock" } })
   require("forge.views.harness").open()
@@ -5372,26 +5377,36 @@ T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
       and buffer.find_row(state.transcript_buf, "Mock response: First prompt") ~= nil
   end, "The first exchange did not settle")
 
-  eq(buffer.find_row(state.transcript_buf, "● (rxw) First prompt") ~= nil, true)
+  eq(buffer.find_row(state.transcript_buf, "● First prompt") ~= nil, true)
   buffer.set(state.composer_buf, { "/write" })
   controller.submit()
   wait_until(function() return state.access_abbreviation == "rx" end, "The read-only scope did not commit")
 
-  local run = mock_provider.hold(state.session.id)
+  local function mock(params)
+    local done, failure
+    client.request({ session_id = state.session.id, method = "session.provider.mock_response", params = params },
+      function(_, error) done, failure = true, error end)
+    wait_until(function() return done end, "Mock provider did not " .. params.operation, { timeout_ms = 4000 })
+    eq(failure, nil)
+  end
+  mock({ operation = "script", script = { acceptance = "after_response", steps = {
+    { kind = "barrier", id = "read-only-before-acceptance" },
+    { kind = "message", content = "response", text = "Read-only response" },
+  }, terminal = "completed" } })
   submit({ "Next prompt", "Continuation" })
   local message_id = state.pending_submit[1].id
-  eq(run:wait().prompt, "Next prompt\nContinuation")
+  mock({ operation = "wait", id = "read-only-before-acceptance" })
   local transcript = state.presentation.transcript
-  local prompt
+  local prompt, prompt_id
   wait_until(function()
-    for _, block in pairs(transcript.block) do
-      if block.metadata.prompt_input_id == message_id
-        and block.metadata.marker_highlight == "ForgeHarnessReadOnlyPrompt" then prompt = block return true end
+    for id, block in pairs(transcript.block) do
+      if block.metadata.prompt_input_id == message_id then prompt, prompt_id = block, id return true end
     end
   end, "The admitted prompt did not render while the provider was held")
+  eq(prompt.metadata.marker_highlight, "ForgeHarnessReadOnlyPrompt")
   local prompt_row = assert(buffer.find_row(state.transcript_buf, "Next prompt"))
   eq(vim.list_slice(buffer.lines(state.transcript_buf), prompt_row - 1, prompt_row + 1),
-    { "", "● (rx) Next prompt", "Continuation" })
+    { "", "● Next prompt", "Continuation" })
   eq(prompt.metadata.layout.indent, 2)
   eq(prompt.metadata.layout.marker, { text = "●", capture = "ForgeHarnessPrompt" })
   local marks = vim.api.nvim_buf_get_extmarks(state.transcript_buf, transcript.namespace,
@@ -5400,7 +5415,11 @@ T["idle_prompt_uses_the_transcript_renderer_from_its_first_render"] = function()
     return mark[4].hl_group == "ForgeHarnessReadOnlyPrompt"
       and mark[4].end_row == prompt_row + 1 and mark[4].end_col == 0
   end), true)
-  run:release()
+  mock({ operation = "release", id = "read-only-before-acceptance" })
+  wait_until(function()
+    return state.status.kind == "idle" and buffer.find_row(state.transcript_buf, "Read-only response") ~= nil
+  end, "The read-only exchange did not settle")
+  eq(transcript.block[prompt_id].metadata.marker_highlight, "ForgeHarnessReadOnlyPrompt")
   eq(host.stop(), true)
 end
 
@@ -5942,6 +5961,10 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   end, "the second steer did not reach the status view")
   buffer.set(state.composer_buf, { "Keep my unsent draft" })
 
+  wait_until(function()
+    return state.activity and state.activity.foreground_id
+  end, "the original foreground did not reach the editor", { errors = diagnostics })
+  local original_foreground = state.activity.foreground_id
   local next_turn = mock_provider.hold(state.session.id)
   keymap.invoke("<C-i>", { window = state.composer_win })
   local replacement = next_turn:wait().prompt
@@ -5967,12 +5990,15 @@ T["interrupt_sends_acknowledged_steering_before_queued_follow_ups"] = function()
   end
   eq(steers, { "Prioritize this steer", "Then apply this clarification" })
   wait_until(function()
-    return not status_text():find("<C-i> interrupt", 1, true)
+    -- Cancel targets the foreground visible to the editor, which can lag persisted history.
+    local foreground = state.activity and state.activity.foreground_id
+    return foreground and foreground ~= original_foreground
+      and not status_text():find("<C-i> interrupt", 1, true)
       and vim.iter(state.queue):any(function(entry) return entry.text == "Ordinary follow-up" end)
-  end, "the new turn did not leave the ordinary follow-up queued")
+  end, "the replacement foreground did not publish with the follow-up queued", { errors = diagnostics })
 
   keymap.invoke("<C-c>", { window = state.composer_win })
-  wait_until(function() return state.input and state.input.suspended end, "Cancel did not pause the queue")
+  wait_until(function() return state.input and state.input.suspended end, "Cancel did not pause the queue", { errors = diagnostics })
   eq(host.stop(), true)
 end
 
@@ -6011,11 +6037,15 @@ T["cancel_during_steering_restart_prevents_replacement"] = function()
     "the opening turn did not publish commentary")
   buffer.set(state.composer_buf, { "Pending clarification" })
   controller.steer_submit()
-  wait_until(function() return #state.pending_steer == 0 and controller.can_interrupt_steering(state) end, "no acknowledged steer")
+  wait_until(function()
+    return state.activity and state.activity.foreground_id
+      and #state.pending_steer == 0 and controller.can_interrupt_steering(state)
+  end, "the original foreground did not publish with acknowledged steering", { errors = diagnostics })
   buffer.set(state.composer_buf, { "My draft" })
   controller.interrupt_turn()
   mock({ operation = "wait", id = "collect" })
   controller.cancel_turn()
+  wait_until(function() return state.input.suspended end, "Cancel did not commit before releasing collection")
   mock({ operation = "release", id = "collect" })
   wait_until(function() return state.input.suspended and not state.stop_request_id and state.status.kind == "idle" end,
     "cancel did not settle the handoff")

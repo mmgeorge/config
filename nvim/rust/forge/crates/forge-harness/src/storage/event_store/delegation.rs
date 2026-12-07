@@ -107,6 +107,7 @@ impl Assignment<'_> {
                 state: ExchangeState::Queued,
                 prompt_id: None,
                 approval_mode: None,
+                access_label: None,
                 input: OpeningInput::UserText,
             },
             Some(OpeningText::Dispatched(self.instruction)),

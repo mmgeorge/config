@@ -181,6 +181,7 @@ fn hydrate_through(
         ).optional()?,
     );
     exchange.approval_mode = opening.approval_mode;
+    exchange.opening_access_label = opening.access_label;
     let owner = ExchangeOwner { session_id: &exchange.session_id, exchange_id: &exchange.id };
     exchange.checklist = super::super::checklist::visible(connection, owner, cutoff)?;
     if let Some(resume) = super::resume::latest(connection, owner, cutoff)? {
@@ -1139,6 +1140,7 @@ mod tests {
             state: ExchangeState::Running,
             prompt_id: None,
             approval_mode: None,
+            access_label: None,
             input: OpeningInput::UserText,
         }, Some(OpeningText::Dispatched("Run the check")))?;
         let turn = TurnOwner { session_id: "source", exchange_id: "work", turn_id: "reply" };
@@ -1256,6 +1258,7 @@ mod tests {
             state: ExchangeState::Running,
             prompt_id: None,
             approval_mode: None,
+            access_label: None,
             input: OpeningInput::UserText,
         }, Some(OpeningText::Dispatched("Do the work")))?;
         let unstarted = TurnOwner { session_id: "source", exchange_id: "work", turn_id: "unstarted" };

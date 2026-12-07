@@ -338,12 +338,9 @@ Transcript and tool-output requests share `forge.infra.request_completion`, whic
 
 ## Exchange content
 
-The host records the effective access abbreviation when it dispatches a turn and saves it with the turn header. The opening prompt uses the first turn's label. A restart under a different policy shows its own label beside that prompt. Prompts under `r` or `rx` use the green highlight while retaining their semantic marker for navigation and response reveal. Writable and older unlabeled prompts use salmon. The composer and winbar permission code use the committed access from the current session snapshot. A code containing `w` uses salmon. A read-only code uses green, including when it has an approval suffix.
+The host records the selected access when it admits an exchange opening so the prompt has its color before the provider acknowledges the first turn. Turn headers retain each dispatch's effective access for history. The timeline displays the authored prompt text. Prompts under `r` or `rx` use the green highlight while retaining their semantic marker for navigation and response reveal. Writable and older unlabeled prompts use salmon. The composer and winbar permission code use the committed access from the current session snapshot. A code containing `w` uses salmon. A read-only code uses green, including when it has an approval suffix.
 
-Indexed history records the changed access policy with the positive native
-start that follows an interrupted attempt in an unsplit exchange. The reader
-uses the start's event ID for source order. The opening shows the recorded
-policies before the activity fold.
+Indexed history retains policy changes with the native start of a replacement turn. Replacement activity appears under the original exchange opening.
 
 For an existing tool, output operations extend its projected stream at the byte
 offset accepted by the exchange. The ordered tool admission write creates the

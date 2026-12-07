@@ -544,6 +544,7 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<Option
         state: exchange.state(),
         prompt_id: stream_id.and(exchange.input_message_id.clone()),
         approval_mode: exchange.approval_mode,
+        access_label: exchange.opening_access_label.clone(),
         input: match &exchange.opening {
             ExchangeOpening::User { content: crate::input::UserInputContent::UserText { .. } } => OpeningInput::UserText,
             ExchangeOpening::User { content } => OpeningInput::Generated { content: content.clone() },

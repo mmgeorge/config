@@ -610,6 +610,10 @@ impl HarnessBroker {
             interaction.input_message_id = input_message_id.or(interaction.input_message_id);
         }
         interaction.approval_mode = Some(self.session.approval_mode);
+        if new_interaction {
+            let access = self.foreground_access(self.session.access.clone());
+            interaction.opening_access_label = Some(access.abbreviation().to_owned());
+        }
         if new_interaction && let Some(admission) = admission {
             interaction.opening = user_opening.unwrap_or_else(|| admission.opening.clone());
             if self.check_setup {

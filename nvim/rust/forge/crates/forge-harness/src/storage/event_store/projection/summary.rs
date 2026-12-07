@@ -28,7 +28,9 @@ pub(in crate::storage::event_store) struct ExchangeSummary {
     opening_prompt_id: Option<String>,
     opening_display: OpeningDisplay,
     opening_plan: Vec<SettledPlanResult>,
-    restart_access: Vec<exchange::restart_access::RestartAccess>,
+    // Earlier hosts require this array when reading summaries in the same state version.
+    #[serde(skip_deserializing)]
+    restart_access: [(); 0],
     sections: Vec<Section>,
     elapsed_ms: Option<u64>,
     tool_counts: ToolCounts,
@@ -187,7 +189,9 @@ fn summarize(
     ensure!(opening_event_id < closing_event_id, "summary close precedes its opening");
     let owner = exchange::ExchangeOwner { session_id, exchange_id };
     let opening = authored_opening(
-        connection, &root.event, turn::opening_access(connection, session_id, exchange_id, root.cutoff)?,
+        connection, &root.event, turn::opening_access(
+            connection, session_id, exchange_id, root.cutoff, root.event.details.as_deref(),
+        )?,
     )?;
     let admission = root.event.details.as_ref()
         .map(|_| super::decode::<exchange::Opening>(&root.event))
@@ -384,7 +388,6 @@ fn summarize(
             phase.set_disposition(disposition)?;
         }
     }
-    let restart_access = exchange::restart_access::page(connection, owner, root.cutoff, None, usize::MAX)?.entries;
     let managed_agents = if has_delegation {
         managed::ManagedSection::settled_display(connection, owner, root.cutoff)?
     } else {
@@ -404,7 +407,7 @@ fn summarize(
         opening_prompt_id,
         opening_display,
         opening_plan,
-        restart_access,
+        restart_access: [],
         sections,
         elapsed_ms,
         tool_counts: ToolCounts::from(counts),
@@ -500,13 +503,6 @@ impl ExchangeSummary {
         entry.retain_rows(admission);
         entry.entry.id = exchange_id.to_owned();
 
-        // Keep restart labels next to the authored opening.
-        for access in self.restart_access.iter().rev() {
-            let id = TranscriptRenderer::restarted_turn_id(exchange_id, &access.presentation_turn_id);
-            let mut marker = renderer.restarted_turn(id, &access.label)?;
-            marker.metadata.transcript_exchange = Some(exchange_id.to_owned());
-            entry.retain_rows([ProjectedEntry::retained_block(marker, width, false)?]);
-        }
         let counts = (self.sections.len() == 1).then(|| (&self.tool_counts).into());
         for (index, section) in self.sections.iter().enumerate() {
             section.render_activity(connection, &renderer, width, exchange_id, &mut entry, read_activity(section)?, counts)?;

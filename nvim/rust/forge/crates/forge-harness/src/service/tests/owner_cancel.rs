@@ -1336,6 +1336,11 @@ impl MockOwnerFixture {
                 "provider":{"kind":"mock","command":[]},
             }))?)?)
             .await?;
+        Self::attach(root, controller).await
+    }
+
+    /// Connect a mock owner to the same input and publication channels as an editor.
+    async fn attach(root: tempfile::TempDir, controller: Arc<SessionController>) -> Result<Self> {
         let session = controller.observer.session_id().to_owned();
         controller.agent_coordinator.set_enabled(true);
         let (sink, mut output) = forge_protocol::outbound::channel();
@@ -1666,6 +1671,46 @@ fn write_scope_command(operation_id: &str) -> Result<crate::exchange::command::C
         method: "session.permission.set".into(),
         params: json!({"operation_id":operation_id,"change":{"kind":"toggle_write_enabled"}}),
     })
+}
+
+/// Complete the write-scope change and replacement while an independent check is still running.
+#[tokio::test]
+async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    crate::checks::configure_fixture(root.path());
+    let broker = HarnessBroker::initialize(serde_json::from_value(json!({
+        "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"write-scope-check",
+        "provider":{"kind":"mock","command":[]},
+    }))?)?;
+    let (checks, finish_check) = crate::checks::owner::test_support::held_worker(broker.checks());
+    let controller = SessionController::with_check_runs(broker, checks).await?;
+    let fixture = MockOwnerFixture::attach(root, controller).await?;
+    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture.hold_running_turn().await?;
+
+    let change = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.controller.exchange_owner.execute_identified(
+            write_scope_command("write-scope-while-check-runs")?,
+            fixture.sink.clone(),
+        ),
+    )
+    .await;
+    let write_access = fixture.controller.observer.snapshot()?.session.access.write_access;
+    let replay_accepted = fixture.trace()?.contains("write_scope_replay_accepted");
+    assert!(finish_check.send(()).is_ok(), "the check stopped before collection");
+    fixture.finish().await?;
+
+    use crate::exchange::command::{CommandOutcome, ConfigurationOutcome, InvocationDisposition};
+    assert!(matches!(
+        change.context("the write-scope restart waited for the independent check")??.outcome,
+        CommandOutcome::Configured(ConfigurationOutcome::ExecutionPolicy {
+            disposition: InvocationDisposition::COMMITTED,
+        })
+    ));
+    assert_eq!(write_access, crate::session::WriteScope::Off);
+    assert!(replay_accepted, "the provider did not accept the replacement");
+    Ok(())
 }
 
 /// Preserve a completed write and its input when the active exchange restarts on the same binding.

@@ -10853,6 +10853,7 @@ mod tests {
             ordinal: 1,
             prompt: format!("Prompt {identity}"),
             opening: crate::exchange::ExchangeOpening::user_text(format!("Prompt {identity}")),
+            opening_access_label: None,
 
             approval_mode: None,
 

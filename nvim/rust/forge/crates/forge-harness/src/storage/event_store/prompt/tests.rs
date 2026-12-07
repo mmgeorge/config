@@ -627,6 +627,7 @@ fn recovered_accepted_steer_stays_visible_without_a_consumption_report() -> anyh
             state: ExchangeState::Running,
             prompt_id: None,
             approval_mode: None,
+            access_label: None,
             input: OpeningInput::UserText,
         }, Some(OpeningText::Dispatched("Open the turn")))?;
     let turn = TurnOwner {

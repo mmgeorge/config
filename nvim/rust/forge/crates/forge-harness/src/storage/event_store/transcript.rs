@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{exchange::restart_access::RestartAccess, lineage, message};
-#[cfg(test)]
-use super::exchange::{ExchangeOwner, restart_access};
+use super::{lineage, message};
 
 const DISPLAY_PREDICATE: &str =
     "(kind IN ('message_opened', 'commentary_opened', 'tool_opened', 'steering_confirmed', 'steering_unconfirmed', 'steering_adopted',
@@ -125,9 +123,6 @@ pub(super) struct ExchangePage {
     /// The next visible conversation opening when it follows this fragment.
     pub(super) following_follow_up_at_ms: Option<i64>,
     pub(super) cutoff: i64,
-    /// Restart policies rendered between the opening and activity, newest first.
-    pub(super) restart_access: Vec<RestartAccess>,
-    pub(super) has_restart_access: bool,
 }
 
 /// An event selected for display, grouping context, or item state.
@@ -179,12 +174,8 @@ pub(super) enum Cursor {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg(test)]
-pub(super) enum ExchangeCursor {
-    Activity {
-        before: Option<SourcePosition>,
-        before_restart: Option<i64>,
-    },
-    RestartAccess { before_restart: Option<i64> },
+pub(super) struct ExchangeCursor {
+    pub(super) before: Option<SourcePosition>,
 }
 
 /// A transcript root and its selected exchange or session activity.
@@ -218,7 +209,7 @@ pub(super) struct SessionPage {
 
 /// Read an initial or older session page in one SQLite snapshot.
 ///
-/// The positive limit counts exchange openings, display introductions, restart access rows, and notices.
+/// The positive limit counts exchange openings, display introductions, and notices.
 /// Continuation context does not consume another slot. The cursor never moves a late tool
 /// update or compaction revision into a new display position.
 #[cfg(test)]
@@ -283,12 +274,17 @@ fn read_session_page(
         }
         next = Some(Cursor::BeforeRoot(root.event.event_id));
         if root.exchange_id.is_some() {
-            let (page, left, continuation) = exchange_page_with_restarts(connection, &root, position, remaining)?;
-            remaining = left;
-            if let Some(position) = continuation {
+            let page = exchange_display(
+                connection, &root, None, position.and_then(|cursor| cursor.before),
+                remaining, IntroductionProjection::Complete, |_| Ok(true),
+            )?;
+            remaining -= page.display.entries.len();
+            if let Some(before) = page.display.next_before_event_id {
                 next = Some(Cursor::WithinExchange {
                     opening_event_id: root.event.event_id,
-                    position,
+                    position: ExchangeCursor {
+                        before: (before != SourcePosition::at(root.event.event_id)).then_some(before),
+                    },
                 });
                 entries.push(SessionEntry::Exchange {
                     root,
@@ -319,67 +315,6 @@ fn read_session_page(
             });
         }
     }
-}
-
-#[cfg(test)]
-fn exchange_page_with_restarts(
-    connection: &Connection,
-    root: &Root,
-    cursor: Option<ExchangeCursor>,
-    mut remaining: usize,
-) -> Result<(ExchangePage, usize, Option<ExchangeCursor>)> {
-    let owner = ExchangeOwner {
-        session_id: &root.owner,
-        exchange_id: root.exchange_id.as_deref().context("restart access has no owning exchange")?,
-    };
-    let (before_activity, mut before_restart, access_only) = match cursor {
-        None => (None, None, false),
-        Some(ExchangeCursor::Activity { before, before_restart }) => (before, before_restart, false),
-        Some(ExchangeCursor::RestartAccess { before_restart }) => (None, before_restart, true),
-    };
-    let first_activity_page = !access_only && before_activity.is_none() && before_restart.is_none();
-    let first = if first_activity_page {
-        // Reserve a slot for the latest policy in the initial preview, where older pages are unavailable.
-        restart_access::page(connection, owner, root.cutoff, None, usize::from(remaining > 0))?
-    } else {
-        restart_access::RestartAccessPage { entries: Vec::new(), has_older: false }
-    };
-    before_restart = first.entries.first().map(|marker| marker.start_event_id).or(before_restart);
-    remaining -= first.entries.len();
-    let mut page = if access_only {
-        ExchangePage {
-            display: Page { entries: Vec::new(), next_before_event_id: None },
-            preceding_boundary: None,
-            preceding_follow_up: None,
-            following_follow_up_at_ms: None,
-            cutoff: root.cutoff,
-            restart_access: Vec::new(),
-            has_restart_access: false,
-        }
-    } else {
-        exchange_display(connection, root, None, before_activity, remaining, IntroductionProjection::Complete, |_| Ok(true))?
-    };
-    remaining -= page.display.entries.len();
-    page.restart_access = first.entries;
-    page.has_restart_access = before_restart.is_some() || first.has_older;
-    if let Some(before) = page.display.next_before_event_id {
-        let position = ExchangeCursor::Activity {
-            before: (before != SourcePosition::at(root.event.event_id)).then_some(before),
-            before_restart,
-        };
-        return Ok((page, remaining, Some(position)));
-    }
-
-    if first_activity_page && !first.has_older {
-        return Ok((page, remaining, None));
-    }
-    let older = restart_access::page(connection, owner, root.cutoff, before_restart, remaining)?;
-    remaining -= older.entries.len();
-    before_restart = older.entries.last().map(|marker| marker.start_event_id).or(before_restart);
-    page.has_restart_access |= !older.entries.is_empty() || older.has_older;
-    page.restart_access.extend(older.entries);
-    let position = older.has_older.then_some(ExchangeCursor::RestartAccess { before_restart });
-    Ok((page, remaining, position))
 }
 
 #[cfg(test)]
@@ -803,8 +738,6 @@ fn exchange_display(
             preceding_follow_up: None,
             following_follow_up_at_ms: None,
             cutoff,
-            restart_access: Vec::new(),
-            has_restart_access: false,
         });
     }
     let introductions = page(events, limit, |(_, position)| *position);
@@ -851,8 +784,6 @@ fn exchange_display(
         preceding_follow_up,
         following_follow_up_at_ms,
         cutoff,
-        restart_access: Vec::new(),
-        has_restart_access: false,
     })
 }
 

@@ -28,6 +28,7 @@ fn authored_opening_and_confirmed_steering_keep_their_original_positions() -> Re
         state: ExchangeState::Running,
         prompt_id: Some("initial".into()),
         approval_mode: None,
+        access_label: None,
         input: super::super::exchange::OpeningInput::UserText,
     };
     let opening_id =

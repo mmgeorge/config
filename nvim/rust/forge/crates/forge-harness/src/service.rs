@@ -1609,7 +1609,16 @@ impl SessionController {
     }
 
     /// Build one independently serialized controller from a durable broker session.
-    async fn new(mut broker: HarnessBroker) -> Result<Arc<Self>> {
+    async fn new(broker: HarnessBroker) -> Result<Arc<Self>> {
+        let check_runs = crate::checks::owner::CheckOwnerRuns::new(broker.checks());
+        Self::with_check_runs(broker, check_runs).await
+    }
+
+    /// Start the exchange owner with its check collection state.
+    async fn with_check_runs(
+        mut broker: HarnessBroker,
+        check_runs: crate::checks::owner::CheckOwnerRuns,
+    ) -> Result<Arc<Self>> {
         let observer = broker.observer();
         let session_id = observer.session_id().to_owned();
         // The inherited model settings are checked against the catalog after the open, in
@@ -1726,6 +1735,7 @@ impl SessionController {
                 checks: controller.checks.clone(),
                 goal_max_turns: controller.goal_max_turns,
             },
+            check_runs,
         ));
         *controller
             .exchange_task

@@ -31,6 +31,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         ordinal: 1,
         prompt: "Clarify the workspace".into(),
         opening: crate::exchange::ExchangeOpening::user_text("Clarify the workspace".into()),
+        opening_access_label: None,
         approval_mode: None,
         phase: crate::exchange::ExchangePhase::Running,
         checkpoint_before: None,

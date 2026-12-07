@@ -2565,6 +2565,7 @@ pub(crate) mod test {
             ordinal: 1,
             prompt: "work".into(),
             opening: crate::exchange::ExchangeOpening::user_text("work".into()),
+            opening_access_label: None,
             approval_mode: None,
             phase: crate::exchange::ExchangePhase::Running,
             checkpoint_before: None,

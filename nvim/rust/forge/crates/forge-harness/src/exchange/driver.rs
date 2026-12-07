@@ -316,6 +316,7 @@ impl ExchangeDriver {
         trace: Arc<TraceStore>,
         session_id: String,
         services: OwnerServices,
+        check_runs: crate::checks::owner::CheckOwnerRuns,
     ) {
         let env = DriverEnv {
             broker,
@@ -350,7 +351,7 @@ impl ExchangeDriver {
         self.commands
             .bind_publications(services.publications.clone());
         let (check_sender, check_events) = crate::checks::owner::CheckOwnerSender::channel();
-        let mut state = DriverState::new(services, check_events);
+        let mut state = DriverState::new(services, check_events, check_runs);
         if let Err(error) = state
             .check_runs
             .recover_retired_inputs(&services.check_inbox)

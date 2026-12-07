@@ -161,18 +161,22 @@ impl ActiveCommand {
     /// Await one fact without blocking the driver's provider event or command intake.
     pub(super) async fn next(
         &mut self,
-        foreground: TurnStatus,
+        foreground: &TurnStatus,
+        collection: &TurnStatus,
         delivery: super::task_command::TaskDeliveryGate,
     ) -> CommandEvent {
         match self {
             Self::Agent(run) => CommandEvent::Agent(run.next().await),
-            Self::Rollback(run) => CommandEvent::Rollback(run.next(foreground.clone()).await),
-            Self::Task(run) => CommandEvent::Task(run.next(foreground.clone(), delivery).await),
+            Self::Rollback(run) => CommandEvent::Rollback(run.next(collection.clone()).await),
+            Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), delivery).await),
             Self::Input(run) => CommandEvent::Input(run.next().await),
             Self::Configuration(_) => CommandEvent::Configuration,
             Self::NativeCommand(run) => match run.handoff_input.as_mut() {
                 Some(input) => CommandEvent::Input(input.next().await),
-                None => CommandEvent::NativeCommand(run.next(foreground).await),
+                None => {
+                    let status = if run.preserves_checks() { foreground } else { collection };
+                    CommandEvent::NativeCommand(run.next(status.clone()).await)
+                }
             },
         }
     }

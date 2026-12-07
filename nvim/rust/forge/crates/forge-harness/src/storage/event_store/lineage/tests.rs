@@ -151,7 +151,7 @@ fn retraction_hides_the_opening_until_an_earlier_fork_cutoff() -> Result<()> {
     assert_eq!(
         cursor,
         Some(Cursor::WithinExchange { opening_event_id: latest,
-            position: super::super::transcript::ExchangeCursor::Activity { before: None, before_restart: None },
+            position: super::super::transcript::ExchangeCursor { before: None },
         }),
     );
     let retracted = transaction.query_row(

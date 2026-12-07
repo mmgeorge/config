@@ -129,7 +129,14 @@ impl ExchangeDriver {
         }
         match wake {
             DriverWake::Command(wake) => {
-                self.command_wake(env, state, step, foreground_status, closed, wake)
+                let turn_status;
+                let status = if matches!(&wake, CommandEvent::NativeCommand(_)) {
+                    turn_status = self.turn_status(state);
+                    &turn_status
+                } else {
+                    foreground_status
+                };
+                self.command_wake(env, state, step, status, closed, wake)
                     .await
             }
             DriverWake::Dispatched(wake) => {
@@ -414,7 +421,7 @@ impl ExchangeDriver {
                 } => DriverWake::Shutdown(event),
                 prepared = async {
                     match command.as_mut() {
-                        Some(command) => command.next(foreground_status.clone(), task_delivery).await,
+                        Some(command) => command.next(&input_status, &foreground_status, task_delivery).await,
                         None => std::future::pending().await,
                     }
                 } => DriverWake::Command(prepared),
@@ -489,7 +496,7 @@ impl ExchangeDriver {
                     .as_mut()
                     .and_then(|command| {
                         command
-                            .next(event_status.clone(), task_delivery)
+                            .next(&input_status, &event_status, task_delivery)
                             .now_or_never()
                     })
                     .map(DriverWake::Command);

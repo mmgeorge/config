@@ -110,6 +110,7 @@ mod tests {
                 state: ExchangeState::Running,
                 prompt_id: None,
                 approval_mode: None,
+                access_label: None,
                 input: OpeningInput::UserText,
             },
             Some(OpeningText::Dispatched("Inspect the saved work")),

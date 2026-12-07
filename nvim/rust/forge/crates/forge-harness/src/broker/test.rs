@@ -1244,6 +1244,7 @@ pub(super) fn completed_interaction(
     node_list: Vec<ExchangeNode>,
 ) -> Exchange {
     let mut exchange = Exchange {
+        opening_access_label: None,
         approval_mode: None,
         finalization_error: None,
         collection: None,

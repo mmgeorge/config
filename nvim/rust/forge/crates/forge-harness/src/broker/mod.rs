@@ -11385,6 +11385,7 @@ impl HarnessBroker {
                 ordinal: self.store.next_exchange_ordinal(&self.session.id)?,
                 prompt: text.to_owned(),
                 opening: crate::exchange::ExchangeOpening::user_text(text.to_owned()),
+                opening_access_label: None,
                 approval_mode: Some(self.session.approval_mode),
                 phase: crate::exchange::ExchangePhase::Running,
                 checkpoint_before: None,
@@ -12729,10 +12730,7 @@ impl HarnessBroker {
                 .input
                 .with_attachments(self.submitted_attachments.clone());
         }
-        if self.question_discussion {
-            request.access.write_access = crate::session::WriteScope::Off;
-            request.access.writable_directory.clear();
-        }
+        request.access = self.foreground_access(request.access);
         request.control_context = Some(self.control_turn_context(request.mode)?);
         if let Some(authoring) = request
             .control_context
@@ -12764,6 +12762,15 @@ impl HarnessBroker {
             request.service_tier = selection.service_tier.unwrap_or_default();
         }
         Ok(request)
+    }
+
+    /// Apply the write restriction of question discussions to the foreground's selected access.
+    fn foreground_access(&self, mut access: crate::session::AccessPolicy) -> crate::session::AccessPolicy {
+        if self.question_discussion {
+            access.write_access = crate::session::WriteScope::Off;
+            access.writable_directory.clear();
+        }
+        access
     }
 
     fn event(&self, name: &str, payload: Value) -> Result<SessionEvent> {

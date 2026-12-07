@@ -819,6 +819,9 @@ pub struct Exchange {
     pub session_id: String,
     pub ordinal: u64,
     pub prompt: String,
+    /// Access captured when the opening prompt is admitted, before a native start is visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_access_label: Option<String>,
     #[serde(default)]
     /// Approval selection captured when this exchange starts.
     pub approval_mode: Option<crate::session::ApprovalMode>,
@@ -907,6 +910,7 @@ impl Exchange {
             ordinal,
             prompt,
             opening,
+            opening_access_label: None,
             approval_mode: None,
             phase,
             finalization_error: None,
@@ -996,6 +1000,8 @@ struct ExchangeRecord {
     pub session_id: String,
     pub ordinal: u64,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_access_label: Option<String>,
     #[serde(default)]
     /// Approval selection captured when this exchange starts.
     pub approval_mode: Option<crate::session::ApprovalMode>,
@@ -1570,6 +1576,7 @@ impl Exchange {
             ordinal,
             prompt: delegation.task.clone(),
             opening: crate::exchange::ExchangeOpening::user_text(delegation.task.clone()),
+            opening_access_label: None,
             approval_mode: None,
             phase: crate::exchange::ExchangePhase::Queued,
             finalization_error: None,
@@ -1632,6 +1639,7 @@ impl Exchange {
             ordinal,
             prompt: String::new(),
             opening: crate::exchange::ExchangeOpening::NativeAgent,
+            opening_access_label: None,
             approval_mode: None,
             phase: crate::exchange::ExchangePhase::Running,
             finalization_error: None,
@@ -4739,6 +4747,7 @@ mod test {
             ordinal: 1,
             prompt: "inspect the repository".into(),
             opening: crate::exchange::ExchangeOpening::user_text("inspect the repository".into()),
+            opening_access_label: None,
             approval_mode: None,
             phase: crate::exchange::ExchangePhase::Running,
             checkpoint_before: None,

@@ -3008,11 +3008,14 @@ impl<'profile> TimelineRenderer<'profile> {
             } else {
                 let text = content.label();
                 if !text.is_empty() {
+                    let access_label = turns.first().and_then(|turn| turn.access_label()).or_else(|| {
+                        section.is_first().then_some(interaction.opening_access_label.as_deref()).flatten()
+                    });
                     let mut prompt = TranscriptRenderer::new(self.content_width())?
                         .prompt_with_access(
                             BlockId(prompt_id),
                             &text,
-                            turns.first().and_then(|turn| turn.access_label()),
+                            access_label,
                         )?;
                     prompt.metadata.prompt_input_id = section.input_id().map(str::to_owned);
                     self.prompt.push(prompt.id.clone());
@@ -3041,16 +3044,6 @@ impl<'profile> TimelineRenderer<'profile> {
                 self.prompt.push(BlockId(request.id().to_owned()));
             } else {
                 self.task_notice(&format!("{id}:origin"), reason, &interaction.prompt)?;
-            }
-        }
-        for attempts in turns.windows(2) {
-            let [previous, restarted] = attempts else {
-                unreachable!()
-            };
-            if let Some(label) = restarted.restarted_access_after(previous) {
-                let block = TranscriptRenderer::new(self.content_width())?
-                    .restarted_turn(TranscriptRenderer::restarted_turn_id(&id, restarted.id()), label)?;
-                self.push(block)?;
             }
         }
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading

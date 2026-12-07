@@ -257,21 +257,24 @@ pub(super) fn resolve_native(
     ).optional()?)
 }
 
-/// Read the access label from the first native start visible at an exchange cutoff.
+/// Read the first native turn's access, using the opening's admission scope before it starts.
 pub(super) fn opening_access(
     connection: &Connection,
     session_id: &str,
     exchange_id: &str,
     cutoff: i64,
+    opening_details: Option<&str>,
 ) -> Result<Option<String>> {
     Ok(connection.query_row(
-        "SELECT json_extract(details, '$.access_label') FROM session_event
-         WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
-           AND kind = 'turn_timing' AND json_extract(details, '$.native_started_at_ms') IS NOT NULL
-         ORDER BY event_id LIMIT 1",
-        params![session_id, exchange_id, cutoff],
-        |row| row.get::<_, Option<String>>(0),
-    ).optional()?.flatten())
+        "SELECT COALESCE((
+            SELECT json_extract(details, '$.access_label') FROM session_event
+            WHERE session_id = ?1 AND exchange_id = ?2 AND event_id <= ?3
+              AND kind = 'turn_timing' AND json_extract(details, '$.native_started_at_ms') IS NOT NULL
+            ORDER BY event_id LIMIT 1
+         ), json_extract(?4, '$.access_label'))",
+        params![session_id, exchange_id, cutoff, opening_details],
+        |row| row.get(0),
+    )?)
 }
 
 /// Derive the current live renderer's turn key from acknowledged starts in this exchange.

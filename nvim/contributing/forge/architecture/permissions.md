@@ -16,7 +16,7 @@ Filesystem planning adds an invocation-only `effective_write_roots` restriction 
 
 `PermissionChange` resolves the permission commands through the task transition coordinator. `/yolo` selects full reads and writes, Allow, and sandbox off together, and repeating it switches back to Ask and re-enables the sandbox where the provider supports it.
 
-A write-only change commits through the session owner. Before interrupting an active root turn, its tool tracker closes admission to new permission callbacks and waits for pending decisions and admitted tools to settle. A callback without a tool identity can settle at the turn boundary. Retained directory policies intersect the committed root limit with their original invocation limits, so surviving children and helpers evaluate new requests under the current scope. Existing approvals retain their original authority.
+A write-only change commits through the session owner. Before interrupting an active root turn, its tool tracker closes admission to new permission callbacks and waits for pending decisions and admitted tools to settle. A callback without a tool identity can settle at the turn boundary. Independent check workers continue through the change and replacement turn. Retained directory policies intersect the committed root limit with their original invocation limits, so surviving children and helpers evaluate new requests under the current scope. Existing approvals retain their original authority.
 
 `/tui` and the Permissions picker enqueue the same local configuration command.
 The session owner toggles the setting in its session layer and publishes the result

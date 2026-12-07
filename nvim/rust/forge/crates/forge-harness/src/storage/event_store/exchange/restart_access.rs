@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
     exchange::Exchange,
@@ -9,18 +9,12 @@ use crate::{
 };
 
 use super::super::turn::TurnOwner;
-use super::ExchangeOwner;
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(in crate::storage::event_store) struct RestartAccess {
-    pub(in crate::storage::event_store) start_event_id: i64,
-    pub(in crate::storage::event_store) presentation_turn_id: String,
-    pub(in crate::storage::event_store) label: String,
-}
-
-pub(in crate::storage::event_store) struct RestartAccessPage {
-    pub(in crate::storage::event_store) entries: Vec<RestartAccess>,
-    pub(in crate::storage::event_store) has_older: bool,
+#[derive(Serialize)]
+struct RestartAccess {
+    start_event_id: i64,
+    presentation_turn_id: String,
+    label: String,
 }
 
 impl SqliteStore {
@@ -92,37 +86,4 @@ impl SqliteStore {
         )?;
         Ok(())
     }
-}
-
-/// Seek only visible changed policies through the fork cutoff, newest first.
-pub(in crate::storage::event_store) fn page(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    cutoff: i64,
-    before_start: Option<i64>,
-    limit: usize,
-) -> Result<RestartAccessPage> {
-    let through = cutoff.min(before_start.map_or(i64::MAX, |before| before.saturating_sub(1)));
-    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let mut statement = connection.prepare_cached(
-        "SELECT details FROM session_event WHERE exchange_id = ?1 AND session_id = ?2
-           AND kind = 'turn_restart_access' AND CAST(json_extract(details, '$.start_event_id') AS INTEGER) <= ?3
-         ORDER BY CAST(json_extract(details, '$.start_event_id') AS INTEGER) DESC LIMIT ?4",
-    )?;
-    let mut rows = statement.query(params![owner.exchange_id, owner.session_id, through, fetch])?;
-    let mut entries = Vec::new();
-    while let Some(row) = rows.next()? {
-        if entries.len() == limit {
-            return Ok(RestartAccessPage {
-                entries,
-                has_older: true,
-            });
-        }
-        let details: String = row.get(0)?;
-        entries.push(serde_json::from_str(&details)?);
-    }
-    Ok(RestartAccessPage {
-        entries,
-        has_older: false,
-    })
 }

@@ -137,6 +137,7 @@ impl DriverState {
     pub(super) fn new(
         services: &super::super::services::OwnerServices,
         check_events: tokio::sync::mpsc::Receiver<crate::checks::owner::CheckOwnerEvent>,
+        check_runs: crate::checks::owner::CheckOwnerRuns,
     ) -> Self {
         let (tool_check_sink, tool_check_updates) = crate::broker::publication::channel();
         Self {
@@ -158,7 +159,7 @@ impl DriverState {
             pending_wake: None,
             question_changes: services.questions.changed.subscribe(),
             check_events,
-            check_runs: crate::checks::owner::CheckOwnerRuns::new(services.checks.clone()),
+            check_runs,
             check_scope: None,
             pending_check_tools: VecDeque::new(),
             tool_check_sink,

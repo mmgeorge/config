@@ -37,6 +37,8 @@ pub(super) struct Opening {
     pub(super) state: ExchangeState,
     pub(super) prompt_id: Option<String>,
     pub(super) approval_mode: Option<ApprovalMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) access_label: Option<String>,
     pub(super) input: OpeningInput,
 }
 
@@ -150,6 +152,7 @@ impl ExchangeOwner<'_> {
                 state,
                 prompt_id: None,
                 approval_mode: None,
+                access_label: None,
                 input: OpeningInput::UserText,
             },
             None,

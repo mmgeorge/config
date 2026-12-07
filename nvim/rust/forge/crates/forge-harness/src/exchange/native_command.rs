@@ -94,9 +94,9 @@ impl NativeCommandRun {
         self.transition.is_some()
     }
 
-    /// Keep independently owned check processes running during a write-only transition.
+    /// Keep independently owned check processes running through a provider turn restart.
     pub(super) fn preserves_checks(&self) -> bool {
-        self.write_scope_change
+        self.write_scope_change || matches!(self.work, NativeWork::SteeringInterrupt { .. })
     }
     /// Preserve an already-yielded collection result when its owner cannot certify storage.
     pub(super) fn retain_transition_event(&mut self, event: TransitionEvent) {

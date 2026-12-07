@@ -248,7 +248,7 @@ impl<'profile> TranscriptRenderer<'profile> {
         self.prompt_with_access(id, source, None)
     }
 
-    /// Render the dispatch policy without changing the prompt's navigation marker.
+    /// Style the prompt by its dispatch policy while keeping its navigation marker.
     pub(crate) fn prompt_with_access(
         &self,
         id: BlockId,
@@ -256,25 +256,6 @@ impl<'profile> TranscriptRenderer<'profile> {
         access_label: Option<&str>,
     ) -> Result<BufferBlock> {
         self.input_row(id, source, "ForgeHarnessPrompt", access_label)
-    }
-
-    /// Show the policy of a restarted attempt beside the original prompt.
-    pub(crate) fn restarted_turn(&self, id: BlockId, access_label: &str) -> Result<BufferBlock> {
-        let mut block = self.input_row(
-            id,
-            "Turn restarted",
-            "ForgeHarnessCommentary",
-            Some(access_label),
-        )?;
-        block
-            .metadata
-            .marker_highlight
-            .get_or_insert_with(|| "ForgeHarnessPrompt".into());
-        Ok(block)
-    }
-
-    pub(crate) fn restarted_turn_id(section_id: &str, turn_id: &str) -> BlockId {
-        BlockId(format!("{section_id}:restart:{turn_id}"))
     }
 
     /// Render user input that reached the provider without a report that the model read it.
@@ -294,10 +275,7 @@ impl<'profile> TranscriptRenderer<'profile> {
         access_label: Option<&str>,
     ) -> Result<BufferBlock> {
         // The concealed marker moves into the sign column, which indents every display row.
-        let line = access_label.map_or_else(
-            || format!("● {source}"),
-            |label| format!("● ({label}) {source}"),
-        );
+        let line = format!("● {source}");
         let mut block = self.literal(id, &line, 0)?;
         let highlight = if matches!(access_label, Some("r" | "rx")) {
             block.metadata.marker_highlight = Some("ForgeHarnessReadOnlyPrompt".into());
@@ -931,11 +909,7 @@ mod tests {
                 "Inspect the sources",
                 label,
             )?;
-            let expected = label.map_or_else(
-                || "● Inspect the sources".into(),
-                |label| format!("● ({label}) Inspect the sources"),
-            );
-            assert_eq!(block.text.row(0), Some(expected.as_str()));
+            assert_eq!(block.text.row(0), Some("● Inspect the sources"));
             assert_eq!(
                 block.metadata.layout.unwrap().marker.unwrap().capture,
                 "ForgeHarnessPrompt"

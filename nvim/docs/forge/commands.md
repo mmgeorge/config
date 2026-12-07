@@ -616,9 +616,10 @@ leaves it waiting.
 
 An idle write toggle updates the session immediately on its existing provider connection.
 During a response, Forge lets admitted tool work settle, then resumes the same request
-on that connection under the new scope. Stop can supersede that resumption.
-The composer marker turns green when writes are off. Each recorded prompt keeps the
-access label from its original turn. Read-only prompts are green and writable prompts are salmon.
+on that connection under the new scope while independent checks keep running.
+Stop can supersede that resumption.
+The composer marker turns green when writes are off. The timeline uses the original
+turn's access to color each prompt. Read-only prompts are green and writable prompts are salmon.
 
 `/tui` also takes effect during a turn. The same toggle appears under Permissions
 in `/config`. The permission bar shows `t` while it is enabled. Forge refuses

@@ -453,6 +453,27 @@ pub(crate) mod test_support {
         runner.retain_result_source(&receipt);
         Ok(())
     }
+
+    /// Construct check ownership with an independent worker whose collection the fixture controls.
+    pub(crate) fn held_worker(
+        runner: Arc<CheckSupervisor>,
+    ) -> (CheckOwnerRuns, tokio::sync::oneshot::Sender<()>) {
+        let scope = InvocationScope::new(
+            crate::provider::ThreadOwner::root(&runner.session_id),
+            "check-exchange",
+        );
+        let mut owner = CheckOwnerRuns::new(runner);
+        let (complete, held) = tokio::sync::oneshot::channel();
+        owner.workers.spawn(async move {
+            let _ = held.await;
+            CheckOwnerCompletion {
+                scope,
+                run_id: "independent-check".into(),
+                outcome: Ok(()),
+            }
+        });
+        (owner, complete)
+    }
 }
 
 impl CheckOwnerRuns {
