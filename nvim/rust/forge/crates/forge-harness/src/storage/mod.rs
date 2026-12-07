@@ -172,6 +172,8 @@ pub(crate) struct ListedSession {
     /// Saved conversation metadata.
     #[serde(flatten)]
     pub(crate) session: HarnessSession,
+    /// When the latest exchange closed, or when the session was created.
+    pub(crate) last_activity_at_ms: i64,
     /// Number of plan artifacts available in the session's artifact list.
     pub(crate) artifact_count: i64,
     /// Whether the session has an exchange, inherited history, or a pending prompt.
@@ -1420,16 +1422,21 @@ impl SqliteStore {
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM exchange_record WHERE session_id = ?1 AND agent_id = ?2)
                 OR EXISTS(SELECT 1 FROM fork_history_record WHERE session_id = ?1)
                 THEN 1 ELSE EXISTS(SELECT 1 FROM input_session WHERE session_id = ?1
-                    AND json_array_length(payload, '$.messages') > 0) END",
+                    AND json_array_length(payload, '$.messages') > 0) END,
+                (SELECT json_extract(payload, '$.completed_at_ms') FROM exchange_record
+                 WHERE session_id = ?1 AND agent_id = ?2
+                   AND json_extract(payload, '$.completed_at_ms') IS NOT NULL
+                 ORDER BY ordinal DESC LIMIT 1)",
         )?;
         sessions
             .into_iter()
             .map(|session| {
-                let has_conversation = conversation_query
-                    .query_row(params![session.id, session.primary_agent_id], |row| {
-                        row.get(0)
+                let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
+                    conversation_query.query_row(params![session.id, session.primary_agent_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
                     })?;
                 Ok(ListedSession {
+                    last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(session.created_at_ms),
                     artifact_count: counts.get(&session.id).copied().unwrap_or(0),
                     has_conversation,
                     pinned: pins.contains(&session.id),
@@ -2580,20 +2587,27 @@ pub(crate) mod test {
     }
 
     #[test]
-    fn user_session_list_reports_exchanges_and_pending_prompts() -> Result<()> {
+    fn user_session_list_reports_conversation_and_last_activity() -> Result<()> {
         let root = tempfile::tempdir()?;
         for mut store in [
             database::legacy_fixture::open(root.path())?,
             SqliteStore::open_event_history(root.path())?,
         ] {
             for id in ["empty", "session", "queued", "drained", "inherited"] {
-                store.save_session(&session(id, "D:/work"))?;
+                let mut session = session(id, "D:/work");
+                session.created_at_ms = 1;
+                session.updated_at_ms = 100;
+                store.save_session(&session)?;
             }
             if store.uses_event_history() {
                 store.connection.execute_batch(
-                    "INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'session', 'running');
+                    "INSERT INTO exchange (id, session_id, state) VALUES
+                        ('closed', 'session', 'complete'), ('exchange', 'session', 'running');
+                     INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms) VALUES
+                        ('session', 'closed', 'exchange_opened', 10),
+                        ('session', 'closed', 'exchange_closed', 50);
                      INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-                        VALUES ('session', 'exchange', 'exchange_opened', 1);
+                        VALUES ('session', 'exchange', 'exchange_opened', 60);
                      UPDATE session SET parent_id = 'session', fork_event_id = last_insert_rowid()
                         WHERE id = 'inherited';
                      INSERT INTO prompt (id, session_id, body_stream_id, state) VALUES
@@ -2601,7 +2615,12 @@ pub(crate) mod test {
                         ('removed', 'drained', 'removed-body', 'removed');",
                 )?;
             } else {
-                let exchange = running_exchange("exchange");
+                let mut closed = running_exchange("closed");
+                closed.finish(crate::exchange::ExchangeOutcome::Complete, 50)?;
+                store.save_exchange(&closed)?;
+                let mut exchange = running_exchange("exchange");
+                exchange.ordinal = 2;
+                exchange.created_at_ms = 60;
                 store.save_exchange(&exchange)?;
                 let entry = crate::timeline::TimelineEntry::Exchange {
                     id: exchange.id.clone(),
@@ -2625,19 +2644,19 @@ pub(crate) mod test {
                     ],
                 )?;
             }
-            let has_conversation: std::collections::BTreeMap<_, _> = store
+            let listed: std::collections::BTreeMap<_, _> = store
                 .list_user_session(Some("D:/work"))?
                 .into_iter()
-                .map(|entry| (entry.session.id, entry.has_conversation))
+                .map(|entry| (entry.session.id, (entry.has_conversation, entry.last_activity_at_ms)))
                 .collect();
             assert_eq!(
-                has_conversation,
+                listed,
                 std::collections::BTreeMap::from([
-                    ("drained".to_owned(), false),
-                    ("empty".to_owned(), false),
-                    ("inherited".to_owned(), true),
-                    ("queued".to_owned(), true),
-                    ("session".to_owned(), true),
+                    ("drained".to_owned(), (false, 1)),
+                    ("empty".to_owned(), (false, 1)),
+                    ("inherited".to_owned(), (true, 1)),
+                    ("queued".to_owned(), (true, 1)),
+                    ("session".to_owned(), (true, 50)),
                 ])
             );
         }

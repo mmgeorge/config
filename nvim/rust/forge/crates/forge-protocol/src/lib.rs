@@ -14,8 +14,8 @@ pub mod outbound;
 pub mod snapshot;
 pub mod transfer;
 
-/// Wire version 66 includes the session provider context query.
-pub const WIRE_VERSION: u32 = 66;
+/// Wire version 67 includes stopping a single Harness session.
+pub const WIRE_VERSION: u32 = 67;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

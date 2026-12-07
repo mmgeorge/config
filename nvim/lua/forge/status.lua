@@ -21,6 +21,7 @@ local host_unavailable_message = "Forge host stopped or restarted; refresh or re
 ---@field filetype? string
 ---@field name? string
 ---@field bind? boolean
+---@field initial_position? boolean Start at the first change heading when opening a new tab.
 ---@field filename? string
 ---@field comparison? {reference: string, worktree: boolean, path?: string}
 ---@field handler? table<string, function>
@@ -1098,9 +1099,10 @@ end
 ---Mount Status in the requested window, releasing any previous buffer pin.
 ---@param state ForgeNativeStatus
 ---@param window integer
+---@param initial_position? boolean Start at the first change heading when opening a new view.
 ---@return integer? window
 ---@return string? failure
-function M.show(state, window)
+function M.show(state, window, initial_position)
   if not state.active or not vim.api.nvim_buf_is_valid(state.replica.buffer) then
     return nil, "Status document is closed"
   end
@@ -1113,6 +1115,19 @@ function M.show(state, window)
     if previous_height < 2 then vim.api.nvim_win_set_height(window, 2) end
     vim.wo[window].winfixbuf = false
     vim.api.nvim_win_set_buf(window, state.replica.buffer)
+    local replica = state.replica
+    if initial_position and replica.inventory.view.kind == "status" then
+      local row = 1
+      for _, section in ipairs(replica.inventory.section) do
+        if section.kind == "unstaged" or section.kind == "staged" then
+          local heading = replica.fold.record["section:" .. section.kind]
+          local _, start = replica.sequence:position(heading.owner)
+          row = require("forge.buffer").physical_row(replica, start + heading.fold.start.row) + 1
+          break
+        end
+      end
+      vim.api.nvim_win_set_cursor(window, { row, 0 })
+    end
   end, debug.traceback)
   if not ok then
     if vim.api.nvim_win_is_valid(window) then
@@ -1384,7 +1399,7 @@ function M.open(options)
     local post_apply_started = vim.uv.hrtime()
     if options.bind ~= false and vim.api.nvim_win_is_valid(opening_window)
       and vim.api.nvim_win_get_buf(opening_window) == opening_buffer then
-      local mounted, bind_failure = M.show(state, opening_window)
+      local mounted, bind_failure = M.show(state, opening_window, options.initial_position)
       if not mounted then fail_open(bind_failure or "Status window could not be opened") return end
     end
     require("forge.startup_log").write("status.window.bound", { document = document, elapsed_us = math.floor((vim.uv.hrtime() - post_apply_started) / 1000) })

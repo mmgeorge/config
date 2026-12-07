@@ -748,6 +748,8 @@ Accepts optional `scope` (`"repo"` by default or `"all"`) and optional `workspac
 
 Each list row also carries `artifact_count`, the number of available plan artifacts,
 and `pinned`, the saved pin membership for that session.
+`last_activity_at_ms` is the Unix timestamp in milliseconds of the latest
+exchange closure, or of session creation if no exchange has closed.
 
 ## `session.pin.set`
 

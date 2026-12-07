@@ -2324,7 +2324,7 @@ function M.open_spawn_picker(profile, access)
 end
 
 function M.open_session_picker()
-  require("forge.views.harness.session_picker").open(picker_host(harness_state()))
+  require("forge.views.harness.session_picker").open(picker_host(harness_state()), { manage_sessions = true })
 end
 
 function M.open_config()

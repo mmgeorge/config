@@ -191,6 +191,9 @@ pub enum RuntimeMethod {
     SessionCompact,
     #[serde(rename = "session.delete")]
     SessionDelete,
+    /// Unload the selected session after collecting its active work.
+    #[serde(rename = "session.stop")]
+    SessionStop,
     #[serde(rename = "session.fork")]
     SessionFork,
     #[serde(rename = "host.shutdown")]

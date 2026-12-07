@@ -4138,6 +4138,9 @@ impl HarnessBroker {
                 Ok(renamed)
             }
             RuntimeMethod::SessionDelete => self.observer.delete_session(params),
+            RuntimeMethod::SessionStop => anyhow::bail!(
+                "session.stop must route through the process-wide session coordinator"
+            ),
             RuntimeMethod::SessionFork => anyhow::bail!(
                 "session.fork must route through the process-wide session coordinator"
             ),

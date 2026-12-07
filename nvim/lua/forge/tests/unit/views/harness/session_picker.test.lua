@@ -143,6 +143,46 @@ T["active_session_offers_fork_or_retry_and_f_targets_the_highlighted_row"] = fun
   eq(request.params.session_id, "saved")
 end
 
+T["stop_targets_only_the_highlighted_host_active_session"] = function()
+  local controller = require("forge.views.harness.controller")
+  local picker = require("forge.views.picker")
+  local session = require("forge.session")
+  local navigation = require("forge.views.harness.session_navigation")
+  local workspace = vim.fn.getcwd()
+  local current = { id = "current", workspace = workspace, active = true }
+  local target = { id = "target", workspace = workspace, active = true }
+  local saved = { id = "saved", workspace = workspace }
+  local stopped = {}
+  stub(navigation, "session_stopped", function(id, epoch) stopped[#stopped + 1] = { id, epoch } end)
+  stub(require("forge.views.harness.session_preview"), "render", function() end)
+  local failure = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local requests = mock_client.respond({
+    ["session.list"] = { current, target, saved },
+    ["session.preview"] = {},
+  }, { unknown = "record", unrecorded = { ["session.preview"] = true } })
+  session.harness.session = current
+  session.harness.transcript_win = vim.api.nvim_get_current_win()
+  controller.open_session_picker()
+  MiniTest.finally(function() pcall(picker.close, true) end)
+  local instance = picker._state_for_test()
+  keymap.invoke("<Down>", { buffer = instance.buf })
+  keymap.invoke("S", { buffer = instance.buf })
+  keymap.invoke("S", { buffer = instance.buf })
+  eq(#requests, 2)
+  eq(requests[2].spec, { method = "session.stop", session_id = "target" })
+  requests[2].callback(nil, "Owner refused")
+  eq(failure:messages(), { "Owner refused" })
+  eq(stopped, {})
+  keymap.invoke("S", { buffer = instance.buf })
+  target.active = false
+  requests[3].callback({ stopped = "target", runtime_epoch = "target-owner" })
+  eq(stopped, { { "target", "target-owner" } })
+  eq(requests[4].spec.method, "session.list")
+  eq(instance.spec.page_list[1].option_list[2].section, "Inactive")
+  keymap.invoke("S", { buffer = instance.buf })
+  eq(#requests, 4)
+end
+
 T["session_picker"] = function()
   local forge = require("forge")
   local controller = require("forge.views.harness.controller")
@@ -219,7 +259,8 @@ T["session_picker"] = function()
   local now = 1700000000
   datetime.now_override = function() return now end
   local entry_list = {
-    { id = "beta", name = "Beta cleanup", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 3600) * 1000, artifact_count = 2 },
+    { id = "beta", name = "Beta cleanup", workspace = workspace, provider = "mock", approval_mode = "ask",
+      created_at_ms = (now - 3 * 3600) * 1000, last_activity_at_ms = (now - 2 * 3600) * 1000, artifact_count = 2 },
     { id = "active", name = "Architecture review", workspace = workspace, provider = "mock", approval_mode = "ask", created_at_ms = (now - 2 * 86400) * 1000, active = true, artifact_count = 0 },
     { id = "gamma", name = "Gamma migration", workspace = workspace, provider = "mock", approval_mode = "ask", active = true },
     { id = "remote", name = "Remote review", workspace = workspace .. "-other", provider = "mock", approval_mode = "ask", pinned = true },
@@ -307,7 +348,8 @@ T["session_picker"] = function()
   eq(active_picker.spec.page_navigation, "tabs")
   eq(vim.tbl_map(function(page) return page.title end, active_picker.spec.page_list), { "Workspace", "All" })
   eq(vim.trim(active_picker.spec.page_list[1].column_headers[1]), "")
-  eq(active_picker.spec.page_list[1].column_headers[2], "Created")
+  eq(active_picker.spec.page_list[1].column_headers[2], "Last Activity")
+  eq(active_picker.spec.page_list[2].column_headers[2], "Last Activity")
   eq(active_picker.spec.page_list[1].column_headers[6], "Artifacts")
   eq(active_picker.spec.page_list[2].column_headers[6], "Artifacts")
   for _, page in ipairs(active_picker.spec.page_list) do
@@ -316,18 +358,19 @@ T["session_picker"] = function()
   eq(vim.tbl_map(function(entry) return entry.columns[6] end, active_picker.spec.page_list[1].option_list),
     { "", "", "2" })
   local frame = require("forge.views.picker.layout").build(active_picker.spec.page_list[1], 1, 100)
-  local created_column, active_column, inactive_column
+  local activity_column, active_column, inactive_column
   for _, line in ipairs(frame.lines) do
-    created_column = created_column or line:find("Created", 1, true)
+    activity_column = activity_column or line:find("Last Activity", 1, true)
     active_column = active_column or line:match("^%s*()Active$")
     inactive_column = inactive_column or line:match("^%s*()Inactive$")
   end
-  assert(created_column and active_column and inactive_column)
-  eq({ active_column, inactive_column }, { created_column, created_column })
+  assert(activity_column and active_column and inactive_column)
+  eq({ active_column, inactive_column }, { activity_column, activity_column })
   assert(buffer.line(active_picker.buf, 1):find("[Workspace]  All", 1, true))
   eq(active_picker.spec.page_list[1].header_right, nil)
   assert(active_picker.spec.page_list[1].option_list[1].label:find("2 days ago", 1, true) == 1)
   assert(active_picker.spec.page_list[1].option_list[3].label:find("2 hours ago", 1, true) == 1)
+  eq(active_picker.spec.page_list[1].option_list[3].columns[2], "2 hours ago")
   eq(vim.tbl_map(function(entry) return { entry.id, entry.section } end, active_picker.spec.page_list[1].option_list), {
     { "active", "Active" }, { "gamma", "Active" }, { "beta", "Inactive" },
   }, { fail_reason = "loaded sessions, including hidden ones, precede saved-only history" })

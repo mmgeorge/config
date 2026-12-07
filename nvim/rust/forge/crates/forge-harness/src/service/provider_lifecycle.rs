@@ -158,6 +158,9 @@ impl SessionController {
             return None;
         }
         let mut startup = self.provider_startup.lock().await;
+        if self.input_stopping.load(Ordering::Acquire) {
+            return None;
+        }
         if let Some(previous) = startup.as_ref() {
             let startup_succeeded = previous.succeeded()
                 && self

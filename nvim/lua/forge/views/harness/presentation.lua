@@ -72,6 +72,7 @@ function M.open(options, callback)
     if options.notice then options.notice(message) end
   end
   local queued, active, retrying = {}, false, false
+  local session_stopped = false
   local flush_diff
   local function fail(message)
     if startup then startup.finish("failed", { error = tostring(message) }) end
@@ -117,6 +118,7 @@ function M.open(options, callback)
     return cleanup_request(params) or params.operation == "open_view" or params.operation == "resize"
   end
   local function valid_request(current)
+    if session_stopped then return false end
     if cleanup_request(current.params) then return true end
     if not alive() or owner.failure then return false end
     if current.epoch ~= owner.epoch and not lifetime_request(current.params) then return false end
@@ -1163,10 +1165,12 @@ function M.open(options, callback)
     return { document = identity, buffer = options.composer_buffer, is_current = alive }
   end
 
+  ---@param close_options? { preserve_buffer?: boolean, session_stopped?: boolean }
   function owner.close(close_options)
     if owner.closed then return true end
     if startup then startup.finish("closed_before_redraw") end
-    local collected = not host_owner_current()
+    session_stopped = close_options and close_options.session_stopped == true or false
+    local collected = session_stopped or not host_owner_current()
       or not vim.api.nvim_buf_is_valid(options.composer_buffer) or not vim.api.nvim_buf_is_valid(options.transcript_buffer)
     owner.closed = true
     owner.settle_selection("Harness presentation closed")
@@ -1189,10 +1193,12 @@ function M.open(options, callback)
     if not collected and not (close_options and close_options.preserve_buffer) then
       vim.api.nvim_buf_delete(options.composer_buffer, { force = true })
     end
-    request({ operation = "close", document = identity }, function(_, failure)
-      -- An owner that replaced this one while the close was in flight never held the document.
-      if failure and host_owner_current() and client.host_is_accepting() then notice(failure) end
-    end)
+    if not session_stopped then
+      request({ operation = "close", document = identity }, function(_, failure)
+        -- An owner that replaced this one while the close was in flight never held the document.
+        if failure and host_owner_current() and client.host_is_accepting() then notice(failure) end
+      end)
+    end
     return true
   end
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })

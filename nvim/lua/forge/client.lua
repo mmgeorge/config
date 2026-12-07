@@ -92,6 +92,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field runtime_initialize_callback ForgeCallback[]
 ---@field snapshot_by_id table<string, table>
 ---@field snapshot table?
+---@field stopped_initial_session_id? string Initial session whose cached startup snapshot was retired.
 ---@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
 ---@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
 
@@ -789,6 +790,17 @@ local function host_dispatch_message(message, timing, replayed)
       message.error
     )
   else
+    if pending.method == "session.stop" and message.result then
+      local stopped_id = message.result.stopped
+      local cached = stopped_id and client.snapshot_by_id[stopped_id]
+      if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then
+        client.snapshot_by_id[stopped_id] = nil
+        if client.snapshot and client.snapshot.session and client.snapshot.session.id == stopped_id then
+          client.snapshot = nil
+          client.stopped_initial_session_id = stopped_id
+        end
+      end
+    end
     if pending.method == "session.prompt.history.record" then
       local snapshot = pending.session_id and client.snapshot_by_id[pending.session_id]
       if snapshot and not snapshot.prompt_recall and (message.result == nil or vim.islist(message.result)) then
@@ -809,6 +821,10 @@ local function host_dispatch_message(message, timing, replayed)
         if not cached or cached.runtime_epoch ~= result_epoch
           or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
           client.snapshot_by_id[result_session_id] = message.result
+        end
+        if pending.method == "session.resume" and client.stopped_initial_session_id == result_session_id then
+          client.snapshot = message.result
+          client.stopped_initial_session_id = nil
         end
       end
     end
@@ -891,7 +907,10 @@ local function session_send_initialize(callback, initialize_options, startup)
     end
     if result and result.storage_notice then vim.notify(result.storage_notice, vim.log.levels.WARN, { title = "Forge storage reset" }) end
     client.runtime_ready = true
-    if mode == "harness" then client.snapshot = result end
+    if mode == "harness" then
+      client.snapshot = result
+      client.stopped_initial_session_id = nil
+    end
     local initialized_session_id = result and result.session and result.session.id
     if initialized_session_id then client.snapshot_by_id[initialized_session_id] = result end
     client[mode .. "_ready"] = true
@@ -1036,6 +1055,7 @@ local function host_spawn(binary, callback, launch_token, lease)
     current.harness_ready = false
     current.runtime_ready = false
     current.snapshot = nil
+    current.stopped_initial_session_id = nil
     current.starting = false
     current.draining = true
     session.harness.ready = false
@@ -1218,12 +1238,13 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
       end)
       return
     end
-    if mode == "harness" and initialize_options then
+    if mode == "harness" then
+      initialize_options = initialize_options or {}
       if initialize_options.new_session_name ~= nil or initialize_options.lease_conflict_action == "new" then
         M.session_create({ name = initialize_options.new_session_name }, callback)
         return
       end
-      local target = initialize_options.session_id
+      local target = initialize_options.session_id or client.stopped_initial_session_id
       if target then
         M.request({ method = "session.resume", session_id = target, params = { session_id = target } }, callback)
         return
@@ -1601,6 +1622,7 @@ function M.host_stop(reason, on_stopped)
   client.harness_ready = false
   client.runtime_ready = false
   client.snapshot = nil
+  client.stopped_initial_session_id = nil
   client.starting = false
   session.harness.ready = false
   local pending_list = client.pending
@@ -1645,6 +1667,7 @@ function M.history_clear(callback)
     if current_cleared then
       local client = host_state()
       client.snapshot, client.snapshot_by_id, client.publication_by_session = nil, {}, {}
+      client.stopped_initial_session_id = nil
       client.live_publication_by_session = {}
       local cleaned, cleanup_error = pcall(function()
         require("forge.views.harness.session_navigation").history_clear()

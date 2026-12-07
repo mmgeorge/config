@@ -24,6 +24,7 @@
       "Get-Acl *": "allow",
       "Get-ChildItem": "allow",
       "Get-ChildItem *": "allow",
+      "Get-CimInstance *": "allow",
       "Get-Command": "allow",
       "Get-Command *": "allow",
       "Get-ComputerInfo": "allow",

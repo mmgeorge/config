@@ -3,6 +3,7 @@ local SessionPicker = {}
 local client = require("forge.client")
 local datetime = require("forge.integrations.datetime")
 local notifications = require("forge.infra.notifications")
+local popup_window = require("forge.infra.popup_window")
 local picker = require("forge.views.picker")
 local session = require("forge.session")
 local session_preview = require("forge.views.harness.session_preview")
@@ -10,10 +11,13 @@ local perf = require("forge.infra.perf")
 local session_navigation = require("forge.views.harness.session_navigation")
 
 local active = nil
+---@type table<string, boolean>
+local stopping = {}
 
 ---@class ForgeHarnessSessionPickerOptions
 ---@field leased_id? string Session known to be controlled by another editor.
 ---@field native_fork? boolean Whether startup reported native fork support.
+---@field manage_sessions? boolean Whether the calling view allows stopping host sessions.
 ---@field include? fun(entry: table): boolean
 ---@field disabled_reason? fun(entry: table): string?
 ---@field on_select? fun(entry: table, selection: ForgeHarnessSessionSelection)
@@ -43,7 +47,8 @@ local function option(entry, scope, preview_only_reason)
   if preview_only_reason then label = label .. " (preview only)" end
   local mode = entry.approval_mode or "ask"
   local artifact_count = entry.artifact_count or 0
-  local columns = { entry.pinned and "" or "", datetime.relative_ms(entry.created_at_ms), label, entry.provider or "", mode,
+  local last_activity = datetime.relative_ms(entry.last_activity_at_ms or entry.created_at_ms)
+  local columns = { entry.pinned and "" or "", last_activity, label, entry.provider or "", mode,
     artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
   return {
@@ -51,7 +56,7 @@ local function option(entry, scope, preview_only_reason)
     section = entry.active and "Active" or "Inactive",
     pinned = entry.pinned,
     disabled_reason = preview_only_reason,
-    label = ("%-24s  %s"):format(datetime.relative_ms(entry.created_at_ms), label),
+    label = ("%-24s  %s"):format(last_activity, label),
     columns = columns,
     search_text = name,
     value = entry,
@@ -99,11 +104,17 @@ local function request_preview(instance, entry, visible_height)
 end
 
 ---@param instance table
-local function dismiss(instance)
+---@param preserve_focus? boolean
+local function dismiss(instance, preserve_focus)
   if active ~= instance then return end
+  local host_window = instance.host.transcript_win
+  local background = preserve_focus and host_window and vim.api.nvim_win_is_valid(host_window)
+    and vim.api.nvim_win_get_tabpage(host_window) ~= vim.api.nvim_get_current_tabpage()
+  local origin = background and popup_window.capture_origin() or nil
+  active = nil
   picker.close(false)
   session_preview.close()
-  active = nil
+  if origin then popup_window.restore_origin(origin) end
 end
 
 ---@param instance table
@@ -138,6 +149,28 @@ end
 
 local build_spec
 local load_session_list
+
+---@param instance table
+---@param entry? table
+local function stop_session(instance, entry)
+  if active ~= instance or not entry or entry.active ~= true or stopping[entry.id] then return end
+  local session_id = entry.id
+  local host_generation = client.host_get_generation()
+  stopping[session_id] = true
+  client.request({ method = "session.stop", session_id = session_id }, function(result, failure)
+    stopping[session_id] = nil
+    if host_generation ~= client.host_get_generation() then return end
+    if failure or not result or result.stopped ~= session_id then
+      notifications.error(failure or "Invalid session stop response", "ForgeSessions")
+      return
+    end
+    session_navigation.session_stopped(session_id, result.runtime_epoch, function(state)
+      local current = active
+      if current and current.owner_state == state then dismiss(current, true) end
+    end)
+    if active and active.manage_sessions and picker.is_open("sessions") then load_session_list(active, true) end
+  end)
+end
 
 ---@param instance table
 ---@param context ForgePickerSelectionContext
@@ -190,7 +223,7 @@ local function fork_session(instance, entry, selection)
 end
 
 local function entry_selectable(instance, entry)
-  if not entry then return false end
+  if not entry or stopping[entry.id] then return false end
   local reason = instance.disabled_reason(entry)
   if reason then notifications.warn(reason, "ForgeSessions") end
   return reason == nil
@@ -294,6 +327,13 @@ build_spec = function(instance)
         picker.update(build_spec(instance))
       end },
   }
+  if instance.manage_sessions then
+    row_action_list[#row_action_list + 1] = {
+      id = "stop", key = "S", label = "stop", show_hint = "after_help",
+      desc = "Stop selected active session",
+      callback = function(context) stop_session(instance, context.option and context.option.value) end,
+    }
+  end
   for _, scope in ipairs({ "repo", "all" }) do
     local option_list = {}
     local entry_list = instance.entry_list_by_scope[scope] or {}
@@ -313,7 +353,7 @@ build_spec = function(instance)
     for index, candidate in ipairs(option_list) do
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
-    local column_headers = { " ", "Created", "Session", "Harness", "Mode", "Artifacts" }
+    local column_headers = { " ", "Last Activity", "Session", "Harness", "Mode", "Artifacts" }
     if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
@@ -364,6 +404,12 @@ build_spec = function(instance)
       select_session(instance, result.option.value, "current")
       return false
     end,
+    on_dispose = function()
+      if instance.deferred_list_update then
+        vim.api.nvim_del_autocmd(instance.deferred_list_update)
+        instance.deferred_list_update = nil
+      end
+    end,
     on_close = function()
       local cancelled = active == instance
       if cancelled then active = nil end
@@ -374,11 +420,14 @@ build_spec = function(instance)
 end
 
 ---@param instance table
-load_session_list = function(instance)
+---@param refresh_only? boolean Keep the current picker open and leave background focus alone.
+load_session_list = function(instance, refresh_only)
   instance.list_generation = instance.list_generation + 1
   local generation = instance.list_generation
-  client.request({ method = "session.list", params = { scope = instance.scope, workspace = vim.fn.getcwd() } }, function(result, request_error)
-    if active ~= instance or generation ~= instance.list_generation then return end
+  local workspace = refresh_only and instance.workspace or vim.fn.getcwd()
+  client.request({ method = "session.list", params = { scope = instance.scope, workspace = workspace } }, function(result, request_error)
+    if active ~= instance or generation ~= instance.list_generation
+      or (refresh_only and not picker.is_open("sessions")) then return end
     if request_error then
       notifications.error(request_error, "ForgeSessions")
       if instance.on_cancel and not picker.is_open("sessions") then
@@ -391,6 +440,24 @@ load_session_list = function(instance)
       if entry.id == instance.leased_id then entry.active = true end
       return not instance.deleting[entry.id] and entry.has_conversation ~= false and instance.include(entry)
     end, result or {})
+    local window = instance.host.transcript_win
+    local tab = window and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_tabpage(window)
+    if refresh_only and tab and tab ~= vim.api.nvim_get_current_tabpage() then
+      -- Updating a picker gives it focus. Publish the refreshed rows on return to its tab.
+      if instance.deferred_list_update then vim.api.nvim_del_autocmd(instance.deferred_list_update) end
+      instance.deferred_list_update = vim.api.nvim_create_autocmd("TabEnter", {
+        callback = function()
+          if vim.api.nvim_get_current_tabpage() ~= tab then return end
+          instance.deferred_list_update = nil
+          vim.schedule(function()
+            if active == instance and generation == instance.list_generation and picker.is_open("sessions")
+              and vim.api.nvim_get_current_tabpage() == tab then picker.update(build_spec(instance)) end
+          end)
+          return true
+        end,
+      })
+      return
+    end
     if picker.is_open("sessions") then
       picker.update(build_spec(instance))
     else
@@ -410,6 +477,7 @@ function SessionPicker.open(host, options)
   end
   local instance = {
     host = host,
+    owner_state = session.harness,
     owner_session_id = session.harness.session and session.harness.session.id,
     scope = "repo",
     show_archived = false,
@@ -421,6 +489,7 @@ function SessionPicker.open(host, options)
     list_generation = 0,
     preview_generation = 0,
     native_fork = options.native_fork,
+    manage_sessions = options.manage_sessions,
     leased_id = options.leased_id,
     workspace = (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
     include = options.include or function() return true end,

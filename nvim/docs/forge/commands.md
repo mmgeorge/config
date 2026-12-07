@@ -155,6 +155,8 @@ matches on disk before editing an unsaved buffer.
 | `:ForgeDiffCompactPreview!` | Bang | Preview the compacted staged diff |
 
 `:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
+In a new Status tab, the cursor starts on the first Unstaged or Staged heading
+in display order, or on the first row if neither is present.
 It lists changed paths without waiting for line counts. The `+/-` suffixes fill in
 as you move the cursor, in batches of up to 100 files. Jumping to a distant file
 does not load counts for all the files in between.
@@ -963,11 +965,13 @@ Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
 appear under **Inactive**. Searching keeps this section order. Both scopes hide
 sessions with no exchanges, inherited history, or pending prompts.
+The **Last Activity** column shows when the latest exchange closed. For a
+session with no closed exchange, it shows when the session was created.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
-show a pin icon in the unlabeled column before **Created** and appear first
+show a pin icon in the unlabeled column before **Last Activity** and appear first
 within their own section, including in search results. The **Active** and
-**Inactive** headings align with **Created**.
+**Inactive** headings align with **Last Activity**.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
 **Select Session · Archived** in either scope. Press `A` in the archived view to
 unarchive a session. Archive membership only affects this picker.
@@ -992,11 +996,15 @@ In `/sessions`, `Enter` shows the chosen session in the current tab. The picker 
 open until that session has rendered, then the session replaces it in one step.
 `Shift-Enter` opens the chosen session in a new tab and keeps the source tab open.
 If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
-and the provider switch's **Resume session…** use the same picker and shortcuts.
+and the provider switch's **Resume session…** share the session navigation shortcuts.
 On first launch, recovery opens the session in the new tab already waiting for it.
 The destination composer takes the mode yours had when you opened the picker. Forge resumes
 the chat with its saved provider in the running host. Other tabs can keep working, and later
 editor starts still use the saved default provider.
+In `/sessions`, press uppercase `S` in Normal mode to stop the highlighted active
+session. Forge cancels its running work, closes its tab if open, and keeps the
+saved conversation under **Inactive**. You can resume the conversation later.
+Queued prompts stay paused until you resume the queue.
 A session of another worktree is history-only; open Harness from that worktree to
 resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness

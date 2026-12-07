@@ -129,6 +129,60 @@ local function native_host_fixture()
   return fixture
 end
 
+T["stopped_session_releases_its_tab_and_keeps_its_draft_for_resume"] = function()
+  local attachment = require("forge.views.harness.attachment")
+  local session = require("forge.session")
+  local navigation = require("forge.views.harness.session_navigation")
+  local fixture = native_host_fixture()
+  fixture.scope_replies = true
+  local stopped = fixture.create_session("stopped")
+  local other = fixture.create_session("other")
+  local tab, composer = stopped.timeline_tab, stopped.composer_buf
+  local presentation, other_presentation = stopped.presentation, other.presentation
+  local label = "[Image #1]"
+  buffer.set(composer, { label, "Unsent draft" })
+  attachment.restore(composer, { {
+    id = string.rep("a", 64), label = label, name = "screen.png", media_type = "image/png", start = 0, ["end"] = #label,
+  } })
+  local draft = attachment.capture(composer)
+  eq(#draft.attachments, 1)
+  local dismissed = {}
+  local function dismiss(state) dismissed[#dismissed + 1] = state.session.id end
+
+  navigation.session_stopped("stopped", "older-epoch", dismiss)
+  eq(dismissed, {})
+  eq(vim.api.nvim_tabpage_is_valid(tab), true)
+  fixture.replace_owner("stopped", "resumed-epoch")
+  navigation.session_stopped("stopped", fixture.runtime_epoch, dismiss)
+  eq(dismissed, { "stopped" })
+  eq(vim.api.nvim_tabpage_is_valid(tab), false)
+  eq(vim.api.nvim_get_current_tabpage(), other.timeline_tab)
+  eq(session.selected_harness() == other, true)
+  eq(other.presentation == other_presentation, true)
+  eq(presentation.closed, true)
+  eq(stopped.presentation, nil)
+  eq(attachment.capture(composer), draft)
+
+  navigation.resume("stopped", { open_mode = "tab" })
+  wait_until(function() return stopped.presentation and stopped.presentation.ready end,
+    "stopped session did not resume", { errors = fixture.failures })
+  eq(stopped.runtime_epoch, "resumed-epoch")
+  eq(stopped.composer_buf, composer)
+  eq(attachment.capture(composer), draft)
+  eq(fixture.refused_document_request, {})
+
+  vim.cmd("tabonly")
+  local last_tab = stopped.timeline_tab
+  fixture.replace_owner("stopped", "later-epoch")
+  navigation.session_stopped("stopped", "resumed-epoch", dismiss)
+  eq(vim.api.nvim_get_current_tabpage(), last_tab)
+  eq(vim.api.nvim_get_current_buf() == composer, false)
+  eq(vim.bo.buftype, "")
+  eq(attachment.capture(composer), draft)
+  eq(fixture.refused_document_request, {})
+  fixture.failures:assert_none()
+end
+
 T["session_geometry"] = function()
   local client = require("forge.client")
   local session = require("forge.session")

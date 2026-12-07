@@ -68,6 +68,7 @@ mod review_standby;
 mod session_observation_test;
 mod settings_defaults;
 mod shared;
+mod stop_session;
 mod task_state;
 
 #[derive(Clone, Copy)]
@@ -1546,6 +1547,8 @@ struct SessionController {
     submission_store: Arc<crate::provider::submission::SubmissionStore>,
     input_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     input_stopping: AtomicBool,
+    /// Serialize shutdown of this controller with deletion and other stop requests.
+    stop_request: Mutex<()>,
     /// Ready is terminal for this session's native fork. Ordinary input reads it without the broker.
     provider_fork_ready: AtomicBool,
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
@@ -1717,6 +1720,7 @@ impl SessionController {
             submission_store: broker.submission_store.clone(),
             input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
+            stop_request: Mutex::new(()),
             provider_fork_ready: AtomicBool::new(matches!(
                 broker.provider_fork_state(),
                 ProviderForkState::Ready
@@ -2131,6 +2135,8 @@ impl Drop for SessionController {
 /// Stores live session controllers for one persistent broker process.
 struct SessionControllerRegistry {
     controller_by_id: RwLock<HashMap<String, Arc<SessionController>>>,
+    /// Epochs fenced by an explicit stop. Access under the controller map lock.
+    stopped_epoch_by_id: std::sync::Mutex<HashMap<String, String>>,
     /// Serialize replacing failed owners, so concurrent resumes stop one controller once.
     reopen: Mutex<()>,
     provider_fork_by_id: RwLock<HashMap<String, Arc<ProviderForkGate>>>,
@@ -2168,6 +2174,7 @@ impl crate::broker::session_message::SessionMessageRoute for RegistryMessageRout
 struct ProviderForkGate {
     outcome: Mutex<Option<std::result::Result<(), String>>>,
     notify: Notify,
+    cancellation: tokio_util::sync::CancellationToken,
 }
 
 impl ProviderForkGate {
@@ -2176,6 +2183,7 @@ impl ProviderForkGate {
         Arc::new(Self {
             outcome: Mutex::new(None),
             notify: Notify::new(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -2210,6 +2218,7 @@ impl SessionControllerRegistry {
         }
         let registry = Arc::new(Self {
             controller_by_id: RwLock::new(initial.into_iter().collect()),
+            stopped_epoch_by_id: std::sync::Mutex::default(),
             reopen: Mutex::new(()),
             provider_fork_by_id: RwLock::new(HashMap::new()),
             review_standby: Mutex::default(),
@@ -2341,13 +2350,40 @@ impl SessionControllerRegistry {
 
     /// Resolve an existing controller or resume its durable session into this process.
     async fn resolve(&self, session_id: &str) -> Result<Arc<SessionController>> {
-        if let Some(controller) = self.controller_by_id.read().await.get(session_id).cloned() {
-            return Ok(controller);
+        {
+            let controllers = self.controller_by_id.read().await;
+            ensure!(
+                self.stopped_epoch(session_id).is_none(),
+                "Harness session is stopped. Resume it before using it."
+            );
+            if let Some(controller) = controllers.get(session_id) {
+                return Ok(controller.clone());
+            }
         }
-        let mut controller_by_id = self.controller_by_id.write().await;
-        if let Some(controller) = controller_by_id.get(session_id).cloned() {
-            return Ok(controller);
+        let mut controllers = self.controller_by_id.write().await;
+        ensure!(
+            self.stopped_epoch(session_id).is_none(),
+            "Harness session is stopped. Resume it before using it."
+        );
+        if let Some(controller) = controllers.get(session_id) {
+            return Ok(controller.clone());
         }
+        let controller = self.load_controller(session_id).await?;
+        controllers.insert(session_id.to_owned(), controller.clone());
+        Ok(controller)
+    }
+
+    /// Get the owner epoch fenced by a user stop while holding the controller map lock.
+    fn stopped_epoch(&self, session_id: &str) -> Option<String> {
+        self.stopped_epoch_by_id
+            .lock()
+            .expect("stopped session map poisoned")
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Load a saved session while the controller map writer excludes other owners.
+    async fn load_controller(&self, session_id: &str) -> Result<Arc<SessionController>> {
         let mut initialize = self.initialize.clone();
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
@@ -2365,7 +2401,6 @@ impl SessionControllerRegistry {
         let controller = SessionController::new(broker).await?;
         self.fail_interrupted_provider_fork(session_id, &controller)
             .await?;
-        controller_by_id.insert(session_id.to_owned(), Arc::clone(&controller));
         Ok(controller)
     }
 
@@ -2400,6 +2435,24 @@ impl SessionControllerRegistry {
     /// between sessions and that cannot start again stays failed until the host restarts.
     async fn resolve_reopening(&self, session_id: &str) -> Result<Arc<SessionController>> {
         let _reopen = self.reopen.lock().await;
+        let stopped = {
+            let _controllers = self.controller_by_id.read().await;
+            self.stopped_epoch(session_id).is_some()
+        };
+        if stopped {
+            let mut controllers = self.controller_by_id.write().await;
+            ensure!(
+                !controllers.contains_key(session_id),
+                "Harness session stop has not completed"
+            );
+            let controller = self.load_controller(session_id).await?;
+            controllers.insert(session_id.to_owned(), controller.clone());
+            self.stopped_epoch_by_id
+                .lock()
+                .expect("stopped session map poisoned")
+                .remove(session_id);
+            return Ok(controller);
+        }
         let controller = self.resolve(session_id).await?;
         if !controller.execution_failed() {
             return Ok(controller);
@@ -2522,6 +2575,10 @@ impl SessionControllerRegistry {
         let gate = {
             // The fork task lock serializes retries, so concurrent requests share one attempt.
             let mut fork_task = self.fork_task.lock().await;
+            ensure!(
+                !controller.input_stopping.load(Ordering::Acquire),
+                "Harness session is closing"
+            );
             let running = self
                 .provider_fork_by_id
                 .read()
@@ -2617,7 +2674,12 @@ async fn run_provider_fork(
     let provider_started = Instant::now();
     let copies_live_conversation = provider_request.checkpoint_id.is_none();
     let (mut result, reservation) = match source_reservation {
-        Ok(reservation) => (provider.thread_fork(provider_request).await, reservation),
+        Ok(reservation) => (
+            provider
+                .thread_fork_with_cancellation(provider_request, Some(&gate.cancellation))
+                .await,
+            reservation,
+        ),
         Err(message) => {
             return publish_provider_fork(
                 registry,
@@ -2639,7 +2701,9 @@ async fn run_provider_fork(
             .await
             .provider_fork_checkpoint_request();
         if let Ok(Some(checkpoint_request)) = checkpoint_request {
-            result = provider.thread_fork(checkpoint_request).await;
+            result = provider
+                .thread_fork_with_cancellation(checkpoint_request, Some(&gate.cancellation))
+                .await;
         }
     }
     drop(reservation);
@@ -2730,8 +2794,8 @@ async fn complete_fork_gate(
     gate: &Arc<ProviderForkGate>,
     readiness: std::result::Result<(), String>,
 ) {
-    gate.complete(readiness).await;
     let mut provider_fork_by_id = registry.provider_fork_by_id.write().await;
+    gate.complete(readiness).await;
     if provider_fork_by_id
         .get(child_session_id)
         .is_some_and(|registered| Arc::ptr_eq(registered, gate))
@@ -2984,6 +3048,15 @@ async fn route_request(
     }
     if method == RuntimeMethod::SessionResume {
         return resume_session(registry, request, message_sink).await;
+    }
+    if method == RuntimeMethod::SessionStop {
+        return Box::pin(stop_session::respond(
+            &registry,
+            &session_id,
+            request.id,
+            message_sink,
+        ))
+        .await;
     }
     if method == RuntimeMethod::SessionDelete {
         return delete_session(registry, &session_id, request, message_sink).await;
@@ -3788,7 +3861,16 @@ async fn delete_session(
         "cannot delete the active session"
     );
     let selected = registry.controller_by_id.read().await.get(&target).cloned();
+    let _stop = selected
+        .as_ref()
+        .map(|controller| controller.stop_request.try_lock())
+        .transpose()
+        .context("cannot delete a session while its stop is in progress")?;
     if let Some(controller) = &selected {
+        ensure!(
+            !controller.input_stopping.load(Ordering::Acquire),
+            "cannot delete a session while its stop is incomplete"
+        );
         require_idle_deletion(controller)?;
         {
             let mut startup = controller.provider_startup.lock().await;
@@ -3881,6 +3963,11 @@ async fn delete_stopping_session(
         controller.coordinator.control.close();
         controllers.remove(target);
     }
+    registry
+        .stopped_epoch_by_id
+        .lock()
+        .expect("stopped session map poisoned")
+        .remove(target);
     Ok(())
 }
 

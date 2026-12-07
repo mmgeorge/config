@@ -117,6 +117,10 @@ returns the session's window report and read evidence. A server request
 carries the snapshot's binding and MCP resource revision and returns tool
 names and any catalog size estimate for that server.
 
+Wire version 67 adds the control request `session.stop`. The request envelope
+names the target session. The response reports its ID as `stopped` and the
+retired owner's `runtime_epoch` after cleanup releases the lease.
+
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
 ## Flow control

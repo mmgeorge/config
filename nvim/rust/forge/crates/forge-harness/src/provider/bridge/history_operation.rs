@@ -104,26 +104,39 @@ impl HistoryOperations {
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<SessionForkRequest, ProviderError>>,
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
         let operation = self.operation(id, HistoryKind::Fork)?;
         let HistoryOperation::Fork(retained) = operation else {
             unreachable!("operation kind was checked before returning the retained record")
         };
-        let request = retained.request.get_or_try_init(|| prepare).await?;
-        let context = retained.control.context();
-        operation::observe(
-            trace,
-            core,
-            ProviderOperation::ThreadFork,
-            &context,
-            EventScope::SessionOperation {
-                thread_id: forge_provider_api::ThreadId::from(request.target.owner().clone()),
-                operation_id: context.id().clone(),
-            },
-            None,
-            native.thread_fork(context.clone(), request.clone()),
-        )
-        .await
+        let fork = async {
+            let request = retained.request.get_or_try_init(|| prepare).await?;
+            let context = retained.control.context();
+            operation::observe(
+                trace,
+                core,
+                ProviderOperation::ThreadFork,
+                &context,
+                EventScope::SessionOperation {
+                    thread_id: forge_provider_api::ThreadId::from(request.target.owner().clone()),
+                    operation_id: context.id().clone(),
+                },
+                None,
+                native.thread_fork(context.clone(), request.clone()),
+            )
+            .await
+        };
+        let Some(cancellation) = cancellation else {
+            return fork.await;
+        };
+        tokio::pin!(fork);
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => retained.control.cancel(),
+            result = &mut fork => return result,
+        }
+        fork.await
     }
 
     /// Observe compaction and consume its original reader through the returned watermark.

@@ -136,7 +136,7 @@ impl SessionController {
 
     pub(super) async fn attach_input(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
         let mut task = self.input_task.lock().await;
-        if task.is_some() {
+        if task.is_some() || self.input_stopping.load(Ordering::Acquire) {
             return Ok(());
         }
         let owner = Arc::downgrade(self);

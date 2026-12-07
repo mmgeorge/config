@@ -82,9 +82,12 @@ impl SqliteStore {
                 )
             });
             sessions.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms));
-            let mut has_conversation = self.connection.prepare_cached(
+            let mut conversation_query = self.connection.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1)
-                  OR EXISTS(SELECT 1 FROM prompt WHERE session_id = ?1 AND state IN ('queued', 'sending', 'failed'))",
+                  OR EXISTS(SELECT 1 FROM prompt WHERE session_id = ?1 AND state IN ('queued', 'sending', 'failed')),
+                  (SELECT occurred_at_ms FROM session_event
+                   WHERE session_id = ?1 AND kind = 'exchange_closed'
+                   ORDER BY event_id DESC LIMIT 1)",
             )?;
             sessions
                 .into_iter()
@@ -93,10 +96,13 @@ impl SqliteStore {
                         .session_lock
                         .get(&row.id)
                         .map(|owner| owner.client_id.clone());
+                    let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
+                        conversation_query.query_row([&row.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
                     Ok(ListedSession {
+                        last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(row.created_at_ms),
                         artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
-                        has_conversation: row.fork.as_ref().is_some_and(|fork| fork.event_id.is_some())
-                            || has_conversation.query_row([&row.id], |row| row.get(0))?,
+                        has_conversation: has_conversation
+                            || row.fork.as_ref().is_some_and(|fork| fork.event_id.is_some()),
                         pinned: pins.contains(&row.id),
                         archived: archives.contains(&row.id),
                         session: project(&self.connection, row, owner)?,

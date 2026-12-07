@@ -10,6 +10,65 @@ local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local client = require("forge.client")
+  stub(client, "host_start", function() end)
+  stub(client, "host_is_accepting", function() return true end)
+  local sections
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["repository.status.document"] = function(spec, callback)
+      local params = spec.params
+      if params.operation == "open" then
+        local snapshot = fixture.snapshot(params.document)
+        snapshot.file, snapshot.section = {}, {}
+        for index, kind in ipairs(sections) do
+          local file = fixture.file(kind .. ".txt", index)
+          file.section = kind
+          snapshot.file[index] = file
+          snapshot.section[index] = { kind = kind, file = { index } }
+        end
+        callback(snapshot)
+      elseif params.operation == "stash_list" then
+        callback({ { message = "saved work", target = { object = string.rep("a", 40), position = 0 } } })
+      else
+        callback(nil)
+      end
+    end,
+  }, { unknown = "record" })
+
+  local forge = require("forge")
+  local status = require("forge.status")
+  local origin = vim.api.nvim_get_current_tabpage()
+  for _, case in ipairs({
+    { sections = { "unstaged", "staged" }, heading = "Unstaged changes (1):" },
+    { sections = { "staged" }, heading = "Staged changes (1):" },
+    { sections = { "conflicted", "ignored" } },
+    { sections = {} },
+  }) do
+    sections = case.sections
+    local state = forge.open()
+    MiniTest.finally(function() pcall(status.close, state) end)
+    wait_until(function()
+      return state.ready and buffer.find_row(state.replica.buffer, "Stashes (1)")
+    end, "Status and its stashes did not open")
+    local row = case.heading and assert(buffer.find_row(state.replica.buffer, case.heading)) or 1
+    MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { row, 0 })
+    local moved = { case.heading and 1 or assert(buffer.find_row(state.replica.buffer, "Stashes (1)")), 0 }
+    vim.api.nvim_win_set_cursor(0, moved)
+    vim.api.nvim_set_current_tabpage(origin)
+    MiniTest.expect.equality(forge.open(), state)
+    wait_until(function() return not state.refresh_active end, "Status refocus did not settle")
+    MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), moved)
+    vim.cmd.tabclose()
+    MiniTest.expect.equality(forge.open(), state)
+    wait_until(function() return not state.refresh_active end, "Status reopen did not settle")
+    MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { row, 0 })
+    status.close(state)
+  end
+end
+
 T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local status = require("forge.status")

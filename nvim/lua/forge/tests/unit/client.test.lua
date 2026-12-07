@@ -399,7 +399,10 @@ T["request_contract"] = function()
           if request.params.services_only then respond(request, { initialized = true })
           else initialize_request = request end
         elseif request.method == "host.trace.configure" then respond(request, { level = "none" })
-        elseif request.method == "session.resume" then respond(request, { session = { id = request.session_id } })
+        elseif request.method == "session.resume" then
+          respond(request, { session = { id = request.session_id }, runtime_epoch = "resumed" })
+        elseif request.method == "session.stop" then
+          respond(request, { stopped = request.session_id, runtime_epoch = "initial" })
         elseif request.method == "host.shutdown" then vim.schedule(function() exited({ code = 0 }) end) end
       end,
       kill = function() end,
@@ -442,10 +445,18 @@ T["request_contract"] = function()
   client.session_initialize(function(result) second_session = result.session.id end, { session_id = "second" })
   wait_until(function() return initialize_request end, "session initialization was not written", { context = request_log })
   eq(initialize_request.params.session_id, "first")
-  respond(initialize_request, { session = { id = "first" } })
+  respond(initialize_request, { session = { id = "first" }, runtime_epoch = "initial" })
   wait_until(function() return first_session and second_session end, "concurrent session startups did not complete",
     { context = request_log })
   assert(first_session == "first" and second_session == "second", "startup reused another caller's session")
+
+  local stopped, reopened
+  client.request({ method = "session.stop", session_id = "first" }, function(result) stopped = result.stopped end)
+  wait_until(function() return stopped end, "session stop did not complete", { context = request_log })
+  client.session_initialize(function(result) reopened = result end)
+  wait_until(function() return reopened end, "stopped initial session did not reopen", { context = request_log })
+  eq({ reopened.session.id, reopened.runtime_epoch, last_request("session.resume").session_id },
+    { "first", "resumed", "first" })
 
   local origin = session.new_harness_state()
   local active = session.new_harness_state()

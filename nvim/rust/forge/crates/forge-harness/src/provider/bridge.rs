@@ -2207,6 +2207,15 @@ impl ProviderBridge {
         &self,
         request: super::ProviderForkRequest,
     ) -> Result<super::ProviderForkResult, ProviderError> {
+        self.thread_fork_with_cancellation(request, None).await
+    }
+
+    /// Cancel the fork's native operation when its target session closes.
+    pub(crate) async fn thread_fork_with_cancellation(
+        &self,
+        request: super::ProviderForkRequest,
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<super::ProviderForkResult, ProviderError> {
         let _admission = self.admission.read().await;
         self.ensure_admission(ProviderOperation::ThreadFork)?;
         let id = forge_provider_api::OperationId::new(format!(
@@ -2221,6 +2230,7 @@ impl ProviderBridge {
                 &self.core_events,
                 id,
                 self.prepare_fork_request(request),
+                cancellation,
             )
             .await
     }

@@ -13,6 +13,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinSet,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Advance the current durable fork record for one child by its stored local turn pin.
 ///
@@ -59,6 +60,10 @@ pub(super) async fn resume_waiting(
 ) -> Result<Option<Arc<ProviderForkGate>>> {
     let child_id = child.observer.session_id();
     let mut tasks = registry.fork_task.lock().await;
+    ensure!(
+        !child.input_stopping.load(std::sync::atomic::Ordering::Acquire),
+        "Harness session is closing"
+    );
     if let Some(gate) = registry
         .provider_fork_by_id
         .read()
@@ -142,6 +147,7 @@ pub(super) fn spawn_waiting(
             &waiting.turn,
             waiting.writer.commits(),
             shutdown,
+            &gate.cancellation,
             waiting.advance,
         )
         .await;
@@ -172,12 +178,17 @@ async fn wait_for_boundary(
     turn: &str,
     mut commits: watch::Receiver<u64>,
     mut shutdown: watch::Receiver<bool>,
+    cancellation: &CancellationToken,
     advance: Arc<Advance>,
 ) -> Result<ProviderForkState> {
     loop {
         ensure!(
             !*shutdown.borrow_and_update(),
             "host closed while awaiting source turn {turn}"
+        );
+        ensure!(
+            !cancellation.is_cancelled(),
+            "session stopped while awaiting source turn {turn}"
         );
         // Mark the observed revision before querying. A commit during or after the query keeps
         // changed() ready even when it lands before this task starts waiting.
@@ -206,6 +217,7 @@ async fn wait_for_boundary(
             _ => anyhow::bail!("durable fork state changed while awaiting source turn {turn}"),
         }
         tokio::select! {
+            () = cancellation.cancelled() => {},
             update = shutdown.changed() => {
                 update.context("fork shutdown signal closed")?;
             }
@@ -298,12 +310,35 @@ mod tests {
                 })
             })
         };
-        let state =
-            wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
+        let state = wait_for_boundary(
+            "child", "source", "selected", commits, shutdown, &CancellationToken::new(), advance,
+        ).await?;
         assert!(matches!(state, ProviderForkState::Preparing { point, .. }
             if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_session_leaves_its_waiting_fork_for_resume() {
+        let (_committed, commits) = watch::channel(0);
+        let (_stop, shutdown) = watch::channel(false);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let result = wait_for_boundary(
+            "child",
+            "source",
+            "selected",
+            commits,
+            shutdown,
+            &cancellation,
+            Arc::new(|_, _, _| anyhow::bail!("cancelled fork probed history")),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "session stopped while awaiting source turn selected"
+        );
     }
 
     #[tokio::test]
@@ -316,6 +351,7 @@ mod tests {
             "selected",
             commits,
             shutdown,
+            &CancellationToken::new(),
             Arc::new(|_, _, _| {
                 Ok(ProviderForkState::BoundaryUnavailable {
                     source_session_id: "source".into(),
@@ -341,6 +377,7 @@ mod tests {
             "selected",
             commits,
             shutdown,
+            &CancellationToken::new(),
             Arc::new(|_, _, _| {
                 Ok(ProviderForkState::WaitingForTurn {
                     source_session_id: "source".into(),
@@ -380,8 +417,9 @@ mod tests {
                 })
             })
         };
-        let state =
-            wait_for_boundary("child", "source", "selected", commits, shutdown, advance).await?;
+        let state = wait_for_boundary(
+            "child", "source", "selected", commits, shutdown, &CancellationToken::new(), advance,
+        ).await?;
         assert!(matches!(state, ProviderForkState::Preparing { .. }));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         Ok(())

@@ -74,6 +74,10 @@ or a queued prompt. The history store checks indexed ownership without reading
 exchange contents. `/sessions` uses this field to hide empty sessions in both
 scopes.
 
+The history store supplies `last_activity_at_ms` in `session.list`. It reads
+the latest exchange closure through the session's exchange-close index and
+uses the session's creation time when there is no closure.
+
 The host stores session pin identities in user settings and includes pin
 membership in `session.list`. Pinning does not load the selected session or
 change its ownership. The picker orders pins within each active or inactive
@@ -88,6 +92,15 @@ layout, scopes, and commands. The picker passes the selected row, action, and
 tab destination to its selection handler. Recovery supplies a preview-only
 reason for sessions outside the starting provider or worktree. The provider
 switch supplies a row filter for its destination provider and worktree.
+
+Uppercase `S` in `/sessions` sends `session.stop` for the highlighted session.
+The host closes that owner's input admission and reuses exchange shutdown to
+collect the turn, child agents, and checks. Shutdown suspends the input queue
+and keeps its saved entries. The host collects fork and provider startup work,
+retires the native binding, and releases the lease before acknowledging the
+stop. The controller registry fences the session ID against implicit opens
+from late requests. Explicit resume loads a fresh controller from saved
+history and clears the fence.
 
 The broker runs once per Neovim process, inside the shared Forge host. `client.lua` owns the JSONL connection to that host. Session-scoped requests and events carry a session ID, so sessions run concurrently and there is no globally active session. Listing and previewing saved sessions use shared host services instead. A preview names only the timeline to read and does not resolve a controller for either the caller or the highlighted session. On the Lua side, `session.lua` keeps each session's transcript buffer, composer, windows, and subscriptions in `harness_by_id`.
 

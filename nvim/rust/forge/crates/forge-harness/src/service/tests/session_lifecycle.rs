@@ -353,6 +353,129 @@ async fn session_list_includes_a_session_new_created() -> Result<()> {
     Ok(())
 }
 
+/// Stop a live session, preserve its paused queue, and require an explicit resume to reopen it.
+#[tokio::test]
+async fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {
+    // Hold a provider turn while a second input waits in its queue.
+    let fixture = tempfile::tempdir()?;
+    crate::checks::configure_fixture(fixture.path());
+    let host = service();
+    host.open_session(1, initialize(&fixture, "mock")).await?;
+    let registry = host.registry().await?;
+    let session = registry.initial_session_id().to_owned();
+    let controller = registry.resolve(&session).await?;
+    let old_epoch = controller.observer.runtime_epoch().to_owned();
+    let provider = controller.provider_handle();
+    let script = provider
+        .mock_response_control()
+        .context("mock controls missing")?;
+    let hold = script
+        .dispatch(
+            &session,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let hold_id = hold["id"].as_str().context("hold id missing")?.to_owned();
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller.start_provider(&sink).await;
+    controller.attach_input(&sink).await?;
+    Box::pin(submit_input(
+        &host,
+        &controller,
+        &session,
+        2,
+        "running-input",
+        "Hold this turn until the session stops",
+        &sink,
+    ))
+    .await?;
+    script
+        .dispatch(&session, MockResponseCommand::Wait { id: hold_id })
+        .await?;
+    let queue = Arc::clone(&controller.coordinator.submissions);
+    let dispatch = |target, id, method: &str, params| {
+        Box::pin(host.dispatch(
+            target,
+            Request {
+                id,
+                method: method.to_owned(),
+                params,
+            },
+            &sink,
+        ))
+    };
+    let control_revision = queue.snapshot()?.control_revision;
+    dispatch(
+        Some(session.clone()),
+        3,
+        "session.input.apply",
+        json!({"id":"queued-input","control_revision":control_revision,
+            "action":{"kind":"submit","message":{
+            "id":"queued-input","text":"Keep this queued","intent":"queue","attachments":[]}}}),
+    )
+    .await?;
+    assert!(response_for(&mut output, 3).await?["error"].is_null());
+    let queued = queue.snapshot()?;
+    assert!(!queued.suspended);
+    assert!(queued.messages.iter().any(|input| input.id == "queued-input"));
+    drop(controller);
+
+    // Confirm the stop settled execution and reject the late request before listing history.
+    dispatch(Some(session.clone()), 4, "session.stop", json!({})).await?;
+    let stopped = response_for(&mut output, 4).await?;
+    assert_eq!(
+        stopped["result"],
+        json!({"stopped":session,"runtime_epoch":old_epoch}),
+        "{stopped}"
+    );
+    assert!(queue.snapshot()?.suspended);
+    drop(queue);
+    let history = SqliteStore::read_only(std::path::Path::new(&registry.initialize.data_root))?;
+    let exchanges = history.list_exchange(&session)?;
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(
+        exchanges[0].state(),
+        crate::exchange::ExchangeState::Cancelled
+    );
+    dispatch(Some(session.clone()), 5, "session.state.get", json!({}))
+        .await
+        .expect_err("a late state read must not reopen the stopped session");
+    dispatch(None, 6, "session.list", json!({"scope":"all"})).await?;
+    let listed = response_for(&mut output, 6).await?;
+    let entries = listed["result"].as_array().context("session list missing")?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry["id"] == session)
+        .context("stopped session missing from saved history")?;
+    assert_eq!(entry["active"], false, "{listed}");
+
+    // Reopen the saved session and verify its queue remains suspended with the same input.
+    dispatch(
+        Some(session.clone()),
+        7,
+        "session.resume",
+        json!({"session_id":session}),
+    )
+    .await?;
+    let resumed = response_for(&mut output, 7).await?;
+    assert_eq!(resumed["result"]["session"]["id"], session, "{resumed}");
+    let reopened = registry.resolve(&session).await?;
+    let new_epoch = reopened.observer.runtime_epoch();
+    assert_ne!(new_epoch, old_epoch);
+    assert_eq!(resumed["result"]["runtime_epoch"], new_epoch);
+    let restored = reopened.coordinator.submissions.snapshot()?;
+    assert!(restored.suspended);
+    assert_eq!(restored.messages.len(), 1);
+    assert_eq!(restored.messages[0].id, "queued-input");
+    assert_eq!(restored.messages[0].text, "Keep this queued");
+    drop(reopened);
+    host.shutdown(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
 /// A deletion that fails after it stopped the target's input evicts that controller, so the
 /// session answers requests again and a retried deletion succeeds.
 #[tokio::test]

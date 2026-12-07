@@ -133,9 +133,10 @@ end
 
 ---Close a presentation's window-bound resources while retaining its buffers, reporting a failure.
 ---@param owner HarnessPresentation
+---@param session_stopped? boolean
 ---@return boolean
-local function close_presentation(owner)
-  local ok, closed = pcall(owner.close, { preserve_buffer = true })
+local function close_presentation(owner, session_stopped)
+  local ok, closed = pcall(owner.close, { preserve_buffer = true, session_stopped = session_stopped })
   if not ok or not closed then
     notifications.error("Cannot transfer Harness panes: " .. (ok and "presentation cleanup did not complete" or tostring(closed)), "ForgeHarness")
     return false
@@ -145,11 +146,12 @@ end
 
 ---Release window-bound presentation resources while retaining the session's buffers.
 ---@param state ForgeHarnessPresentationState
+---@param session_stopped? boolean
 ---@return boolean
-local function release_presentation(state)
+local function release_presentation(state, session_stopped)
   local owner = state.presentation
   if not owner then return true end
-  if not close_presentation(owner) then return false end
+  if not close_presentation(owner, session_stopped) then return false end
   if state.presentation == owner then state.presentation = nil end
   return true
 end
@@ -240,12 +242,13 @@ end
 ---Abandon a session switch still being prepared: its hidden window closes and the target keeps its
 ---buffers without a view, as a session that was switched away from does.
 ---@param switch table
-local function abandon_switch(switch)
+---@param session_stopped? boolean
+local function abandon_switch(switch, session_stopped)
   if switch.source.pending_switch == switch then switch.source.pending_switch = nil end
   if switch.on_settled then switch.on_settled() switch.on_settled = nil end
   local target = switch.target
   if target.transcript_win == switch.window then
-    release_presentation(target)
+    release_presentation(target, session_stopped)
     require("forge.views.harness.workspace").release(target)
     target.transcript_win, target.composer_win, target.timeline_tab = nil, nil, nil
   end
@@ -415,11 +418,12 @@ end
 ---Abandon a rebuild whose view closed meanwhile: the session keeps the rebuilt buffers without a view.
 ---@param state ForgeHarnessPresentationState
 ---@param rebuild ForgeHarnessPresentationRebuild
-local function abandon_rebuild(state, rebuild)
+---@param session_stopped? boolean
+local function abandon_rebuild(state, rebuild, session_stopped)
   if state.pending_rebuild == rebuild then state.pending_rebuild = nil end
-  close_presentation(rebuild.retired)
+  close_presentation(rebuild.retired, session_stopped)
   if state.transcript_win == rebuild.window then
-    release_presentation(state)
+    release_presentation(state, session_stopped)
     state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
   end
   require("forge.views.harness.workspace").release(state)
@@ -479,6 +483,51 @@ end
 finish_rebuild = function(state, rebuild, rendered)
   if rendered then complete_rebuild(state, rebuild) return end
   vim.schedule(function() complete_rebuild(state, rebuild) end)
+end
+
+---Detach the stopped owner's local view and keep its composer for the next resume.
+---@param session_id string
+---@param runtime_epoch? string
+---@param dismiss_picker fun(state: ForgeHarnessPresentationState)
+function M.session_stopped(session_id, runtime_epoch, dismiss_picker)
+  local state = state_by_session_id[session_id] or session.harness_by_id[session_id]
+  if not state or (runtime_epoch and state.runtime_epoch and state.runtime_epoch ~= runtime_epoch) then return end
+  session.deactivate_session(session_id)
+  state.host_error = "Session stopped"
+  state.state_sync_pending, state.state_sync_retry, state.state_sync_callback = nil, nil, nil
+  if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
+  dismiss_picker(state)
+  if state.pending_switch then abandon_switch(state.pending_switch) end
+  local tab, composer_win = valid_view(state) and state.timeline_tab, state.composer_win
+  local rebuild = state.pending_rebuild
+  local transcript_win = rebuild and rebuild.transcript_win or state.transcript_win
+  if rebuild then abandon_rebuild(state, rebuild, true) end
+  for _, source in pairs(state_by_session_id) do
+    local switch = source.pending_switch
+    if switch and switch.target == state then
+      tab = switch.previous_tab
+      abandon_switch(switch, true)
+      break
+    end
+  end
+  if not release_presentation(state, true) then return end
+  require("forge.views.harness.workspace").release(state)
+  require("forge.views.harness.recap").clear(state)
+  state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
+  if tab and vim.api.nvim_tabpage_is_valid(tab) then
+    if #vim.api.nvim_list_tabpages() > 1 then
+      vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(tab))
+    else
+      if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+        if composer_win and vim.api.nvim_win_is_valid(composer_win) then vim.api.nvim_win_close(composer_win, true) end
+        vim.api.nvim_win_set_buf(transcript_win, vim.api.nvim_create_buf(true, false))
+        vim.api.nvim_set_option_value("winbar", "", { win = transcript_win, scope = "local" })
+      elseif composer_win and vim.api.nvim_win_is_valid(composer_win) then
+        vim.api.nvim_win_set_buf(composer_win, vim.api.nvim_create_buf(true, false))
+      end
+    end
+  end
+  require("forge.views.harness.tabline").refresh()
 end
 
 ---@param result table
