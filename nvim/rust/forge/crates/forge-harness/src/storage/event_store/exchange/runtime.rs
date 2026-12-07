@@ -61,7 +61,6 @@ impl SqliteStore {
         previous_clock: ExchangeClock,
         now_ms: i64,
     ) -> Result<()> {
-        self.retire_late_tool_streams(&exchange.id);
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?.clone();
         let transaction = self
@@ -241,10 +240,6 @@ impl SqliteStore {
         review_decision: Option<&str>,
         prepared_input: Option<&Submission>,
     ) -> Result<()> {
-        ensure!(
-            self.uses_event_history(),
-            "exchange opening requires event history"
-        );
         ensure!(
             exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
             "exchange must belong to its session's own runtime"
@@ -790,7 +785,7 @@ mod tests {
     #[test]
     fn foreground_failure_closes_requested_work_without_fabricating_a_start() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(root.path())?;
+        let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut exchange = running_exchange("failed");
         store.save_event_exchange_opening(&exchange)?;
@@ -850,7 +845,7 @@ mod tests {
     #[test]
     fn foreground_failure_persists_a_collected_start_before_checkpoint_capture() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(root.path())?;
+        let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut exchange = running_exchange("failed");
         store.save_event_exchange_opening(&exchange)?;

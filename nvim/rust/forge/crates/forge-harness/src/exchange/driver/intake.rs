@@ -870,68 +870,13 @@ impl ExchangeDriver {
                 if messages.is_none() {
                     *messages = output.clone();
                 }
-                let (observed, retirement) = {
+                let observed = {
                     let mut broker = broker.lock().await;
-                    let observed = self
-                        .input_receipts
+                    self.input_receipts
                         .observe_acceptance(services)
                         .map_err(anyhow::Error::from)
-                        .and_then(|()| broker.drain_session_events());
-                    let retired_binding = match services.observer.session_events().end() {
-                        Some(
-                            crate::provider::session_execution::ObservationEnd::Collected {
-                                retired_binding,
-                                ..
-                            }
-                            | crate::provider::session_execution::ObservationEnd::Lost {
-                                retired_binding,
-                                ..
-                            },
-                        ) => retired_binding,
-                        None => None,
-                    };
-                    let retirement = retired_binding
-                        .as_ref()
-                        .map(|binding| broker.observed_binding_retired(binding))
-                        .transpose();
-                    (observed, retirement)
+                        .and_then(|()| broker.drain_session_events())
                 };
-                // Consume the actual closed generation even when observation loss is reported after its prefix.
-                let retirement = match retirement {
-                    Ok(Some(delivery)) => delivery.deliver().await,
-                    Ok(None) => Ok(Vec::new()),
-                    Err(error) => Err(error),
-                };
-                let observed =
-                    match (observed, retirement) {
-                        (Ok(mut events), Ok(retirement)) => {
-                            events.extend(retirement);
-                            Ok(events)
-                        }
-                        // The closed generation's rows are already marked unavailable in storage;
-                        // publish that change too, or the editor keeps their live clocks running.
-                        (Err(error), Ok(retirement)) => {
-                            let published = retirement.into_iter().try_for_each(|event| {
-                                retain_publication(
-                                    event,
-                                    output.as_ref(),
-                                    services,
-                                    trace,
-                                    session,
-                                    step,
-                                )
-                            });
-                            Err(match published {
-                                Ok(()) => error,
-                                Err(retirement) => error.context(format!(
-                                    "closed binding publication failed: {retirement:#}"
-                                )),
-                            })
-                        }
-                        (Ok(_), Err(error)) => Err(error),
-                        (Err(error), Err(retirement)) => Err(error
-                            .context(format!("closed binding publication failed: {retirement:#}"))),
-                    };
                 let observed = observed
                     .and_then(|events| {
                         let event_count = events.len();

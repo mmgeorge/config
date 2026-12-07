@@ -144,11 +144,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             forge_provider_api::agent::AgentId::new(admission.agent.id.clone()).unwrap(),
         )
         .expect("registered session and agent identities are nonempty");
-        let history = if broker.store.uses_event_history() {
-            "session_event"
-        } else {
-            "exchange_turn_header"
-        };
+        let history = { "session_event" };
         database.execute_batch(&format!(
             "CREATE TRIGGER freeze_child_approval_turn BEFORE UPDATE ON {history}
              BEGIN SELECT RAISE(ABORT,'managed approval rewrote child turn history'); END;",
@@ -191,7 +187,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     );
     assert!(!waiters[0].is_finished());
     assert_eq!(broker.permission_coordinator.pending_list()?.len(), 1);
-    if broker.store.uses_event_history() {
+    {
         let exact = approval_streams[0]
             .recv()
             .await?
@@ -257,7 +253,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         forge_provider_api::agent::AgentId::new(sibling.agent.id.clone()).unwrap(),
     )
     .expect("registered session and agent identities are nonempty");
-    if broker.store.uses_event_history() {
+    {
         let address = child_address(&broker, &owner, &sibling.task.id);
         broker
             .observe_child_fixture(
@@ -305,21 +301,6 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
     )
     .expect("registered session and agent identities are nonempty");
     let mut event = Vec::new();
-    if !broker.store.uses_event_history() {
-        broker
-            .observe_child_fixture(
-                owner.clone(),
-                &admission.task.id,
-                child_event(
-                    &child_address(&broker, &owner, &admission.task.id),
-                    crate::provider::TurnEvent::Started(
-                        forge_provider_api::turn::TurnStarted::new(0),
-                    ),
-                ),
-                &mut event,
-            )
-            .await?;
-    }
     assert!(
         broker
             .prepare_rollback(json!({"exchange_id":"unrelated"}))
@@ -591,7 +572,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     broker
         .observe_child_fixture(owner.clone(), &first.task.id, update.clone(), &mut event)
         .await?;
-    if broker.store.uses_event_history() {
+    {
         let address = child_address(&broker, &owner, &first.task.id);
         broker
             .observe_child_fixture(
@@ -885,7 +866,7 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     let request = json!({"profile":"worker","text":"FIRST","operation_id":"spawn-receipt"});
-    if broker.store.uses_event_history() {
+    {
         let connection = crate::storage::test::raw_connection(data.path())?;
         connection.execute_batch(
             "CREATE TRIGGER reject_manual_admission_close BEFORE INSERT ON session_event
@@ -1244,7 +1225,7 @@ fn open_model_parent(broker: &mut HarnessBroker, prompt: &str, now_ms: i64) -> R
         prompt.into(),
         now_ms,
     );
-    if broker.store.uses_event_history() {
+    {
         broker.store.save_event_exchange_opening(&parent)?;
     }
     Ok(parent)
@@ -1556,7 +1537,7 @@ async fn retain_fixture_child_failure(
     task_id: &str,
     event: &mut Vec<super::super::SessionEvent>,
 ) -> Result<()> {
-    if broker.store.uses_event_history() {
+    {
         let address = child_address(broker, owner, task_id);
         let terminal = child_completed(
             &address,
@@ -1819,11 +1800,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     runtime
         .exchange
         .commit_host_file_change(&previous, |staged, edit| {
-            if store.uses_event_history() {
-                store.save_managed_host_file_change(staged, &previous, now)
-            } else {
-                store.save_addressed_host_file_change(staged, edit, false)
-            }
+            { store.save_managed_host_file_change(staged, &previous, now) }
         })?;
     broker
         .observe_child_fixture(
@@ -1858,7 +1835,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     correlated.native_item_id = Some(item_id);
     let appended = file_change("new-edit")?;
     let database = crate::storage::test::raw_connection(data.path())?;
-    if broker.store.uses_event_history() {
+    {
         database.execute_batch(
             "CREATE TRIGGER freeze_settled_child_turn BEFORE INSERT ON session_event
              WHEN NEW.kind IN ('turn_requested', 'turn_resolved', 'turn_finished')
@@ -1866,15 +1843,6 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
              CREATE TRIGGER reject_managed_agent_finish BEFORE INSERT ON session_event
              WHEN NEW.kind = 'assignment_finished'
              BEGIN SELECT RAISE(ABORT,'managed agent completion rejected'); END;",
-        )?;
-    } else {
-        database.execute_batch(
-            "CREATE TRIGGER freeze_settled_child_turn BEFORE INSERT ON exchange_turn_header
-         BEGIN SELECT RAISE(ABORT,'managed cleanup rewrote a native turn'); END;
-         CREATE TRIGGER freeze_settled_child_source BEFORE UPDATE ON exchange_source_order
-         BEGIN SELECT RAISE(ABORT,'managed cleanup rewrote source order'); END;
-         CREATE TRIGGER reject_managed_agent_finish BEFORE UPDATE ON agent_run_record
-         BEGIN SELECT RAISE(ABORT,'managed agent completion rejected'); END;",
         )?;
     }
     let cleanup = |broker: &mut HarnessBroker| {
@@ -1903,7 +1871,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     );
 
     database.execute_batch("DROP TRIGGER reject_managed_agent_finish")?;
-    if broker.store.uses_event_history() {
+    {
         database.execute_batch("DROP TRIGGER freeze_settled_child_turn")?;
     }
     cleanup(&mut broker).context("commit and publish the correlated managed cleanup")?;
@@ -1959,12 +1927,9 @@ async fn child_file_change_reservation_requires_durable_completion() -> Result<(
         changes: Default::default(),
     };
     let database = crate::storage::test::raw_connection(data.path())?;
-    let trigger = if broker.store.uses_event_history() {
+    let trigger = {
         "CREATE TRIGGER refuse_child_change BEFORE INSERT ON session_event
          WHEN NEW.kind = 'managed_host_file_changed'
-         BEGIN SELECT RAISE(ABORT,'child change refused'); END;"
-    } else {
-        "CREATE TRIGGER refuse_child_change BEFORE UPDATE ON exchange_record
          BEGIN SELECT RAISE(ABORT,'child change refused'); END;"
     };
     database.execute_batch(trigger)?;
@@ -2082,7 +2047,7 @@ async fn root_failure_settles_unfinished_children_before_finalizing() -> Result<
         (root.state(), root.finalization_error.as_deref()),
         (ExchangeState::Failed, None)
     );
-    if broker.store.uses_event_history() {
+    {
         assert_eq!(
             tasks[0].parent_reported,
             tasks[0].state != ExchangeState::Cancelled
@@ -2141,7 +2106,7 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
     newer.continuation = crate::agent::AgentContinuationPolicy::RequiresAuthorization {
         task_id: queued.task.id.as_str().into(),
     };
-    if broker.store.uses_event_history() {
+    {
         let database = crate::storage::test::raw_connection(data.path())?;
         let changed = database.execute(
             "UPDATE session_event SET details = json_set(details, '$.continuation', json(?3))
@@ -2156,8 +2121,6 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
             changed, 1,
             "the newer stop belongs to the cancelled follow-up"
         );
-    } else {
-        broker.store.save_agent_run(&newer)?;
     }
     let tasks_before = broker.store.list_agent_task(&broker.session.id)?.len();
     let delegation_before = parent.node_list.len();
@@ -2197,11 +2160,7 @@ async fn continuation_authorization_cannot_clear_newer_stop() -> Result<()> {
         )
         .err()
         .context("a grant for an older stop must not commit")?;
-    let stale_grant = if broker.store.uses_event_history() {
-        "requires an explicit grant for the stopped assignment"
-    } else {
-        "stale"
-    };
+    let stale_grant = { "requires an explicit grant for the stopped assignment" };
     assert!(
         format!("{rejected:#}").contains(stale_grant),
         "{rejected:#}"
@@ -2322,7 +2281,7 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
             text: "Inspect elsewhere".into(),
         }),
     )?;
-    if broker.store.uses_event_history() {
+    {
         // Simulate a damaged database with a delegation whose required child row is missing.
         let database = crate::storage::test::raw_connection(data.path())?;
         database.pragma_update(None, "foreign_keys", "OFF")?;
@@ -2330,8 +2289,6 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
             database.execute("DELETE FROM exchange WHERE id = ?1", [&missing.task.id])?,
             1
         );
-    } else {
-        broker.store.delete_exchange(&missing.task.id)?;
     }
     let error = broker
         .store
@@ -3031,7 +2988,7 @@ async fn child_settlement_orders_every_refresh_around_its_stop_instant() -> Resu
             &mut Vec::new(),
         )
         .await?;
-    if broker.store.uses_event_history() {
+    {
         broker
             .observe_child_fixture(
                 owner.clone(),
@@ -3129,16 +3086,6 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             &mut event,
         )
         .await?;
-    let database = if broker.store.uses_event_history() {
-        None
-    } else {
-        let database = crate::storage::test::raw_connection(data.path())?;
-        database.execute_batch(
-            "CREATE TRIGGER forbid_stop_history_rewrite BEFORE UPDATE ON exchange_record
-             BEGIN SELECT RAISE(ABORT,'Stop rewrote exchange history'); END;",
-        )?;
-        Some(database)
-    };
     broker
         .interrupt_managed_agent(
             &admission.agent.id,
@@ -3146,9 +3093,6 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             &mut event,
         )
         .await?;
-    if let Some(database) = database {
-        database.execute_batch("DROP TRIGGER forbid_stop_history_rewrite")?;
-    }
     event.clear();
     broker
         .observe_child_fixture(
@@ -3179,7 +3123,7 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
             .collect::<Vec<_>>(),
         ["Committed before Stop"]
     );
-    if broker.store.uses_event_history() {
+    {
         broker
             .observe_child_fixture(
                 owner.clone(),
@@ -3552,9 +3496,9 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
             &mut event,
         )
         .await?;
-    let indexed = broker.store.uses_event_history();
+
     let document = DocumentId("manual-child-followup".into());
-    if indexed {
+    {
         broker.presentation.lock().unwrap().open_with_history(
             &broker.store,
             document.clone(),
@@ -3587,7 +3531,7 @@ async fn a_manual_followup_names_its_admission_exchange() -> Result<()> {
         .iter()
         .find(|exchange| exchange.prompt == expected)
         .context("manual follow-up was not named in history")?;
-    if indexed {
+    {
         let snapshot = broker.presentation.lock().unwrap().snapshot(&document)?;
         assert!(
             snapshot.block.iter().any(|block| {

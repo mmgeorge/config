@@ -1,6 +1,6 @@
 use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
 use crate::storage::SqliteStore;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
 /// Persist active input separately from immutable idempotency receipts.
@@ -16,27 +16,10 @@ impl InputJournal {
     /// Delete this owner's active queue and every idempotency record atomically.
     pub(super) fn delete(&mut self) -> Result<()> {
         let mut connection = self.writer.connection()?;
-        if SqliteStore::uses_event_prompts(&connection)? {
+        {
             // The session deletion and retention writer owns the canonical rows.
             return Ok(());
         }
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for table in [
-            "input_session",
-            "input_operation",
-            "input_submitted",
-            "check_inbox_session",
-            "check_inbox_operation",
-            "check_inbox_submitted",
-        ] {
-            transaction.execute(
-                &format!("DELETE FROM {table} WHERE session_id=?1"),
-                [&self.session_id],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Open the queue journal using the same durable SQLite policy as provider submissions.
@@ -74,7 +57,7 @@ impl InputJournal {
         );
         {
             let mut connection = self.writer.connection()?;
-            if SqliteStore::uses_event_prompts(&connection)? {
+            {
                 let record = submission.record()?;
                 ensure!(
                     record.steering_target() == Some((scope, delivery)),
@@ -94,27 +77,6 @@ impl InputJournal {
                 return Ok(transaction.commit()?);
             }
         }
-        self.writer.exclusive(|store| {
-            let mut exchange = store
-                .load_exchange(scope.exchange_id.as_str())?
-                .ok_or_else(|| anyhow::anyhow!("the accepted steer's exchange is missing"))?;
-            anyhow::ensure!(
-                exchange.session_id == self.session_id
-                    && exchange.agent_id
-                        == crate::session::HarnessSession::primary_agent_id(&self.session_id),
-                "steering receipt belongs to another exchange"
-            );
-            let now_ms = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
-            exchange.restore_accepted_steering(
-                scope,
-                message.id.clone(),
-                submission.receipt_id().clone(),
-                message.text.clone(),
-                delivery,
-                now_ms,
-            )?;
-            store.save_exchange(&exchange)
-        })?
     }
 
     /// Get a table belonging only to this channel; names never contain caller input.
@@ -129,7 +91,7 @@ impl InputJournal {
     /// Load active queue metadata and durable duplicate-detection records for one owner.
     pub(super) fn load(&self) -> Result<(InputState, bool)> {
         let mut connection = self.writer.connection()?;
-        if SqliteStore::uses_event_prompts(&connection)? {
+        {
             let submissions = crate::provider::submission::SubmissionStore::open(
                 &self.root,
                 std::sync::Arc::new(crate::trace::TraceStore::open(&self.root)?),
@@ -203,103 +165,6 @@ impl InputJournal {
             }
             return Ok((state, false));
         }
-        let snapshot: Option<String> = connection
-            .query_row(
-                &format!(
-                    "SELECT payload FROM {} WHERE session_id=?1",
-                    self.table("session")
-                ),
-                [&self.session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let restored = snapshot.is_some();
-        let mut state = InputState {
-            snapshot: snapshot
-                .map(|payload| serde_json::from_str::<InputSnapshot>(&payload))
-                .transpose()?
-                .unwrap_or_default(),
-            ..Default::default()
-        };
-        let mut query = connection.prepare(&format!(
-            "SELECT id,request,payload FROM {} WHERE session_id=?1",
-            self.table("operation")
-        ))?;
-        for row in query.query_map([&self.session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            let (id, request, payload) = row?;
-            let operation: super::InputOperation = serde_json::from_str(&request)?;
-            let receipt: InputUpdate = serde_json::from_str(&payload)?;
-            ensure!(
-                !id.is_empty()
-                    && operation.id == id
-                    && receipt.operation_id.as_deref() == Some(id.as_str()),
-                "input receipt identity is corrupt"
-            );
-            ensure!(
-                receipt.snapshot.is_none(),
-                "input receipt contains an unexpected snapshot"
-            );
-            state.operation.insert(id, (request, receipt));
-        }
-        let mut query = connection.prepare(&format!(
-            "SELECT id FROM {} WHERE session_id=?1",
-            self.table("submitted")
-        ))?;
-        for id in query.query_map([&self.session_id], |row| row.get::<_, String>(0))? {
-            let id = id?;
-            ensure!(!id.is_empty(), "input message identity is corrupt");
-            state.submitted.insert(id);
-        }
-        ensure!(
-            restored || state.operation.is_empty() && state.submitted.is_empty(),
-            "input journal snapshot is missing"
-        );
-        let mut identities = std::collections::HashSet::new();
-        for message in &state.snapshot.messages {
-            ensure!(
-                matches!(message.purpose, super::InputPurpose::CheckResult { .. })
-                    == (self.channel == super::InputChannel::CheckResults),
-                "stored input belongs to another delivery channel"
-            );
-            if self.channel == super::InputChannel::CheckResults {
-                ensure!(
-                    message.turn().is_some()
-                        && message.config.is_none()
-                        && message.attachments.is_empty(),
-                    "stored check result is missing typed evidence or contains user settings"
-                );
-            }
-            ensure!(
-                !message.id.is_empty() && identities.insert(&message.id),
-                "input queue identities are corrupt"
-            );
-            ensure!(
-                state.submitted.contains(&message.id) && message.revision > 0,
-                "input queue admission record is missing"
-            );
-            ensure!(
-                !message.text.trim().is_empty() || message.config.is_some(),
-                "input queue content is empty"
-            );
-        }
-        for (request, receipt) in state.operation.values() {
-            let operation: super::InputOperation = serde_json::from_str(request)?;
-            if receipt.error.is_none()
-                && let super::InputAction::Submit { message } = operation.action
-            {
-                ensure!(
-                    state.submitted.contains(&message.id),
-                    "input receipt has no admission tombstone"
-                );
-            }
-        }
-        Ok((state, restored))
     }
 
     /// Move ownership from the queue to the parked exchange without a crash window.
@@ -318,7 +183,7 @@ impl InputJournal {
 
     pub(super) fn load_transferred_steer(&self, id: &str) -> Result<super::InputMessage> {
         let connection = self.writer.connection()?;
-        if SqliteStore::uses_event_prompts(&connection)? {
+        {
             return SqliteStore::load_event_steer_draft(
                 &connection,
                 &self.root,
@@ -326,27 +191,12 @@ impl InputJournal {
                 id,
             );
         }
-        let payload: String = connection
-            .query_row(
-                "SELECT revised.value FROM input_operation AS operation,
-                 json_each(operation.payload, '$.upsert') AS revised
-             WHERE operation.session_id=?1 AND json_extract(revised.value, '$.id')=?2
-             ORDER BY operation.rowid DESC LIMIT 1",
-                params![self.session_id, id],
-                |row| row.get(0),
-            )
-            .context("replacement steer has no retained delivery draft")?;
-        Ok(serde_json::from_str(&payload)?)
     }
 
     /// Keep Stop recovery in original submission order across overlapping acknowledgments.
     pub(super) fn submission_order(&self, ids: &[&str]) -> Result<Vec<i64>> {
         let connection = self.writer.connection()?;
-        let query = if SqliteStore::uses_event_prompts(&connection)? {
-            "SELECT recall_order FROM prompt WHERE session_id=?1 AND id=?2"
-        } else {
-            "SELECT rowid FROM input_submitted WHERE session_id=?1 AND id=?2"
-        };
+        let query = { "SELECT recall_order FROM prompt WHERE session_id=?1 AND id=?2" };
         let mut statement = connection.prepare_cached(query)?;
         ids.iter()
             .map(|id| {
@@ -380,9 +230,6 @@ impl InputJournal {
             return Ok(None);
         }
         let connection = self.writer.connection()?;
-        if !SqliteStore::uses_event_prompts(&connection)? {
-            return Ok(None);
-        }
         let transaction = connection.unchecked_transaction()?;
         let replay = match action {
             super::InputAction::Submit { message }
@@ -438,11 +285,11 @@ impl InputJournal {
         removed: &std::collections::HashSet<&str>,
     ) -> Result<()> {
         let mut connection = self.writer.connection()?;
-        let event_prompts = SqliteStore::uses_event_prompts(&connection)?;
+
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Stage queue and delivery changes together.
-        if event_prompts {
+        {
             let action = match receipt {
                 Some((_, request, outcome)) if outcome.error.is_none() => {
                     Some(serde_json::from_str::<super::InputOperation>(request)?.action)
@@ -488,32 +335,6 @@ impl InputJournal {
                 admission,
                 removed,
             )?;
-        } else {
-            let snapshot = serde_json::to_string(snapshot)?;
-            transaction.execute(&format!("INSERT INTO {}(session_id,payload) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload", self.table("session")),params![self.session_id,snapshot])?;
-            if let Some((id, request, outcome)) = receipt {
-                transaction.execute(
-                    &format!(
-                        "INSERT INTO {}(session_id,id,request,payload) VALUES(?1,?2,?3,?4)",
-                        self.table("operation")
-                    ),
-                    params![
-                        self.session_id,
-                        id,
-                        request,
-                        serde_json::to_string(outcome)?
-                    ],
-                )?;
-            }
-            for id in submitted {
-                transaction.execute(
-                    &format!(
-                        "INSERT INTO {}(session_id,id) VALUES(?1,?2)",
-                        self.table("submitted")
-                    ),
-                    params![self.session_id, id],
-                )?;
-            }
         }
 
         // Expose command progress only after its queue transaction commits.

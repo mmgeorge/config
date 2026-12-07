@@ -165,21 +165,14 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let (_root, controller, request) = fixture().await?;
     let (sink, output) = question_output(&controller).await?;
     let session = controller.observer.session_id();
-    let indexed = SqliteStore::read_only(&controller.data_root)?.uses_event_history();
+
     let database = crate::storage::test::raw_connection(&controller.data_root)?;
-    let (reject, receipts) = if indexed {
+    let (reject, receipts) = {
         (
             "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON session_event
              WHEN NEW.kind='plan_question_answered' AND NEW.item_id='plan-answer'
              BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
             "SELECT COUNT(*) FROM session_event WHERE session_id=?1 AND item_id='plan-answer' AND kind='plan_question_answered'",
-        )
-    } else {
-        (
-            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON owner_publication
-             WHEN json_extract(NEW.event,'$.event')='question_updated'
-             BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
-            "SELECT COUNT(*) FROM command_receipt WHERE session_id=?1 AND id='plan-answer'",
         )
     };
     database.execute_batch(reject)?;

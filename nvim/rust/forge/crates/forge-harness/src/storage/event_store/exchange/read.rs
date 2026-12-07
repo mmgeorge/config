@@ -35,9 +35,6 @@ impl SqliteStore {
         session_id: &str,
     ) -> Result<Vec<crate::session::ContextRead>> {
         let connection = &self.connection;
-        if !self.uses_event_history() {
-            return crate::storage::history_order::context_reads(connection, session_id);
-        }
         let ranges = lineage::visible_ranges(connection, session_id)?;
         let mut openings = connection.prepare_cached(
             "SELECT opened.exchange_id, json_extract(opened.details, '$.ordinal')

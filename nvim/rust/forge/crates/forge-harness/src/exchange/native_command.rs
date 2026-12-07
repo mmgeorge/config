@@ -774,11 +774,7 @@ impl NativeCommandRun {
             TurnStatus::Running(scope) => {
                 let children = services
                     .children
-                    .has_active_task(scope.exchange_id.as_str())
-                    || broker
-                        .live_native_child_parents()
-                        .map_err(OperationFailure::Domain)?
-                        .contains(scope.exchange_id.as_str());
+                    .has_active_task(scope.exchange_id.as_str());
                 if children {
                     // Restarting the parent before its children settle would close their exchange.
                     self.write_drain = None;

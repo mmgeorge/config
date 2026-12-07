@@ -287,18 +287,10 @@ pub(crate) struct HistoryWriter {
 impl HistoryWriter {
     /// Get the writer for a state root, starting its thread on first use.
     pub(crate) fn for_root(root: &Path) -> Result<Self> {
-        Self::for_version(root, super::state::VERSION)
-    }
-
-    fn for_version(root: &Path, version: u32) -> Result<Self> {
-        anyhow::ensure!(
-            version == super::state::VERSION
-                || version == super::event_store::HISTORY_SCHEMA.version,
-            "no writer for history version {version}"
-        );
         std::fs::create_dir_all(root)
             .with_context(|| format!("create Harness data directory {}", root.display()))?;
-        let key = super::state::version_directory(&std::fs::canonicalize(root)?, version);
+        let key =
+            super::state::version_directory(&std::fs::canonicalize(root)?, super::state::VERSION);
         let mut registry = registry()
             .lock()
             .map_err(|_| anyhow::anyhow!("history writer registry lock poisoned"))?;
@@ -326,11 +318,7 @@ impl HistoryWriter {
                     clippy::disallowed_methods,
                     reason = "the writer thread opens the store that every lease borrows"
                 )]
-                let opened_store = if version == super::state::VERSION {
-                    SqliteStore::open(&thread_root)
-                } else {
-                    SqliteStore::open_event_history(&thread_root)
-                };
+                let opened_store = SqliteStore::open(&thread_root);
                 let store = match opened_store {
                     Ok(store) => {
                         let _ = opened.send(Ok(()));
@@ -857,17 +845,12 @@ impl OrderedConnection {
         }
     }
 
-    /// Get the attached history schema version without querying SQLite.
-    pub(super) fn version(&self) -> u32 {
-        self.connection.version()
-    }
-
     /// Get this root's writer, starting it on the first write-behind save.
     pub(super) fn writer(&self, root: &Path) -> Result<&HistoryWriter> {
         if let Some(writer) = self.writer.get() {
             return Ok(writer);
         }
-        let writer = HistoryWriter::for_version(root, self.version())?;
+        let writer = HistoryWriter::for_root(root)?;
         Ok(self.writer.get_or_init(|| writer))
     }
 
@@ -923,7 +906,6 @@ impl std::ops::DerefMut for OrderedConnection {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
-    use crate::storage::database::EVENT_HISTORY_ACTIVE;
     use crate::storage::test::session;
     use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
@@ -964,19 +946,13 @@ mod tests {
                 message: message.into(),
             },
         };
-        if EVENT_HISTORY_ACTIVE {
-            SqliteStore::event_task_timeline(connection, &event)
-        } else {
-            SqliteStore::write_session_event(connection, &event)
-        }
+        { SqliteStore::event_task_timeline(connection, &event) }
     }
 
     fn notices(observer: &Connection) -> Result<Vec<String>> {
-        let sql = if EVENT_HISTORY_ACTIVE {
+        let sql = {
             "SELECT json_extract(details, '$.message') FROM session_event
              WHERE kind = 'task_timeline' ORDER BY event_id"
-        } else {
-            "SELECT json_extract(payload, '$.message') FROM session_event_record ORDER BY rowid"
         };
         let mut statement = observer.prepare(sql)?;
         let rows = statement.query_map([], |row| row.get(0))?;
@@ -1084,13 +1060,9 @@ mod tests {
     fn failed_write_behind_fences_only_its_scope() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let failures = writer.failed();
-        let trigger = if EVENT_HISTORY_ACTIVE {
+        let trigger = {
             "CREATE TEMP TRIGGER refuse_notice BEFORE INSERT ON main.session_event
              WHEN NEW.kind = 'task_timeline' AND json_extract(NEW.details, '$.message') = 'refused'
-             BEGIN SELECT RAISE(ABORT, 'notice refused'); END;"
-        } else {
-            "CREATE TEMP TRIGGER refuse_notice BEFORE INSERT ON main.session_event_record
-             WHEN json_extract(NEW.payload, '$.message') = 'refused'
              BEGIN SELECT RAISE(ABORT, 'notice refused'); END;"
         };
         writer.exclusive(|store| store.connection().execute_batch(trigger))??;

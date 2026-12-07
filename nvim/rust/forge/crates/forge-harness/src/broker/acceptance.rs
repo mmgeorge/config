@@ -1434,11 +1434,9 @@ mod tests {
             "plan_id":plan.id,"created_at_ms":1,"completed_at_ms":2,
             "attributed_matches_checkpoint":true,"node_list":[]
         }))?;
-        if broker.store.uses_event_history() {
+        {
             exchange.phase = crate::exchange::ExchangePhase::Running;
             broker.store.save_event_exchange_opening(&exchange)?;
-        } else {
-            broker.store.save_exchange(&exchange)?;
         }
         Ok(ResolvingExecution {
             _workspace: workspace,
@@ -1505,7 +1503,7 @@ mod tests {
 
     /// Close the fixture source that entered review, keeping its committed amendment visible.
     fn close_indexed_review_source(fixture: &mut ResolvingExecution) -> Result<()> {
-        if fixture.broker.store.uses_event_history() {
+        {
             if let Some(address) = fixture
                 .exchange
                 .turn
@@ -1623,7 +1621,7 @@ mod tests {
         )?;
         let address = crate::turn::test_support::address(&fixture.exchange, "phase-native-turn");
         let broker = &mut fixture.broker;
-        if broker.store.uses_event_history() {
+        {
             start_indexed_review_turn(broker, &mut fixture.exchange, &address, 3)?;
         }
         let task = broker.task_controller.current()?.unwrap();
@@ -1667,19 +1665,8 @@ mod tests {
         broker
             .store
             .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
-        if broker.store.uses_event_history() {
+        {
             complete_indexed_review_turn(broker, &mut fixture.exchange, &address, 5)?;
-        } else {
-            fixture
-                .exchange
-                .turn
-                .push(crate::turn::Turn::new("phase-turn".into(), address, 1));
-            fixture.exchange.turn.last_mut().unwrap().finish(
-                crate::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                5,
-            )?;
         }
         if changed {
             std::fs::write(
@@ -1748,7 +1735,7 @@ mod tests {
             .plan_file
             .read_working_document(&broker.session.id, &plan.id)?;
         let address = crate::turn::test_support::address(exchange, "amendment-native-turn");
-        if broker.store.uses_event_history() {
+        {
             start_indexed_review_turn(broker, exchange, &address, 4)?;
         }
         broker
@@ -1841,16 +1828,11 @@ pub fn owner() {}
             "plan_id":execution_fixture.plan.id,"created_at_ms":3,
             "attributed_matches_checkpoint":true,"node_list":[]
         }))?;
-        if execution_fixture.broker.store.uses_event_history() {
+        {
             execution_fixture
                 .broker
                 .store
                 .save_event_exchange_opening(&execution_fixture.exchange)?;
-        } else {
-            execution_fixture
-                .broker
-                .store
-                .save_exchange(&execution_fixture.exchange)?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution {
@@ -1859,9 +1841,6 @@ pub fn owner() {}
             exchange,
             ..
         } = &mut execution_fixture;
-        if !broker.store.uses_event_history() {
-            broker.store.save_exchange(exchange)?;
-        }
         let before = broker.task_controller.current()?.unwrap();
         broker.dispatch_session_command(
             "session.plan.accept",

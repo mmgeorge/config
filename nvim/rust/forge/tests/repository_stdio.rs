@@ -158,9 +158,6 @@ impl Host {
 async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     use forge_buffer::{node::NodeKind, patch::BufferSnapshot, width::WidthProfile};
 
-    if forge_harness::storage::state::VERSION < 107 {
-        return;
-    }
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let params = json!({
@@ -334,7 +331,6 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
 
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let indexed = forge_harness::storage::state::VERSION >= 107;
     let prompt = "Saved history ".repeat(50_000);
     let conversation = [
         (prompt.as_str(), "The fixture turn completed."),
@@ -367,8 +363,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     let session = &initialized["result"]["session"];
     assert!(session["id"].is_string(), "{initialized}");
     let session_id = session["id"].as_str().unwrap();
-    let agent_id = session["primary_agent_id"].clone();
-    if indexed {
+    {
         let mut request_id = 3;
         for (ordinal, (text, reply)) in conversation.into_iter().enumerate() {
             let scripted = host
@@ -427,18 +422,6 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     }
     host.stop().await;
 
-    if !indexed {
-        let exchange: forge_harness::exchange::Exchange = serde_json::from_value(json!({
-            "id":"large-history", "session_id":session_id, "agent_id":agent_id,
-            "ordinal":1, "prompt":prompt, "kind":"chat", "state":"complete",
-            "opening":{"kind":"user","content":{"kind":"user_text","text":prompt}},
-            "created_at_ms":1, "completed_at_ms":2,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))
-        .unwrap();
-        let mut store = forge_harness::storage::SqliteStore::open(data.path()).unwrap();
-        store.save_exchange(&exchange).unwrap();
-    }
     let mut host = Host::start().await;
     let mut params = params;
     params["session_id"] = json!(session_id);
@@ -456,15 +439,13 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         .block
         .iter()
         .find(|block| {
-            if indexed {
+            {
                 block
                     .metadata
                     .node
                     .as_ref()
                     .is_some_and(|node| node.display == NodeDisplay::Preview)
                     && block.text.rows().any(|row| row.contains("Saved history "))
-            } else {
-                block.id.0 == "large-history:prompt"
             }
         })
         .expect("reopened prompt preview");
@@ -479,7 +460,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     println!(
         "history.open elapsed_ms={open_ms:.3} response_bytes={open_bytes} transcript_rows={transcript_rows}"
     );
-    if indexed {
+    {
         assert_replies(&snapshot);
         assert!(open_bytes < forge_protocol::MAX_SNAPSHOT_PART_BYTES);
     }
@@ -488,7 +469,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         json!({
             "operation":"node", "document":"large-history", "view":"history-view",
             "sequence":sequence, "node":node.id.0, "generation":node.generation,
-            "action":action, "expanded":true, "rows":if indexed { 8192 } else { 48 },
+            "action":action, "expanded":true, "rows":8192,
             "width":WidthProfile::default(),
         })
     };
@@ -503,7 +484,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     assert!(expanded.get("error").is_none(), "{expanded}");
     let mut sequence = 1;
     let mut previous_bytes = 0;
-    let (displayed, expanded_response_bytes) = loop {
+    let (displayed, _expanded_response_bytes) = loop {
         let document = host
             .request_for(
                 session_id,
@@ -520,10 +501,10 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             .find(|block| block.id == prompt_block)
             .expect("reopened prompt block");
         let node = block.metadata.node.as_ref().expect("retained prompt node");
-        if sequence == 1 && indexed {
+        if sequence == 1 {
             assert!(node.more, "opening the prompt must retain a continuation");
         }
-        if !indexed || !node.more {
+        if !node.more {
             break (
                 block.text.wire_rows().join("\n"),
                 serde_json::to_vec(&document).unwrap().len(),
@@ -546,12 +527,10 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         assert!(more.get("error").is_none(), "{more}");
     };
     // An indexed native start can add an access label before the authored text.
-    let displayed = if indexed {
+    let displayed = {
         &displayed[displayed
             .find("Saved history ")
             .expect("retained prompt prefix")..]
-    } else {
-        displayed.as_str()
     };
     assert!(
         displayed
@@ -560,12 +539,6 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
             .eq(prompt.split_whitespace()),
         "reopened transcript must preserve every saved prompt word"
     );
-    if !indexed {
-        assert!(
-            expanded_response_bytes > forge_protocol::MAX_SNAPSHOT_PART_BYTES,
-            "the reopened history must exceed one snapshot transfer part"
-        );
-    }
     let subsequent = host
         .request(
             4,

@@ -1746,10 +1746,7 @@ impl HarnessBroker {
                 )),
             "required answer task is no longer active"
         );
-        let indexed = self.store.uses_event_history();
-        if !indexed {
-            exchange.continue_required_question(question, self.clock.now_ms())?;
-        }
+
         let mode = match task.as_ref().map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Plan { plan })
                 if plan.artifact.state == PlanState::ConfiguringChecks =>
@@ -1783,7 +1780,7 @@ impl HarnessBroker {
         };
         // The explicit recorded answer authorizes continuation. Preserve the previous
         // close and bind the authorization to this exact prepared input.
-        let staged = if indexed {
+        let staged = {
             let selected = crate::provider::ExchangeId::from(exchange.id);
             self.stage_terminal_foreground_interaction(
                 &text,
@@ -1792,9 +1789,6 @@ impl HarnessBroker {
                 input,
                 crate::storage::TerminalExchangeDecision::RequiredAnswer(question),
             )
-        } else {
-            self.store.save_exchange(&exchange)?;
-            self.stage_foreground_interaction(&text, mode, None, input)
         }?;
         Ok(Some(staged))
     }
@@ -1836,18 +1830,6 @@ impl HarnessBroker {
                 .turn
                 .clone()
                 .context("check completion lost its typed result")?;
-            if !self.store.uses_event_history() {
-                let mut exchange = self
-                    .store
-                    .load_exchange(exchange_id)?
-                    .context("check result exchange is missing")?;
-                exchange.continue_check_result(self.clock.now_ms())?;
-                let content =
-                    crate::question::input_content(&turn, &text, &self.questions.snapshot()?)?;
-                let (intent, label) = content.exchange_input();
-                exchange.append_input(intent, label, self.clock.now_ms())?;
-                self.store.save_exchange(&exchange)?;
-            }
             let mode = self.task_prompt_mode()?;
             if let Some(task) = self.task_controller.current()? {
                 admission.planning = self.planning_context(&task, mode)?;
@@ -1945,20 +1927,7 @@ impl HarnessBroker {
                 None
             };
             let review = task_entry.and_then(|entry| entry.review_exchange.as_ref());
-            if let Some(expected) = review
-                && !self.store.uses_event_history()
-            {
-                let mut exchange = self
-                    .store
-                    .latest_exchange(&self.session.id)?
-                    .context("review exchange is missing")?;
-                anyhow::ensure!(
-                    &exchange.id == expected,
-                    "review exchange changed before revision dispatch"
-                );
-                exchange.revise_plan(self.clock.now_ms())?;
-                self.store.save_exchange(&exchange)?;
-            }
+
             // A review decision that starts its own exchange names the decision, not a resume.
             let origin = match (&origin, task.entry.as_ref()) {
                 (crate::exchange::ExchangeOpening::TaskContinuation { .. }, Some(entry))
@@ -2028,9 +1997,7 @@ impl HarnessBroker {
                 || ProviderInput::from_user_text(text.clone()),
                 ProviderInput::new,
             );
-            if let Some(review) = review
-                && self.store.uses_event_history()
-            {
+            if let Some(review) = review {
                 return self.stage_terminal_foreground_interaction(
                     &text,
                     mode,
@@ -2865,9 +2832,6 @@ mod tests {
         };
         use crate::provider::submission::{SubmissionOrigin, SubmissionState};
 
-        if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-            return Ok(());
-        }
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         let initialize = |client, session: Option<&str>| {
@@ -3010,7 +2974,7 @@ mod tests {
             "scope":address.scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
             "run_id":"run", "state":"admitted"
         }))?;
-        if broker.store.uses_event_history() {
+        {
             original.phase = crate::exchange::ExchangePhase::Running;
             original.resume(10)?;
             broker.store.save_event_exchange_opening(&original)?;
@@ -3055,21 +3019,16 @@ mod tests {
             original.apply_terminal_turn(&terminal);
             original.pause(41);
             broker.store.save_paused_exchange_clock(&original, 41)?;
-        } else {
-            broker.store.save_exchange(&original)?;
-            let receipts = broker.check_runner.root.join("owner-receipts");
-            std::fs::create_dir_all(&receipts)?;
-            std::fs::write(receipts.join("run.json"), receipt)?;
         }
         let retained = broker
             .store
             .load_exchange(&original.id)?
             .context("original exchange")?;
-        let indexed = broker.store.uses_event_history();
-        assert_eq!(retained.is_parked(), indexed);
+
+        assert_eq!(retained.is_parked(), true);
         assert_eq!(
             retained.state(),
-            if indexed {
+            if true {
                 ExchangeState::Running
             } else {
                 ExchangeState::Complete
@@ -3095,7 +3054,7 @@ mod tests {
             unreachable!()
         };
         let staged = broker.normalize_foreground_interaction(&mut admission);
-        if indexed {
+        {
             let Err(error) = staged else {
                 anyhow::bail!("a new exchange cannot bypass an undelivered check result");
             };
@@ -3110,15 +3069,6 @@ mod tests {
             assert!(latest.is_parked());
             return Ok(());
         }
-        let staged = staged?;
-        assert_eq!(staged.exchange.id, original.id);
-        assert_eq!(staged.exchange.prompt, original.prompt);
-        assert!(!staged.new_runtime);
-        assert!(staged.exchange.node_list.iter().any(|node| matches!(
-            node, ExchangeNode::ExchangeInput { prompt } if prompt.text == "follow up"
-        )));
-        assert!(staged.exchange.conversation_sections().is_none());
-        Ok(())
     }
 
     /// Resume the requesting exchange with its exact typed result.
@@ -3131,16 +3081,10 @@ mod tests {
         broker.checkpoint = None;
         let mut original =
             super::super::test::completed_interaction("original", &broker.session.id, Vec::new());
-        if broker.store.uses_event_history() {
+        {
             original.phase = crate::exchange::ExchangePhase::Running;
             original.pause(1);
             broker.store.save_event_exchange_opening(&original)?;
-        } else {
-            let mut newer =
-                super::super::test::completed_interaction("newer", &broker.session.id, Vec::new());
-            newer.ordinal = 2;
-            broker.store.save_exchange(&original)?;
-            broker.store.save_exchange(&newer)?;
         }
         let turn = forge_provider_api::forge::TurnInput::new(
             forge_provider_api::forge::TurnKind::CheckResult {
@@ -3175,12 +3119,6 @@ mod tests {
         assert_eq!(staged.exchange.prompt, original.prompt);
         assert_eq!(staged.input.turn(), &turn);
         assert!(!staged.new_runtime);
-        if !broker.store.uses_event_history() {
-            assert_eq!(
-                broker.store.load_exchange("newer")?.unwrap().state(),
-                ExchangeState::Complete
-            );
-        }
         let mut cancelled =
             super::super::test::completed_interaction("cancelled", &broker.session.id, Vec::new());
         cancelled.phase =

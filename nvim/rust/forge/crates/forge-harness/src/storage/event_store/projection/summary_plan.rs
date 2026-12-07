@@ -15,7 +15,7 @@ use crate::buffer::{
 use crate::plan::ExchangePlanEvent;
 use crate::storage::database::HistoryConnection;
 
-use super::super::{HISTORY_SCHEMA, checkpoint::EditsSummary, transcript};
+use super::super::{checkpoint::EditsSummary, transcript};
 use super::retained_plan_submission;
 
 /// Identify the exact visible Plan delta without storing the patch in the transcript document.
@@ -44,7 +44,7 @@ impl IndexedPlanPatch {
 
     /// Load the underlying patch of the requested retained Plan artifact.
     pub(crate) fn load(&self, history_root: &Path) -> Result<String> {
-        let connection = HistoryConnection::read_only_schema(history_root, HISTORY_SCHEMA)?;
+        let connection = HistoryConnection::read_only(history_root)?;
         let snapshot = connection.unchecked_transaction()?;
         let entry = transcript::entry(&snapshot, &self.session_id, self.event_id)?
             .context("Plan patch source is outside the transcript")?;

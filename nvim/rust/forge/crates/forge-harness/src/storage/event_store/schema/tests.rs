@@ -49,8 +49,7 @@ const EXPECTED: &[(&str, &str)] = &[
 #[test]
 fn initialized_schema_matches_the_approved_contract() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let connection =
-        HistoryConnection::open_attaching(directory.path(), HISTORY_SCHEMA, preferences::attach)?;
+    let connection = HistoryConnection::open_attaching(directory.path(), preferences::attach)?;
 
     let mut statement = connection.prepare(
         "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
@@ -327,8 +326,7 @@ fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() 
     for table in ["content_chunk", "exchange_summary"] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let connection =
-            HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach)?;
+        let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
         connection.execute_batch(&format!("DROP TABLE {table}"))?;
         for replacement in [
             String::new(),
@@ -336,8 +334,8 @@ fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() 
         ] {
             connection.execute_batch(&replacement)?;
             for open in [
-                HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach),
-                HistoryConnection::read_only_schema(root, HISTORY_SCHEMA),
+                HistoryConnection::open_attaching(root, preferences::attach),
+                HistoryConnection::read_only(root),
             ] {
                 let error = open.err().context("incompatible history was admitted")?;
                 assert!(
@@ -359,7 +357,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     let older_database = state::version_directory(root, 106).join("harness.sqlite3");
     std::fs::write(&older_database, b"older state")?;
     preferences::host_set(root, "shared-setting", &"retained")?;
-    let current = HistoryConnection::open_attaching(root, HISTORY_SCHEMA, preferences::attach)?;
+    let current = HistoryConnection::open_attaching(root, preferences::attach)?;
     let v107: i64 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(v107, i64::from(VERSION));
     let shared: String = current.query_row(

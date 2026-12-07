@@ -2185,19 +2185,12 @@ async fn queued_input_records_write_scope_at_dispatch() -> Result<()> {
 #[tokio::test]
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         let broker = fixture.controller.broker.lock().await;
         crate::broker::test::execute_owner_fixture_sql(
             &broker,
             "CREATE TEMP TRIGGER reject_write_scope BEFORE INSERT ON session_event
              WHEN NEW.kind='configuration_effect_pending'
-             BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
-        )?;
-    } else {
-        let database = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
-        database.execute_batch(
-            "CREATE TRIGGER reject_write_scope BEFORE INSERT ON command_receipt
-             WHEN NEW.result='configuration_intent_v1'
              BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
         )?;
     }
@@ -2616,14 +2609,6 @@ async fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         .control()?
         .dispatch(&fixture.session, MockResponseCommand::HoldInterrupt)
         .await?;
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        let database = crate::storage::test::raw_connection(&fixture.root.path().join("data"))?;
-        database.execute_batch(
-            "CREATE TRIGGER forbid_collection_history_rewrite BEFORE UPDATE ON exchange_record
-             WHEN json_extract(NEW.payload,'$.collection') IS NOT NULL
-             BEGIN SELECT RAISE(ABORT,'collection rewrote exchange history'); END;",
-        )?;
-    }
     fixture.controller.exchange_owner.close().await;
     let pending = loop {
         let exchange = fixture.exchanges()?.into_iter().next();

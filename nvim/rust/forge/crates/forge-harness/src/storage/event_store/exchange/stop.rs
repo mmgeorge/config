@@ -42,7 +42,6 @@ impl SqliteStore {
         let stopped_at = exchange
             .completed_at_ms()
             .context("stopped exchange has no completion time")?;
-        self.retire_late_tool_streams(&exchange.id);
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?.clone();
         let transaction = self
@@ -299,7 +298,7 @@ mod tests {
     #[test]
     fn retraction_preserves_the_prompt_reference_and_settles_the_requested_turn() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(root.path())?;
+        let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
         let kept = running_exchange("kept");
         store.save_event_exchange_opening(&kept)?;

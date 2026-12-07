@@ -519,23 +519,6 @@ impl ExchangeStop {
                         || (matches!(children, ChildCollectionPolicy::Collect)
                             && services.children.collection_count().has_work());
                 if has_collection_work {
-                    // A collection of the whole tree, such as a task control (`/plan cancel`,
-                    // a pause, a plan decision) or a tree-wide configuration change, stops the
-                    // delegating turn and the provider's native subagents with it, as a
-                    // cancellation does. The foreground reducer ends those subagents for a
-                    // cancellation; this collection reaches it as a restart, so it ends them
-                    // here, before any of their queued output is drawn. A root-only
-                    // reconfiguration keeps them, and a new turn of the exchange observes its
-                    // subagents again.
-                    if matches!(
-                        self.intent,
-                        StopIntent::Reconfigure {
-                            children: ChildCollectionPolicy::Collect
-                        }
-                    ) && let Some(target) = &target
-                    {
-                        broker.cancel_observed_children_of(target.id().as_str());
-                    }
                     self.foreground_signals.push_back(
                         crate::broker::ForegroundSignal::CollectionStarted(match self.intent {
                             StopIntent::Cancel(_) => {

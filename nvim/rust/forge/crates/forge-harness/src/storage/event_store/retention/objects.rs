@@ -13,11 +13,11 @@ use crate::{
     checks::{CheckRun, decode_saved_record, read_baseline_checkpoint},
     plan::{PlanExecutionRecord, digest},
     provider::submission::SubmissionStore,
-    storage::{database::EVENT_HISTORY_ACTIVE, layout, objects, state::IdleVersion},
+    storage::{layout, objects, state::IdleVersion},
     task::{Task, WorkflowSnapshot},
 };
 
-use super::super::{HISTORY_SCHEMA, artifact, check};
+use super::super::{artifact, check};
 
 /// Reclaim unreferenced SHA-256 files while this executable's indexed store is idle.
 ///
@@ -34,9 +34,6 @@ pub fn reclaim_idle_objects(
     mut check: impl FnMut() -> Result<()>,
     on_complete: impl FnOnce() -> Result<()>,
 ) -> Result<Option<u64>> {
-    if !EVENT_HISTORY_ACTIVE {
-        return Ok(None);
-    }
     reclaim_indexed_objects(root, &mut check, on_complete)
 }
 
@@ -111,7 +108,7 @@ fn reclaim_indexed_objects(
     check: &mut dyn FnMut() -> Result<()>,
     on_complete: impl FnOnce() -> Result<()>,
 ) -> Result<Option<u64>> {
-    let Some(lease) = IdleVersion::try_open(root, HISTORY_SCHEMA.version)? else {
+    let Some(lease) = IdleVersion::try_open(root, crate::storage::state::VERSION)? else {
         return Ok(None);
     };
     let mut preempted = false;
@@ -190,7 +187,7 @@ fn mark_history(
         reason = "maintenance validates already-owned history without another shared lease"
     )]
     let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    (HISTORY_SCHEMA.validate)(&connection)?;
+    crate::storage::event_store::validate_current(&connection)?;
     visit_text(
         &connection,
         "SELECT CASE WHEN storage_kind = 'object' THEN object_key END FROM artifact",
@@ -274,7 +271,8 @@ fn mark_check_files(
             if plain_file(&path)? {
                 let mut bytes = Vec::new();
                 checked_reader(&path, check)?.read_to_end(&mut bytes)?;
-                if let Some(run) = decode_saved_record(&bytes, HISTORY_SCHEMA.version, &identity)?
+                if let Some(run) =
+                    decode_saved_record(&bytes, crate::storage::state::VERSION, &identity)?
                     && run.owner.exchange_id().is_none()
                 {
                     ensure!(
@@ -327,7 +325,7 @@ fn retained_log_key(path: &Path) -> Option<String> {
         && hex(prefix, 2)
         && sha == "sha256"
         && objects == "objects"
-        && version == format!("v{}", HISTORY_SCHEMA.version).as_str())
+        && version == format!("v{}", crate::storage::state::VERSION).as_str())
     .then(|| format!("{prefix}{suffix}"))
 }
 
@@ -374,7 +372,7 @@ fn mark_submissions(
         {
             for attachment in input.attachments() {
                 check()?;
-                marks.add(attachment.retained_object_id(&root, HISTORY_SCHEMA.version)?)?;
+                marks.add(attachment.retained_object_id(&root, crate::storage::state::VERSION)?)?;
             }
         }
         Ok(())

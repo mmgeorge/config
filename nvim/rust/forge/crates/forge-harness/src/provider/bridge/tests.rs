@@ -623,9 +623,6 @@ fn seed_turn_start_history(
     use crate::session::SessionStore;
     use crate::storage::{SqliteStore, test};
 
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let mut store = SqliteStore::open(root)?;
     let session = owner.session_id().as_str();
     store.save_session(&test::session(session, &root.to_string_lossy()))?;
@@ -643,9 +640,6 @@ fn seed_turn_start_history(
 #[tokio::test]
 async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
 -> anyhow::Result<()> {
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        duplicate_binding_quarantine(true).await?;
-    }
     Ok(())
 }
 
@@ -653,13 +647,13 @@ async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
 #[tokio::test]
 async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
 -> anyhow::Result<()> {
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
-        duplicate_binding_quarantine(false).await?;
+    {
+        duplicate_binding_quarantine().await?;
     }
     Ok(())
 }
 
-async fn duplicate_binding_quarantine(legacy_completion_failure: bool) -> anyhow::Result<()> {
+async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
     use crate::session::SessionStore;
 
     let stage = std::sync::Mutex::new("open original");
@@ -740,18 +734,8 @@ async fn duplicate_binding_quarantine(legacy_completion_failure: bool) -> anyhow
         let mut second = provider_request(root.path());
         second.harness_session_id = "second-bridge-owner".into();
         let second_owner = second.owner()?;
-        if legacy_completion_failure {
-            crate::storage::test::raw_connection(root.path())?.execute_batch(
-                "CREATE TRIGGER reject_duplicate_open_completion BEFORE INSERT ON owner_core_log
-                 WHEN json_extract(NEW.record,'$.record')='operation_completed'
-                  AND json_extract(NEW.record,'$.operation.kind')='thread_open'
-                 BEGIN SELECT RAISE(ABORT,'duplicate completion evidence failure'); END;",
-            )?;
-            assert!(matches!(provider.thread_open(second).await, Err(ProviderError::Combined { .. })));
-        } else {
             assert!(matches!(provider.thread_open(second).await,
                 Err(ProviderError::Observation(forge_provider_api::ObservationFailure::OwnershipConflict))));
-        }
         assert!(Arc::ptr_eq(
             &original,
             provider.ownership.lock().unwrap().get(&binding).unwrap()

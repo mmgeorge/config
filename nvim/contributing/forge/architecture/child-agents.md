@@ -86,8 +86,8 @@ The coordinator resolves the selected child and indexes its latest task by
 agent ID. A send checks the original operation in that child's inbox and
 publishes the receipt after committing its ordered row. Steering and the
 retained message share the submitted text allocation. The indexed store uses
-the opening event for the message's position in the recipient's inbox. State
-v106 keeps managed inbox rows separate from the agent's identity. Dispatch
+the opening event for the message's position in the recipient's inbox.
+Forge keeps managed inbox rows separate from the agent's identity. Dispatch
 attaches the exact rows carried by the new task. A launch that never reaches a
 native turn returns those rows
 to the queue, and startup recovery returns attachments of unfinished tasks
@@ -177,10 +177,6 @@ authority. A provider's native child announcement grants no Harness execution
 authority. The bridge discards native child lifecycle events and output scoped to
 a child thread in the same session, so that content cannot become part of the
 delegating turn.
-
-Existing v106 observations remain readable as history. Their original binding,
-ancestry, and transcript attribution stay available through the historical agent
-views.
 
 ## Tools
 

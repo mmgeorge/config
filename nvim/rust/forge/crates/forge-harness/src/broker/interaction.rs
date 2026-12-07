@@ -452,19 +452,6 @@ impl HarnessBroker {
     pub(crate) fn exchange_waiting_for_check_results(
         &self,
     ) -> Result<Option<crate::provider::ExchangeId>> {
-        if !self.store.uses_event_history() {
-            let Some(exchange) = self
-                .store
-                .exchange_in_state(&self.session.id, ExchangeState::Running)?
-            else {
-                return Ok(None);
-            };
-            return Ok((!self
-                .check_runner
-                .pending_exchange_checks(&self.store, &exchange)?
-                .is_empty())
-            .then(|| exchange.id.into()));
-        }
         let current = self.store.current_exchange_state(&self.session.id)?;
         let Some(exchange) = &current.latest else {
             return Ok(None);
@@ -495,19 +482,6 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let admitted_prompt = admission.map(|value| value.prompt.as_str()).unwrap_or(text);
         let automatic_repair = admission.is_some_and(|value| value.automatic_owner.is_some());
-        if automatic_repair {
-            let mut previous = self
-                .store
-                .latest_exchange(&self.session.id)?
-                .context("automatic repair has no originating exchange")?;
-            anyhow::ensure!(
-                previous.check_owner.as_ref()
-                    == admission.and_then(|value| value.check_owner.as_ref()),
-                "automatic repair check ownership changed"
-            );
-            previous.repair_checks(now_ms)?;
-            self.store.save_exchange(&previous)?;
-        }
         let opening = user_opening
             .as_ref()
             .or_else(|| admission.map(|value| &value.opening));
@@ -515,55 +489,21 @@ impl HarnessBroker {
             Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
             _ => admitted_prompt,
         };
-        // A saved legacy exchange can already be closed with check results still outstanding.
-        let waiting = if !self.store.uses_event_history()
-            && selected.is_none()
-            && matches!(self.input_purpose, crate::input::InputPurpose::User)
-            && let Some(crate::exchange::ExchangeOpening::User { content }) = opening
-            && matches!(
-                admission,
-                Some(ExchangeAdmission {
-                    automatic_owner: None,
-                    plan_event_id: None,
-                    agent_run_id: None,
-                    check_owner: None,
-                    ..
-                })
-            )
-            && let Some(mut previous) = self.store.latest_exchange(&self.session.id)?
-            && previous.state() == ExchangeState::Complete
-            && previous.disposition() == crate::exchange::HistoryDisposition::Current
-            && !self
-                .check_runner
-                .pending_exchange_checks(&self.store, &previous)?
-                .is_empty()
-        {
-            previous.continue_check_result(now_ms)?;
-            let (intent, label) = content.exchange_input();
-            previous.append_input(intent, label, now_ms)?;
-            Some(previous)
-        } else {
-            None
-        };
-        let joined = waiting.is_some();
-        let (mut interaction, new_interaction, events, mut effects) = match waiting {
-            Some(exchange) => (exchange, false, Vec::new(), Vec::new()),
-            None => self.stage_interaction_for_turn(
+        let (mut interaction, new_interaction, events, mut effects) = self
+            .stage_interaction_for_turn(
                 admitted_prompt,
                 session_title,
                 admission.is_some() && !automatic_repair,
                 now_ms,
                 selected,
-            )?,
-        };
-        let continuing = !new_interaction && !joined;
+            )?;
+        let continuing = !new_interaction;
         let continuing_completed = decision.is_some() && interaction.is_finished();
         let delivers_check = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
         );
-        let question_discussion = self.store.uses_event_history()
-            && selected.is_some()
+        let question_discussion = selected.is_some()
             && matches!(
                 input.turn().kind(),
                 forge_provider_api::forge::TurnKind::PendingQuestions {
@@ -579,11 +519,7 @@ impl HarnessBroker {
             && !question_discussion
             && submission_record.is_user_input()
             && input_message_id.is_some();
-        let selected_check_resume = if self.store.uses_event_history() {
-            selected_user_resume || delivers_check
-        } else {
-            selected_user_resume && self.exchange_waiting_for_check_results()?.as_ref() == selected
-        };
+        let selected_check_resume = { selected_user_resume || delivers_check };
         if selected_check_resume {
             anyhow::ensure!(
                 selected.is_some_and(|owner| owner.as_str() == interaction.id)
@@ -601,7 +537,6 @@ impl HarnessBroker {
         }
         let selected_workflow_resume = selected.is_some()
             && admission.is_none()
-            && self.store.uses_event_history()
             && (mode == PromptMode::GoalContinuation
                 || (matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                     && interaction.is_parked()));
@@ -646,7 +581,7 @@ impl HarnessBroker {
         }
         // Internal continuations have their own journal record but no new user input identity.
         // Keep the originating input link when they resume the same retained exchange.
-        if !joined && !selected_check_resume && decision.is_none() {
+        if !selected_check_resume && decision.is_none() {
             interaction.input_message_id = input_message_id.or(interaction.input_message_id);
         }
         interaction.approval_mode = Some(self.session.approval_mode);
@@ -712,11 +647,11 @@ impl HarnessBroker {
             self.store.save_resumed_exchange(&interaction, previous)?;
         } else if let Some(decision) = admission.and_then(|value| value.plan_event_id.as_deref()) {
             self.store.save_revision_exchange(&interaction, decision)?;
-        } else if new_interaction && self.store.uses_event_history() {
+        } else if new_interaction {
             self.store
                 .save_event_exchange_opening_with_receipt(&interaction, submission)?;
         } else {
-            self.store.save_exchange(&interaction)?;
+            anyhow::bail!("retained exchange admission has no recorded resume");
         }
         effects.push(self.prepare_prompt_admission(true)?);
         if let Some(owner) = admission.and_then(|value| value.automatic_owner.as_deref()) {
@@ -1038,7 +973,7 @@ mod receipt_tests {
                 100,
             )),
         };
-        if broker.store.uses_event_history() {
+        {
             broker.store.save_event_exchange_opening(&exchange)?;
             crate::storage::test::seed_event_turn_request(&broker.store, &scope, 100)?;
             let start = exchange
@@ -1046,9 +981,6 @@ mod receipt_tests {
                 .turn_start
                 .context("fixture turn did not start")?;
             assert!(broker.store.save_native_turn_start(&exchange, &start)?);
-        } else {
-            exchange.observe_provider_event(&scope.into(), &event, 100)?;
-            broker.store.save_exchange(&exchange)?;
         }
         Ok((exchange, address))
     }
@@ -1063,8 +995,8 @@ mod receipt_tests {
         let (mut exchange, address) =
             started_receipt_exchange(&mut broker, "Record committed rename").await?;
         let original_prompt = exchange.prompt.as_ptr();
-        let indexed = broker.store.uses_event_history();
-        if indexed {
+
+        {
             let result = forge_provider_api::TurnResult::new(
                 crate::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -1108,12 +1040,9 @@ mod receipt_tests {
             changes: Default::default(),
         };
         let database = crate::storage::test::raw_connection(data.path())?;
-        database.execute_batch(if indexed {
+        database.execute_batch({
             "CREATE TRIGGER refuse_file_change BEFORE INSERT ON session_event
              WHEN NEW.kind = 'host_file_recorded'
-             BEGIN SELECT RAISE(ABORT,'file change refused'); END;"
-        } else {
-            "CREATE TRIGGER refuse_file_change BEFORE UPDATE ON exchange_record
              BEGIN SELECT RAISE(ABORT,'file change refused'); END;"
         })?;
         let completion = || ProviderCompletion {
@@ -1146,14 +1075,10 @@ mod receipt_tests {
             )
             .is_err()
         );
-        database.execute_batch(if indexed {
+        database.execute_batch({
             "DROP TRIGGER refuse_file_change;
              CREATE TRIGGER protect_tool_timing BEFORE INSERT ON session_event
              WHEN NEW.kind IN ('exchange_clock_changed', 'turn_timing', 'tool_state_changed')
-             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;"
-        } else {
-            "DROP TRIGGER refuse_file_change;
-             CREATE TRIGGER protect_tool_timing BEFORE UPDATE OF payload ON exchange_tool_timing
              BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;"
         })?;
         broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
@@ -1164,14 +1089,7 @@ mod receipt_tests {
             .load_exchange(&exchange.id)?
             .context("recorded exchange disappeared")?;
         assert_eq!(retained.host_file_changes, vec![change]);
-        assert_eq!(
-            retained.clock,
-            if indexed {
-                retained_clock
-            } else {
-                exchange.clock
-            }
-        );
+        assert_eq!(retained.clock, retained_clock);
         assert_eq!(
             retained.provider_checkpoint_id.as_deref(),
             Some("committed-checkpoint")

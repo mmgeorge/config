@@ -41,39 +41,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<ExchangeFrontier>> {
-        if self.uses_event_history() {
-            return self.event_exchange_frontier(session_id);
-        }
-        let record = self.connection.query_row(
-            "WITH latest AS (
-                 SELECT id,payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2
-                 ORDER BY ordinal DESC LIMIT 1
-             )
-             SELECT latest.id, json_extract(latest.payload,'$.state'), coalesce(tail.ordinal+1,0),
-                    json_extract(tail.payload,'$.provider')
-             FROM latest LEFT JOIN exchange_turn_header AS tail ON tail.exchange_id=latest.id
-               AND tail.ordinal=(SELECT max(ordinal) FROM exchange_turn_header WHERE exchange_id=latest.id)",
-            params![session_id, HarnessSession::primary_agent_id(session_id)],
-            |row| Ok((
-                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            )),
-        ).optional()?;
-        record
-            .map(|(id, state, turn_count, last_turn)| {
-                let turn_count = usize::try_from(turn_count)?;
-                anyhow::ensure!(
-                    last_turn.is_some() == (turn_count != 0),
-                    "latest exchange lost its turn owner"
-                );
-                Ok(ExchangeFrontier {
-                    id,
-                    state: serde_json::from_value(serde_json::Value::String(state))?,
-                    turn_count,
-                    last_turn: last_turn.as_deref().map(decode).transpose()?,
-                })
-            })
-            .transpose()
+        return self.event_exchange_frontier(session_id);
     }
 
     fn event_exchange_frontier(&self, session_id: &str) -> Result<Option<ExchangeFrontier>> {
@@ -174,8 +142,7 @@ impl SqliteStore {
 
     /// Check whether retained conversation history follows this exchange for the same agent.
     pub(crate) fn has_later_current_exchange(&self, exchange: &Exchange) -> Result<bool> {
-        if self.uses_event_history() {
-            return Ok(self.connection.query_row(
+        return Ok(self.connection.query_row(
                 "SELECT EXISTS (
                     SELECT 1 FROM session_event AS candidate
                     WHERE candidate.session_id = ?1 AND candidate.kind = 'exchange_opened'
@@ -193,24 +160,11 @@ impl SqliteStore {
                 params![exchange.session_id, exchange.id],
                 |row| row.get(0),
             )?);
-        }
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange_record \
-             WHERE session_id=?1 AND agent_id=?2 AND ordinal>?3 \
-             AND coalesce(json_extract(payload,'$.disposition'),'current')='current')",
-            params![
-                exchange.session_id,
-                exchange.agent_id,
-                i64::try_from(exchange.ordinal)?
-            ],
-            |row| row.get(0),
-        )?)
     }
 
     /// Check automatic naming eligibility without loading root content or output.
     pub(crate) fn has_current_root_exchange(&self, session_id: &str) -> Result<bool> {
-        if self.uses_event_history() {
-            return Ok(self.connection.query_row(
+        return Ok(self.connection.query_row(
                 "SELECT EXISTS (
                     SELECT 1 FROM session_event AS opened
                     WHERE opened.session_id = ?1 AND opened.kind = 'exchange_opened'
@@ -224,19 +178,12 @@ impl SqliteStore {
                 [session_id],
                 |row| row.get(0),
             )?);
-        }
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange_record WHERE session_id=?1 AND agent_id=?2
-              AND coalesce(json_extract(payload,'$.disposition'),'current')='current')",
-            params![session_id, HarnessSession::primary_agent_id(session_id)],
-            |row| row.get(0),
-        )?)
     }
 
     /// Read the exact exchange header that authorizes delivery of a completed check result.
     pub(crate) fn accepts_check_result(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
         use crate::exchange::{ExchangeState, HistoryDisposition};
-        if self.uses_event_history() {
+        {
             return Ok(self.connection.query_row(
                 "SELECT EXISTS (
                     SELECT 1 FROM exchange
@@ -252,25 +199,11 @@ impl SqliteStore {
                 |row| row.get(0),
             )?);
         }
-        let authority: Option<(ExchangeState, HistoryDisposition)> = self.load_payload(
-            "SELECT json_array(json_extract(payload,'$.state'),
-                    coalesce(json_extract(payload,'$.disposition'),'current'))
-             FROM exchange_record WHERE id=?1 AND session_id=?2",
-            params![exchange_id, session_id],
-        )?;
-        Ok(matches!(
-            authority,
-            Some((
-                ExchangeState::Running | ExchangeState::Finalizing | ExchangeState::Complete,
-                HistoryDisposition::Current,
-            ))
-        ))
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
         let read = || {
-            if self.uses_event_history() {
-                let id: Option<String> = self.connection.query_row(
+            let id: Option<String> = self.connection.query_row(
                     "SELECT exchange_id FROM session_event AS opened WHERE session_id = ?1 AND kind = 'exchange_opened'
                      AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
                          WHERE retracted.exchange_id = opened.exchange_id AND retracted.kind = 'exchange_retracted')
@@ -278,12 +211,10 @@ impl SqliteStore {
                     [session_id],
                     |row| row.get(0),
                 ).optional()?;
-                return match id {
-                    Some(id) => self.load_event_exchange(&id),
-                    None => Ok(None),
-                };
-            }
-            Ok(self.list_exchange_payload("SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1",params![session_id,HarnessSession::primary_agent_id(session_id)])?.pop())
+            return match id {
+                Some(id) => self.load_event_exchange(&id),
+                None => Ok(None),
+            };
         };
         if self.connection.is_autocommit() {
             self.read_snapshot(read)
@@ -298,16 +229,13 @@ impl SqliteStore {
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<Exchange>> {
         let read = || {
-            if self.uses_event_history() {
-                return match self.exchange_id_in_state(session_id, state)? {
-                    Some(id) if state == crate::exchange::ExchangeState::Finalizing => {
-                        self.load_event_exchange_metadata(&id)
-                    }
-                    Some(id) => self.load_event_exchange(&id),
-                    None => Ok(None),
-                };
-            }
-            Ok(self.list_exchange_payload("SELECT payload FROM exchange_record WHERE session_id=?1 AND agent_id=?2 AND json_extract(payload,'$.state')=?3 ORDER BY ordinal LIMIT 1",params![session_id,HarnessSession::primary_agent_id(session_id),serde_json::to_value(state)?.as_str()])?.pop())
+            return match self.exchange_id_in_state(session_id, state)? {
+                Some(id) if state == crate::exchange::ExchangeState::Finalizing => {
+                    self.load_event_exchange_metadata(&id)
+                }
+                Some(id) => self.load_event_exchange(&id),
+                None => Ok(None),
+            };
         };
         if self.connection.is_autocommit() {
             self.read_snapshot(read)
@@ -322,8 +250,7 @@ impl SqliteStore {
         session_id: &str,
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<String>> {
-        if self.uses_event_history() {
-            return Ok(self.connection.query_row(
+        return Ok(self.connection.query_row(
                 "SELECT work.id FROM exchange AS work JOIN session_event AS opened
                      ON opened.exchange_id = work.id AND opened.kind = 'exchange_opened'
                  WHERE work.session_id = ?1 AND work.state = ?2
@@ -333,44 +260,19 @@ impl SqliteStore {
                 params![session_id, serde_json::to_value(state)?.as_str()],
                 |row| row.get(0),
             ).optional()?);
-        }
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2
-             AND json_extract(payload,'$.state')=?3 ORDER BY ordinal LIMIT 1",
-                params![
-                    session_id,
-                    HarnessSession::primary_agent_id(session_id),
-                    serde_json::to_value(state)?.as_str()
-                ],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
-        if self.uses_event_history() {
-            return self.read_snapshot(|| {
-                match self.event_latest_interaction_elicitation(session_id)? {
-                    Some((id, _)) => self.load_exchange(&id),
-                    None => Ok(None),
-                }
-            });
-        }
-        let state = self.current_exchange_state(session_id)?;
-        let Some(id) = state.pending.as_deref() else {
-            return Ok(None);
-        };
-        self.load_exchange(id).map(|exchange| {
-            exchange
-                .filter(|exchange| exchange.awaiting_input() && exchange.elicitation().is_some())
-        })
+        return self.read_snapshot(|| {
+            match self.event_latest_interaction_elicitation(session_id)? {
+                Some((id, _)) => self.load_exchange(&id),
+                None => Ok(None),
+            }
+        });
     }
 
     fn read_current_exchange_state(&self, session_id: &str) -> Result<CurrentExchangeState> {
-        if self.uses_event_history() {
-            let latest = self.load_payload(
+        let latest = self.load_payload(
                 "SELECT json_object(
                     'id', work.id, 'state', work.state, 'created_at_ms', opened.occurred_at_ms,
                     'disposition', coalesce(
@@ -385,21 +287,7 @@ impl SqliteStore {
                  ORDER BY opened.event_id DESC LIMIT 1",
                 [session_id],
             )?;
-            let pending = self.event_waiting_exchanges(session_id)?.pop();
-            return Ok(CurrentExchangeState { latest, pending });
-        }
-        let latest = self.load_payload(
-            "SELECT json_object('id',id,'state',json_extract(payload,'$.state'), \
-             'disposition',coalesce(json_extract(payload,'$.disposition'),'current'), \
-             'check_setup',json_extract(payload,'$.check_setup'),'created_at_ms',json_extract(payload,'$.created_at_ms')) \
-             FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1",
-            params![session_id, HarnessSession::primary_agent_id(session_id)],
-        )?;
-        let pending = self.connection.query_row(
-                "SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2 AND json_extract(payload,'$.awaiting_input')=1 AND json_type(payload,'$.elicitation')='object' ORDER BY ordinal DESC LIMIT 1",
-                params![session_id, HarnessSession::primary_agent_id(session_id)],
-                |row| row.get(0),
-            ).optional()?;
-        Ok(CurrentExchangeState { latest, pending })
+        let pending = self.event_waiting_exchanges(session_id)?.pop();
+        return Ok(CurrentExchangeState { latest, pending });
     }
 }

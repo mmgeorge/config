@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn closed_host_callback_keeps_its_heading_and_defers_the_exact_patch() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&session("session", "/workspace"))?;
         let mut exchange = running_exchange("exchange");
         store.save_event_exchange_opening(&exchange)?;
@@ -127,7 +127,7 @@ mod tests {
         store.save_event_stopped_exchange(&exchange)?;
 
         let root = directory.path();
-        let reopened = SqliteStore::open_event_history(root)?;
+        let reopened = SqliteStore::open(root)?;
         let width = WidthProfile::default();
         let summary = reopened
             .indexed_transcript_summary("session", &exchange.id, &width)?

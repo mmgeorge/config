@@ -2904,7 +2904,7 @@ impl CheckSupervisor {
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?;
-        let patch = match store.as_deref().filter(|store| store.uses_event_history()) {
+        let patch = match store.as_deref() {
             Some(store) => presentation.update_committed_checks(store, run, activity)?,
             None => presentation.update_checks(run, activity)?,
         };

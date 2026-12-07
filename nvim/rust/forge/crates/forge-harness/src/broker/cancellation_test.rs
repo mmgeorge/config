@@ -37,9 +37,6 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
         "provider": {"kind": "mock", "command": ["mock"]},
     }))?;
     let mut broker = HarnessBroker::initialize(request.clone())?;
-    if !broker.store.uses_event_history() {
-        return Ok(());
-    }
     let session_id = broker.session.id.clone();
     request.session_id = Some(session_id.clone());
     let queue = SessionInputQueue::open(
@@ -274,12 +271,10 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         crate::exchange::ExchangeOutcome::Cancelled,
         broker.clock.now_ms(),
     )?;
-    if broker.store.uses_event_history() {
+    {
         broker
             .store
             .save_event_exchange_close(&transaction.state.interaction)?;
-    } else {
-        broker.store.save_exchange(&transaction.state.interaction)?;
     }
     let exchange_id = transaction.state.interaction.id.clone();
     let mut dispatch = TurnTransaction::Running {

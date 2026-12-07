@@ -307,7 +307,7 @@ pub(crate) async fn save_host_interrupted_exchange(
     exchange.phase = crate::exchange::ExchangePhase::Running;
     exchange.resume(50).unwrap();
     let address = crate::turn::test_support::address(&exchange, "turn");
-    if broker.store.uses_event_history() {
+    {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         broker.store.save_event_exchange_opening(&exchange).unwrap();
@@ -340,11 +340,6 @@ pub(crate) async fn save_host_interrupted_exchange(
                 .save_native_turn_start(&exchange, &start)
                 .unwrap()
         );
-    } else {
-        broker.store.save_checkpoint(&baseline).unwrap();
-        exchange.checkpoint_before = Some(baseline.id);
-        exchange.start_turn(address, 60).unwrap();
-        broker.store.save_exchange(&exchange).unwrap();
     }
     exchange
 }
@@ -461,9 +456,6 @@ impl HarnessBroker {
     ) -> Result<()> {
         use crate::provider::{ProviderInput, ScopeOwner};
 
-        if !self.store.uses_event_history() {
-            return Ok(());
-        }
         let agent_id = owner.agent_id().as_str();
         let task_id = scope.exchange_id.as_str();
         let mut task = self

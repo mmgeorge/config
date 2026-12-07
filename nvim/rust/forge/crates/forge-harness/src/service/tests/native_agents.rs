@@ -73,7 +73,7 @@ async fn native_subagent_does_not_admit_a_child_or_fail_the_root_turn() -> Resul
             store.list_agent_task(&session_id)?.is_empty(),
             "native subagent gained an assignment"
         );
-        let rows = if store.uses_event_history() {
+        let rows: Vec<_> = {
             let page = store
                 .indexed_transcript_page(
                     &session_id,
@@ -88,14 +88,6 @@ async fn native_subagent_does_not_admit_a_child_or_fail_the_root_turn() -> Resul
                 .flat_map(|block| block.text.wire_rows())
                 .map(str::to_owned)
                 .collect()
-        } else {
-            let snapshot = controller.observer.snapshot()?;
-            let entry = snapshot
-                .timeline
-                .iter()
-                .find(|entry| matches!(entry, TimelineEntry::Exchange { .. }))
-                .context("the delegating exchange has no timeline entry")?;
-            crate::buffer::projection::tests::project_rows_expanded(entry)?
         };
         assert!(rows.iter().any(|row| row.contains("The parser is in src.")));
         assert!(!rows.iter().any(|row| row.contains("Found the parser.")));

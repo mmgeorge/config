@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::exchange::ProviderDiffBuilder;
 
 use super::super::{
-    HISTORY_SCHEMA,
     checkpoint::EditsSummary,
     content,
     exchange::{ExchangeOwner, host_effect},
@@ -62,8 +61,7 @@ impl IndexedFileChanges {
 
     /// Load the exact reported operations after rechecking the opening's visibility.
     pub(crate) fn load(&self, root: &Path) -> Result<String> {
-        let history =
-            crate::storage::database::HistoryConnection::read_only_schema(root, HISTORY_SCHEMA)?;
+        let history = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = history.unchecked_transaction()?;
         let (opening_event_id, change_event_id) = match &self.address {
             ChangeAddress::Host {

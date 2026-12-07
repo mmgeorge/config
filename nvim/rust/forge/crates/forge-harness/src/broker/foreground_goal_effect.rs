@@ -351,19 +351,13 @@ mod tests {
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         broker.provider = goal_fixture_provider(&broker, Arc::new(AtomicUsize::new(1)));
         let database = crate::storage::test::raw_connection(data.path())?;
-        let indexed = broker.store.uses_event_history();
+
         // Refuse the turn's goal observation after evidence application has begun.
-        if indexed {
+        {
             crate::storage::test::execute_fixture_sql(
                 &broker.store,
                 "CREATE TEMP TRIGGER refuse_goal_observation BEFORE UPDATE OF task ON session
                  WHEN json_type(NEW.task,'$.observed_turn')='object'
-                 BEGIN SELECT RAISE(ABORT,'goal observation refused'); END;",
-            )?;
-        } else {
-            database.execute_batch(
-                "CREATE TRIGGER refuse_goal_observation BEFORE UPDATE ON session_record
-                 WHEN instr(NEW.payload,'\"observed_turn\":{')>0
                  BEGIN SELECT RAISE(ABORT,'goal observation refused'); END;",
             )?;
         }
@@ -386,13 +380,11 @@ mod tests {
             format!("{error:#}").contains("goal observation refused"),
             "{error:#}"
         );
-        if indexed {
+        {
             crate::storage::test::execute_fixture_sql(
                 &broker.store,
                 "DROP TRIGGER refuse_goal_observation",
             )?;
-        } else {
-            database.execute_batch("DROP TRIGGER refuse_goal_observation;")?;
         }
         // The unsettled effect is reported, and the fence that would refuse every later
         // foreground with "prior host settlement is still pending" is gone.

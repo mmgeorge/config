@@ -357,36 +357,6 @@ impl BackgroundManager {
                 let observed = match observed {
                     Ok(Ok(None)) => {
                         let end = inbox.end();
-                        let retired_binding = match &end {
-                            Some(
-                                crate::provider::session_execution::ObservationEnd::Collected {
-                                    retired_binding,
-                                    ..
-                                }
-                                | crate::provider::session_execution::ObservationEnd::Lost {
-                                    retired_binding,
-                                    ..
-                                },
-                            ) => retired_binding.as_ref(),
-                            None => None,
-                        };
-                        if let Some(binding) = retired_binding {
-                            let retired = match broker.observed_binding_retired(binding) {
-                                Ok(delivery) => delivery.deliver().await.map(|_| ()),
-                                Err(error) => Err(error),
-                            };
-                            if let Err(error) = retired {
-                                observation = ObservationContinuity::Lost;
-                                report(
-                                    &request.delivery,
-                                    &session_id,
-                                    format!(
-                                        "Could not retain Background binding retirement: {error:#}"
-                                    ),
-                                )
-                                .await;
-                            }
-                        }
                         match end {
                             Some(
                                 crate::provider::session_execution::ObservationEnd::Collected {
@@ -961,7 +931,7 @@ impl BackgroundManager {
                 session_event_list: session_events,
                 plan_file: &plan_file,
             })?;
-        let entries = store.with_fork_history(&selected.id, entries, &plan_file)?;
+
         let presentation = {
             let mut presentations = self.presentation.lock().await;
             presentations

@@ -389,9 +389,6 @@ impl SqliteStore {
         attempt_id: DeliveryAttemptId,
         occurred_at_ms: i64,
     ) -> Result<()> {
-        if crate::storage::state::VERSION != super::schema::HISTORY_SCHEMA.version {
-            return Ok(());
-        }
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
             HistoryWriter::for_root(&root)?.commit(move |transaction| {
@@ -460,9 +457,6 @@ impl SqliteStore {
         failure: forge_provider_api::ProviderFailure,
         occurred_at_ms: i64,
     ) -> Result<()> {
-        if crate::storage::state::VERSION != super::schema::HISTORY_SCHEMA.version {
-            return Ok(());
-        }
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
             HistoryWriter::for_root(&root)?.commit(move |transaction| {

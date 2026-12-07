@@ -24,7 +24,7 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
     };
 
     let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&session("session", &directory.path().to_string_lossy()))?;
     let plan = draft("plan", "session")?;
     store.save_plan(&plan)?;
@@ -63,7 +63,7 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
     );
     drop(store);
 
-    let reopened = SqliteStore::open_event_history(directory.path())?;
+    let reopened = SqliteStore::open(directory.path())?;
     assert_eq!(
         reopened
             .load_exchange(&exchange.id)?
@@ -108,7 +108,7 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
 
     let directory = tempfile::tempdir()?;
     let workspace = directory.path().to_string_lossy();
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&session("owner", &workspace))?;
     store.save_session(&session("foreign", &workspace))?;
     assert!(store.list_plan_deviation("owner")?.is_empty());
@@ -199,7 +199,7 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
     store.save_plan_resolution(&resolution)?;
     drop(store);
 
-    let reopened = SqliteStore::open_event_history(directory.path())?;
+    let reopened = SqliteStore::open(directory.path())?;
     let deviations = reopened.list_plan_deviation("owner")?;
     assert_eq!(
         deviations

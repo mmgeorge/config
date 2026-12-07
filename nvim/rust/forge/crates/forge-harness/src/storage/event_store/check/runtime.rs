@@ -47,9 +47,6 @@ impl SqliteStore {
         session_id: &str,
         exchange_id: &str,
     ) -> Result<Vec<String>> {
-        if !self.uses_event_history() {
-            return Ok(Vec::new());
-        }
         super::pending_result_ids(
             &self.connection,
             ExchangeOwner {
@@ -76,14 +73,13 @@ impl SqliteStore {
 
     /// Persist an exchange-owned run in the indexed backend.
     ///
-    /// Return false for the legacy backend and for session-owned checks, which
-    /// have no exchange settlement obligation.
+    /// Session-owned checks have no exchange settlement obligation.
     pub(crate) fn event_check_write(
         &mut self,
         run: &CheckRun,
         tool_receipt: Option<&[u8]>,
     ) -> Result<bool> {
-        if !self.uses_event_history() || run.owner.exchange_id().is_none() {
+        if run.owner.exchange_id().is_none() {
             return Ok(false);
         }
         let transaction = self
@@ -118,27 +114,17 @@ impl SqliteStore {
     }
 
     /// Load exchange check results from their committed metadata and artifacts.
-    ///
-    /// A legacy connection returns None so its caller can use legacy history.
     pub(crate) fn event_check_history(&self, session_id: &str) -> Result<Option<Vec<CheckRun>>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| history(&self.connection, &self.objects, session_id))
             .map(Some)
     }
 
     /// Read committed tool receipts for the session or a single authenticated exchange.
-    ///
-    /// A legacy connection returns None so the caller can consult its receipt files.
     pub(crate) fn event_check_tool_receipts(
         &self,
         session_id: &str,
         exchange_id: Option<&str>,
     ) -> Result<Option<Vec<Vec<u8>>>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             let query = if exchange_id.is_some() {
                 "SELECT run.id FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id

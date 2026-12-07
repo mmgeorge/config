@@ -50,7 +50,7 @@ pub(super) async fn interrupted_fork(
         .provider_handle(registry.initialize.provider.kind.as_str())?;
     let capability = &provider.descriptor().capability;
     let root = std::path::Path::new(&registry.initialize.data_root);
-    let preparation = if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    let preparation = {
         let source = registry.resolve(source_session_id).await?;
         let mut store = crate::storage::writer::HistoryWriter::lease_for(root)?;
         let mut params = params;
@@ -76,19 +76,6 @@ pub(super) async fn interrupted_fork(
             ),
         )?
         .0
-    } else {
-        crate::broker::prepare_provider_fork(
-            root,
-            &registry.initialize.client_id,
-            registry.initialize.provider.kind.as_str(),
-            capability,
-            source_session_id,
-            &params,
-            crate::broker::ForkOptions {
-                target: crate::broker::ForkTarget::Conversation,
-                source_is_executing: &|| source_is_executing,
-            },
-        )?
     };
     let child = registry.resolve(&preparation.child.id).await?;
     assert!(matches!(
@@ -113,7 +100,7 @@ async fn fork_of_a_first_turn_uses_the_active_history_boundary() -> Result<()> {
     )
     .await?;
 
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         assert!(matches!(
             child.broker.lock().await.provider_fork_state(),
             crate::session::ProviderForkState::WaitingForTurn { source_session_id, .. }
@@ -122,20 +109,6 @@ async fn fork_of_a_first_turn_uses_the_active_history_boundary() -> Result<()> {
         assert!(gate.outcome.lock().await.is_none());
         return Ok(());
     }
-
-    gate.wait().await?;
-    let snapshot = child.broker.lock().await.snapshot()?;
-    assert_eq!(
-        snapshot.session.provider_fork_state,
-        crate::session::ProviderForkState::Ready
-    );
-    assert_child_connected(&child).await?;
-    let timeline = serde_json::to_string(&snapshot.timeline)?;
-    assert!(
-        !timeline.contains("Keep this transcript through configuration"),
-        "the unfinished exchange stays with its source: {timeline}"
-    );
-    Ok(())
 }
 
 /// Spawn through the provider tool while the parent turn is still open.
@@ -266,8 +239,8 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
-        let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
-        if indexed {
+
+        {
             fixture
                 .release(&fixture.session_id, &fixture.hold_id)
                 .await?;
@@ -278,11 +251,8 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
         // conversation, and the first turn it then starts gives that child no checkpoint to read
         // instead.
         let (source, source_id) = fixture.fork().await?;
-        let interrupted = if indexed {
-            Some(interrupted_fork(&registry, &source_id, false, json!({})).await?)
-        } else {
-            None
-        };
+        let interrupted =
+            { Some(interrupted_fork(&registry, &source_id, false, json!({})).await?) };
         let hold = fixture
             .hold_turn(&source, &source_id, 30, "Start the forked work")
             .await?;
@@ -305,11 +275,7 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
         let error = submitted
             .err()
             .context("input must not run before the fork is ready")?;
-        let unavailable = if indexed {
-            "inherited native fork boundary is unavailable for retry"
-        } else {
-            "the source session is running"
-        };
+        let unavailable = { "inherited native fork boundary is unavailable for retry" };
         assert!(format!("{error:#}").contains(unavailable), "{error:#}");
         let snapshot = child.broker.lock().await.snapshot()?;
         assert!(matches!(
@@ -322,7 +288,7 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
                 .list_exchange(&child_id)?
                 .is_empty()
         );
-        if indexed {
+        {
             fixture.release(&source_id, &hold).await?;
             settle_exchanges(&source, &source_id, 1).await?;
         }
@@ -369,12 +335,8 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             .await
             .err()
             .context("an unknown selection must not fork at the tip")?;
-        let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
-        let missing_selection = if indexed {
-            "outside session"
-        } else {
-            "no longer available"
-        };
+
+        let missing_selection = { "outside session" };
         assert!(
             refused.to_string().contains(missing_selection),
             "{refused:#}"
@@ -386,15 +348,10 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             "retained_exchange_id": retained.id,
         });
         let (child, child_id) = fixture.fork_with(params.clone()).await?;
-        let timeline = if indexed {
+        let timeline = {
             fixture
                 .fork_origin_only(&child_id, &fixture.session_id)
                 .await?
-        } else {
-            let timeline = serde_json::to_string(&child.broker.lock().await.snapshot()?.timeline)?;
-            assert!(timeline.contains(&retained.id), "{timeline}");
-            assert!(timeline.contains("\"retained_ordinal\":1"), "{timeline}");
-            timeline
         };
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert_eq!(
@@ -431,11 +388,7 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
             fixture.native_checkpoints(&fixture.session_id).await?,
             checkpoints
         );
-        let timeline = if indexed {
-            fixture.transcript(&retry_id).await?
-        } else {
-            serde_json::to_string(&retry.broker.lock().await.snapshot()?.timeline)?
-        };
+        let timeline = { fixture.transcript(&retry_id).await? };
         assert!(!timeline.contains("Keep working on the task"), "{timeline}");
         assert!(!timeline.contains("Advance the source"), "{timeline}");
         fixture.release(&fixture.session_id, &hold).await?;
@@ -448,9 +401,6 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
 /// Resolve an older inherited checkpoint in the selected fork's native conversation.
 #[tokio::test]
 async fn fork_at_an_older_inherited_exchange_uses_the_selected_native_history() -> Result<()> {
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         fixture
@@ -736,57 +686,10 @@ impl RunningSourceFixture {
 #[tokio::test]
 async fn fork_of_a_running_session_uses_the_active_history_boundary() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         let scenario = assert_running_turn_pin(&fixture).await;
         return fixture.finish(scenario).await;
     }
-    let scenario = async {
-        let (child, child_id) = fixture.fork().await?;
-        assert_child_connected(&child).await?;
-
-        let source_checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
-        assert_eq!(source_checkpoints.len(), 1);
-        assert_eq!(
-            fixture.native_checkpoints(&child_id).await?,
-            source_checkpoints,
-            "the child copies native history through the settled checkpoint"
-        );
-        let timeline = serde_json::to_string(&child.broker.lock().await.snapshot()?.timeline)?;
-        assert!(timeline.contains("Remember the word harbor"), "{timeline}");
-        assert!(
-            !timeline.contains("Keep working on the task"),
-            "the unfinished exchange stays with its source: {timeline}"
-        );
-        assert!(
-            timeline.contains(r#""unfinished_exchange_omitted":true"#),
-            "{timeline}"
-        );
-
-        submit_input(
-            &fixture.service,
-            &child,
-            &child_id,
-            30,
-            "forked-input",
-            "What word did I ask you to remember?",
-            &fixture.sink,
-        )
-        .await?;
-        settle_exchanges(&child, &child_id, 1).await?;
-        assert_eq!(
-            fixture.native_checkpoints(&child_id).await?.len(),
-            2,
-            "the child's turn extends the copied history"
-        );
-        assert_eq!(
-            fixture.controller.coordinator.execution.available_permits(),
-            0,
-            "the fork leaves the source turn running"
-        );
-        Ok(())
-    }
-    .await;
-    fixture.finish(scenario).await
 }
 
 /// Read the acknowledged fork while its source turn is still held by the mock provider.
@@ -860,8 +763,8 @@ async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary()
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
-        let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
-        if indexed {
+
+        {
             fixture
                 .release(&fixture.session_id, &fixture.hold_id)
                 .await?;
@@ -884,7 +787,7 @@ async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary()
         )
         .await;
 
-        if indexed {
+        {
             let (nested, gate) = forked?;
             assert!(matches!(
                 nested.broker.lock().await.provider_fork_state(),
@@ -904,14 +807,6 @@ async fn fork_of_a_fork_during_its_first_turn_uses_the_active_history_boundary()
             );
             return Ok(());
         }
-
-        let error = forked.err().context("the fork must be rejected")?;
-        assert!(
-            format!("{error:#}").contains("during its first turn"),
-            "{error:#}"
-        );
-        assert_eq!(store.list_session(None)?.len(), session_count);
-        Ok(())
     }
     .await;
     fixture.finish(scenario).await
@@ -1080,8 +975,8 @@ async fn aside_inspects_and_messages_its_running_origin() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let origin_id = fixture.session_id.clone();
-        let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
-        if indexed {
+
+        {
             fixture.release(&origin_id, &fixture.hold_id).await?;
             settle_exchanges(&fixture.controller, &origin_id, 2).await?;
         }
@@ -1100,7 +995,7 @@ async fn aside_inspects_and_messages_its_running_origin() -> Result<()> {
             Some(origin_id.clone())
         );
 
-        let (hold, running_index) = if indexed {
+        let (hold, running_index) = {
             (
                 fixture
                     .hold_turn(
@@ -1112,8 +1007,6 @@ async fn aside_inspects_and_messages_its_running_origin() -> Result<()> {
                     .await?,
                 2,
             )
-        } else {
-            (fixture.hold_id.clone(), 1)
         };
         let store = crate::storage::SqliteStore::open(&aside.data_root)?;
         let running_exchange_id = store.list_exchange(&origin_id)?[running_index].id.clone();
@@ -1228,7 +1121,7 @@ async fn fork_of_an_unused_aside_keeps_its_origin_and_closes_cleanly() -> Result
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let origin_id = fixture.session_id.clone();
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        {
             fixture.release(&origin_id, &fixture.hold_id).await?;
             settle_exchanges(&fixture.controller, &origin_id, 2).await?;
         }

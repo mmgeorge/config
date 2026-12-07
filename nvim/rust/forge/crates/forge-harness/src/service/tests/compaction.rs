@@ -49,16 +49,12 @@ async fn compaction_during_a_turn_is_recorded_inside_the_turn_it_restarted() -> 
             "the replayed turn's output precedes its compaction: {:?}",
             exchange.node_list
         );
-        let has_session_row = if store.uses_event_history() {
+        let has_session_row = {
             crate::storage::test::raw_connection(&fixture.controller.data_root)?.query_row(
                 "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id IS NULL
                     AND kind IN ('compaction_started', 'compaction_finished'))",
                 [&fixture.session], |row| row.get::<_, bool>(0),
             )?
-        } else {
-            store.list_session_event(&fixture.session)?.iter().any(|event| matches!(
-                event.detail, crate::timeline::SessionEventKind::Compaction { .. }
-            ))
         };
         assert!(!has_session_row, "the compaction was also recorded as a session row");
         let text = expanded_text(&exchange)?;

@@ -11,7 +11,7 @@ use std::{
 };
 
 use forge_protocol::{message::SessionEvent, outbound::MessageSender};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
 use serde::{Deserialize, Serialize};
 
 /// Identify one immutable producer fact whose publication may be recovered after a failed acknowledgment.
@@ -141,7 +141,7 @@ pub(crate) struct SessionPublications {
     session: String,
     live_epoch: uuid::Uuid,
     live_sequence: AtomicU64,
-    live_queue: Option<Mutex<LiveQueue>>,
+    live_queue: Mutex<LiveQueue>,
     /// The state root's history writer. Every outbox statement runs on its connection, in
     /// queue order with every other history write.
     writer: crate::storage::writer::HistoryWriter,
@@ -254,14 +254,6 @@ struct PublicationBarrier {
 impl SessionPublications {
     /// Open session publication storage without changing a live owner's delivery evidence.
     pub(crate) fn open(root: &Path, session: &str) -> Result<Self, PublicationError> {
-        Self::open_with_queue(
-            root,
-            session,
-            crate::storage::database::EVENT_HISTORY_ACTIVE,
-        )
-    }
-
-    fn open_with_queue(root: &Path, session: &str, live: bool) -> Result<Self, PublicationError> {
         if session.trim().is_empty() {
             return Err(PublicationError::SessionMismatch);
         }
@@ -271,7 +263,7 @@ impl SessionPublications {
             session: session.into(),
             live_epoch: uuid::Uuid::new_v4(),
             live_sequence: AtomicU64::new(0),
-            live_queue: live.then(Default::default),
+            live_queue: Mutex::default(),
             writer,
             changed: tokio::sync::Notify::new(),
             reconciliation: Mutex::new(None),
@@ -301,10 +293,6 @@ impl SessionPublications {
             epoch: self.live_epoch,
             sequence,
         });
-    }
-
-    pub(super) fn uses_live_queue(&self) -> bool {
-        self.live_queue.is_some()
     }
 
     fn enqueue_live(
@@ -361,21 +349,6 @@ impl SessionPublications {
         self.live_sequence.store(next, Ordering::Release);
         self.mark_ready();
         Ok((sequence, PublicationState::Pending))
-    }
-
-    /// Borrow the history writer's connection for one outbox operation.
-    ///
-    /// A failed admission record leaves a sent row `pending`. No later operation may read
-    /// that row as unsent, so the outbox stays unavailable for the rest of the owner epoch.
-    fn history(&self) -> Result<crate::storage::writer::ConnectionLease, PublicationError> {
-        let scope = crate::storage::writer::WriteScope::Session(self.session.clone());
-        if self.writer.failure(&scope).is_some() {
-            self.failed.store(true, Ordering::Release);
-            return Err(PublicationError::Unavailable);
-        }
-        self.writer
-            .connection()
-            .map_err(|_| PublicationError::Unavailable)
     }
 
     /// Wake delivery after a change that may have left a non-admitted row.
@@ -495,9 +468,6 @@ impl SessionPublications {
     pub(super) fn begin_reconciliation(
         self: &Arc<Self>,
     ) -> Result<PublicationLease, PublicationError> {
-        let connection = (!self.uses_live_queue())
-            .then(|| self.history())
-            .transpose()?;
         let mut barrier = self
             .reconciliation
             .lock()
@@ -505,18 +475,12 @@ impl SessionPublications {
         if barrier.is_some() {
             return Err(PublicationError::DeliveryInProgress);
         }
-        let offering = if let Some(queue) = &self.live_queue {
-            queue
-                .lock()
-                .map_err(|_| PublicationError::Unavailable)?
-                .offering
-                .is_some()
-        } else {
-            connection.as_ref().expect("durable publication connection").query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')='offering')",
-                [&self.session], |row| row.get(0),
-            )?
-        };
+        let offering = self
+            .live_queue
+            .lock()
+            .map_err(|_| PublicationError::Unavailable)?
+            .offering
+            .is_some();
         if offering {
             return Err(PublicationError::DeliveryInProgress);
         }
@@ -591,78 +555,6 @@ impl SessionPublications {
             .map_err(|_| PublicationError::Unavailable)
     }
 
-    /// Classify every earlier epoch's unadmitted publication once at owner startup, before any
-    /// output worker is launched.
-    ///
-    /// An `offering` row may or may not have entered the old transport. A `pending` row never
-    /// did, but it describes the previous host epoch: its timeline revisions and one-shot effects
-    /// belong to state the new epoch's snapshot already supersedes, so offering it live would
-    /// let a stale revision raise the editor's floor. Both become `uncertain`, which live output
-    /// never sends; the editor's first reconnect page carries them and admits them. Admitted
-    /// history from the earlier epoch is pruned, because a new epoch's editor adopts current
-    /// state without replaying it.
-    pub(super) fn recover_interrupted_offers(&self) -> Result<(), PublicationError> {
-        if self.uses_live_queue() {
-            return Ok(());
-        }
-        // Lock order matches `publish_once`: recovery queue, then connection.
-        let recovery = self
-            .recovery
-            .lock()
-            .map_err(|_| PublicationError::Unavailable)?;
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE owner_publication SET state=?2 WHERE session_id=?1 AND json_extract(state,'$.state')!='admitted'",
-            params![self.session, serde_json::to_string(&PublicationState::Uncertain)?],
-        )?;
-        if recovery.is_empty() {
-            Self::prune_admitted(&transaction, &self.session, None)?;
-        }
-        transaction.commit()?;
-        drop(connection);
-        drop(recovery);
-        Ok(())
-    }
-
-    /// Delete admitted history that neither live delivery nor any reconnect page still needs.
-    ///
-    /// Kept rows are: everything unadmitted and everything after the first unadmitted row, so
-    /// order evidence is intact; the highest sequence, because sequence allocation and cursor
-    /// validation read the maximum and a reused sequence would alias a client cursor; rows after
-    /// `through_bound` when it is given, because the confirmed client cursor has not covered
-    /// them; and rows whose origin is a durable producer identity (question input,
-    /// question snapshot, or plan answer), because a retried producer finds its original
-    /// retention through that row instead of publishing again. Owner-update origins are random
-    /// per publication and replayed only from this process's recovery queue, so pruning is
-    /// skipped by callers while that queue is non-empty.
-    fn prune_admitted(
-        transaction: &rusqlite::Transaction<'_>,
-        session: &str,
-        through_bound: Option<PublicationSequence>,
-    ) -> Result<(), PublicationError> {
-        transaction.execute(
-            "DELETE FROM owner_publication AS p
-             WHERE p.session_id=?1
-               AND json_extract(p.state,'$.state')='admitted'
-               AND p.sequence < (SELECT MAX(sequence) FROM owner_publication WHERE session_id=?1)
-               AND p.sequence < COALESCE((SELECT MIN(sequence) FROM owner_publication
-                    WHERE session_id=?1 AND json_extract(state,'$.state')!='admitted'), 9223372036854775807)
-               AND (?2 IS NULL OR p.sequence <= ?2)
-               AND NOT EXISTS (SELECT 1 FROM owner_publication_origin o
-                    WHERE o.session_id=p.session_id AND o.sequence=p.sequence
-                      AND json_extract(o.origin,'$.kind')!='owner_update')",
-            params![session, through_bound.map(PublicationSequence::sql)],
-        )?;
-        transaction.execute(
-            "DELETE FROM owner_publication_origin AS o WHERE o.session_id=?1
-               AND NOT EXISTS (SELECT 1 FROM owner_publication p
-                    WHERE p.session_id=o.session_id AND p.sequence=o.sequence)",
-            [session],
-        )?;
-        Ok(())
-    }
-
     /// Commit a complete event before attempting bounded, nonblocking outbound admission.
     /// Pending or uncertain earlier publications prevent later events from bypassing their order.
     pub(crate) fn publish(
@@ -723,34 +615,24 @@ impl SessionPublications {
         &self,
         events: &[(PublicationOrigin, SessionEvent)],
     ) -> Result<(), PublicationError> {
-        if let Some(queue) = &self.live_queue {
-            for (_, event) in events {
-                self.validate(event)?;
-            }
-            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
-            let count =
-                u64::try_from(events.len()).map_err(|_| PublicationError::SequenceExhausted)?;
-            if count != 0 {
-                let last = self
-                    .live_sequence
-                    .load(Ordering::Acquire)
-                    .checked_add(count)
-                    .ok_or(PublicationError::SequenceExhausted)?;
-                PublicationSequence::try_from(last)?;
-            }
-            for (_, event) in events {
-                self.enqueue_live(&mut queue, event, None)?;
-            }
-            return Ok(());
+        let queue = &self.live_queue;
+        for (_, event) in events {
+            self.validate(event)?;
         }
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (origin, event) in events {
-            Self::append_transaction(&transaction, &self.session, event, Some(origin))?;
+        let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+        let count = u64::try_from(events.len()).map_err(|_| PublicationError::SequenceExhausted)?;
+        if count != 0 {
+            let last = self
+                .live_sequence
+                .load(Ordering::Acquire)
+                .checked_add(count)
+                .ok_or(PublicationError::SequenceExhausted)?;
+            PublicationSequence::try_from(last)?;
         }
-        transaction.commit()?;
-        self.mark_ready();
-        Ok(())
+        for (_, event) in events {
+            self.enqueue_live(&mut queue, event, None)?;
+        }
+        return Ok(());
     }
 
     /// Retain a producer fact exactly once; reject identity reuse with different content.
@@ -797,157 +679,16 @@ impl SessionPublications {
         transport: Option<&MessageSender>,
     ) -> Result<(PublicationSequence, PublicationState), PublicationError> {
         self.validate(event)?;
-        if let Some(queue) = &self.live_queue {
+        {
+            let queue = &self.live_queue;
             let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
             return self.enqueue_live(&mut queue, event, origin);
         }
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (sequence, state, insertion) =
-            Self::append_transaction(&transaction, &self.session, event, origin)?;
-        transaction.commit()?;
-        // Every exit except direct admission leaves this row for the delivery scan.
-        let direct = transport.filter(|_| matches!(insertion, PublicationInsertion::New));
-        let Some(transport) = direct else {
-            self.mark_ready();
-            return Ok((sequence, state));
-        };
-        if self.reconciliation_pending()? {
-            self.mark_ready();
-            return Ok((sequence, state));
-        }
-        let blocked: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND sequence<?2 AND json_extract(state,'$.state')!='admitted')",
-            params![self.session, sequence.sql()], |row| row.get(0))?;
-        if blocked {
-            self.mark_ready();
-            return Ok((sequence, state));
-        }
-
-        // The lease keeps publication-before-output order. The transport performs no callbacks
-        // or waits. The row stays `pending` across the send: a crash here leaves it for
-        // `recover_interrupted_offers`, which marks it uncertain for the next reconnect.
-        self.flush_wake(transport);
-        let mut live = event.clone();
-        self.stamp_live_offer(&mut live);
-        if transport.try_send_publication(&live, sequence.0).is_err() {
-            self.mark_ready();
-            return Ok((sequence, state));
-        }
-        // Admission is evidence, not content, so the writer records it behind this call. A
-        // later outbox operation still observes it, because the queue keeps its order.
-        let session = self.session.clone();
-        let admitted = serde_json::to_string(&PublicationState::Admitted)?;
-        let recorded = self.writer.enqueue(
-            crate::storage::writer::WriteScope::Session(session.clone()),
-            move |transaction| {
-                transaction.execute(
-                    "UPDATE owner_publication SET state=?3 WHERE session_id=?1 AND sequence=?2",
-                    params![session, sequence.sql(), admitted],
-                )?;
-                Ok(())
-            },
-        );
-        if recorded.is_err() {
-            self.mark_ready();
-            return Err(PublicationError::Unavailable);
-        }
-        self.changed.notify_one();
-        Ok((sequence, PublicationState::Admitted))
-    }
-
-    /// Retain a plan decision's notification in the same transaction as its answer and receipt.
-    pub(crate) fn retain_plan_answer(
-        transaction: &rusqlite::Transaction<'_>,
-        session: &str,
-        request: &crate::plan::PlanQuestionAnswerRequest,
-        result: &crate::plan::PlanQuestionAnswerCommit,
-    ) -> Result<(), PublicationError> {
-        let event = SessionEvent {
-            session_id: session.into(),
-            event: "question_updated".into(),
-            payload: result.notification_payload()?,
-        };
-        Self::append_transaction(
-            transaction,
-            session,
-            &event,
-            Some(&PublicationOrigin::PlanQuestionAnswer(
-                request.operation_id().into(),
-            )),
-        )?;
-        Ok(())
     }
 
     /// Wake output delivery after another domain transaction commits retained notifications.
     pub(super) fn notify_ready(&self) {
         self.mark_ready();
-    }
-
-    /// Allocate or recover one producer fact within the caller's existing SQLite transaction.
-    fn append_transaction(
-        transaction: &rusqlite::Transaction<'_>,
-        session: &str,
-        event: &SessionEvent,
-        origin: Option<&PublicationOrigin>,
-    ) -> Result<(PublicationSequence, PublicationState, PublicationInsertion), PublicationError>
-    {
-        if event.session_id != session {
-            return Err(PublicationError::SessionMismatch);
-        }
-        forge_protocol::contract::validate("session", &event.event, &event.payload)
-            .map_err(|_| PublicationError::InvalidEvent)?;
-        let encoded = serde_json::to_string(event)?;
-        let origin = origin.map(serde_json::to_string).transpose()?;
-        if let Some(origin) = &origin {
-            let previous: Option<(i64, String, String)> = transaction.query_row(
-                "SELECT p.sequence,p.event,p.state FROM owner_publication_origin o JOIN owner_publication p ON p.session_id=o.session_id AND p.sequence=o.sequence WHERE o.session_id=?1 AND o.origin=?2",
-                params![session, origin], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).optional()?;
-            if let Some((sequence, retained, state)) = previous {
-                if retained != encoded {
-                    return Err(PublicationError::IdentityConflict);
-                }
-                let sequence = PublicationSequence::try_from(
-                    u64::try_from(sequence).map_err(|_| PublicationError::InvalidSequence)?,
-                )?;
-                return Ok((
-                    sequence,
-                    serde_json::from_str(&state)?,
-                    PublicationInsertion::Existing,
-                ));
-            }
-        }
-        let previous: i64 = transaction.query_row(
-            "SELECT COALESCE(MAX(sequence),0) FROM owner_publication WHERE session_id=?1",
-            [session],
-            |row| row.get(0),
-        )?;
-        let number = previous
-            .checked_add(1)
-            .ok_or(PublicationError::SequenceExhausted)?;
-        let sequence = PublicationSequence::try_from(
-            u64::try_from(number).map_err(|_| PublicationError::InvalidSequence)?,
-        )?;
-        transaction.execute(
-            "INSERT INTO owner_publication(session_id,sequence,event,state) VALUES(?1,?2,?3,?4)",
-            params![
-                session,
-                sequence.sql(),
-                encoded,
-                serde_json::to_string(&PublicationState::Pending)?
-            ],
-        )?;
-        if let Some(origin) = origin {
-            transaction.execute(
-                "INSERT INTO owner_publication_origin(session_id,origin,sequence) VALUES(?1,?2,?3)",
-                params![session, origin, sequence.sql()],
-            )?;
-        }
-        Ok((
-            sequence,
-            PublicationState::Pending,
-            PublicationInsertion::New,
-        ))
     }
 
     /// Wait for retained content without making a producer wait for outbound transport capacity.
@@ -974,64 +715,33 @@ impl SessionPublications {
         &self,
         drained: &mut bool,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
-        if let Some(queue) = &self.live_queue {
-            let barrier = self
-                .reconciliation
-                .lock()
-                .map_err(|_| PublicationError::Unavailable)?;
-            if barrier.is_some() {
-                return Ok(None);
-            }
-            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
-            if queue.offering.is_some() {
-                return Ok(None);
-            }
-            let Some(first) = queue.pending.front() else {
-                *drained = true;
-                return Ok(None);
-            };
-            let publication = RetainedPublication {
-                sequence: first.publication.sequence,
-                event: first.publication.event.clone(),
-                state: PublicationState::Offering,
-            };
-            let origin = first.origin.clone();
-            if let Some(receipt) = origin.and_then(|origin| queue.origins.get_mut(&origin)) {
-                receipt.state = PublicationState::Offering;
-            }
-            queue.offering = Some(publication.sequence);
-            return Ok(Some(publication));
-        }
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if self.reconciliation_pending()? {
+        let queue = &self.live_queue;
+        let barrier = self
+            .reconciliation
+            .lock()
+            .map_err(|_| PublicationError::Unavailable)?;
+        if barrier.is_some() {
             return Ok(None);
         }
-        let first: Option<(i64, String, String)> = transaction.query_row(
-            "SELECT sequence,event,state FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')!='admitted' ORDER BY sequence LIMIT 1",
-            [&self.session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        let Some((sequence, encoded, state)) = first else {
+        let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+        if queue.offering.is_some() {
+            return Ok(None);
+        }
+        let Some(first) = queue.pending.front() else {
             *drained = true;
             return Ok(None);
         };
-        match serde_json::from_str::<PublicationState>(&state)? {
-            PublicationState::Pending => {}
-            PublicationState::Offering | PublicationState::Uncertain => return Ok(None),
-            PublicationState::Admitted => return Err(PublicationError::Unavailable),
-        }
-        let sequence = PublicationSequence::try_from(
-            u64::try_from(sequence).map_err(|_| PublicationError::InvalidSequence)?,
-        )?;
-        let event = serde_json::from_str(&encoded)?;
-        self.validate(&event)?;
-        self.write_state(&transaction, sequence, PublicationState::Offering)?;
-        transaction.commit()?;
-        Ok(Some(RetainedPublication {
-            sequence,
-            event,
+        let publication = RetainedPublication {
+            sequence: first.publication.sequence,
+            event: first.publication.event.clone(),
             state: PublicationState::Offering,
-        }))
+        };
+        let origin = first.origin.clone();
+        if let Some(receipt) = origin.and_then(|origin| queue.origins.get_mut(&origin)) {
+            receipt.state = PublicationState::Offering;
+        }
+        queue.offering = Some(publication.sequence);
+        return Ok(Some(publication));
     }
 
     /// Commit the retained worker's observation; retrying this write never repeats its external send.
@@ -1040,78 +750,27 @@ impl SessionPublications {
         sequence: PublicationSequence,
         outcome: DeliveryOutcome,
     ) -> Result<(), PublicationError> {
-        if let Some(queue) = &self.live_queue {
-            let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
-            if queue.offering != Some(sequence)
-                || queue
-                    .pending
-                    .front()
-                    .map(|first| first.publication.sequence)
-                    != Some(sequence)
-            {
-                return Err(PublicationError::Unavailable);
-            }
-            queue.offering = None;
-            if let Some(origin) = queue.pending.pop_front().and_then(|entry| entry.origin)
-                && let Some(receipt) = queue.origins.get_mut(&origin)
-            {
-                receipt.state = match outcome {
-                    DeliveryOutcome::Admitted => PublicationState::Admitted,
-                    DeliveryOutcome::Uncertain => PublicationState::Uncertain,
-                };
-            }
-            return Ok(());
+        let queue = &self.live_queue;
+        let mut queue = queue.lock().map_err(|_| PublicationError::Unavailable)?;
+        if queue.offering != Some(sequence)
+            || queue
+                .pending
+                .front()
+                .map(|first| first.publication.sequence)
+                != Some(sequence)
+        {
+            return Err(PublicationError::Unavailable);
         }
-        let connection = self.history()?;
-        self.write_state(
-            &connection,
-            sequence,
-            match outcome {
+        queue.offering = None;
+        if let Some(origin) = queue.pending.pop_front().and_then(|entry| entry.origin)
+            && let Some(receipt) = queue.origins.get_mut(&origin)
+        {
+            receipt.state = match outcome {
                 DeliveryOutcome::Admitted => PublicationState::Admitted,
                 DeliveryOutcome::Uncertain => PublicationState::Uncertain,
-            },
-        )
-    }
-
-    /// Read a bounded prefix without treating retrieval as admission or advancing delivery evidence.
-    #[cfg(test)]
-    pub(crate) fn after(
-        &self,
-        cursor: Option<PublicationSequence>,
-        limit: NonZeroU16,
-    ) -> Result<Vec<RetainedPublication>, PublicationError> {
-        let connection = self.history()?;
-        let mut query = connection.prepare("SELECT sequence,event,state FROM owner_publication WHERE session_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
-        let rows = query
-            .query_map(
-                params![
-                    self.session,
-                    cursor.map_or(0, PublicationSequence::sql),
-                    i64::from(limit.get())
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(sequence, encoded, state)| {
-                let sequence = PublicationSequence::try_from(
-                    u64::try_from(sequence).map_err(|_| PublicationError::InvalidSequence)?,
-                )?;
-                let event = serde_json::from_str(&encoded)?;
-                self.validate(&event)?;
-                Ok(RetainedPublication {
-                    sequence,
-                    event,
-                    state: serde_json::from_str(&state)?,
-                })
-            })
-            .collect()
+            };
+        }
+        return Ok(());
     }
 
     /// Read a stable bounded reconnect page without acknowledging retrieval as outbound admission.
@@ -1120,114 +779,15 @@ impl SessionPublications {
         cursor: Option<PublicationSequence>,
         limit: NonZeroU16,
     ) -> Result<PublicationSnapshot, PublicationError> {
-        if self.uses_live_queue() {
-            return Ok(PublicationSnapshot {
-                records: Vec::new(),
-                high_water: None,
-                receipt: PublicationReconciliation {
-                    session: self.session.clone(),
-                    after: None,
-                    through: None,
-                },
-            });
-        }
-        // Capture the high-water mark and page under one read transaction.
-        let mut connection = self.history()?;
-        let transaction = connection.transaction()?;
-        let maximum: Option<i64> = transaction.query_row(
-            "SELECT MAX(sequence) FROM owner_publication WHERE session_id=?1",
-            [&self.session],
-            |row| row.get(0),
-        )?;
-        let high_water = maximum
-            .map(|value| {
-                PublicationSequence::try_from(
-                    u64::try_from(value).map_err(|_| PublicationError::InvalidSequence)?,
-                )
-            })
-            .transpose()?;
-        if cursor
-            .is_some_and(|cursor| high_water.is_none_or(|maximum| cursor.get() > maximum.get()))
-        {
-            return Err(PublicationError::InvalidCursor);
-        }
-        if let Some(cursor) = cursor {
-            let skips_unconfirmed: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND sequence<=?2 AND json_extract(state,'$.state')!='admitted')",
-                params![self.session, cursor.sql()], |row| row.get(0),
-            )?;
-            if skips_unconfirmed {
-                return Err(PublicationError::InvalidCursor);
-            }
-        }
-        // A cursorless reader is a newly attached view that adopts the snapshot's current state
-        // without replaying history, so it pages only from the end of the admitted prefix.
-        // Starting at sequence 1 would make it page through every admitted row of a long
-        // session before it could confirm anything.
-        let cursor = match cursor {
-            Some(cursor) => Some(cursor),
-            None => {
-                let admitted_prefix: i64 = transaction.query_row(
-                    "SELECT COALESCE(
-                        (SELECT MAX(sequence) FROM owner_publication WHERE session_id=?1 AND sequence <
-                            (SELECT MIN(sequence) FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')!='admitted')),
-                        CASE WHEN EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND json_extract(state,'$.state')!='admitted')
-                            THEN 0 ELSE (SELECT COALESCE(MAX(sequence),0) FROM owner_publication WHERE session_id=?1) END)",
-                    [&self.session],
-                    |row| row.get(0),
-                )?;
-                u64::try_from(admitted_prefix)
-                    .ok()
-                    .and_then(|prefix| PublicationSequence::try_from(prefix).ok())
-            }
-        };
-        // Validate the complete retained page before exposing its reconciliation receipt.
-        let records = {
-            let mut query = transaction.prepare(
-                "SELECT sequence,event,state FROM owner_publication WHERE session_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
-            )?;
-            let rows = query
-                .query_map(
-                    params![
-                        self.session,
-                        cursor.map_or(0, PublicationSequence::sql),
-                        i64::from(limit.get())
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter()
-                .map(|(sequence, event, state)| {
-                    let sequence = PublicationSequence::try_from(
-                        u64::try_from(sequence).map_err(|_| PublicationError::InvalidSequence)?,
-                    )?;
-                    let event = serde_json::from_str(&event)?;
-                    self.validate(&event)?;
-                    Ok(RetainedPublication {
-                        sequence,
-                        event,
-                        state: serde_json::from_str(&state)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, PublicationError>>()?
-        };
-        transaction.commit()?;
-        let through = records.last().map(RetainedPublication::sequence);
-        Ok(PublicationSnapshot {
-            records,
-            high_water,
+        return Ok(PublicationSnapshot {
+            records: Vec::new(),
+            high_water: None,
             receipt: PublicationReconciliation {
                 session: self.session.clone(),
-                after: cursor,
-                through,
+                after: None,
+                through: None,
             },
-        })
+        });
     }
 
     /// Record complete reconnect-page admission without resending uncertain events or skipping later content.
@@ -1239,36 +799,6 @@ impl SessionPublications {
         if receipt.session != self.session {
             return Err(PublicationError::SessionMismatch);
         }
-        let Some(through) = receipt.through else {
-            return Ok(());
-        };
-        // Lock order matches `publish_once`: recovery queue, then connection.
-        let recovery = self
-            .recovery
-            .lock()
-            .map_err(|_| PublicationError::Unavailable)?;
-        let mut connection = self.history()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let offering: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM owner_publication WHERE session_id=?1 AND sequence>?2 AND sequence<=?3 AND json_extract(state,'$.state')='offering')",
-            params![self.session, receipt.after.map_or(0, PublicationSequence::sql), through.sql()], |row| row.get(0),
-        )?;
-        if offering {
-            return Err(PublicationError::DeliveryInProgress);
-        }
-        transaction.execute(
-            "UPDATE owner_publication SET state=?4 WHERE session_id=?1 AND sequence>?2 AND sequence<=?3",
-            params![self.session, receipt.after.map_or(0, PublicationSequence::sql), through.sql(), serde_json::to_string(&PublicationState::Admitted)?],
-        )?;
-        // The client promotes its cursor to `through` only after this confirmation, so history
-        // at or below it is no longer needed by that reader's next page.
-        if recovery.is_empty() {
-            Self::prune_admitted(&transaction, &self.session, Some(through))?;
-        }
-        transaction.commit()?;
-        drop(connection);
-        drop(recovery);
-        self.mark_ready();
         Ok(())
     }
 
@@ -1279,29 +809,6 @@ impl SessionPublications {
         }
         forge_protocol::contract::validate("session", &event.event, &event.payload)
             .map_err(|_| PublicationError::InvalidEvent)
-    }
-
-    /// Record an offer boundary or its evidence without conflating a failed write with nondelivery.
-    fn write_state(
-        &self,
-        connection: &Connection,
-        sequence: PublicationSequence,
-        state: PublicationState,
-    ) -> Result<(), PublicationError> {
-        let encoded = serde_json::to_string(&state)?;
-        let written = connection
-            .execute(
-                "UPDATE owner_publication SET state=?3 WHERE session_id=?1 AND sequence=?2",
-                params![self.session, sequence.sql(), encoded],
-            )
-            .map_err(|source| PublicationError::DeliveryState {
-                publication: sequence,
-                source,
-            })?;
-        if written != 1 {
-            return Err(PublicationError::Unavailable);
-        }
-        Ok(())
     }
 }
 
@@ -1434,13 +941,7 @@ impl PublicationDelivery {
         };
         let transport = transport.clone();
         let sequence = publication.sequence;
-        let event = if publications.uses_live_queue() {
-            publication.event
-        } else {
-            let mut event = publication.into_delivery_event();
-            publications.stamp_live_offer(&mut event);
-            event
-        };
+        let event = { publication.event };
         self.active = Some(ActiveDelivery::Sending {
             sequence,
             worker: tokio::spawn(async move {
@@ -1529,12 +1030,7 @@ mod tests {
     fn indexed_owner_snapshot_covers_queued_events_without_replaying_them()
     -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let owner = Arc::new(SessionPublications::open_with_queue(
-            root.path(),
-            "session",
-            true,
-        )?);
-        owner.recover_interrupted_offers()?;
+        let owner = Arc::new(SessionPublications::open(root.path(), "session")?);
         let first = owner
             .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
             .unwrap();
@@ -1568,7 +1064,7 @@ mod tests {
             Err(PublicationError::IdentityConflict)
         ));
 
-        let replacement = SessionPublications::open_with_queue(root.path(), "session", true)?;
+        let replacement = SessionPublications::open(root.path(), "session")?;
         assert_ne!(
             replacement.live_boundary().epoch,
             owner.live_boundary().epoch
@@ -1597,10 +1093,7 @@ mod tests {
         let held = owner.publish(event("held"), Some(&transport))?.unwrap();
         assert!(delivery.update(&owner, Some(&transport))?.is_none());
         assert!(output.try_recv().is_err());
-        assert_eq!(
-            owner.live_boundary().sequence,
-            if owner.uses_live_queue() { 2 } else { 1 }
-        );
+        assert_eq!(owner.live_boundary().sequence, 2);
         drop(lease);
         admit_next(&mut delivery, &owner, &transport, held.sequence()).await?;
         let frame = output.try_recv().unwrap();
@@ -1648,60 +1141,6 @@ mod tests {
         Ok(())
     }
 
-    /// Reconnect admission releases only the captured uncertain prefix, preserving later output order.
-    #[tokio::test]
-    async fn reconnect_page_reconciles_uncertainty_without_skipping_later_appends()
-    -> Result<(), PublicationError> {
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
-            return Ok(());
-        }
-        let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
-        let publications = SessionPublications::open(root.path(), "session")?;
-        let first = publications
-            .publish(event("uncertain"), None)?
-            .expect("a sequenced event is retained");
-        publications.begin_offer()?.unwrap();
-        drop(publications);
-        let publications = SessionPublications::open(root.path(), "session")?;
-        publications.recover_interrupted_offers()?;
-        let page = publications.snapshot(None, NonZeroU16::new(1).unwrap())?;
-        assert_eq!(page.high_water(), Some(first.sequence()));
-        let (retained, receipt) = page.into_parts();
-        assert_eq!(retained[0].state(), PublicationState::Uncertain);
-        assert!(
-            matches!(
-                publications.snapshot(Some(first.sequence()), NonZeroU16::new(1).unwrap()),
-                Err(PublicationError::InvalidCursor)
-            ),
-            "an unconfirmed client cursor skipped the uncertain head"
-        );
-        let second = publications
-            .publish(event("after snapshot"), None)?
-            .expect("a sequenced event is retained");
-        assert_eq!(
-            records(&publications)[0].state(),
-            PublicationState::Uncertain
-        );
-        publications.confirm_reconciled(&receipt)?;
-        publications.confirm_reconciled(&receipt)?;
-        // Confirmation admits the uncertain head, and pruning then removes it as confirmed history.
-        let remaining = records(&publications);
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].sequence(), second.sequence());
-        assert_eq!(remaining[0].state(), PublicationState::Pending);
-        let (sender, mut receiver) = forge_protocol::outbound::channel();
-        let mut delivery = PublicationDelivery::default();
-        assert!(matches!(delivery.update(&publications, Some(&sender))?,
-            Some(PublicationProgress::Offering(found)) if found == second.sequence()));
-        delivery.next().await;
-        delivery.update(&publications, Some(&sender))?;
-        let frame = receiver.recv().await.unwrap().unwrap();
-        let sent: SessionEvent = serde_json::from_slice(frame.bytes()).unwrap();
-        assert_eq!(sent.payload["text"], "after snapshot");
-        assert!(receiver.try_recv().is_err());
-        Ok(())
-    }
-
     /// A direct offer records admission behind the send; a failed record fences the session
     /// and never resends the event.
     #[tokio::test]
@@ -1709,47 +1148,9 @@ mod tests {
     -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let publications = Arc::new(SessionPublications::open(root.path(), "session")?);
-        if publications.uses_live_queue() {
+        {
             return closed_transport_leaves_uncertain_offer_without_replay(&publications).await;
         }
-        let database = crate::storage::test::raw_connection(root.path()).unwrap();
-        database.execute_batch("CREATE TRIGGER fail_admitted_state BEFORE UPDATE ON owner_publication WHEN json_extract(NEW.state,'$.state')='admitted' BEGIN SELECT RAISE(ABORT,'state write failed'); END;").unwrap();
-        let (sender, mut receiver) = forge_protocol::outbound::channel();
-
-        let sent = publications
-            .publish(event("direct"), Some(&sender))?
-            .expect("a sequenced event is retained");
-        assert_eq!(sent.state(), PublicationState::Admitted);
-        // The barrier waits for the queued admission record, which the trigger refuses.
-        publications.writer.barrier();
-        let state: String = database
-            .query_row(
-                "SELECT json_extract(state,'$.state') FROM owner_publication",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(state, "pending");
-        let scope = crate::storage::writer::WriteScope::Session("session".into());
-        assert!(publications.writer.failure(&scope).is_some());
-        assert!(!publications.storage_failed());
-        assert!(matches!(
-            publications.publish(event("after failure"), Some(&sender)),
-            Err(PublicationError::Unavailable)
-        ));
-        assert!(publications.storage_failed());
-
-        let frame = receiver.recv().await.unwrap().unwrap();
-        let sequence = sent.sequence().get();
-        assert!(sent.event().payload.get("_publication").is_none());
-        let sent: SessionEvent = serde_json::from_slice(frame.bytes()).unwrap();
-        assert_eq!(sent.payload["text"], "direct");
-        assert_eq!(sent.payload["_publication"]["sequence"], sequence);
-        assert!(
-            receiver.try_recv().is_err(),
-            "the admitted event was resent"
-        );
-        Ok(())
     }
 
     #[test]
@@ -1757,41 +1158,9 @@ mod tests {
     -> Result<(), PublicationError> {
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let publications = SessionPublications::open(root.path(), "session")?;
-        if publications.uses_live_queue() {
+        {
             return invalid_live_batch_preserves_order_and_producer_identity(&publications);
         }
-        let database = crate::storage::test::raw_connection(root.path()).unwrap();
-        database.execute_batch(
-            "CREATE TRIGGER reject_second_publication BEFORE INSERT ON owner_publication
-             WHEN json_extract(NEW.event,'$.payload.text')='second'
-             BEGIN SELECT RAISE(ABORT,'batch append failed'); END;",
-        )?;
-        assert!(matches!(
-            publications.publish_batch(vec![event("first"), event("second")]),
-            Err(PublicationError::Storage(_))
-        ));
-        assert!(records(&publications).is_empty());
-        let origin = || PublicationOrigin::OwnerUpdate("later".into());
-        assert!(matches!(
-            publications.publish_once(origin(), event("third"), None),
-            Err(PublicationError::Unavailable)
-        ));
-
-        database.execute_batch("DROP TRIGGER reject_second_publication")?;
-        publications.retry_recovery()?;
-        let retained = records(&publications);
-        assert_eq!(retained.len(), 3);
-        let expected = [(1, "first"), (2, "second"), (3, "third")];
-        for (publication, (sequence, text)) in retained.iter().zip(expected) {
-            assert_eq!(publication.sequence().get(), sequence);
-            assert_eq!(publication.event().payload["text"], text);
-        }
-        let replay = publications
-            .publish_once(origin(), event("third"), None)?
-            .unwrap();
-        assert_eq!(replay.sequence(), retained[2].sequence());
-        assert_eq!(records(&publications).len(), 3);
-        Ok(())
     }
 
     /// Document wakes merge in memory, never reach SQLite, and never pass a sequenced event.
@@ -1823,9 +1192,6 @@ mod tests {
         publications.publish_batch(vec![wake(serde_json::json!({
             "revision":6,"status":{"kind":"awaiting_input"}
         }))])?;
-        if !publications.uses_live_queue() {
-            assert_eq!(records(&publications).len(), 1, "a wake reached the outbox");
-        }
         assert!(received().is_none());
 
         admit_next(&mut delivery, &publications, &sender, first.sequence()).await?;
@@ -1841,7 +1207,7 @@ mod tests {
 
         // Deliver a later wake while the live queue is drained.
         publications.publish(wake(serde_json::json!({"revision":10})), Some(&sender))?;
-        if publications.uses_live_queue() {
+        {
             delivery.update(&publications, Some(&sender))?;
             assert_eq!(received().unwrap().payload["revision"], 10);
         }
@@ -1849,11 +1215,8 @@ mod tests {
             .publish(event("second"), Some(&sender))?
             .unwrap();
         assert_eq!(second.sequence().get(), 2);
-        if publications.uses_live_queue() {
+        {
             admit_next(&mut delivery, &publications, &sender, second.sequence()).await?;
-        } else {
-            // The legacy direct send flushes an earlier wake before the sequenced event.
-            assert_eq!(received().unwrap().payload["revision"], 10);
         }
         assert_eq!(received().unwrap().payload["text"], "second");
         assert!(received().is_none());
@@ -1962,12 +1325,5 @@ mod tests {
             event: "exchange_updated".into(),
             payload: serde_json::json!({"text":text}),
         }
-    }
-
-    /// Read the retained prefix without changing its output evidence.
-    fn records(publications: &SessionPublications) -> Vec<RetainedPublication> {
-        publications
-            .after(None, NonZeroU16::new(20).unwrap())
-            .unwrap()
     }
 }

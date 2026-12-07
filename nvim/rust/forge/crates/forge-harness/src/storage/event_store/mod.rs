@@ -39,7 +39,7 @@ mod retention;
 pub use retention::reclaim_idle_objects;
 mod schema;
 pub(super) mod session;
-pub(super) use schema::HISTORY_SCHEMA;
+pub(super) use schema::{initialize_current, validate_current};
 pub(crate) use session::InheritedForkCheckpoint;
 mod steering;
 pub(super) use steering::{

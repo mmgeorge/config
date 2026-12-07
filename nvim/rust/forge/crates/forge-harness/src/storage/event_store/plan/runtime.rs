@@ -85,12 +85,11 @@ impl From<&PlanRecord> for PlanRuntime {
 impl SqliteStore {
     /// Keep plan files under the same disposable directory as this history handle.
     pub(in crate::storage) fn event_plan_files(&self) -> Result<PlanFileStore> {
-        let version = self.connection.version();
         PlanFileStore::with_state(
             self.data_root.clone(),
             std::path::PathBuf::new(),
-            crate::storage::state::version_directory(&self.data_root, version),
-            crate::storage::state::StateLease::open_version(&self.data_root, version)?,
+            crate::storage::state::directory(&self.data_root),
+            crate::storage::state::StateLease::open(&self.data_root)?,
         )
     }
 
@@ -574,9 +573,6 @@ impl SqliteStore {
         session_id: &str,
         request_id: &str,
     ) -> Result<Option<crate::timeline::TimelineOwner>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         let notice: Option<SessionEventRecord> = latest(
             &self.connection,
             session_id,

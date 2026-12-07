@@ -300,7 +300,7 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         "the transcript does not say in one sentence that the question was lost"
     );
     let store = SqliteStore::read_only(&reopened.controller.data_root)?;
-    if store.uses_event_history() {
+    {
         let notice = store
             .load_session_event(
                 &reopened.session_id,

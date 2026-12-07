@@ -25,7 +25,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
 
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let mut store = SqliteStore::open_event_history(root)?;
+    let mut store = SqliteStore::open(root)?;
     store.save_session(&fixture_session("session", "/workspace"))?;
     store.lock_session("session", "owner")?;
     let mut exchange = crate::storage::test::running_exchange("exchange");
@@ -265,7 +265,7 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
     use crate::storage::SettledTerminal;
 
     let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
     let mut exchange = crate::storage::test::running_exchange("exchange");
     store.save_event_exchange_opening(&exchange)?;

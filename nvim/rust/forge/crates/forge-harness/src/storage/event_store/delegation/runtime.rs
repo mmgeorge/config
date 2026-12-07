@@ -86,10 +86,6 @@ impl SqliteStore {
         parent: &Exchange,
         authorization: Option<&forge_provider_api::ExchangeId>,
     ) -> Result<()> {
-        ensure!(
-            self.uses_event_history(),
-            "manual admission requires indexed history"
-        );
         self.verify_agent_admission(agent, task, parent)?;
         self.admit_managed_assignment(
             agent,

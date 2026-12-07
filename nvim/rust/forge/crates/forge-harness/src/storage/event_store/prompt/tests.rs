@@ -192,7 +192,7 @@ fn event_attachment_round_trip_shares_bytes_and_recalls_without_opening_them() -
     let image = b"\x89PNG\r\n\x1a\n";
     std::fs::write(&first_file, image)?;
     std::fs::write(&second_file, image)?;
-    let mut store = SqliteStore::open_event_history(&root)?;
+    let mut store = SqliteStore::open(&root)?;
     store.connection.execute_batch(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('first', '/workspace', 'first', '{}', 'mock', '{}', 0, 1, 1),
@@ -1078,7 +1078,6 @@ fn live_prompt_adapter_round_trips_queue_and_admission_on_event_schema() -> anyh
 
     let mut connection = database();
     connection.pragma_update(None, "user_version", 107)?;
-    assert!(SqliteStore::uses_event_prompts(&connection)?);
     let mut message = InputMessage::queued(InputDraft {
         id: "live-prompt".into(),
         text: "original".into(),

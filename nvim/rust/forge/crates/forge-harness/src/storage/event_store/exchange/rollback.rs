@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn rollback_requires_the_prepared_frontier_and_commits_the_rewind_with_history() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut replacement = store.acquire_session_lease("session", "test-owner")?;
         let mut exchange = running_exchange("work");

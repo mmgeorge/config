@@ -1,12 +1,10 @@
 //! Seek continuation authority from assignment and turn events without reading content.
 
 use anyhow::{Result, ensure};
-use forge_provider_api::{InvocationScope, TurnId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
     exchange::ExchangeState,
-    provider::ThreadOwner,
     storage::{
         SqliteStore,
         continuation::{ContinuationExchange, ContinuationTask},
@@ -65,7 +63,7 @@ impl SqliteStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Read the started invocations and terminal turn state from the assignment's child session.
+    /// Read the last started turn state from the assignment's child session.
     pub(in crate::storage) fn event_managed_continuation_exchange(
         &self,
         root_session: &str,
@@ -93,8 +91,6 @@ impl SqliteStore {
              WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'turn_requested'
              ORDER BY event_id",
         )?;
-        let thread_id = ThreadOwner::root(child_session.as_str()).thread_id();
-        let mut invocations = Vec::new();
         let mut last_turn = None;
         for turn in statement.query_map(params![task.id, child_session], |row| {
             row.get::<_, String>(0)
@@ -114,16 +110,10 @@ impl SqliteStore {
                     outcome: finish.outcome,
                 },
             ));
-            invocations.push(InvocationScope {
-                thread_id: thread_id.clone(),
-                exchange_id: task.id.as_str().into(),
-                turn_id: TurnId::new(turn)?,
-            });
         }
         Ok(Some(ContinuationExchange {
             id: task.id.clone(),
             last_turn,
-            invocations,
         }))
     }
 }

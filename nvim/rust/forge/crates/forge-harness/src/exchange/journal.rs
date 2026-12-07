@@ -6,14 +6,13 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 
 use super::command::{
     AdmittedPrompt, Command, CommandFailure, CommandId, CommandOutcome, CommandRequest,
     CommandResult, InputChange, InputCommand, InputId, InputRevision, InputSubmissionTarget,
 };
-use super::core_log::{CoreCommandKind, CoreOutcome, CoreRecord, CoreTransitionKind};
-use crate::storage::database::EVENT_HISTORY_ACTIVE;
+use super::core_log::CoreRecord;
 
 /// Retain one live command's progress without resolver handles.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -210,15 +209,6 @@ impl CommandJournal {
             .map_err(crate::storage::database::DatabaseError::Initialization)?)
     }
 
-    fn core_history(
-        &self,
-    ) -> Result<Option<crate::storage::writer::ConnectionLease>, CommandJournalError> {
-        if EVENT_HISTORY_ACTIVE {
-            return Ok(None);
-        }
-        self.history().map(Some)
-    }
-
     /// Open core evidence access without keeping a command epoch alive.
     pub(crate) fn open_metadata(root: &Path, session: &str) -> Result<Self, CommandJournalError> {
         if session.trim().is_empty() {
@@ -239,31 +229,10 @@ impl CommandJournal {
         record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
         let session = self.key.1.clone();
-        if EVENT_HISTORY_ACTIVE {
+        {
             record.trace(&session);
             return Ok(None);
         }
-        // The record joins whatever batch the writer commits next, so a burst of lifecycle
-        // events shares one sync. The caller still waits for that commit.
-        self.writer
-            .commit(move |transaction| {
-                Ok(append_core_record(Some(transaction), &session, &record)?)
-            })
-            .map_err(|error| {
-                error
-                    .downcast::<CommandJournalError>()
-                    .unwrap_or(CommandJournalError::CoreUnavailable)
-            })
-    }
-
-    /// Check whether this owner has durable host history without allocating a hidden session.
-    pub(crate) fn has_durable_session(&self) -> Result<bool, CommandJournalError> {
-        let connection = self.history()?;
-        Ok(connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_record WHERE id=?1)",
-            [&self.key.1],
-            |row| row.get(0),
-        )?)
     }
 
     /// Read progress retained by this owner.
@@ -318,44 +287,22 @@ impl CommandJournal {
         &mut self,
         request: &CommandRequest,
     ) -> Result<CommandAdmissionReceipt, CommandJournalError> {
-        let stage = EVENT_HISTORY_ACTIVE
-            && matches!(&request.command,
+        let stage = matches!(&request.command,
             Command::Input(InputCommand::Submit(input))
                 if matches!(input.target, InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. }));
         // Take the write transaction before the command lock, as queue completion does.
-        let mut connection = if stage {
-            Some(self.history()?)
-        } else {
-            self.core_history()?
-        };
+        let mut connection = if stage { Some(self.history()?) } else { None };
         let transaction = connection
             .as_mut()
             .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
             .transpose()?;
-        append_core_record(
-            transaction.as_deref().and_then(core_transaction),
-            &self.key.1,
-            &CoreRecord::CommandReceived {
-                command: request.id.clone(),
-                kind: CoreCommandKind::from(&request.command),
-            },
-        )?;
+
         let mut records = self
             .records()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = records.records.get(&request.id) {
             if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
-                append_core_record(
-                    transaction.as_deref().and_then(core_transaction),
-                    &self.key.1,
-                    &CoreRecord::CommandResponded {
-                        command: request.id.clone(),
-                        outcome: CoreOutcome::response(&Err(
-                            super::command::ExecuteCommandError::IdentityConflict,
-                        )),
-                    },
-                )?;
                 transaction.map(rusqlite::Transaction::commit).transpose()?;
                 return Err(CommandJournalError::IdentityConflict);
             }
@@ -403,14 +350,7 @@ impl CommandJournal {
                 }
             })?;
         }
-        append_core_record(
-            transaction.as_deref().and_then(core_transaction),
-            &self.key.1,
-            &CoreRecord::CommandAdmitted {
-                command: request.id.clone(),
-                kind: CoreCommandKind::from(&request.command),
-            },
-        )?;
+
         transaction.map(rusqlite::Transaction::commit).transpose()?;
         if staged {
             records.staged_prompt_commands.insert(request.id.clone());
@@ -434,9 +374,7 @@ impl CommandJournal {
     }
 
     /// Commit active status before launching the command's first effect.
-    /// Keep the queued record intact if persistence fails.
     pub(super) fn start(&mut self, record: &mut CommandRecord) -> Result<(), CommandJournalError> {
-        let mut connection = self.core_history()?;
         if !matches!(record.state, CommandState::Queued { .. }) {
             return Err(CommandJournalError::NotActive);
         }
@@ -449,19 +387,6 @@ impl CommandJournal {
             revision,
             task_commit: None,
         };
-        let transaction = connection
-            .as_mut()
-            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
-            .transpose()?;
-        append_core_record(
-            transaction.as_deref(),
-            &self.key.1,
-            &CoreRecord::CommandStarted {
-                command: record.request.id.clone(),
-                revision,
-            },
-        )?;
-        transaction.map(rusqlite::Transaction::commit).transpose()?;
         record.state = state;
         self.records()?
             .lock()
@@ -476,17 +401,11 @@ impl CommandJournal {
         id: &CommandId,
         outcome: Result<CommandOutcome, CommandFailure>,
     ) -> Result<CommandRecord, CommandJournalError> {
-        let mut connection = self.core_history()?;
-        let transaction = connection
-            .as_mut()
-            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
-            .transpose()?;
         let mut record = self.lookup(id)?.ok_or(CommandJournalError::NotActive)?;
         if record.completion().is_some() {
             return Ok(record);
         }
-        finish_record(transaction.as_deref(), &self.key.1, &mut record, outcome)?;
-        transaction.map(rusqlite::Transaction::commit).transpose()?;
+        finish_record(&mut record, outcome)?;
         self.records()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -661,12 +580,7 @@ pub(crate) fn commit_task_command(
                 task,
                 plan: source.id().clone(),
             };
-            finish_record(
-                core_transaction(transaction),
-                session,
-                &mut record,
-                Ok(CommandOutcome::Task(outcome)),
-            )?;
+            finish_record(&mut record, Ok(CommandOutcome::Task(outcome)))?;
         }
         TaskCommandCommit::AwaitInput {
             task,
@@ -716,12 +630,7 @@ pub(crate) fn commit_task_command(
             if !accepted {
                 return Err(CommandJournalError::IdentityConflict);
             }
-            finish_record(
-                core_transaction(transaction),
-                session,
-                &mut record,
-                Ok(CommandOutcome::Task(outcome)),
-            )?;
+            finish_record(&mut record, Ok(CommandOutcome::Task(outcome)))?;
         }
     }
     Ok(PendingCommandState { owner, record })
@@ -738,16 +647,7 @@ fn checkpoint_task_command(
         .revision()
         .checked_add(1)
         .ok_or(CommandJournalError::RevisionExhausted)?;
-    append_core_record(
-        core_transaction(transaction),
-        session,
-        &CoreRecord::TransitionCommitted {
-            command: Some(record.request.id.clone()),
-            invocation: None,
-            kind: CoreTransitionKind::TaskCommitted,
-            outcome: CoreOutcome::Pending,
-        },
-    )?;
+
     record.state = CommandState::Active {
         revision,
         task_commit: Some(checkpoint),
@@ -783,7 +683,7 @@ pub(crate) fn commit_input_command(
         return Err(CommandJournalError::IdentityConflict);
     }
     let outcome = input_outcome(&record.request, update);
-    finish_record(core_transaction(transaction), session, &mut record, outcome)?;
+    finish_record(&mut record, outcome)?;
     Ok(Some(PendingCommandState { owner, record }))
 }
 
@@ -883,8 +783,6 @@ pub(crate) fn input_outcome(
 
 /// Persist terminal progress before publishing any result or consuming its resolver.
 fn finish_record(
-    transaction: Option<&Connection>,
-    session: &str,
     record: &mut CommandRecord,
     outcome: Result<CommandOutcome, CommandFailure>,
 ) -> Result<(), CommandJournalError> {
@@ -893,66 +791,8 @@ fn finish_record(
         .revision()
         .checked_add(1)
         .ok_or(CommandJournalError::RevisionExhausted)?;
-    let state = CommandState::Finished { revision, outcome };
-    let CommandState::Finished { revision, outcome } = &state else {
-        unreachable!("command completion always constructs a finished state")
-    };
-    let outcome = CoreOutcome::command(outcome.as_ref());
-    append_core_record(
-        transaction,
-        session,
-        &CoreRecord::CommandFinished {
-            command: record.request.id.clone(),
-            revision: *revision,
-            outcome,
-        },
-    )?;
-    if matches!(record.state, CommandState::Active { .. }) {
-        append_core_record(
-            transaction,
-            session,
-            &CoreRecord::OperationCompleted {
-                operation: super::core_log::CoreOperation::Command {
-                    command: record.request.id.clone(),
-                    kind: CoreCommandKind::from(&record.request.command),
-                },
-                outcome,
-            },
-        )?;
-    }
-    record.state = state;
+    record.state = CommandState::Finished { revision, outcome };
     Ok(())
-}
-
-fn core_transaction(transaction: &Connection) -> Option<&Connection> {
-    (!EVENT_HISTORY_ACTIVE).then_some(transaction)
-}
-
-/// Append legacy core evidence while the caller owns its write transaction.
-fn append_core_record(
-    transaction: Option<&Connection>,
-    session: &str,
-    record: &CoreRecord,
-) -> Result<Option<u64>, CommandJournalError> {
-    let Some(transaction) = transaction else {
-        return Ok(None);
-    };
-    let encoded = serde_json::to_string(record)?;
-    let previous: i64 = transaction.query_row(
-        "SELECT COALESCE(MAX(sequence),0) FROM owner_core_log WHERE session_id=?1",
-        [session],
-        |row| row.get(0),
-    )?;
-    let sequence = previous
-        .checked_add(1)
-        .ok_or(CommandJournalError::RevisionExhausted)?;
-    transaction.execute(
-        "INSERT INTO owner_core_log(session_id,sequence,record) VALUES(?1,?2,?3)",
-        params![session, sequence, encoded],
-    )?;
-    u64::try_from(sequence)
-        .map(Some)
-        .map_err(|_| CommandJournalError::RevisionExhausted)
 }
 
 #[cfg(test)]
@@ -961,75 +801,6 @@ mod tests {
     use crate::input::{
         InputAction, InputIntent, InputMessage, InputOperation, InputPurpose, SessionInputQueue,
     };
-
-    /// Read only the metadata journal so assertions cannot accidentally inspect the command payload table.
-    fn core_records(journal: &CommandJournal) -> anyhow::Result<Vec<(i64, String)>> {
-        let connection = journal.history()?;
-        let mut statement = connection.prepare(
-            "SELECT sequence,record FROM owner_core_log WHERE session_id=?1 ORDER BY sequence",
-        )?;
-        Ok(statement
-            .query_map([&journal.key.1], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?)
-    }
-
-    /// Legacy core persistence gates each command transition on its retained evidence.
-    #[test]
-    fn core_write_failure_rolls_back_command_admission_start_and_completion() -> anyhow::Result<()>
-    {
-        if EVENT_HISTORY_ACTIVE {
-            return Ok(());
-        }
-        let root = tempfile::tempdir()?;
-        let _input = input_queue(root.path())?;
-        let mut journal = CommandJournal::open(root.path(), "session")?;
-        let request = CommandRequest::from_input(operation())?;
-        let reject = "CREATE TRIGGER reject_core BEFORE INSERT ON owner_core_log BEGIN SELECT RAISE(ABORT,'fixture core storage failure'); END;";
-        journal.history()?.execute_batch(reject)?;
-        assert!(journal.admit(&request).is_err());
-        assert!(journal.lookup(&request.id)?.is_none());
-        assert!(core_records(&journal)?.is_empty());
-        journal
-            .history()?
-            .execute_batch("DROP TRIGGER reject_core")?;
-        let admission = journal.admit(&request)?;
-        assert!(!admission.completed);
-        let mut queued = journal.lookup(&request.id)?.unwrap();
-        assert_eq!(queued.sequence, admission.sequence);
-        journal.history()?.execute_batch(reject)?;
-        assert!(journal.start(&mut queued).is_err());
-        assert!(matches!(queued.state, CommandState::Queued { revision: 1 }));
-        assert!(matches!(
-            journal.lookup(&request.id)?.unwrap().state,
-            CommandState::Queued { revision: 1 }
-        ));
-        assert_eq!(core_records(&journal)?.len(), 2);
-        journal
-            .history()?
-            .execute_batch("DROP TRIGGER reject_core")?;
-        journal.start(&mut queued)?;
-        assert!(matches!(
-            queued.state,
-            CommandState::Active { revision: 2, .. }
-        ));
-        journal.history()?.execute_batch(reject)?;
-        assert!(
-            journal
-                .finish(&request.id, Err(CommandFailure::Interrupted))
-                .is_err()
-        );
-        assert!(matches!(
-            journal.lookup(&request.id)?.unwrap().state,
-            CommandState::Active { revision: 2, .. }
-        ));
-        assert_eq!(core_records(&journal)?.len(), 3);
-        journal
-            .history()?
-            .execute_batch("DROP TRIGGER reject_core")?;
-        journal.finish(&request.id, Err(CommandFailure::Interrupted))?;
-        assert_eq!(core_records(&journal)?.len(), 5);
-        Ok(())
-    }
 
     /// Create a real accepted-input journal sharing the command database.
     fn input_queue(root: &Path) -> anyhow::Result<SessionInputQueue> {
@@ -1115,7 +886,7 @@ mod tests {
         ));
         assert!(frames.try_recv().is_err());
         assert!(input_queue_before.snapshot()?.messages.is_empty());
-        if EVENT_HISTORY_ACTIVE {
+        {
             drop(unpolled_driver);
             drop(owner);
             drop(journal);
@@ -1168,11 +939,8 @@ mod tests {
         journal.start(&mut queued)?;
 
         let database = crate::storage::test::raw_connection(root.path())?;
-        database.execute_batch(if EVENT_HISTORY_ACTIVE {
+        database.execute_batch({
             "CREATE TRIGGER refuse_input_commit BEFORE UPDATE ON prompt WHEN NEW.id = 'input'
-             BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
-        } else {
-            "CREATE TRIGGER refuse_input_commit BEFORE INSERT ON input_operation WHEN NEW.id = 'submit-command'
              BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
         })?;
         let error = input
@@ -1185,11 +953,9 @@ mod tests {
         ));
         assert!(input.snapshot()?.messages.is_empty());
         let recovered = input_queue(root.path())?.snapshot()?;
-        if EVENT_HISTORY_ACTIVE {
+        {
             assert!(recovered.suspended);
             assert_eq!(recovered.messages[0].id, "input");
-        } else {
-            assert!(recovered.messages.is_empty());
         }
         database.execute_batch("DROP TRIGGER refuse_input_commit")?;
         input.apply(operation)?;

@@ -1025,7 +1025,7 @@ async fn plan_acceptance_case(cancel: bool, automatic: bool, scan: bool) -> Resu
             rows.iter().any(|row| row.contains(&summary)),
             "the completed task published no implementation report row: {rows:#?}"
         );
-        if store.uses_event_history() {
+        {
             let mut reopened = crate::buffer::session::SessionPresentation::new(session_id.clone());
             let document = forge_buffer::identity::DocumentId(
                 "transcript:reopened-implementation-report".into(),
@@ -1957,7 +1957,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
             })
             .map(|block| block.metadata.transcript_exchange.as_deref())
             .collect::<Vec<_>>();
-        let expected_owner = store.uses_event_history().then_some(original.as_str());
+        let expected_owner = true.then_some(original.as_str());
         assert_eq!(
             owners,
             [expected_owner],
@@ -2118,7 +2118,7 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                 outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
             }
         ));
-        if store.uses_event_history() {
+        {
             let replaced = store
                 .list_session_event(&session_id)?
                 .into_iter()

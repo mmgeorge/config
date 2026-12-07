@@ -58,10 +58,10 @@ impl HarnessBroker {
                 .is_some_and(|task| question.task_id.as_deref() == Some(task.id.as_str()))
         };
         let now_ms = self.clock.now_ms();
-        let indexed = self.store.uses_event_history();
+
         let mut owner_by_exchange = std::collections::HashMap::<&str, TimelineOwner>::new();
         for question in lost.iter().filter(resumable) {
-            let owner = if indexed {
+            let owner = {
                 if let Some(owner) = owner_by_exchange.get(question.exchange_id.as_str()) {
                     owner.clone()
                 } else {
@@ -73,8 +73,6 @@ impl HarnessBroker {
                     owner_by_exchange.insert(question.exchange_id.as_str(), owner.clone());
                     owner
                 }
-            } else {
-                TimelineOwner::session(&self.session.id)
             };
             self.store
                 .save_session_event(&crate::timeline::SessionEventRecord {
@@ -111,40 +109,8 @@ impl HarnessBroker {
         let discussion = self.prepare_question_discussion(admission)?;
         let text = admission.text.clone();
         let staged = match target {
-            InputSubmissionTarget::Plan {
-                id, question_id, ..
-            } => {
-                let mut plan = self
-                    .store
-                    .load_plan(id.as_str())?
-                    .context("selected plan is missing")?;
-                let questions = plan
-                    .elicitation
-                    .as_mut()
-                    .context("selected plan questions are missing")?;
-                questions.begin_clarification(question_id.as_str())?;
-                let question = crate::exchange::QuestionInput {
-                    set_id: questions.question_set.id.clone(),
-                    question_id: Some(question_id.as_str().into()),
-                    answer: Vec::new(),
-                };
-                let prompt =
-                    PlanPrompt::clarification(questions, crate::provider::parse_user_input(&text));
-                self.append_plan_feedback(
-                    &plan.id,
-                    text.clone(),
-                    crate::exchange::InputIntent::Clarification,
-                    Some(question),
-                )?;
-                plan.updated_at_ms = self.clock.now_ms();
-                self.publish_plan(&plan)?;
-                admission.clarification = Some(ClarificationContext::Plan { plan_id: plan.id });
-                self.stage_foreground_interaction(
-                    &text,
-                    PromptMode::Chat,
-                    None,
-                    ProviderInput::new(prompt),
-                )?
+            InputSubmissionTarget::Plan { .. } => {
+                anyhow::bail!("plan question clarification requires a retained discussion");
             }
             InputSubmissionTarget::Interaction {
                 id, question_id, ..

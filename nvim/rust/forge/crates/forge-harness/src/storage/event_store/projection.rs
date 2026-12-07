@@ -113,10 +113,7 @@ impl DocumentTextBody {
 
     /// Read the next byte range without reselecting the stream.
     pub(crate) fn load_more(&self, root: &Path) -> Result<Self> {
-        let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root,
-            super::HISTORY_SCHEMA,
-        )?;
+        let connection = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = connection.unchecked_transaction()?;
         let source = Body {
             stream_id: &self.stream_id,
@@ -195,9 +192,6 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| self.collapsed_document(session_id, width, None).map(Some))
     }
 
@@ -208,9 +202,6 @@ impl SqliteStore {
         item_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<ProjectedEntry>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             let Some(entry) = transcript::local_compaction(&self.connection, session_id, item_id)?
             else {
@@ -230,9 +221,6 @@ impl SqliteStore {
         exchange_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<ProjectedEntry>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             let Some(saved) =
                 exchange_summary::read_one(&self.connection, session_id, exchange_id)?
@@ -271,9 +259,6 @@ impl SqliteStore {
         expanded: &HashSet<FoldId>,
         latest: Option<&crate::exchange::Exchange>,
     ) -> Result<Option<ProjectedEntry>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             let Some(saved) =
                 exchange_summary::read_one(&self.connection, session_id, exchange_id)?
@@ -304,7 +289,7 @@ impl SqliteStore {
         chosen: &HashSet<FoldId>,
     ) -> Result<HashSet<FoldId>> {
         let mut aliases = chosen.clone();
-        if !self.uses_event_history() || aliases.is_empty() {
+        if aliases.is_empty() {
             return Ok(aliases);
         }
         self.read_snapshot(|| {
@@ -394,10 +379,7 @@ impl SqliteStore {
         event_id: i64,
         limit: u64,
     ) -> Result<IndexedToolOutput> {
-        let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root,
-            super::HISTORY_SCHEMA,
-        )?;
+        let connection = crate::storage::database::HistoryConnection::read_only(root)?;
         let transaction = connection.unchecked_transaction()?;
         let entry = transcript::entry(&transaction, session_id, event_id)?
             .filter(|entry| entry.introduction.kind == transcript::EventKind::ToolOpened)
@@ -426,9 +408,6 @@ impl SqliteStore {
         session_id: &str,
         address: &crate::turn::ToolAddress,
     ) -> Result<Option<i64>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         let scope = &address.turn.scope;
         native_tool_opening(
             &self.connection,
@@ -446,11 +425,8 @@ impl SqliteStore {
         offset: u64,
         limit: u64,
     ) -> Result<(Vec<u8>, u64)> {
-        let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root,
-            super::HISTORY_SCHEMA,
-        )
-        .with_context(|| format!("read indexed tool output stream {stream_id}"))?;
+        let connection = crate::storage::database::HistoryConnection::read_only(root)
+            .with_context(|| format!("read indexed tool output stream {stream_id}"))?;
         let transaction = connection.unchecked_transaction()?;
         let page = content::read_bytes(
             &transaction,
@@ -463,8 +439,6 @@ impl SqliteStore {
     }
 
     /// Read the first or next older indexed page for a transcript document.
-    ///
-    /// A legacy history store leaves document loading to its timeline reader.
     #[cfg(test)]
     pub(crate) fn indexed_transcript_page(
         &self,
@@ -473,9 +447,6 @@ impl SqliteStore {
         limit: usize,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             document_page(
                 &self.connection,
@@ -496,9 +467,6 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         let presentation = if self.session_owner_live(session_id)? {
             HistoryPresentation::Transcript
         } else {
@@ -619,10 +587,7 @@ impl SqliteStore {
         if event_id.is_none() && opening_owner.is_none() {
             return Ok(None);
         }
-        let connection = crate::storage::database::HistoryConnection::read_only_schema(
-            root,
-            super::HISTORY_SCHEMA,
-        )?;
+        let connection = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = connection.unchecked_transaction()?;
         let event_id = if let Some(event_id) = event_id {
             event_id
@@ -658,7 +623,7 @@ impl SqliteStore {
         if report.is_some() {
             let objects = crate::storage::objects::ObjectStore::open_version(
                 root,
-                super::HISTORY_SCHEMA.version,
+                crate::storage::state::VERSION,
             )?;
             let page =
                 exchange::report::body(&snapshot, &objects, session_id, event_id)?.map(|report| {

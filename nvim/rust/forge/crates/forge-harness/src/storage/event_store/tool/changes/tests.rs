@@ -16,7 +16,7 @@ use crate::storage::{
 #[test]
 fn reported_changes_keep_the_selected_patch_and_opening_visibility() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,

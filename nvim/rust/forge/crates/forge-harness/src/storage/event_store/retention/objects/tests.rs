@@ -16,12 +16,12 @@ use crate::{
     timeline::TimelineOwner,
 };
 
-use super::{HISTORY_SCHEMA, artifact, reclaim_indexed_objects};
+use super::{artifact, reclaim_indexed_objects};
 
 #[test]
 fn keeps_manifest_dependencies_and_exact_composer_attachments() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     let source = root.path().join("attachment.txt");
     fs::write(&source, b"file selected but not submitted")?;
     let attached = crate::attachment::Attachment::import_in(&store.objects, &source)?;
@@ -39,7 +39,7 @@ fn keeps_manifest_dependencies_and_exact_composer_attachments() -> Result<()> {
 
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));
 
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     assert_eq!(store.objects.get(&file)?, b"indirect checkpoint file");
     assert!(store.objects.get(&manifest_id).is_ok());
     assert_eq!(
@@ -55,7 +55,7 @@ fn keeps_manifest_dependencies_and_exact_composer_attachments() -> Result<()> {
 #[test]
 fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
@@ -71,7 +71,7 @@ fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
 #[test]
 fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     let file = store.objects.put(b"indirect checkpoint file")?;
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
     let manifest_id = artifact::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
@@ -96,7 +96,7 @@ fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
 #[test]
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     let first = store
         .objects
         .path(&store.objects.put(b"first unreachable blob")?)?;
@@ -130,7 +130,7 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
 #[test]
 fn yields_to_waiting_admission_before_deleting_or_completing() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
@@ -146,7 +146,7 @@ fn yields_to_waiting_admission_before_deleting_or_completing() -> Result<()> {
             let first_open = version_lock_file(
                 root.path()
                     .join("locks")
-                    .join(format!("v{}.lock", HISTORY_SCHEMA.version)),
+                    .join(format!("v{}.lock", crate::storage::state::VERSION)),
             )?;
             assert!(matches!(
                 first_open.try_lock_shared(),
@@ -169,11 +169,11 @@ fn yields_to_waiting_admission_before_deleting_or_completing() -> Result<()> {
 #[test]
 fn completion_retires_pending_work_under_the_version_lease() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
-    let pending = version_directory(root.path(), HISTORY_SCHEMA.version).join("pending");
+    let pending = version_directory(root.path(), crate::storage::state::VERSION).join("pending");
     fs::write(&pending, b"pending object reclamation")?;
     drop(store);
 
@@ -181,7 +181,7 @@ fn completion_retires_pending_work_under_the_version_lease() -> Result<()> {
         let version = version_lock_file(
             root.path()
                 .join("locks")
-                .join(format!("v{}.lock", HISTORY_SCHEMA.version)),
+                .join(format!("v{}.lock", crate::storage::state::VERSION)),
         )?;
         assert!(matches!(
             version.try_lock_shared(),
@@ -200,11 +200,12 @@ fn completion_retires_pending_work_under_the_version_lease() -> Result<()> {
 fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_rows() -> Result<()>
 {
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     let workspace = root.path().join("worktree");
     let session = crate::storage::test::session("session", workspace.to_str().unwrap());
     store.save_session(&session)?;
-    let check_root = version_directory(root.path(), HISTORY_SCHEMA.version).join("session/checks");
+    let check_root =
+        version_directory(root.path(), crate::storage::state::VERSION).join("session/checks");
     let baseline = store.objects.put(b"check applicability capture")?;
     let capture = store.objects.put(b"session check input snapshot")?;
     let log = store.objects.put(b"reused check output")?;
@@ -234,13 +235,13 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
     fs::write(
         run_directory.join("record.json"),
         crate::codec::to_vec(&json!({
-            "version": HISTORY_SCHEMA.version, "run": run,
+            "version": crate::storage::state::VERSION, "run": run,
         }))?,
     )?;
     drop(store);
 
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     assert_eq!(
         store.objects.get(&baseline)?,
         b"check applicability capture"
@@ -257,7 +258,7 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
 #[test]
 fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     store.save_session(&crate::storage::test::session("session", "workspace"))?;
     store.connection.execute(
         "INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'session', 'running')",
@@ -291,7 +292,7 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     drop(store);
 
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));
-    let store = SqliteStore::open_event_history(root.path())?;
+    let store = SqliteStore::open(root.path())?;
     for key in [cancellation, evidence, before, after] {
         store.objects.verify(&key)?;
     }

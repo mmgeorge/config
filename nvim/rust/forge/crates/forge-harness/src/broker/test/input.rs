@@ -403,7 +403,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     let catalog = broker.provider_catalog_request()?;
     broker.turn_cancellation().arm();
     let input = ProviderInput::from_user_text("Retain café 東京");
-    if broker.store.uses_event_history() {
+    {
         admit_steering(
             &broker.observer.input,
             "cancelled-followup",
@@ -495,7 +495,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             }
         }
         let mut input = input;
-        if store.uses_event_history() {
+        {
             let check = input.turn().check_results().next().cloned();
             if let Some(mut result) = check {
                 let exchange = store
@@ -598,25 +598,14 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
-    let indexed = broker.store.uses_event_history();
+
     // Once the turn observation commits, native readiness must only fence that saved prefix.
-    if indexed {
+    {
         super::execute_owner_fixture_sql(
             &broker,
             "CREATE TEMP TRIGGER reject_repeated_native_ready_save BEFORE UPDATE ON main.session_event
              WHEN OLD.kind = 'turn_finished'
              BEGIN SELECT RAISE(ABORT,'native readiness rewrote the committed turn finish'); END",
-        )?;
-    } else {
-        crate::storage::test::raw_connection(data.path())?.execute_batch(
-            "CREATE TRIGGER reject_repeated_native_ready_save BEFORE UPDATE OF payload ON exchange_record
-             WHEN OLD.payload=NEW.payload
-                  AND json_extract(OLD.payload,'$.state')='running'
-                  AND (SELECT json_extract(payload,'$.state.kind') FROM exchange_turn_header
-                       WHERE exchange_id=OLD.id ORDER BY ordinal DESC LIMIT 1)='finished'
-                  AND EXISTS(SELECT 1 FROM exchange_tool_timing WHERE exchange_id=OLD.id
-                             AND json_extract(clock,'$.clock.execution_started_at_ms') IS NOT NULL)
-             BEGIN SELECT RAISE(ABORT,'native readiness rewrote committed history'); END",
         )?;
     }
     let provider = Arc::new(BoundarySteeringProvider::new());
@@ -676,7 +665,7 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
     provider.initial_release.add_permits(1);
     let (broker, result) = running.await?;
     let (response, events) = result?;
-    let indexed_close = if indexed {
+    let indexed_close = {
         let history = crate::storage::test::raw_connection(data.path())?;
         let mut statement = history.prepare(
             "SELECT kind FROM session_event WHERE session_id = ?1
@@ -705,8 +694,6 @@ async fn finalization_publishes_the_stopped_clock_before_the_settled_exchange() 
             .and_then(|event| event.payload["revision"].as_u64())
             .context("the close published a document revision")?;
         Some((revision, exchange.duration_ms()))
-    } else {
-        None
     };
     drop(broker);
     let (snapshots, clock_pause) = snapshots.await?;
@@ -918,7 +905,7 @@ async fn steered_publications(
     let lane = broker.parent_input.clone();
     let catalog = broker.provider_catalog_request()?;
     let observer = broker.observer();
-    let indexed = broker.store.uses_event_history();
+
     let journal =
         crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
     let (sink, mut stream) = publication::channel();
@@ -958,7 +945,7 @@ async fn steered_publications(
         }
     }
     let input = ProviderInput::from_user_text("prefer the short form");
-    if indexed {
+    {
         admit_steering(&observer.input, "steer-message", &input, InputPurpose::User)?;
     }
     let submission =

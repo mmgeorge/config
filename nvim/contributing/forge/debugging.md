@@ -280,13 +280,8 @@ necessary to attribute that time. The available Samply installation could not
 record because Windows Performance Toolkit/xperf was unavailable.
 
 The `exchange_profile` example accepts the current version's history database
-path and an exchange ID. It measures history loading, serialization,
-temporary-store writes, and timeline updates without resuming the session.
-Replaying the retained 5,196,912-byte exchange in
-the dev profile measured saves at 271–278 ms before the question-merge fast path
-and 141–146 ms afterward. This microbenchmark isolates repeated whole-record JSON
-work; it is not an end-to-end latency guarantee. Stored answers and withdrawals
-still use the merge path and have regression coverage.
+path and an exchange ID. It opens the database read-only and measures history
+loading, serialization, and timeline updates in memory.
 
 ## Session log
 

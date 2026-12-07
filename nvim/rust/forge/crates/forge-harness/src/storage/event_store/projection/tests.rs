@@ -30,7 +30,7 @@ fn indexed_reads_keep_file_actions_and_lazily_open_their_tools() -> Result<()> {
     };
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -276,7 +276,7 @@ fn indexed_task_notices_page_visible_states_and_keep_the_live_identity() -> Resu
     use forge_buffer::identity::{DocumentId, ViewId};
 
     let data = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(data.path())?;
+    let mut store = crate::storage::SqliteStore::open(data.path())?;
     store.connection().execute_batch(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
                               created_at_ms, updated_at_ms)
@@ -431,7 +431,7 @@ fn indexed_open_registers_all_collapsed_exchanges_in_the_document() -> Result<()
     use forge_buffer::identity::{DocumentId, ViewId};
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -560,7 +560,7 @@ fn indexed_authored_bodies_keep_their_nodes_and_page_past_unicode_boundaries() -
     use forge_provider_api::{AgentMessageRole, ItemId, MessageClassification};
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -850,7 +850,7 @@ fn session_compaction_keeps_its_opening_and_fetches_summary_on_demand() -> Resul
     use forge_provider_api::{Compaction, CompactionState};
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -1121,7 +1121,7 @@ fn open_fork_output_view_reads_late_output_and_replacement() -> Result<()> {
     };
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
@@ -1285,7 +1285,7 @@ fn indexed_history_projects_interrupted_exchange_and_exchange_compaction() -> Re
     };
 
     let directory = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(directory.path())?;
+    let mut store = crate::storage::SqliteStore::open(directory.path())?;
     let transaction = store.connection.transaction()?;
     transaction.execute(
         "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,

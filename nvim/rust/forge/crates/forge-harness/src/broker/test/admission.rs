@@ -20,10 +20,8 @@ async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result
     let (opening, _, _) = broker
         .test_stage_interaction_for_turn("Fresh opening", true, 1)
         .await?;
-    if broker.store.uses_event_history() {
+    {
         broker.store.save_event_exchange_opening(&opening)?;
-    } else {
-        broker.store.save_exchange(&opening)?;
     }
     let live = broker.observer.publish_opening_state(&broker, &opening)?;
     let full = broker.snapshot()?;
@@ -55,14 +53,12 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         let (mut original, _, _) = broker
             .test_stage_interaction_for_turn("Choose a format then produce a sample", true, 1)
             .await?;
-        let indexed = broker.store.uses_event_history();
-        if indexed {
+
+        {
             broker.store.save_event_exchange_opening(&original)?;
         }
         broker.begin_exchange_runtime(&mut original, 1)?;
-        if !indexed {
-            broker.store.save_exchange(&original)?;
-        }
+
         let question_id = broker
             .questions
             .ask(
@@ -148,7 +144,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         assert_eq!(exchanges[0].id, original.id);
         assert_eq!(exchanges[0].state(), ExchangeState::Complete);
         assert_eq!(exchanges[0].turn.len(), 2);
-        if indexed {
+        {
             let connection = crate::storage::test::raw_connection(data.path())?;
             let mut statement = connection.prepare(
                 "SELECT kind FROM session_event
@@ -350,8 +346,8 @@ async fn usage_exchange(
         exchange.id.clone(),
     );
     let address = crate::provider::test_support::address(&scope);
-    let indexed = broker.store.uses_event_history();
-    if indexed {
+
+    {
         broker.store.save_event_exchange_opening(&exchange)?;
         crate::storage::test::seed_event_turn_request(&broker.store, &scope, now_ms)?;
     }
@@ -369,7 +365,7 @@ async fn usage_exchange(
             now_ms,
             Vec::new(),
         )?;
-        if indexed {
+        {
             if let Some(start) = &observation.turn_start {
                 assert!(broker.store.save_native_turn_start(&exchange, start)?);
             }
@@ -378,7 +374,7 @@ async fn usage_exchange(
             }
         }
     }
-    if indexed {
+    {
         let receipt = crate::provider::test_support::completed_turn(
             scope,
             TurnResult::new(
@@ -397,10 +393,8 @@ async fn usage_exchange(
         exchange.apply_terminal_turn(&terminal);
     }
     exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, now_ms)?;
-    if indexed {
+    {
         broker.store.save_event_exchange_close(&exchange)?;
-    } else {
-        broker.store.save_exchange(&exchange)?;
     }
     Ok(broker
         .store

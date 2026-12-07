@@ -179,7 +179,7 @@ impl Fixture {
     )> {
         let exchange = format!("{}:{exchange}", owner.agent_id().as_str());
         let request = request(owner, self.directory.path());
-        if storage::database::EVENT_HISTORY_ACTIVE {
+        {
             self.admit_indexed_exchange(owner, &exchange, &request)?;
         }
         let engine = self.registry.owner(owner.clone()).await?;
@@ -282,15 +282,7 @@ impl Fixture {
 
 /// Match root, managed-child, and isolated Background ownership.
 fn owners() -> [ThreadOwner; 3] {
-    let child = if storage::database::EVENT_HISTORY_ACTIVE {
-        ThreadOwner::root(CHILD_SESSION)
-    } else {
-        ThreadOwner::new(
-            ROOT_SESSION.into(),
-            forge_provider_api::AgentId::new(CHILD_SESSION).unwrap(),
-        )
-        .unwrap()
-    };
+    let child = { ThreadOwner::root(CHILD_SESSION) };
     [
         ThreadOwner::root(ROOT_SESSION),
         child,

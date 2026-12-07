@@ -18,12 +18,6 @@ pub(in crate::storage) mod interaction;
 const KINDS: &str =
     "'question_opened', 'question_revised', 'question_answered', 'question_withdrawn'";
 
-/// Recognize the staged event history format on the caller's connection.
-pub(crate) fn enabled(connection: &Connection) -> rusqlite::Result<bool> {
-    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    Ok(version == super::schema::HISTORY_SCHEMA.version)
-}
-
 /// Revalidate the latest locally retained exchange and task in one snapshot.
 pub(crate) fn continuation_current(
     connection: &Connection,

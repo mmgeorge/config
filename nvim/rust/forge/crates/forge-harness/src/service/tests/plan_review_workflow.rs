@@ -2077,7 +2077,7 @@ async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()
 
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
-    let opened_activity = if fixture.store()?.uses_event_history() {
+    let opened_activity = {
         fixture
             .settled("closed plan submission", |fixture| {
                 let store = fixture.store()?;
@@ -2131,8 +2131,6 @@ async fn rolling_back_an_accepted_plan_start_removes_its_artifact() -> Result<()
             )
             .await?;
         Some((document, exchange.id))
-    } else {
-        None
     };
     fixture.accept_and_answer(20).await?;
     fixture
@@ -2435,11 +2433,7 @@ async fn plan_implementor_delegates_from_the_accepted_execution() -> Result<()> 
         agent.selection.context("missing profile")?.builtin,
         Some(crate::agent::BuiltinAgentId::PlanImplementor)
     );
-    let owner = if store.uses_event_history() {
-        &agent.id
-    } else {
-        &fixture.session_id
-    };
+    let owner = { &agent.id };
     let turns = fixture.submitted_turns_for(owner)?;
     let child_prompts = turns
         .iter()
@@ -2705,7 +2699,7 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
         )
         .await?;
     let store = fixture.store()?;
-    if store.uses_event_history() {
+    {
         let decision_count = store
             .list_plan_lifecycle(&fixture.session_id)?
             .into_iter()

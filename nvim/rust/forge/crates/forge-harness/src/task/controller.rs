@@ -497,7 +497,6 @@ impl SessionTaskController {
             &mut super::active::TaskSnapshot,
         ) -> Result<(Output, crate::storage::TaskEffects<'exchange>)>,
     ) -> Result<Output> {
-        let indexed = store.uses_event_history();
         store
             .commit_task_effects(
                 &self.session_id,
@@ -510,17 +509,15 @@ impl SessionTaskController {
                     let (output, mut effects) = change(&mut draft)?;
                     draft.record_observation(current, now_ms);
                     if retire_completed && draft.status() == TaskStatus::Completed {
-                        let owner = if indexed {
+                        let owner = {
                             TimelineOwner::exchange(
                                 effects
                                     .borrowed_exchange
                                     .context("execution completion has no exchange")?,
                             )
-                        } else {
-                            TimelineOwner::session(&self.session_id)
                         };
                         let title = match &draft.workflow {
-                            WorkflowSnapshot::Implement { execution } if indexed => execution
+                            WorkflowSnapshot::Implement { execution } => execution
                                 .record
                                 .lifecycle
                                 .last()
@@ -775,11 +772,7 @@ impl SessionTaskController {
         workspace: Option<(crate::checkpoint::CheckpointRecord, Option<String>)>,
     ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
         let exchange_id = owner.exchange_id().map(str::to_owned);
-        let owner = if store.uses_event_history() {
-            owner
-        } else {
-            TimelineOwner::session(&self.session_id)
-        };
+        let owner = { owner };
         let checkpoint_identity = workspace
             .as_ref()
             .map(|(checkpoint, _)| store.checkpoint_identity(checkpoint))
@@ -2580,10 +2573,8 @@ mod tests {
         let mut observed = artifact.clone();
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");
-        if store.uses_event_history() {
+        {
             store.save_event_exchange_opening(&exchange)?;
-        } else {
-            store.save_exchange(&exchange)?;
         }
         exchange.set_awaiting_input(true);
         let error = controller

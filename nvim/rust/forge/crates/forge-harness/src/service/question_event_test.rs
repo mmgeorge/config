@@ -60,17 +60,15 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
     };
     let mut store = SqliteStore::open(&controller.data_root)?;
-    if store.uses_event_history() {
+    {
         store.save_event_exchange_opening(&exchange)?;
-    } else {
-        store.save_exchange(&exchange)?;
     }
     Ok((root, controller, exchange.id))
 }
 
 fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<()> {
     let mut store = SqliteStore::open(&controller.data_root)?;
-    if store.uses_event_history() {
+    {
         let mut exchange = store
             .load_exchange(exchange_id)?
             .context("missing question fixture exchange")?;
@@ -114,14 +112,8 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         })?;
     controller.questions.admitted("automatic-answer")?;
     let mut store = SqliteStore::open(&controller.data_root)?;
-    if store.uses_event_history() {
+    {
         settle_fixture(&controller, &exchange_id)?;
-    } else {
-        let mut exchange = store
-            .load_exchange(&exchange_id)?
-            .context("missing source exchange")?;
-        exchange.finish(crate::exchange::ExchangeOutcome::Interrupted, 2)?;
-        store.save_exchange(&exchange)?;
     }
     drop(store);
     let script = controller
@@ -305,11 +297,8 @@ fn save_question_set(store: &mut SqliteStore, exchange_id: &str, settled: bool) 
     store.save_interaction_question(&source, 2)?;
     if settled {
         source.finish(crate::exchange::ExchangeOutcome::Complete, 3)?;
-        if store.uses_event_history() {
+        {
             store.save_event_exchange_close(&source)?;
-        } else {
-            source.set_awaiting_input(true);
-            store.save_exchange(&source)?;
         }
     }
     Ok(())

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     super::{
-        HISTORY_SCHEMA,
         check::{self, CheckOwner},
         exchange::ExchangeOwner,
     },
@@ -116,7 +115,7 @@ impl SettledChecks {
         if self.has_details
             && let Some((connection, history_root)) = expansion
         {
-            let objects = ObjectStore::open_version(history_root, HISTORY_SCHEMA.version)?;
+            let objects = ObjectStore::open_version(history_root, crate::storage::state::VERSION)?;
             let runs = self
                 .run_ids
                 .iter()

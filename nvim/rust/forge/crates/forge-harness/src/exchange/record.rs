@@ -2993,36 +2993,6 @@ impl Exchange {
         Ok(&mut self.turn[index])
     }
 
-    /// Revalidate host prerequisites for the same retained invocation after a stale ticket.
-    pub(crate) fn revalidate_host_settlement(
-        &mut self,
-        scope: &crate::provider::InvocationScope,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.state() == ExchangeState::Complete
-                && self.finalization_outcome() == Some(ExchangeOutcome::Complete)
-                && self.disposition() == HistoryDisposition::Current,
-            "only a current completed exchange can revalidate host settlement"
-        );
-        anyhow::ensure!(
-            scope.exchange_id == forge_provider_api::ExchangeId::from(self.id.as_str())
-                && *scope.owner().session_id()
-                    == crate::provider::SessionId::from(self.session_id.as_str())
-                && scope.owner().agent_id().as_str() == self.agent_id
-                && self
-                    .turn
-                    .last()
-                    .is_none_or(|turn| &turn.provider().scope == scope),
-            "host settlement revalidation crosses invocation ownership"
-        );
-        self.phase = super::ExchangePhase::Finalizing(ExchangeOutcome::Complete);
-        self.finalization_error = None;
-        self.checkpoint_after = None;
-        self.checkpoint_diff_text = None;
-        self.attributed_matches_checkpoint = false;
-        Ok(())
-    }
-
     /// Reject continuation after the request has reached a terminal outcome.
     pub fn resume(&mut self, now_ms: i64) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -3101,20 +3071,6 @@ impl Exchange {
                     .iter()
                     .all(|turn| turn.state() != crate::turn::TurnState::Running),
             "plan revision requires a settled review exchange"
-        );
-        self.phase = super::ExchangePhase::Running;
-        self.finalization_error = None;
-        self.resume(now_ms)
-    }
-
-    /// Reopen completed source work for its automatic check repair without replacing its identity.
-    pub(crate) fn repair_checks(&mut self, now_ms: i64) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.state() == ExchangeState::Complete
-                && !self.awaiting_input()
-                && self.elicitation().is_none()
-                && self.check_owner.is_some(),
-            "automatic repair requires a completed exchange with check ownership"
         );
         self.phase = super::ExchangePhase::Running;
         self.finalization_error = None;

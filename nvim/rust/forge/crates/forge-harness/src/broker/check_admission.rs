@@ -456,8 +456,7 @@ impl HarnessBroker {
                 .capture_timeline_owner(&self.session.id, &interaction.id)?,
             exchange_id: interaction.id.clone(),
             scope,
-            foreground_finalizing: self.store.uses_event_history()
-                && interaction.state() == ExchangeState::Finalizing,
+            foreground_finalizing: interaction.state() == ExchangeState::Finalizing,
             shell: self.session.shell,
             sink: self.event_sink.clone(),
             cancelled: self.turn_cancellation.capture(),
@@ -553,8 +552,7 @@ impl HarnessBroker {
 
     fn check_exchange_ready(&self, interaction: &Exchange, foreground_finalizing: bool) -> bool {
         if foreground_finalizing {
-            self.store.uses_event_history()
-                && interaction.state() == ExchangeState::Finalizing
+            interaction.state() == ExchangeState::Finalizing
                 && interaction.finalization_outcome()
                     == Some(crate::exchange::ExchangeOutcome::Complete)
         } else {
@@ -657,7 +655,7 @@ mod tests {
         }))?)?;
         let mut exchange =
             super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
-        if broker.store.uses_event_history() {
+        {
             exchange.phase = crate::exchange::ExchangePhase::Running;
             broker.store.save_event_exchange_opening(&exchange)?;
             let baseline = crate::checkpoint::CheckpointRecord {
@@ -681,9 +679,6 @@ mod tests {
             exchange.check_owner = Some(exchange.id.clone());
             exchange.finish(crate::exchange::ExchangeOutcome::Complete, 2)?;
             broker.store.save_event_exchange_close(&exchange)?;
-        } else {
-            exchange.check_owner = Some(exchange.id.clone());
-            broker.store.save_exchange(&exchange)?;
         }
         let snapshot = crate::checks::ConfigSnapshot::load(workspace.path())?;
         let definition = snapshot

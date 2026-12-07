@@ -157,13 +157,7 @@ impl HarnessBroker {
         now_ms: i64,
     ) -> Result<()> {
         exchange.commit_begin_finalization(outcome, now_ms, |staged, receipt| {
-            if self.store.uses_event_history() {
-                self.store.save_event_finalization(staged, now_ms)
-            } else if let Some(receipt) = receipt {
-                self.store.save_finalization_entry(staged, &receipt)
-            } else {
-                self.store.commit_exchange_history(staged)
-            }
+            { self.store.save_event_finalization(staged, now_ms) }
         })?;
         self.store.publish_checkpoint_exchange(exchange)
     }
@@ -337,24 +331,13 @@ impl HarnessBroker {
                     }),
                 )?;
                 Ok(())
-            } else if self.store.uses_event_history() {
+            } else {
                 self.store.save_event_final_checkpoint(
                     &captured.checkpoint,
                     settled,
                     fields.before.as_deref(),
                     fields.after.as_deref(),
                 )
-            } else if let Some(receipt) = receipt {
-                self.store.save_final_checkpoint(
-                    &captured.checkpoint,
-                    settled,
-                    fields.before.as_deref(),
-                    fields.after.as_deref(),
-                    &receipt,
-                )
-            } else {
-                self.store
-                    .save_checkpoint_exchange(&captured.checkpoint, settled)
             }
         });
         if committed.is_err() {
@@ -390,10 +373,8 @@ impl HarnessBroker {
             if task_close {
                 decision = self.store.save_foreground_task_close(closed, None)?;
                 Ok(())
-            } else if self.store.uses_event_history() {
-                self.store.save_event_exchange_close(closed)
             } else {
-                self.store.save_exchange(closed)
+                self.store.save_event_exchange_close(closed)
             }
         })?;
         self.publish_task_close(decision, events)

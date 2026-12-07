@@ -516,14 +516,9 @@ fn capture_continuation(
             }
             ContinuationTargetIngress::Interaction { .. } => {
                 let retained;
-                let exchange = if store.uses_event_history() {
+                let exchange = {
                     retained = indexed_exchange(id)?;
                     retained.as_ref()
-                } else {
-                    snapshot
-                        .continuation_source
-                        .iter()
-                        .find(|exchange| exchange.selection.id().as_str() == id)
                 }
                 .context("selected question exchange is missing")?;
                 let questions = exchange

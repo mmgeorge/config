@@ -28,7 +28,7 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
     };
 
     let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&session("session", "workspace"))?;
     let exchange = running_exchange("adoption");
     store.save_event_exchange_opening(&exchange)?;
@@ -278,7 +278,7 @@ fn replacement_start_confirms_the_existing_steer_rows_without_an_echo() -> Resul
 
 fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session("session", "workspace"))?;
     let mut exchange = running_exchange("restart");
     store.save_event_exchange_opening(&exchange)?;

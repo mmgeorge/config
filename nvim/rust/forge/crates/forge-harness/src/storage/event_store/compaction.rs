@@ -881,7 +881,7 @@ mod tests {
     fn automatic_compaction_reads_the_started_turn_and_latest_native_compaction_state() -> Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         let session = "session";
         store.save_session(&crate::storage::test::session(session, "/workspace"))?;
         store.connection().execute_batch(
@@ -940,7 +940,7 @@ mod tests {
     #[test]
     fn session_compaction_uses_one_stable_item_and_retains_its_summary() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         let session_id = "session";
         store.save_session(&crate::storage::test::session(session_id, "/workspace"))?;
         let thread = crate::provider::ThreadOwner::root(session_id).thread_id();

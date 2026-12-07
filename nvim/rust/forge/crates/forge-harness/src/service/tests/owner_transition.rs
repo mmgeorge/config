@@ -637,7 +637,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             .iter()
             .any(|message| message.id == "pending follow-up")
     );
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
         let mut admitted = connection.prepare(
             "SELECT id, state FROM prompt WHERE session_id = ?1
@@ -1930,7 +1930,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             captured >= sent,
             "reconnect captured revision {captured} behind sent wake {sent}"
         );
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        {
             let wake_epoch = wake_epoch
                 .as_deref()
                 .context("document wake has no owner epoch")?;
@@ -1940,15 +1940,6 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             );
             assert!(response["live_publication"]["sequence"].is_u64());
             assert!(response.get("owner_publication").is_none());
-        } else {
-            assert!(
-                response["owner_publication"]["events"]
-                    .as_array()
-                    .context("publication page missing")?
-                    .iter()
-                    .all(|record| record["event"]["event"] != "document_changed"),
-                "a document wake entered the retained outbox"
-            );
         }
         controller
             .exchange_owner

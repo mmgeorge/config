@@ -803,7 +803,7 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         restored.state(),
         crate::exchange::ExchangeState::Interrupted
     );
-    let comparison = if store.uses_event_history() {
+    let comparison = {
         let manifest = |id: Option<&str>| -> Result<_> {
             store
                 .load_checkpoint(id.context("exchange has no checkpoint reference")?)?
@@ -819,10 +819,6 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
             &after,
         )
         .await?
-    } else {
-        restored
-            .checkpoint_diff_text
-            .context("closing comparison is missing")?
     };
     assert!(
         comparison.contains("edited before the stop"),

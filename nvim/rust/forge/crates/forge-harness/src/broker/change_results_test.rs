@@ -122,13 +122,9 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     let repository = git_repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
-    let indexed = broker.store.uses_event_history();
-    let mut exchange = if indexed {
-        super::test::save_host_interrupted_exchange(&mut broker, "capture").await
-    } else {
-        let before = initial(&mut broker).await;
-        running(&broker, &before.id)
-    };
+
+    let mut exchange =
+        { super::test::save_host_interrupted_exchange(&mut broker, "capture").await };
     let source = repository.path().join("seed.txt");
     std::fs::write(&source, "fn main(){first();}\n").unwrap();
     std::fs::write(&source, "fn main() {\n    first();\n}\n").unwrap();
@@ -138,7 +134,7 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     let transient = repository.path().join("transient.txt");
     std::fs::write(&transient, "temporary\n").unwrap();
     std::fs::remove_file(transient).unwrap();
-    if indexed {
+    {
         complete_indexed_turn(&mut broker, &mut exchange).unwrap();
     }
     broker
@@ -153,7 +149,7 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
     std::fs::write(&source, "later unrelated workspace\n").unwrap();
     let store = SqliteStore::read_only(data.path()).unwrap();
     let restored = store.load_exchange(&exchange.id).unwrap().unwrap();
-    if indexed {
+    {
         assert_eq!(
             retained_checkpoint_diff(&broker, &store, &restored).await,
             saved
@@ -202,29 +198,6 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
         );
         return;
     }
-    let projected = crate::buffer::projection::project(
-        crate::buffer::projection::ProjectionSource::Exchange(&restored),
-        &forge_buffer::width::WidthProfile::default(),
-        crate::buffer::projection::FIXTURE_NOW_MS,
-        false,
-        &Default::default(),
-        &Default::default(),
-        &mut Default::default(),
-    )
-    .unwrap();
-    assert!(
-        matches!(&projected.action[&forge_buffer::identity::TargetId("capture:results:changes".into())],
-        crate::buffer::projection::TranscriptAction::Diff { text, .. } if text == &saved)
-    );
-    let rendered = projected
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Edits 3 files"));
-    assert!(!rendered.contains("later unrelated workspace"));
 }
 
 /// Recover a baselined exchange whose host stopped mid-turn, run the finalization that session
@@ -254,7 +227,7 @@ async fn recovered_transcript(edited: bool) -> String {
         restored.checkpoint_after.is_some(),
         "recovery finished the exchange without its closing checkpoint"
     );
-    if broker.store.uses_event_history() {
+    {
         let retained = retained_checkpoint_diff(&broker, &broker.store, &restored).await;
         if edited {
             assert!(retained.contains("+edited before the stop"), "{retained}");
@@ -267,26 +240,6 @@ async fn recovered_transcript(edited: bool) -> String {
         assert!(!rendered.contains("Edits unavailable"), "{rendered}");
         return rendered;
     }
-    let projected = crate::buffer::projection::project(
-        crate::buffer::projection::ProjectionSource::Exchange(&restored),
-        &forge_buffer::width::WidthProfile::default(),
-        crate::buffer::projection::FIXTURE_NOW_MS,
-        false,
-        &Default::default(),
-        &Default::default(),
-        &mut Default::default(),
-    )
-    .unwrap();
-    let rendered = projected
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Interrupted"), "{rendered}");
-    assert!(!rendered.contains("Edits unavailable"), "{rendered}");
-    rendered
 }
 
 /// A host that stops mid-turn leaves a baselined exchange without its closing checkpoint.

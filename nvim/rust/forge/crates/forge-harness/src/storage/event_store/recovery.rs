@@ -388,7 +388,7 @@ mod tests {
         use crate::session::SessionStore;
 
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&crate::storage::test::session("session", "/workspace"))?;
         let exchange = crate::storage::test::running_exchange("running");
         store.save_event_exchange_opening(&exchange)?;

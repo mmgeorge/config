@@ -20,7 +20,7 @@ pub(super) fn commit(
                     .commit_question_answer(permit, request)
                     .map_err(QuestionEventError::PlanAnswer)
             })?;
-    if services.publications.uses_live_queue() {
+    {
         let payload = result
             .notification_payload()
             .map_err(|error| QuestionEventError::State(error.into()))?;
@@ -38,8 +38,6 @@ pub(super) fn commit(
                 None,
             )
             .map_err(|error| QuestionEventError::State(error.into()))?;
-    } else {
-        services.publications.notify_ready();
     }
     Ok(result)
 }

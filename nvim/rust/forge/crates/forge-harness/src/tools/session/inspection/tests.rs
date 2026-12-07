@@ -27,15 +27,11 @@ fn save_completed(
     exchange: &mut Exchange,
     completed_at_ms: i64,
 ) -> Result<()> {
-    if store.uses_event_history() {
+    {
         store.save_event_exchange_opening(exchange)?;
     }
     exchange.finish(ExchangeOutcome::Complete, completed_at_ms)?;
-    if store.uses_event_history() {
-        store.save_event_exchange_close(exchange)
-    } else {
-        store.save_exchange(exchange)
-    }
+    { store.save_event_exchange_close(exchange) }
 }
 
 struct Fixture {
@@ -267,7 +263,7 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
         Some(forge_provider_api::AgentMessageRole::Commentary),
         "Reading the build log",
     );
-    let turn_id = if store.uses_event_history() {
+    let turn_id = {
         use crate::provider::events::HarnessEvent;
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
@@ -301,12 +297,6 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
             .context("missing live turn")?
             .id()
             .to_owned()
-    } else {
-        let mut running = TestTurn::new("turn".into(), address.clone(), 2).into_exchange();
-        running.ordinal = 2;
-        running.observe_event(&commentary_event, 3)?;
-        store.save_exchange(&running)?;
-        "turn".to_owned()
     };
     let commentary = |exchange_id: &str| -> Result<Vec<Value>> {
         Ok(fixture.invoke(
@@ -394,10 +384,7 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut source = exchange(&fixture.scope.session, "split", "Initial request");
     let initial = test_support::address(&source, "initial");
-    let indexed = store.uses_event_history();
-    if !indexed {
-        source = test_support::TestTurn::new("initial".into(), initial.clone(), 2).into_exchange();
-    }
+
     source.ordinal = 2;
     source.opening = ExchangeOpening::TaskStarted {
         start: TaskStart {
@@ -405,7 +392,7 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
             title: "Initial parity".into(),
         },
     };
-    if indexed {
+    {
         store.save_event_exchange_opening(&source)?;
         crate::storage::test::seed_event_turn_request(&store, &initial.scope, 1)?;
         start_inspection_turn(&mut store, &mut source, &initial, 2)?;
@@ -424,66 +411,22 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
             arguments: InspectableArguments::new(json!({})),
         });
         let reply = format!("{name} parity answer");
-        if indexed {
+        {
             return record_indexed_inspection_turn(
                 store, source, address, command, &output, &reply, at,
             );
         }
-        test_support::tool(
-            source,
-            address,
-            "tool",
-            command,
-            [ItemEvent::Tool {
-                event: ToolItemEvent::Output(TextUpdate::Append(output)),
-            }],
-            at,
-        )?;
-        source.observe_event(
-            &test_support::message(address, "answer", Some(AgentMessageRole::Response), &reply),
-            at + 1,
-        )?;
-        source.observe_event(
-            &test_support::message_completed(address, "answer", &reply),
-            at + 1,
-        )?;
-        source.observe_event(
-            &test_support::completed_event(
-                address,
-                TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
-                },
-                at + 2,
-            ),
-            at + 2,
-        )?;
-        Ok(())
     };
     record_turn(&mut store, &mut source, &initial, "First", 5)?;
     let follow_up = test_support::address(&source, "follow-up");
-    let input_id = if indexed {
+    let input_id = {
         admit_indexed_inspection_follow_up(&fixture, &mut store, &mut source, &follow_up).await?
-    } else {
-        source.start_turn(follow_up.clone(), 10)?;
-        source
-            .append_dispatched_input(
-                &follow_up.scope,
-                Some("next".into()),
-                Some(SubmissionId::try_from("next")?),
-                InputIntent::user_text("Next parity prompt".into()),
-                "Next parity prompt".into(),
-                10,
-            )?
-            .id
-            .clone()
     };
     record_turn(&mut store, &mut source, &follow_up, "Second", 15)?;
     source.finish(ExchangeOutcome::Complete, 20)?;
     let follow_up_id = format!("{}:follow-up:{input_id}", source.id);
-    if indexed {
+    {
         store.save_event_exchange_close(&source)?;
-    } else {
-        store.save_exchange(&source)?;
     }
 
     let list = || fixture.invoke("harness_session_exchange_list", json!({}));

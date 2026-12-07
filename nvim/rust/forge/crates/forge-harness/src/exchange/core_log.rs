@@ -435,31 +435,8 @@ impl CoreEventLog {
         session: &str,
         record: CoreRecord,
     ) -> Result<Option<u64>, CommandJournalError> {
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
-            record.trace(session);
-            return Ok(None);
-        }
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| CommandJournalError::CoreUnavailable)?;
-        let journal = match sessions.entry(session.into()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                // Native owners may start before a caller command opens its journal.
-                // Reuse shared bootstrap rather than maintaining a separate metadata schema.
-                drop(
-                    crate::storage::writer::HistoryWriter::lease_for(&self.root)
-                        .map_err(|_| CommandJournalError::CoreUnavailable)?,
-                );
-                entry.insert(CommandJournal::open_metadata(&self.root, session)?)
-            }
-        };
-        // Temporary utilities have no durable host session and must not create one for logging.
-        if !journal.has_durable_session()? {
-            return Ok(None);
-        }
-        journal.append_core(record)
+        record.trace(session);
+        return Ok(None);
     }
 }
 

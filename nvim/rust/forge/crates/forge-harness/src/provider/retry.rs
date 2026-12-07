@@ -658,7 +658,7 @@ mod tests {
         use crate::session::SessionStore;
         use crate::storage::{SqliteStore, test};
 
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        {
             let invocation = scope();
             let owner = invocation.owner();
             let request = request();

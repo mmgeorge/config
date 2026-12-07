@@ -17,7 +17,7 @@ fn deleting_an_unrelated_session_keeps_the_live_task_baseline() -> Result<()> {
     };
 
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     session(&store.connection, "live-task", None, None, None)?;
     session(&store.connection, "unrelated", None, None, None)?;
     let bytes = b"files as accepted by the task";
@@ -56,7 +56,7 @@ fn deleting_an_unrelated_session_keeps_the_live_task_baseline() -> Result<()> {
         store.mark_event_session_deleted("unrelated", 3)?;
         store.sweep_event_session_deletions([("unrelated".into(), || Ok(()))])?;
     }
-    let reopened = SqliteStore::open_event_history(root.path())?;
+    let reopened = SqliteStore::open(root.path())?;
     let retained = reopened
         .load_checkpoint(&baseline_id)?
         .expect("live task keeps its baseline checkpoint");
@@ -76,7 +76,7 @@ fn deleting_an_unrelated_session_keeps_the_current_goal_workspace_checkpoint() -
     };
 
     let root = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     for id in ["goal", "unrelated"] {
         store.save_session(&test::session(id, "/workspace"))?;
     }
@@ -115,7 +115,7 @@ fn deleting_an_unrelated_session_keeps_the_current_goal_workspace_checkpoint() -
         store.mark_event_session_deleted("unrelated", 3)?;
         store.sweep_event_session_deletions([("unrelated".into(), || Ok(()))])?;
     }
-    let reopened = SqliteStore::open_event_history(root.path())?;
+    let reopened = SqliteStore::open(root.path())?;
     let retained = reopened
         .load_session("goal")?
         .and_then(|session| session.active_task)
@@ -132,7 +132,7 @@ fn deleting_an_unrelated_session_keeps_the_current_goal_workspace_checkpoint() -
 #[test]
 fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(root.path())?;
+    let mut store = crate::storage::SqliteStore::open(root.path())?;
     session(&store.connection, "source", None, None, None)?;
     store.connection.execute(
         "INSERT INTO exchange (id, session_id, state) VALUES ('work', 'source', 'running')",
@@ -173,7 +173,7 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     );
     drop(store);
 
-    let mut reopened = crate::storage::SqliteStore::open_event_history(root.path())?;
+    let mut reopened = crate::storage::SqliteStore::open(root.path())?;
     assert_eq!(
         reopened.event_session_tombstones()?,
         ["child", "grandchild", "source"]
@@ -200,7 +200,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     use std::fs;
 
     let root = tempfile::tempdir()?;
-    let mut store = crate::storage::SqliteStore::open_event_history(root.path())?;
+    let mut store = crate::storage::SqliteStore::open(root.path())?;
     let files = store.event_plan_files()?;
     session(&store.connection, "source", None, None, None)?;
     session(&store.connection, "sibling", None, None, None)?;
@@ -284,7 +284,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
 
     fs::remove_dir(&clipped_rendered)?;
     fs::write(&clipped_rendered, rendered)?;
-    let mut reopened = crate::storage::SqliteStore::open_event_history(root.path())?;
+    let mut reopened = crate::storage::SqliteStore::open(root.path())?;
     let _owner = reopened.acquire_runtime_lock("source")?;
     reopened.sweep_event_session_deletions([("source".into(), || {
         anyhow::bail!("a surviving fork still holds the source's files")

@@ -251,7 +251,7 @@ impl RuntimeFixture {
         let admitted =
             crate::agent::coordinator_test::admit(&coordinator, &format!("{name}-operation"), name);
         let assignment_owner = admitted.owner().clone();
-        let owner_history = if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        let owner_history = {
             let mut history = SqliteStore::open(directory)?;
             let root_id = assignment_owner.session_id().as_str();
             if history.load_session(root_id)?.is_none() {
@@ -265,8 +265,6 @@ impl RuntimeFixture {
             history.acquire_session_lease(&admitted.agent.id, "fixture")?;
             history.start_agent_inbox_task(&admitted.agent, &admitted.task.id, &[])?;
             Some(history)
-        } else {
-            None
         };
         // Dispatch with the child's primary owner while retaining the assignment address.
         let native_owner = if owner_history.is_some() {

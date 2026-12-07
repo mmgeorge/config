@@ -1,10 +1,7 @@
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use anyhow::{Result, ensure};
 
-use crate::exchange::{
-    ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange, ToolClock,
-};
-use crate::provider::{ProviderChecklistUpdate, ScopeOwner, TurnAddress};
+use crate::exchange::{ChecklistAttribution, ChecklistSnapshot, ChecklistTracker, Exchange};
+use crate::provider::{ProviderChecklistUpdate, TurnAddress};
 
 /// A historical checklist revision committed under its original running turn.
 pub(crate) struct CommittedChecklist {
@@ -13,76 +10,6 @@ pub(crate) struct CommittedChecklist {
     pub(crate) previous_revision: Option<u64>,
     pub(crate) snapshot: ChecklistSnapshot,
     pub(crate) elapsed_ms: u64,
-}
-
-fn write(
-    connection: &Connection,
-    exchange_id: &str,
-    turn_id: &str,
-    address: &TurnAddress,
-    previous_revision: Option<u64>,
-    snapshot: &ChecklistSnapshot,
-) -> Result<()> {
-    let owner = address.scope.owner();
-    let updated = connection.execute(
-        "UPDATE exchange_record SET payload=json_set(payload,'$.checklist',json(?4))
-         WHERE id=?1 AND session_id=?2 AND agent_id=?3 AND (payload -> '$.checklist.revision') IS ?5
-           AND EXISTS(
-               SELECT 1 FROM exchange_turn_address AS owner
-               WHERE owner.exchange_id=?1 AND owner.session_id=?2 AND owner.agent_id=?3
-                 AND owner.turn_id=?6 AND owner.invocation_thread=?7
-                 AND owner.invocation_exchange=?8 AND owner.invocation_turn=?9
-                 AND owner.native_thread=?10 AND owner.native_turn=?11 AND owner.settled=0
-           )",
-        params![
-            exchange_id,
-            owner.session_id().as_str(),
-            owner.agent_id().as_str(),
-            super::encode(snapshot)?,
-            previous_revision.map(|revision| revision.to_string()),
-            turn_id,
-            address.scope.thread_id.as_str(),
-            address.scope.exchange_id.as_str(),
-            address.scope.turn_id.as_str(),
-            address.thread_id.as_str(),
-            address.turn_id.as_str()
-        ],
-    )?;
-    ensure!(
-        updated == 1,
-        "checklist predecessor or original durable turn changed"
-    );
-    Ok(())
-}
-
-/// Attach a tool to its retained checklist in the transaction that writes its owning evidence.
-pub(super) fn write_attribution(
-    connection: &Connection,
-    exchange: &Exchange,
-    attribution: &ChecklistAttribution,
-) -> Result<()> {
-    let (turn_id, tool, _) = exchange
-        .tool_history_record(&attribution.call)
-        .context("attributed checklist tool has no canonical owner")?;
-    let updated = connection.execute(
-        "UPDATE tool_output_owner SET projection=json_set(projection,'$.checklist_item_id',?4)
-         WHERE exchange_id=?1 AND turn_id=?2 AND tool_id=?3
-           AND json_extract(projection,'$.checklist_item_id') IS NULL",
-        params![exchange.id, turn_id, tool.id, attribution.target],
-    )?;
-    ensure!(
-        updated == 1,
-        "tool checklist attribution changed its committed predecessor"
-    );
-    write(
-        connection,
-        &exchange.id,
-        turn_id,
-        &attribution.call.turn,
-        Some(attribution.snapshot.revision),
-        &attribution.snapshot,
-    )?;
-    Ok(())
 }
 
 impl super::SqliteStore {
@@ -105,30 +32,9 @@ impl super::SqliteStore {
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        if self.uses_event_history() {
+        {
             return self.save_event_checklist_update(exchange, address, snapshot);
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let turn = exchange
-            .turn_by_address(address)
-            .context("checklist has no original turn")?;
-        write(
-            &transaction,
-            &exchange.id,
-            turn.id(),
-            address,
-            previous_revision,
-            snapshot,
-        )?;
-        super::history_order::advance_observed_elapsed(
-            &transaction,
-            &exchange.id,
-            exchange.metrics.observed_elapsed_ms,
-        )?;
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Resolve an older running turn without hydrating its exchange history.
@@ -143,61 +49,9 @@ impl super::SqliteStore {
         if let Some(failure) = self.write_behind_failure(session_id) {
             return Err(failure.into());
         }
-        if self.uses_event_history() {
+        {
             return self.save_event_retained_checklist(session_id, address, update, now_ms);
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(owner) =
-            super::history_turn_metadata::load_owner(&transaction, session_id, address)?
-        else {
-            return Ok(None);
-        };
-        ensure!(!owner.settled, "completed turn rejects checklist updates");
-
-        let previous: Option<String> = transaction.query_row(
-            "SELECT json_extract(payload,'$.checklist') FROM exchange_record WHERE id=?1",
-            [&owner.exchange_id],
-            |row| row.get(0),
-        )?;
-        let previous = previous
-            .as_deref()
-            .map(super::decode::<ChecklistSnapshot>)
-            .transpose()?;
-        let previous_revision = previous.as_ref().map(|snapshot| snapshot.revision);
-        let mut tracker = previous
-            .map(ChecklistTracker::from_snapshot)
-            .unwrap_or_default();
-        let snapshot = tracker.replace(update).clone();
-        let clock: ToolClock = super::decode(
-            owner
-                .clock
-                .as_deref()
-                .context("checklist owner has no clock")?,
-        )?;
-        let elapsed_ms = clock.elapsed(now_ms);
-        write(
-            &transaction,
-            &owner.exchange_id,
-            &owner.turn_id,
-            address,
-            previous_revision,
-            &snapshot,
-        )?;
-        super::history_order::advance_observed_elapsed(
-            &transaction,
-            &owner.exchange_id,
-            elapsed_ms,
-        )?;
-        transaction.commit()?;
-        Ok(Some(CommittedChecklist {
-            exchange_id: owner.exchange_id,
-            turn_id: owner.turn_id,
-            previous_revision,
-            snapshot,
-            elapsed_ms,
-        }))
     }
 }
 
@@ -205,13 +59,14 @@ impl super::SqliteStore {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
+    use anyhow::Context;
 
     fn save_running_checklist_exchange(
         store: &mut crate::storage::SqliteStore,
         exchange: &mut Exchange,
         address: &TurnAddress,
     ) -> Result<()> {
-        if store.uses_event_history() {
+        {
             use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
             store.save_event_exchange_opening(exchange)?;
@@ -230,9 +85,6 @@ mod tests {
                 .turn_start
                 .context("checklist fixture has no native start")?;
             assert!(store.save_native_turn_start(exchange, &start)?);
-        } else {
-            exchange.start_turn(address.clone(), 30)?;
-            store.save_exchange(exchange)?;
         }
         Ok(())
     }
@@ -253,12 +105,9 @@ mod tests {
             scope_id: "native".to_owned(),
             ..Default::default()
         };
-        let reject_timing = if store.uses_event_history() {
+        let reject_timing = {
             "CREATE TEMP TRIGGER reject_checklist_timing BEFORE INSERT ON session_event
              WHEN NEW.kind = 'exchange_clock_changed'
-             BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;"
-        } else {
-            "CREATE TEMP TRIGGER reject_checklist_timing BEFORE UPDATE ON exchange_tool_timing
              BEGIN SELECT RAISE(ABORT,'checklist timing unavailable'); END;"
         };
         store.connection().execute_batch(reject_timing)?;
@@ -275,12 +124,9 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER reject_checklist_timing")?;
-        let reject_turn_rewrite = if store.uses_event_history() {
+        let reject_turn_rewrite = {
             "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON session_event
              WHEN OLD.kind IN ('turn_requested', 'turn_resolved', 'turn_timing')
-             BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;"
-        } else {
-            "CREATE TEMP TRIGGER reject_turn_rewrite BEFORE UPDATE ON exchange_turn_header
              BEGIN SELECT RAISE(ABORT,'checklist rewrote its turn'); END;"
         };
         store.connection().execute_batch(reject_turn_rewrite)?;
@@ -371,12 +217,9 @@ mod tests {
             target: target.clone(),
             snapshot: attributed.clone(),
         };
-        let reject_checklist = if store.uses_event_history() {
+        let reject_checklist = {
             "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE INSERT ON session_event
              WHEN NEW.kind = 'tool_checklist_attributed'
-             BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;"
-        } else {
-            "CREATE TEMP TRIGGER refuse_tool_checklist BEFORE UPDATE ON exchange_record
              BEGIN SELECT RAISE(ABORT,'tool checklist unavailable'); END;"
         };
         store.connection().execute_batch(reject_checklist)?;

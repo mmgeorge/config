@@ -10,22 +10,12 @@ use crate::{
 };
 
 #[test]
-fn ordinary_session_operations_dispatch_to_the_opened_history_version() -> Result<()> {
+fn ordinary_session_operations_use_current_history() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace = root.path().to_str().context("fixture workspace is UTF-8")?;
-    let mut legacy = (crate::storage::state::VERSION != super::super::HISTORY_SCHEMA.version)
-        .then(|| SqliteStore::open(root.path()))
-        .transpose()?;
-    let mut events = SqliteStore::open_event_history(root.path())?;
-    assert!(events.uses_event_history());
+    let mut events = SqliteStore::open(root.path())?;
 
     let mut original = session("shared-id", workspace);
-    if let Some(legacy) = legacy.as_mut() {
-        assert!(!legacy.uses_event_history());
-        original.name = "legacy name".into();
-        legacy.save_session(&original)?;
-        legacy.acquire_session_lease(&original.id, "legacy-editor")?;
-    }
     original.name.clear();
     events.lock_session(&original.id, "owner")?;
     events.save_session(&original)?;
@@ -34,7 +24,7 @@ fn ordinary_session_operations_dispatch_to_the_opened_history_version() -> Resul
 
     let mut owned = events.acquire_session_lease(&original.id, "owner")?;
     assert_eq!(owned.lease_owner.as_deref(), Some("owner"));
-    let mut other = SqliteStore::open_event_history(root.path())?;
+    let mut other = SqliteStore::open(root.path())?;
     assert!(other.acquire_session_lease(&original.id, "other").is_err());
     assert!(events.save_owned_session(&owned, "other").is_err());
     assert!(events.delete_session(&original.id).is_err());
@@ -78,19 +68,10 @@ fn ordinary_session_operations_dispatch_to_the_opened_history_version() -> Resul
     events.delete_session(&original.id)?;
     assert!(other.load_session(&original.id)?.is_none());
     assert!(other.list_session(None)?.is_empty());
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         assert!(events.event_session_tombstones()?.is_empty());
-    } else {
-        assert_eq!(events.event_session_tombstones()?, [original.id.clone()]);
     }
 
-    if let Some(legacy) = legacy {
-        let legacy = legacy
-            .load_session(&original.id)?
-            .context("legacy session is available")?;
-        assert_eq!(legacy.name, "legacy name");
-        assert_eq!(legacy.lease_owner.as_deref(), Some("legacy-editor"));
-    }
     Ok(())
 }
 
@@ -98,7 +79,7 @@ fn ordinary_session_operations_dispatch_to_the_opened_history_version() -> Resul
 fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace = root.path().to_str().context("fixture workspace is UTF-8")?;
-    let mut source_owner = SqliteStore::open_event_history(root.path())?;
+    let mut source_owner = SqliteStore::open(root.path())?;
     let mut source = session("source", workspace);
     source.provider_session_id = Some("native-source".into());
     source_owner.save_session(&source)?;
@@ -136,7 +117,7 @@ fn historical_fork_uses_committed_boundary_without_leasing_its_source() -> Resul
     )?;
     transaction.commit()?;
 
-    let mut admission = SqliteStore::open_event_history(root.path())?;
+    let mut admission = SqliteStore::open(root.path())?;
     assert!(admission.acquire_session_lease("source", "editor").is_err());
     let child = session("fork", workspace);
     let admitted = admission.event_session_fork(

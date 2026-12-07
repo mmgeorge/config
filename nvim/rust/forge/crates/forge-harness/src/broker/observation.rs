@@ -538,7 +538,6 @@ impl BrokerObserver {
         revision: u64,
         source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
-        let indexed = store.uses_event_history();
         let (opening, retained, include_timeline, notice_frontier) = match source {
             SnapshotSource::Timeline { retained } => (None, retained, true, None),
             SnapshotSource::OwnedTimeline {
@@ -546,7 +545,7 @@ impl BrokerObserver {
                 notice_frontier,
             } => (None, retained, true, notice_frontier),
             SnapshotSource::Opening(opening) => (Some(opening), &[][..], false, None),
-            SnapshotSource::ClientState => (None, &[][..], !indexed, None),
+            SnapshotSource::ClientState => (None, &[][..], !true, None),
         };
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let mut session = source_session.clone();
@@ -592,7 +591,7 @@ impl BrokerObserver {
             .map(|run| run.run_id.clone());
         let mut interaction = Vec::new();
         if opening.is_none() {
-            if indexed {
+            {
                 // Rebuild active owners. A settled root is represented by its durable summary.
                 for id in retained {
                     if store.is_root_exchange(&source_session.id, id)?
@@ -616,8 +615,6 @@ impl BrokerObserver {
                         interaction.sort_unstable_by_key(|exchange| exchange.ordinal);
                     }
                 }
-            } else {
-                interaction = store.list_exchange_metadata(&source_session.id)?;
             }
             crate::question::project(&mut interaction, &questions)?;
         }
@@ -664,7 +661,7 @@ impl BrokerObserver {
                             })
                     })
             });
-        if (opening.is_some() || indexed) && active_elicitation.is_none() {
+        if (true) && active_elicitation.is_none() {
             active_elicitation = store.latest_exchange_elicitation(&source_session.id)?.map(
                 |(exchange_id, elicitation)| ActiveElicitation {
                     owner: ElicitationOwner::Interaction,
@@ -723,21 +720,7 @@ impl BrokerObserver {
         if let Some(execution) = goal_execution.as_ref() {
             status.apply_execution(execution);
         }
-        let compaction_started_at = if opening.is_some() || indexed {
-            store.latest_session_compaction_start(&source_session.id)?
-        } else {
-            session_event_list
-                .iter()
-                .rev()
-                .find_map(|event| match &event.detail {
-                    SessionEventKind::Compaction { compaction }
-                        if compaction.state == crate::provider::CompactionState::Running =>
-                    {
-                        Some(compaction.started_at_ms.unwrap_or(event.created_at_ms))
-                    }
-                    _ => None,
-                })
-        };
+        let compaction_started_at = { store.latest_session_compaction_start(&source_session.id)? };
         if let Some(started_at_ms) = compaction_started_at {
             status = crate::session::state_machine::SessionPhase::Compacting {
                 started_at_ms,
@@ -778,7 +761,7 @@ impl BrokerObserver {
 
         let agent_exchange_list =
             store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?;
-        if indexed {
+        {
             session_event_list.retain(|event| {
                 event.owner.exchange_id().is_none_or(|owner| {
                     interaction
@@ -812,15 +795,14 @@ impl BrokerObserver {
                 continue;
             };
             if exchange_id.contains(id)
-                || ((opening.is_some() || indexed)
-                    && store.is_root_exchange(&source_session.id, id)?)
+                || ((true) && store.is_root_exchange(&source_session.id, id)?)
             {
                 approval.push(candidate);
             }
         }
         let checks_running = active_check_run.is_some();
         let timeline = if include_timeline {
-            if indexed {
+            {
                 // Indexed history pages project checks outside the exchanges retained here.
                 check_history.retain(|run| {
                     run.owner
@@ -845,11 +827,7 @@ impl BrokerObserver {
                 plan_file: &self.plan_file,
             })?;
             let timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
-            let timeline = if indexed {
-                timeline
-            } else {
-                store.with_fork_history(&source_session.id, timeline, &self.plan_file)?
-            };
+            let timeline = { timeline };
             let mut timeline = TimelineProjector::with_observed_agents(
                 timeline,
                 store.list_observed_agents(&source_session.id)?,
@@ -868,7 +846,7 @@ impl BrokerObserver {
         } else {
             Vec::new()
         };
-        let prompt_recall = store.uses_event_history();
+        let prompt_recall = true;
         Ok(BrokerSnapshot {
             activity: self
                 .activity
@@ -923,11 +901,7 @@ impl BrokerObserver {
             timeline_revision: check_snapshot.revision,
             active_wait,
             prompt_recall,
-            prompt_history: if prompt_recall {
-                None
-            } else {
-                Some(store.list_prompt_history()?)
-            },
+            prompt_history: { None },
             agent: AgentSnapshot {
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
@@ -1176,11 +1150,7 @@ impl BrokerObserver {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
         let draft: crate::attachment::PromptDraft = serde_json::from_value(params)?;
         store.record_prompt_history(&self.session_id, &draft, now_ms)?;
-        let result = if store.uses_event_history() {
-            json!({ "recorded": true })
-        } else {
-            serde_json::to_value(store.list_prompt_history()?)?
-        };
+        let result = { json!({ "recorded": true }) };
         Ok((result, Vec::new()))
     }
 
@@ -1418,11 +1388,9 @@ mod tests {
             crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
         let (exchange, _, _, _) =
             broker.stage_interaction_for_turn("Working prompt", "Fixture", true, 100, None)?;
-        let indexed = broker.store.uses_event_history();
-        if indexed {
+
+        {
             broker.store.save_event_exchange_opening(&exchange)?;
-        } else {
-            broker.store.save_exchange(&exchange)?;
         }
         let notice = SessionEventRecord {
             id: "prior-task-progress".to_owned(),
@@ -1449,8 +1417,8 @@ mod tests {
         let full_published = broker.snapshot()?;
         let client = broker.observer.client_snapshot()?;
         let published = broker.observer.publish_client_snapshot(&broker)?;
-        assert_eq!(client.timeline.is_empty(), indexed);
-        assert_eq!(published.timeline.is_empty(), indexed);
+        assert_eq!(client.timeline.is_empty(), true);
+        assert_eq!(published.timeline.is_empty(), true);
         let full = serde_json::to_value(full)?;
         let client = serde_json::to_value(client)?;
         let published = serde_json::to_value(published)?;
@@ -1460,15 +1428,11 @@ mod tests {
         }
         assert_eq!(client["session"], full["session"]);
         assert_eq!(published["session"], full_published["session"]);
-        if indexed {
+        {
             for snapshot in [full, client, published] {
                 assert_eq!(snapshot["prompt_recall"], true);
                 assert!(snapshot.get("prompt_history").is_none());
             }
-        } else {
-            assert_eq!(client["prompt_history"], full["prompt_history"]);
-            assert_eq!(client["prompt_history"][0]["text"], "Recalled prompt");
-            assert!(client.get("prompt_recall").is_none());
         }
         Ok(())
     }

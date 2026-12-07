@@ -119,16 +119,13 @@ impl TaskCommandRun {
             self.command.record.request.id.as_str()
         );
         let waiting_for_turn = owner.is_some();
-        let owner = if store.uses_event_history() {
+        let owner = {
             match owner {
                 Some(owner) => Some(owner),
                 None => store.plan_submission_notice_owner(session, selection.source())?,
             }
-        } else {
-            Some(crate::timeline::TimelineOwner::session(session))
         };
-        let new_notice =
-            store.uses_event_history() && store.terminal_disposition(session, &id)?.is_none();
+        let new_notice = store.terminal_disposition(session, &id)?.is_none();
         let exchange = owner
             .as_ref()
             .and_then(|owner| owner.exchange_id())
@@ -179,9 +176,8 @@ impl TaskCommandRun {
             "plan_acceptance:{}",
             self.command.record.request.id.as_str()
         );
-        let owner = if store.uses_event_history()
-            && store.terminal_disposition(session_id, &request_id)?
-                == Some(TerminalDisposition::Pending)
+        let owner = if store.terminal_disposition(session_id, &request_id)?
+            == Some(TerminalDisposition::Pending)
         {
             store.task_terminal_notice_owner(session_id, &request_id)?
         } else {
@@ -799,7 +795,6 @@ impl TaskCommandRun {
                             change.effects.continuation_guard.push(request.clone());
                         }
                         if let Some(receipt) = &change.effects.terminal_commit
-                            && store.uses_event_history()
                             && store
                                 .terminal_disposition(services.observer.session_id(), &receipt.id)
                                 .map_err(OperationFailure::Domain)?

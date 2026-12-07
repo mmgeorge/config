@@ -255,15 +255,12 @@ impl ForegroundFinalization {
         {
             // Steering can end a native question tool without resolving its durable decision.
             exchange.set_awaiting_input(true);
-            if broker.store.uses_event_history() {
+            {
                 let patch = broker.present_clock_stop(exchange)?;
                 if !patch.is_empty() {
                     self.events
                         .push(broker.event("document_changed", patch.notification())?);
                 }
-            } else {
-                exchange.pause(broker.clock.now_ms());
-                broker.store.save_exchange(exchange)?;
             }
         }
         if exchange.awaiting_input() && outcome != crate::exchange::ExchangeOutcome::Cancelled {
@@ -291,14 +288,13 @@ impl ForegroundFinalization {
             runtime.exchange_id == exchange.id,
             "checkpoint runtime crosses exchange ownership"
         );
-        let event_history = broker.store.uses_event_history();
-        if event_history {
+
+        {
             self.closing_outcome = Some(outcome);
         }
         // A cancelled continuation can change the final outcome without replacing the
         // original finalization event that authorized the repair.
-        if !event_history
-            || exchange.state() != ExchangeState::Finalizing
+        if exchange.state() != ExchangeState::Finalizing
             || !matches!(
                 outcome,
                 crate::exchange::ExchangeOutcome::Cancelled
@@ -315,10 +311,6 @@ impl ForegroundFinalization {
                 .complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
             runtime.checkpoint.take();
             exchange.finalization_error = None;
-            if !broker.store.uses_event_history() {
-                exchange.finish(outcome, broker.clock.now_ms())?;
-                broker.store.save_exchange(exchange)?;
-            }
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
@@ -361,12 +353,10 @@ impl ForegroundFinalization {
         let now_ms = broker.clock.now_ms();
         let previous_clock = exchange.clock;
         exchange.pause_for_restart(now_ms)?;
-        if broker.store.uses_event_history() {
+        {
             broker
                 .store
                 .save_event_restart_pause(exchange, previous_clock, now_ms)?;
-        } else {
-            broker.store.save_exchange(exchange)?;
         }
         broker.save_session()?;
         self.phase = FinalizationPhase::Checks;
@@ -390,9 +380,6 @@ impl ForegroundFinalization {
             broker.visit_provider_exchanges(exchange, |item| changes.record(item))?;
             exchange.attributed_diff_text = changes.finish();
             exchange.attributed_matches_checkpoint = false;
-            if !broker.store.uses_event_history() {
-                broker.close_foreground_without_checkpoint(exchange, outcome, &mut self.events)?;
-            }
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
@@ -416,7 +403,7 @@ impl ForegroundFinalization {
             ),
             "unexpected final checkpoint"
         );
-        if broker.store.uses_event_history() {
+        {
             if let Some(captured) = broker.stage_final_checkpoint(exchange, result?)? {
                 self.closing_checkpoint = Some(captured);
                 self.phase = if self.phase == FinalizationPhase::SettlementCheckpoint {
@@ -432,29 +419,6 @@ impl ForegroundFinalization {
             return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
                 Box::new(broker.prepare_final_checkpoint(exchange, outcome)?),
             )));
-        }
-        let captured = result?;
-        let outcome = exchange
-            .finalization_outcome()
-            .context("exchange has no finalization outcome")?;
-        match broker.commit_final_checkpoint_as(
-            exchange,
-            captured,
-            outcome,
-            Some(&mut self.events),
-        )? {
-            checkpoint_settlement::FinalCheckpointCommit::Stale => {
-                let outcome = exchange
-                    .finalization_outcome()
-                    .context("exchange has no finalization outcome")?;
-                Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
-                    Box::new(broker.prepare_final_checkpoint(exchange, outcome)?),
-                )))
-            }
-            checkpoint_settlement::FinalCheckpointCommit::Committed(_) => {
-                self.phase = FinalizationPhase::Checks;
-                Ok(ForegroundAction::Wait)
-            }
         }
     }
 
@@ -1038,11 +1002,10 @@ impl HarnessBroker {
                         .pending_stale_continuation
                         .take()
                         .context("stale continuation input is missing")?;
-                    let interaction = &mut transaction.state.interaction;
-                    if interaction.state() == ExchangeState::Complete {
-                        interaction.revalidate_host_settlement(&transaction.state.scope)?;
-                        self.store.save_exchange(interaction)?;
-                    }
+                    anyhow::ensure!(
+                        transaction.state.interaction.state() != ExchangeState::Complete,
+                        "stale continuation cannot reopen a completed exchange"
+                    );
                     transaction.request = request.clone();
                     let submission = ProviderSubmission {
                         request,
@@ -1104,12 +1067,7 @@ impl HarnessBroker {
                             .context("automatic repair exchange disappeared")?;
                         anyhow::ensure!(
                             latest.id == interaction.id
-                                && latest.state
-                                    == if self.store.uses_event_history() {
-                                        ExchangeState::Finalizing
-                                    } else {
-                                        ExchangeState::Complete
-                                    }
+                                && latest.state == ExchangeState::Finalizing
                                 && interaction.check_owner.as_deref()
                                     == Some(change_owner.as_str()),
                             "automatic repair owner changed"
@@ -1119,11 +1077,8 @@ impl HarnessBroker {
                             .as_mut()
                             .context("automatic repair transaction is missing")?;
                         self.record_automatic_repair_exchange(checks, interaction, &change_owner)?;
-                        if self.store.uses_event_history() {
+                        {
                             finalization.closing_checkpoint = None;
-                        } else {
-                            interaction.revalidate_host_settlement(&transaction.state.scope)?;
-                            self.store.save_exchange(interaction)?;
                         }
                         let request = self.refresh_owned_continuation_request(
                             &transaction.request,
@@ -1198,8 +1153,7 @@ impl HarnessBroker {
                     .checks
                     .as_mut()
                     .context("automatic check transaction is missing")?;
-                let action = if self.store.uses_event_history() && finalization.collection.is_some()
-                {
+                let action = if finalization.collection.is_some() {
                     check_admission::AutomaticCheckAction::Finish(
                         self.take_automatic_check_result(checks),
                     )
@@ -1213,8 +1167,7 @@ impl HarnessBroker {
                     .checks
                     .as_mut()
                     .context("automatic check transaction is missing")?;
-                let action = if self.store.uses_event_history() && finalization.collection.is_some()
-                {
+                let action = if finalization.collection.is_some() {
                     check_admission::AutomaticCheckAction::Finish(
                         self.take_automatic_check_result(checks),
                     )
@@ -1359,8 +1312,7 @@ impl HarnessBroker {
                     return Ok(action);
                 }
                 let interaction = &mut transaction.state.interaction;
-                let closed_indexed_root = self.store.uses_event_history()
-                    && interaction.state() == ExchangeState::Finalizing;
+                let closed_indexed_root = interaction.state() == ExchangeState::Finalizing;
                 if closed_indexed_root {
                     let outcome = if matches!(
                         finalization.collection,
@@ -1586,25 +1538,10 @@ impl HarnessBroker {
                 latest.id == transaction.state.interaction.id,
                 "settlement exchange was superseded"
             );
-            if transaction.state.interaction.state() == ExchangeState::Complete {
-                anyhow::ensure!(
-                    latest.state == ExchangeState::Complete
-                        && latest.turn_count == transaction.state.interaction.turn.len()
-                        && latest.last_turn.as_ref()
-                            == transaction
-                                .state
-                                .interaction
-                                .turn
-                                .last()
-                                .map(|turn| turn.provider()),
-                    "settlement exchange changed during revalidation"
-                );
-                transaction
-                    .state
-                    .interaction
-                    .revalidate_host_settlement(&transaction.state.scope)?;
-                self.store.save_exchange(&transaction.state.interaction)?;
-            }
+            anyhow::ensure!(
+                transaction.state.interaction.state() != ExchangeState::Complete,
+                "settlement cannot reopen a completed exchange"
+            );
             finalization.needs_host_revalidation = false;
         }
         // Stage the terminal metadata and effects without consuming settlement authority.
@@ -1829,27 +1766,15 @@ impl HarnessBroker {
                 None,
                 check_admission::AutomaticCheckAction::Finish((value, events)),
             )
-        } else if self.store.uses_event_history() {
+        } else {
             self.begin_foreground_automatic_checks(
                 (value, events),
                 finalization.mode,
                 &interaction.id,
             )?
-        } else {
-            self.begin_automatic_checks((value, events), finalization.mode, Some(&interaction.id))?
         };
-        if self.store.uses_event_history() || finalization.pending_stale_continuation.is_some() {
+        {
             finalization.checks = checks;
-        } else if let Some(mut checks) = checks {
-            let result = self.take_automatic_check_result(&mut checks);
-            admission.completion_checks = Some(
-                crate::checks::owner::AutomaticCheckRequest::Prepared(Box::new((checks, action))),
-            );
-            return self.apply_final_check_action(
-                finalization,
-                admission.request.id,
-                AutomaticCheckAction::Finish(result),
-            );
         }
         self.apply_final_check_action(finalization, admission.request.id, action)
     }
@@ -1866,10 +1791,7 @@ impl HarnessBroker {
             .context("finalization envelope is missing")?;
         // Commit the final publication barrier or admit an owned continuation.
         if finalization.phase == FinalizationPhase::FinalDrain {
-            if self.store.uses_event_history()
-                && finalization.checkpoint_needs_refresh
-                && finalization.closing_checkpoint.is_some()
-            {
+            if finalization.checkpoint_needs_refresh && finalization.closing_checkpoint.is_some() {
                 let exchange = &transaction.state.interaction;
                 let outcome = exchange
                     .finalization_outcome()
@@ -2896,14 +2818,6 @@ mod cancellation_tests {
         let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
 
         let exchange_id = transaction.state.interaction.id.clone();
-        if !broker.store.uses_event_history() {
-            let mut store = event_history(data.path())?;
-            store.save_session(&broker.session)?;
-            store.lock_session(&id, &broker.client_id)?;
-            store.save_event_exchange_opening(&transaction.state.interaction)?;
-            seed_event_turn_request(&store, &transaction.state.scope, 1)?;
-            broker.store = store;
-        }
         let mut check: CheckRun = serde_json::from_value(json!({
             "id":"explicit-run", "owner":{"kind":"exchange","session_id":id,"exchange_id":exchange_id,"node_count":0},
             "revision":0, "shell":"system", "workspace":workspace.path(), "environment_digest":"fixture",

@@ -112,15 +112,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "D:/work"))?;
-        let (rename, lookup) = if store.uses_event_history() {
+        let (rename, lookup) = {
             (
                 "UPDATE session SET workspace_path='D:/renamed' WHERE id='session'",
                 "SELECT workspace_path FROM session WHERE id='session'",
-            )
-        } else {
-            (
-                "UPDATE session_record SET workspace='D:/renamed' WHERE id='session'",
-                "SELECT workspace FROM session_record WHERE id='session'",
             )
         };
         drop(store);

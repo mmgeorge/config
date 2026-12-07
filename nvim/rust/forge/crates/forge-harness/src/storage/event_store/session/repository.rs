@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::CheckpointId;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     session::{HarnessPreference, HarnessSession, ProviderForkPoint},
@@ -354,7 +354,6 @@ impl SqliteStore {
         }
         let mut connection = crate::storage::database::HistoryConnection::open_attaching(
             &self.data_root,
-            super::super::schema::HISTORY_SCHEMA,
             crate::storage::preferences::attach_writable,
         )?;
         configuration::recover_effect(&mut connection, &self.data_root, id, now_ms)
@@ -389,9 +388,6 @@ impl SqliteStore {
         exchange_id: &str,
         configured_provider: &str,
     ) -> Result<Option<fork::InheritedForkCandidate>> {
-        if !self.uses_event_history() {
-            return Ok(None);
-        }
         self.read_snapshot(|| {
             fork::inherited_candidate(
                 &self.connection,
@@ -414,10 +410,6 @@ impl SqliteStore {
         reserve_live_head: impl FnOnce() -> Result<()>,
         inherited: Option<InheritedForkCheckpoint<'_>>,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.uses_event_history(),
-            "event fork requires event history"
-        );
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -462,10 +454,6 @@ impl SqliteStore {
         client_id: &str,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.uses_event_history(),
-            "event fork requires event history"
-        );
         self.session_owner(id, client_id)?;
         let transaction = self
             .connection
@@ -485,10 +473,6 @@ impl SqliteStore {
         outcome: Result<&str, String>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
-        ensure!(
-            self.uses_event_history(),
-            "event fork requires event history"
-        );
         self.session_owner(id, client_id)?;
         let transaction = self
             .connection

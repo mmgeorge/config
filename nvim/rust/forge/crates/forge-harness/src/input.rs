@@ -960,8 +960,7 @@ impl SessionInputQueue {
             .map_err(|_| anyhow::anyhow!("input queue lock poisoned"))?;
         if let Some((original, receipt)) = retained.operation.get(&operation.id) {
             let replay = original == &request
-                || crate::storage::database::EVENT_HISTORY_ACTIVE
-                    && self.channel == InputChannel::CheckResults
+                || self.channel == InputChannel::CheckResults
                     && check_admission_matches(original, &operation)?;
             ensure!(replay, "input operation identity was reused");
             return Ok(receipt.replay(&retained.snapshot));

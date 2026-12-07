@@ -403,14 +403,12 @@ async fn provider_startup_retains_saved_history_case(
                 "awaiting_input":false,"duration_ms":0,"metrics":{},"comment":[],
                 "attributed_matches_checkpoint":false
             }))?;
-            if store.uses_event_history() {
+            {
                 store.save_event_exchange_opening(&exchange)?;
             }
             exchange.finish(ExchangeOutcome::Failed, 2)?;
-            if store.uses_event_history() {
+            {
                 store.save_event_exchange_close(&exchange)?;
-            } else {
-                store.save_exchange(&exchange)?;
             }
         }
         drop(store);

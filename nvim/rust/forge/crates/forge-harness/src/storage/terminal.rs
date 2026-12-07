@@ -52,11 +52,11 @@ impl SqliteStore {
         event: Option<crate::timeline::SessionEventRecord>,
     ) -> Result<()> {
         let intent = serde_json::to_string(intent)?;
-        let indexed = self.uses_event_history();
+
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if indexed {
+        {
             let request = IndexedRequest {
                 intent,
                 task_id: task.map(|task| task.as_str().to_owned()),
@@ -79,32 +79,6 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(());
         }
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT intent FROM terminal_request WHERE session_id=?1 AND id=?2",
-                params![session, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(existing) = existing {
-            ensure!(
-                existing == intent,
-                "terminal request identity was reused with different intent"
-            );
-        } else {
-            tx.execute("INSERT INTO terminal_request(session_id,id,intent,disposition,task_id) VALUES(?1,?2,?3,?4,?5)",
-                params![session, id, intent, serde_json::to_string(&TerminalDisposition::Pending)?, task.map(|id| id.as_str())])?;
-        }
-        if let Some(event) = event {
-            ensure!(
-                event.session_id == session && event.owner.session_id() == session,
-                "terminal event belongs to another session"
-            );
-            tx.execute("INSERT INTO session_event_record(id,session_id,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO NOTHING",
-                params![event.id, session, super::encode(&event)?])?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     /// Find the original committed decision for the same submitted content and caller settings.
@@ -113,7 +87,7 @@ impl SqliteStore {
         session: &str,
         selection: &crate::exchange::command::PlanExecutionSelection,
     ) -> Result<Option<crate::exchange::command::CommandId>> {
-        let query = if self.uses_event_history() {
+        let query = {
             "SELECT item_id, json_extract(details, '$.intent') FROM session_event AS request
              WHERE session_id = ?1 AND request.kind = 'task_terminal_requested'
                AND item_id LIKE 'plan_acceptance:%' AND EXISTS (
@@ -121,8 +95,6 @@ impl SqliteStore {
                    AND result.item_id = request.item_id AND result.kind = 'task_terminal_disposition'
                    AND json_extract(result.details, '$.state') = 'committed')
              ORDER BY event_id"
-        } else {
-            "SELECT id,intent FROM terminal_request WHERE session_id=?1 AND id LIKE 'plan_acceptance:%' AND json_extract(disposition,'$.state')='committed' ORDER BY rowid"
         };
         let mut query = self.connection.prepare(query)?;
         let rows = query.query_map([session], |row| {
@@ -153,14 +125,12 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<(String, Option<String>)>> {
-        let query = if self.uses_event_history() {
+        let query = {
             "SELECT item_id,json_extract(details,'$.task_id') FROM session_event AS request
              WHERE session_id = ?1 AND request.kind = 'task_terminal_requested' AND NOT EXISTS (
                  SELECT 1 FROM session_event AS result WHERE result.session_id = request.session_id
                    AND result.item_id = request.item_id AND result.kind = 'task_terminal_disposition')
              ORDER BY event_id"
-        } else {
-            "SELECT id,task_id FROM terminal_request WHERE session_id=?1 AND json_extract(disposition,'$.state')='pending'"
         };
         let mut query = self.connection.prepare(query)?;
         Ok(query
@@ -174,20 +144,7 @@ impl SqliteStore {
         session: &str,
         id: &str,
     ) -> Result<Option<TerminalDisposition>> {
-        if self.uses_event_history() {
-            return self.read_snapshot(|| indexed_disposition(&self.connection, session, id));
-        }
-        let payload: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT disposition FROM terminal_request WHERE session_id=?1 AND id=?2",
-                params![session, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        payload
-            .map(|payload| Ok(serde_json::from_str(&payload)?))
-            .transpose()
+        return self.read_snapshot(|| indexed_disposition(&self.connection, session, id));
     }
 
     /// A failed or superseded request remains inspectable and cannot later become successful.
@@ -197,11 +154,10 @@ impl SqliteStore {
         id: &str,
         reason: &str,
     ) -> Result<()> {
-        let indexed = self.uses_event_history();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if indexed {
+        {
             if indexed_disposition(&tx, session, id)? == Some(TerminalDisposition::Pending) {
                 append_indexed(
                     &tx,
@@ -217,37 +173,6 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(());
         }
-        let payload: Option<String> = tx
-            .query_row(
-                "SELECT disposition FROM terminal_request WHERE session_id=?1 AND id=?2",
-                params![session, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if payload
-            .map(|payload| serde_json::from_str::<TerminalDisposition>(&payload))
-            .transpose()?
-            == Some(TerminalDisposition::Pending)
-        {
-            tx.execute(
-                "UPDATE terminal_request SET disposition=?3 WHERE session_id=?1 AND id=?2",
-                params![
-                    session,
-                    id,
-                    serde_json::to_string(&TerminalDisposition::Rejected {
-                        reason: reason.into()
-                    })?
-                ],
-            )?;
-            update_presentation(
-                &tx,
-                session,
-                id,
-                &format!("Execution did not start: {reason}"),
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 }
 
@@ -333,78 +258,6 @@ fn append_indexed(
     Ok(())
 }
 
-/// Commit a terminal receipt and settle its timeline row.
-///
-/// A plan acceptance names entering execution only when the commit installs the Execute task
-/// (`executing`). An acceptance that became a revision first commits on the planning task, and
-/// a revision accepted while the execution runs commits on the Execute task it keeps, so in both
-/// cases its pending row is removed; the revision writes its own lifecycle row.
-pub(super) fn commit(
-    transaction: &rusqlite::Transaction<'_>,
-    session: &str,
-    receipt: TerminalCommit,
-    executing: bool,
-) -> Result<()> {
-    let state: String = transaction.query_row(
-        "SELECT disposition FROM terminal_request WHERE session_id=?1 AND id=?2",
-        params![session, receipt.id],
-        |row| row.get(0),
-    )?;
-    let committed = TerminalDisposition::Committed {
-        result: receipt.result,
-    };
-    let previous: TerminalDisposition = serde_json::from_str(&state)?;
-    ensure!(
-        previous == TerminalDisposition::Pending || previous == committed,
-        "terminal request is no longer pending"
-    );
-    transaction.execute(
-        "UPDATE terminal_request SET disposition=?3 WHERE session_id=?1 AND id=?2",
-        params![session, receipt.id, serde_json::to_string(&committed)?],
-    )?;
-    if receipt.id.starts_with("plan_acceptance:") && !executing {
-        transaction.execute(
-            "DELETE FROM session_event_record WHERE id=?1 AND session_id=?2",
-            params![format!("{session}:terminal:{}", receipt.id), session],
-        )?;
-        return Ok(());
-    }
-    update_presentation(
-        transaction,
-        session,
-        &receipt.id,
-        "Approved plan entered execution",
-    )?;
-    Ok(())
-}
-
-fn update_presentation(
-    transaction: &rusqlite::Transaction<'_>,
-    session: &str,
-    id: &str,
-    message: &str,
-) -> Result<()> {
-    let event_id = format!("{session}:terminal:{id}");
-    let payload: Option<String> = transaction
-        .query_row(
-            "SELECT payload FROM session_event_record WHERE id=?1 AND session_id=?2",
-            params![event_id, session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(payload) = payload {
-        let mut event: crate::timeline::SessionEventRecord = super::decode(&payload)?;
-        event.detail = crate::timeline::SessionEventKind::TaskAdvancement {
-            message: message.into(),
-        };
-        transaction.execute(
-            "UPDATE session_event_record SET payload=?2 WHERE id=?1",
-            params![event_id, super::encode(&event)?],
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,14 +265,9 @@ mod tests {
     #[test]
     fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()> {
         let (root, mut store, _) = crate::task::SessionTaskController::test_goal();
-        let indexed = store.uses_event_history();
-        let commit_receipt = |tx: &rusqlite::Transaction<'_>, receipt| {
-            if indexed {
-                commit_indexed(tx, "session", receipt)
-            } else {
-                commit(tx, "session", receipt, false)
-            }
-        };
+
+        let commit_receipt =
+            |tx: &rusqlite::Transaction<'_>, receipt| commit_indexed(tx, "session", receipt);
         store.record_terminal_request(
             "session",
             "request",

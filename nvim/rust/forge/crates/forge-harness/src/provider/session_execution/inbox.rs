@@ -845,7 +845,7 @@ mod tests {
 
             let directory = Arc::new(tempfile::tempdir()?);
             let workspace = directory.path().to_string_lossy().into_owned();
-            if crate::storage::database::EVENT_HISTORY_ACTIVE {
+            {
                 let mut history = SqliteStore::open(directory.path())?;
                 history.save_session(&test::session("session", &workspace))?;
                 history.save_event_exchange_opening(&test::running_exchange("exchange"))?;

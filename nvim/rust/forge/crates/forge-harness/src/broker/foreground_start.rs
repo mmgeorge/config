@@ -213,7 +213,6 @@ impl HarnessBroker {
             watchdog,
         )?;
         let state = self.begin_owned_foreground(staged_interaction, scope)?;
-        self.resume_observed_children_of(&state.interaction.id);
         self.pending_host_settlement = Some(settlement.clone());
         // Prior-turn usage remains useful for display but cannot authorize maintenance
         // for a new submission until that submission reports fresh context usage.

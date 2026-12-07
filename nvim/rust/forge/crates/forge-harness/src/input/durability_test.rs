@@ -86,9 +86,6 @@ fn request_fixture_turn(
     submission: &Arc<crate::provider::submission::Submission>,
 ) -> Result<()> {
     let mut store = fixture_session(root, session)?;
-    if !store.uses_event_history() {
-        return Ok(());
-    }
     let mut exchange =
         crate::storage::test::running_exchange(&format!("exchange:{}", submission.id()));
     exchange.session_id = session.into();
@@ -123,14 +120,6 @@ fn parked_fixture_exchange(
 
     let mut exchange = crate::storage::test::running_exchange(id);
     let address = crate::turn::test_support::address(&exchange, "turn");
-    if !store.uses_event_history() {
-        if with_turn {
-            exchange.start_turn(address, 30)?;
-        }
-        exchange.pause_for_restart(31)?;
-        store.save_exchange(&exchange)?;
-        return Ok(exchange);
-    }
 
     store.save_event_exchange_opening(&exchange)?;
     crate::storage::test::seed_event_turn_request(store, &address.scope, 30)?;
@@ -173,26 +162,20 @@ fn failed_input_receipt_restores_addressed_queue_edits() -> Result<()> {
     }
     let original = serde_json::to_value(queue.snapshot()?)?;
     let database = crate::storage::test::raw_connection(root.path())?;
-    let indexed = fixture_session(root.path(), "session")?.uses_event_history();
+
     let payload = || {
-        database.query_row(if indexed {
+        database.query_row({
         "SELECT json_group_array(json_array(id, state, ordinal, submission)) FROM (
              SELECT id, state, ordinal, submission FROM prompt WHERE session_id='session' ORDER BY recall_order
          )"
-    } else {
-        "SELECT payload FROM input_session WHERE session_id='session'"
     }, [], |row| row.get::<_, String>(0))
     };
     let original_payload = payload()?;
-    database.execute_batch(if indexed {
+    database.execute_batch({
         "CREATE TRIGGER refuse_input_receipt BEFORE UPDATE ON prompt
          WHEN NEW.id = 'removed' AND NEW.state = 'removed'
          BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;
          CREATE TRIGGER refuse_input_admission BEFORE INSERT ON prompt WHEN NEW.id = 'later'
-         BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;"
-    } else {
-        "CREATE TRIGGER refuse_input_receipt BEFORE INSERT ON input_operation
-         WHEN NEW.id IN ('edit-failed', 'operation-later')
          BEGIN SELECT RAISE(ABORT, 'input receipt refused'); END;"
     })?;
     let edit = InputOperation {
@@ -298,7 +281,7 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
             .context("parked exchange")?,
     )?;
     let prior_revision = stale.revision();
-    if store.uses_event_history() {
+    {
         let id = crate::exchange::command::InputId::new("stale-marker")?;
         let mut operation = automatic_operation(id.as_str(), None);
         if let InputAction::Submit { message } = &mut operation.action {
@@ -306,13 +289,6 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
         }
         queue.apply(operation)?;
         queue.transfer_restart_steering("prior-interrupt", &mut exchange, &[id])?;
-    } else {
-        exchange.append_input(
-            crate::exchange::InputIntent::user_text("committed while projection was stale".into()),
-            "committed while projection was stale".into(),
-            32,
-        )?;
-        store.save_exchange(&exchange)?;
     }
 
     let commit = |exchange: &mut crate::exchange::Exchange| -> Result<_> {
@@ -367,7 +343,7 @@ fn parked_steering_adoption_matches_reopen_and_declines_stale_source() -> Result
 fn restart_steering_transfer_survives_reopen() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = fixture_session(root.path(), "session")?;
-    let indexed = store.uses_event_history();
+
     let mut exchange = parked_fixture_exchange(&mut store, "original", false)?;
     let submissions = submission_store(root.path())?;
     let open =
@@ -390,27 +366,7 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
         crate::exchange::command::InputId::new("clarification")?,
     ];
     let database = crate::storage::test::raw_connection(root.path())?;
-    let queue_payload = if indexed {
-        database.execute("UPDATE prompt SET intent='queue' WHERE id='follow-up'", [])?;
-        None
-    } else {
-        let payload: String = database.query_row(
-            "SELECT payload FROM input_session WHERE session_id='session'",
-            [],
-            |row| row.get(0),
-        )?;
-        let position = queue
-            .snapshot()?
-            .messages
-            .iter()
-            .position(|message| message.id == "follow-up")
-            .context("queued follow-up")?;
-        database.execute(
-            "UPDATE input_session SET payload=json_set(payload,?1,'conflicting original') WHERE session_id='session'",
-            [format!("$.messages[{position}].text")],
-        )?;
-        Some(payload)
-    };
+    database.execute("UPDATE prompt SET intent='queue' WHERE id='follow-up'", [])?;
     let error = queue
         .transfer_restart_steering("interrupt", &mut exchange, &selected)
         .err()
@@ -418,23 +374,11 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     assert!(format!("{error:#}").contains("steering queue changed before transfer"));
     assert_eq!(serde_json::to_value(queue.snapshot()?)?, original_queue);
     assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
-    if let Some(payload) = queue_payload {
-        database.execute(
-            "UPDATE input_session SET payload=?1 WHERE session_id='session'",
-            [payload],
-        )?;
-    } else {
-        database.execute("UPDATE prompt SET intent='auto' WHERE id='follow-up'", [])?;
-    }
-    database.execute_batch(if indexed {
+    database.execute("UPDATE prompt SET intent='auto' WHERE id='follow-up'", [])?;
+    database.execute_batch({
         "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON session_event WHEN NEW.kind='steering_adopted'
          BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
          CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange
-         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
-    } else {
-        "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON exchange_source_node
-         BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
-         CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange_record
          BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
     })?;
     let error = queue
@@ -1114,7 +1058,7 @@ fn stop_recovers_the_unsent_draft_before_the_retraction_commits() -> Result<()> 
     let open = || SessionInputQueue::open(root.path(), "session", &submissions, &exchanged);
     let queue = open()?;
     let (message, submission) = prepare_retraction(root.path(), &queue, &submissions, "opening")?;
-    if store.uses_event_history() {
+    {
         let mut exchange = crate::storage::test::running_exchange("opening-exchange");
         exchange.input_message_id = Some(message.id.clone());
         exchange.prompt = message.text.clone();
@@ -1192,7 +1136,7 @@ fn prepare_retraction(
 #[test]
 fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let indexed = prepare_check_inbox(root.path())?;
+    prepare_check_inbox(root.path())?;
     let submissions = submission_store(root.path())?;
     let queue = SessionInputQueue::open_channel(
         root.path(),
@@ -1217,11 +1161,6 @@ fn check_inbox_commits_without_user_publication_and_preserves_receipt() -> Resul
             .with_turn(forge_provider_api::forge::TurnInput::new(
                 forge_provider_api::forge::TurnKind::CheckResult { result },
             ));
-    }
-    if !indexed {
-        crate::storage::test::raw_connection(root.path())?.execute_batch(
-            "CREATE TRIGGER reject_check_publication BEFORE INSERT ON owner_publication BEGIN SELECT RAISE(ABORT,'publication unavailable'); END;"
-        )?;
     }
     assert!(queue.apply(operation.clone())?.error.is_none());
     queue.apply(operation.clone())?;
@@ -1403,16 +1342,16 @@ fn check_inbox_restart_case(boundary: DispatchCut) -> Result<()> {
 }
 
 /// Admit the check inbox's session and originating exchange through the active backend.
-fn prepare_check_inbox(root: &std::path::Path) -> Result<bool> {
+fn prepare_check_inbox(root: &std::path::Path) -> Result<()> {
     use crate::session::SessionStore;
 
     let mut store = crate::storage::SqliteStore::open(root)?;
     store.save_session(&crate::storage::test::session("session", "."))?;
-    let indexed = store.uses_event_history();
-    if indexed {
+
+    {
         store.save_event_exchange_opening(&crate::storage::test::running_exchange("exchange"))?;
     }
-    Ok(indexed)
+    Ok(())
 }
 
 /// Preserve drafts and receipts while releasing edit locks owned by a dead editor.
@@ -1446,21 +1385,16 @@ fn accepted_queue_reopens_suspended_with_order_and_idempotency() -> Result<()> {
     );
     assert_eq!(restored.messages[0].config, before.messages[0].config);
     assert!(restored.messages[0].reservation().is_none());
-    let indexed = fixture_session(root.path(), "session")?.uses_event_history();
-    if indexed {
+
+    {
         assert_ne!(restored.messages[0].revision, before.messages[0].revision);
-    } else {
-        assert_eq!(
-            restored.messages[0].revision,
-            before.messages[0].revision + 1
-        );
     }
     assert_eq!(restored.messages[1].id, "second");
     assert!(queue.apply(first.clone())?.error.is_none());
     assert_eq!(queue.snapshot()?.messages.len(), 2);
     let mut duplicate = first;
     duplicate.id = "different-operation".into();
-    if indexed {
+    {
         assert!(queue.apply(duplicate.clone())?.error.is_none());
         duplicate.id = "conflicting-operation".into();
         if let InputAction::Submit { message } = &mut duplicate.action {
@@ -1475,8 +1409,6 @@ fn accepted_queue_reopens_suspended_with_order_and_idempotency() -> Result<()> {
             error.downcast_ref(),
             Some(InputRejection::AlreadySubmitted)
         ));
-    } else {
-        assert!(queue.apply(duplicate)?.error.is_some());
     }
     assert_eq!(queue.snapshot()?.messages.len(), 2);
     assert!(
@@ -1605,7 +1537,7 @@ fn interrupted_prompt_with_exchange_settles_at_restore() -> Result<()> {
     request_fixture_turn(root.path(), "session", &message, &submission)?;
     drop(queue);
     let mut store = fixture_session(root.path(), "session")?;
-    if store.uses_event_history() {
+    {
         store.lock_session("session", "recovery-fixture")?;
         store.interrupt_detached_execution("session")?;
     }
@@ -1632,11 +1564,7 @@ fn interrupted_prompt_without_exchange_stays_paused() -> Result<()> {
     let queue = SessionInputQueue::open(root.path(), "session", &submissions, &Default::default())?;
     let restored = queue.snapshot()?;
     assert_eq!(restored.messages.len(), 1);
-    let delivery = if fixture_session(root.path(), "session")?.uses_event_history() {
-        InputDelivery::Queued
-    } else {
-        InputDelivery::Failed
-    };
+    let delivery = { InputDelivery::Queued };
     assert_eq!(restored.messages[0].delivery(), delivery);
     assert!(restored.suspended);
     Ok(())
@@ -1776,7 +1704,8 @@ fn queue_restart_reconciles_dispatch_cuts_without_replay() -> Result<()> {
     ] {
         let session = format!("session-{boundary:?}");
         let id = format!("message-{boundary:?}");
-        let indexed = fixture_session(root.path(), &session)?.uses_event_history();
+        fixture_session(root.path(), &session)?;
+
         let queue =
             SessionInputQueue::open(root.path(), &session, &submissions, &Default::default())?;
         queue.apply(queued_operation(&id))?;
@@ -1802,8 +1731,7 @@ fn queue_restart_reconciles_dispatch_cuts_without_replay() -> Result<()> {
         let queue =
             SessionInputQueue::open(root.path(), &session, &submissions, &Default::default())?;
         let restored = queue.snapshot()?;
-        let settled = matches!(boundary, DispatchCut::Accepted)
-            || !indexed && matches!(boundary, DispatchCut::Cancelled);
+        let settled = matches!(boundary, DispatchCut::Accepted);
         assert_eq!(restored.suspended, !settled, "{boundary:?}");
         if settled {
             assert!(restored.messages.is_empty());

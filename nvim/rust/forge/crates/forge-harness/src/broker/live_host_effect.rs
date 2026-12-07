@@ -305,9 +305,6 @@ impl HarnessBroker {
         if let Some(authority) = &transaction.task_authority {
             let _ = authority.advance(task.permit());
         }
-        if !self.store.uses_event_history() {
-            self.store.save_exchange(&transaction.state.interaction)?;
-        }
         self.trace_live_host(live, "committed", "plan_submission");
         let interaction = &transaction.state.interaction;
         let patch = if let Some(projection) = submission.projection {

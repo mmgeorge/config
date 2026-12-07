@@ -3,9 +3,6 @@ use super::*;
 /// Retry an acknowledged submit and removal without restoring the prompt's queue entry.
 #[tokio::test]
 async fn replay_of_removed_prompt_returns_a_receipt_without_requeueing() -> Result<()> {
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let root = tempfile::tempdir()?;
     let controller = receipt_test_controller(root.path()).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -98,9 +95,6 @@ async fn replay_of_removed_prompt_returns_a_receipt_without_requeueing() -> Resu
 async fn steering_receipt_is_bound_to_the_active_exchange_before_native_acceptance() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
 
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let controller = receipt_test_controller(root.path()).await?;
@@ -224,15 +218,15 @@ async fn completed_check_is_delivered_once_after_owner_restart() -> Result<()> {
         exchange.id.as_str(),
     );
     let mut store = SqliteStore::open(&broker.data_root)?;
-    let indexed = store.uses_event_history();
-    if indexed {
+
+    {
         store.save_event_exchange_opening(&exchange)?;
     }
     retain_completed_check_fixture(&mut store, &broker.checks().root, &exchange, &scope, run)?;
     park_check_fixture_exchange(&mut store, &mut exchange)?;
     drop(store);
     let user_input = &broker.observer().input;
-    if indexed {
+    {
         let update = user_input.apply(serde_json::from_value(json!({
             "id":"queued-draft","action":{"kind":"submit","message":{
                 "id":"draft","text":"Keep this unrelated draft paused","intent":"queue"
@@ -264,7 +258,7 @@ async fn completed_check_is_delivered_once_after_owner_restart() -> Result<()> {
             .iter()
             .map(|message| message.id.as_str())
             .collect();
-        let expected: &[_] = if indexed { &["draft"] } else { &[] };
+        let expected: &[_] = { &["draft"] };
         assert_eq!(
             ids.as_slice(),
             expected,
@@ -337,7 +331,7 @@ async fn completed_check_is_delivered_once_after_owner_restart() -> Result<()> {
             .messages
             .is_empty()
     );
-    if indexed {
+    {
         let retained = crate::storage::HistoryReader::current(&reopened.data_root)?
             .load_exchange(&exchange.id)?
             .context("parked result owner after shutdown")?;
@@ -360,37 +354,19 @@ fn retain_completed_check_fixture(
         "scope":scope,"call_id":run.id,"request":crate::checks::RunRequest::default(),
         "run_id":run.id,"state":"admitted"
     });
-    if store.uses_event_history() {
+    {
         run.owner = Box::new(crate::timeline::TimelineOwner::exchange(exchange));
         assert!(store.event_check_write(&run, Some(&crate::codec::to_vec(&receipt)?))?);
         return Ok(());
     }
-    let record = checks_root.join(&run.id);
-    std::fs::create_dir_all(&record)?;
-    std::fs::write(
-        record.join("record.json"),
-        serde_json::to_vec(&json!({"version":crate::storage::state::VERSION,"run":run}))?,
-    )?;
-    let receipts = checks_root.join("owner-receipts");
-    std::fs::create_dir_all(&receipts)?;
-    std::fs::write(
-        receipts.join(format!("{}.json", run.id)),
-        serde_json::to_vec(&receipt)?,
-    )?;
-    Ok(())
 }
 
 fn park_check_fixture_exchange(
     store: &mut SqliteStore,
     exchange: &mut crate::exchange::Exchange,
 ) -> Result<()> {
-    if store.uses_event_history() {
-        exchange.pause(100);
-        store.save_paused_exchange_clock(exchange, 100)
-    } else {
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 100)?;
-        store.save_exchange(exchange)
-    }
+    exchange.pause(100);
+    store.save_paused_exchange_clock(exchange, 100)
 }
 
 /// Recovered receipts deduplicate completed runs and keep them outside the user queue.
@@ -412,8 +388,8 @@ async fn check_result_replay_preserves_receipts_and_delivers_later_runs() -> Res
         exchange.id.as_str(),
     );
     let mut store = SqliteStore::open(&broker.data_root)?;
-    let indexed = store.uses_event_history();
-    if indexed {
+
+    {
         store.save_event_exchange_opening(&exchange)?;
         // Retain the first inbox receipt before collecting the later runs in the same exchange.
         let first = completed_check_fixture(&session.id, "first")?;
@@ -424,28 +400,12 @@ async fn check_result_replay_preserves_receipts_and_delivers_later_runs() -> Res
             let run = completed_check_fixture(&session.id, id)?;
             retain_completed_check_fixture(&mut store, &checks_root, &exchange, &scope, run)?;
         }
-    } else {
-        seed_completed_check(&checks_root, &session.id, &scope, "first")?;
     }
     park_check_fixture_exchange(&mut store, &mut exchange)?;
     drop(store);
     broker.observer().input.suspend(true, None)?;
     drop(broker);
-    if !indexed {
-        let controller = receipt_test_controller_with_session(root.path(), &session.id).await?;
-        let input = &controller.observer.check_inbox;
-        controller
-            .exchange_owner
-            .command_status(crate::exchange::command::CommandId::new(
-                "first-check-receipt",
-            )?)
-            .await?;
-        assert!(input.admission_receipt("check-result:first")?.is_some());
-        controller.finish_exchange_owner().await?;
-        drop(controller);
-        seed_completed_check(&checks_root, &session.id, &scope, "second")?;
-        seed_completed_check(&checks_root, &session.id, &scope, "third")?;
-    }
+
     let reopened = receipt_test_controller_with_session(root.path(), &session.id).await?;
     let input = &reopened.observer.check_inbox;
     reopened
@@ -513,11 +473,9 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
     exchange.agent_id = session.primary_agent_id;
     let address = crate::turn::test_support::address(&exchange, "initial");
     let mut store = SqliteStore::open(&broker.data_root)?;
-    if store.uses_event_history() {
+    {
         store.save_event_exchange_opening(&exchange)?;
         retain_fixture_native_turn_start(&mut store, &mut exchange, &address, 1)?;
-    } else {
-        exchange.start_turn(address.clone(), 1)?;
     }
     for (at, event) in [
         (
@@ -548,7 +506,7 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
             ),
         ),
     ] {
-        if store.uses_event_history() {
+        {
             let crate::provider::HarnessEvent::Native { scope, event, .. } = event else {
                 anyhow::bail!("fixture message has no native provenance");
             };
@@ -577,8 +535,6 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
                     completed_check_fixture(&session.id, "recovered")?,
                 )?;
             }
-        } else {
-            exchange.observe_event(&event, at)?;
         }
     }
     let terminal = crate::turn::test_support::completed_event(
@@ -588,7 +544,7 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
         },
         3,
     );
-    if store.uses_event_history() {
+    {
         let crate::provider::HarnessEvent::Native { event, .. } = terminal else {
             anyhow::bail!("fixture terminal has no native provenance");
         };
@@ -604,17 +560,6 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
             .context("fixture terminal evidence")?;
         store.save_terminal_turn(&exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
-    } else {
-        exchange.observe_event(&terminal, 3)?;
-    }
-    if !store.uses_event_history() {
-        retain_completed_check_fixture(
-            &mut store,
-            &broker.checks().root,
-            &exchange,
-            &address.scope,
-            completed_check_fixture(&session.id, "recovered")?,
-        )?;
     }
     park_check_fixture_exchange(&mut store, &mut exchange)?;
     drop(store);
@@ -942,7 +887,7 @@ async fn check_result_continues_an_exchange_collected_after_its_turn_completed()
         "check result continuation failed: {:?}",
         continued.finalization_error
     );
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         assert_eq!(
             continued.turn.len(),
             1,
@@ -954,38 +899,6 @@ async fn check_result_continues_an_exchange_collected_after_its_turn_completed()
         reader.abort();
         return Ok(());
     }
-    assert_eq!(continued.turn.len(), 2, "check result never reached a turn");
-    assert!(
-        matches!(
-            continued.turn[1].state(),
-            crate::turn::TurnState::Finished {
-                outcome: crate::turn::TurnOutcome::Completed { .. }
-            }
-        ),
-        "check result turn ended as {:?}",
-        continued.turn[1].state()
-    );
-    let cancelled_report = controller
-        .publications
-        .after(None, std::num::NonZeroU16::new(u16::MAX).unwrap())?
-        .into_iter()
-        .find(|publication| {
-            publication
-                .event()
-                .payload
-                .to_string()
-                .contains("provider execution cancelled")
-        });
-    assert!(
-        cancelled_report.is_none(),
-        "the continuation reported a cancellation: {:?}",
-        cancelled_report.map(|publication| publication.event().clone())
-    );
-    controller.finish_exchange_owner().await?;
-    drop(sink);
-    drop(controller);
-    reader.abort();
-    Ok(())
 }
 
 /// Seed collected check evidence and its admission receipt without running a command.
@@ -1043,7 +956,7 @@ async fn question_outbox_retains_headless_answers_while_dispatch_is_blocked() ->
     let root = tempfile::tempdir()?;
     let controller = receipt_test_controller(root.path()).await?;
     let mut store = SqliteStore::open(&controller.data_root)?;
-    if store.uses_event_history() {
+    {
         let session = controller.broker.lock().await.snapshot()?.session;
         let mut exchange = crate::storage::test::running_exchange("question-exchange");
         exchange.session_id = session.id;
@@ -1487,7 +1400,7 @@ struct SteeringReceiptFixture {
 impl SteeringReceiptFixture {
     async fn start(controller: &SessionController) -> Result<Self> {
         let mut store = SqliteStore::open(&controller.data_root)?;
-        let (sender, observation) = if store.uses_event_history() {
+        let (sender, observation) = {
             let session = controller.observer.session_id();
             let mut exchange = crate::storage::test::running_exchange("steering-owner");
             exchange.session_id = session.to_owned();
@@ -1495,8 +1408,6 @@ impl SteeringReceiptFixture {
             let scope = seed_indexed_steering_turn(&mut store, &mut exchange)?;
             let (sender, stream) = crate::provider::events::channel(scope.clone());
             (Some(sender), Some((scope, stream)))
-        } else {
-            (None, None)
         };
         Ok(Self {
             active: controller.parent_input.activate(sender)?,
@@ -1593,42 +1504,7 @@ impl SteeringReceiptFixture {
 /// Recover acceptance committed after the old owner stopped without replaying the stored prompt.
 #[tokio::test]
 async fn owner_recovers_stored_acceptance_without_dispatching_input() -> Result<()> {
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return recover_indexed_acceptance_without_redelivery().await;
-    }
-    let root = tempfile::tempdir()?;
-    let controller = receipt_test_controller(root.path()).await?;
-    let session = controller.observer.session_id().to_owned();
-    let (_, submission) =
-        registered_receipt(&controller, "recover", crate::input::InputPurpose::User).await?;
-    controller.finish_exchange_owner().await?;
-    submission.sending(None)?;
-    submission.accepted(None)?;
-    drop(submission);
-    drop(controller);
-    let controller =
-        SessionController::new(HarnessBroker::initialize(serde_json::from_value(json!({
-            "workspace":root.path(),"data_root":root.path().join("data"),
-            "session_id":session,"client_id":"receipt-recovery",
-            "provider":{"kind":"mock","command":[]},
-        }))?)?)
-        .await?;
-    controller
-        .exchange_owner
-        .command_status(crate::exchange::command::CommandId::new(
-            "receipt-recovery-barrier",
-        )?)
-        .await?;
-    let input = controller.coordinator.submissions.snapshot()?;
-    assert!(input.suspended);
-    assert!(input.messages.is_empty());
-    assert!(
-        SqliteStore::read_only(&controller.data_root)?
-            .latest_exchange(&session)?
-            .is_none()
-    );
-    controller.finish_exchange_owner().await?;
-    Ok(())
+    return recover_indexed_acceptance_without_redelivery().await;
 }
 
 async fn recover_indexed_acceptance_without_redelivery() -> Result<()> {
@@ -1777,50 +1653,16 @@ async fn accepted_steering_reopens_in_its_exchange_without_replay() -> Result<()
     exchange.session_id = session.id.clone();
     exchange.agent_id = session.primary_agent_id;
     let mut store = SqliteStore::open(&controller.data_root)?;
-    let indexed = store.uses_event_history();
-    let (input, submission, indexed_scope) = if indexed {
+
+    let (input, submission, indexed_scope) = {
         let (input, submission, scope) =
             prepare_indexed_accepted_steer(&controller, &mut store, &mut exchange).await?;
         (input, submission, Some(scope))
-    } else {
-        let scope = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root(&session.id),
-            exchange.id.clone(),
-        );
-        exchange.finish(crate::exchange::ExchangeOutcome::Complete, 100)?;
-        store.save_exchange(&exchange)?;
-        let (input, submission) = registered_receipt_on_route(
-            &controller,
-            "accepted-steer",
-            crate::input::InputPurpose::User,
-            InputRoute::Steering,
-        )
-        .await?;
-        submission.bind_steering_scope(submission.record()?.attempt_id, scope)?;
-        (input.id, submission, None)
     };
     submission.sending(None)?;
     submission.accepted(None)?;
     let receipt = submission.receipt_id().clone();
-    if !indexed {
-        controller
-            .exchange_owner
-            .observe_input_receipt(
-                crate::exchange::InputReceiptFact::Settled {
-                    submission: receipt.clone(),
-                    result: crate::exchange::InputExecutionResult::Completed,
-                    activity: crate::exchange::InputDispatchActivity::Active,
-                },
-                None,
-            )
-            .await?;
-        assert_eq!(
-            controller.coordinator.submissions.snapshot()?.messages[0].delivery(),
-            InputDelivery::Accepted,
-            "settlement dropped the only copy before the transcript append"
-        );
-        controller.finish_exchange_owner().await?;
-    } else {
+    {
         // Lose the old owner before it can observe the receipt or collect the seeded turn.
         controller.input_stopping.store(true, Ordering::Release);
         controller.coordinator.submissions.changed.notify_one();
@@ -2279,9 +2121,9 @@ async fn controller_reopens_acknowledged_queue_suspended() -> Result<()> {
     let controller = SessionController::new(HarnessBroker::initialize(reopened)?).await?;
     let restored = controller.coordinator.submissions.snapshot()?;
     assert!(restored.suspended);
-    let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
+
     let mut expected_messages = before.messages;
-    if indexed {
+    {
         assert_eq!(expected_messages.len(), restored.messages.len());
         for (expected, restored) in expected_messages.iter_mut().zip(&restored.messages) {
             assert_ne!(expected.revision, restored.revision);
@@ -2303,7 +2145,7 @@ async fn controller_reopens_acknowledged_queue_suspended() -> Result<()> {
             .submissions
             .operation("submit-first")?
             .is_some(),
-        !indexed,
+        !true,
     );
     assert!(
         controller
@@ -2549,9 +2391,6 @@ async fn failed_stop_keeps_the_parked_exchange_check_delivery() -> Result<()> {
         CancelExchangeRequest, Command, CommandId, CommandRequest, InputControl,
     };
 
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let root = tempfile::tempdir()?;
     let controller = receipt_test_controller(root.path()).await?;
     let session = controller.observer.snapshot()?.session;
@@ -2700,15 +2539,6 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         &original.turn[0].provider().scope,
         completed_check_fixture(session, check)?,
     )?;
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        let receipt = std::fs::read(
-            checks_root
-                .join("owner-receipts")
-                .join(format!("{check}.json")),
-        )?;
-        let broker = controller.broker.lock().await;
-        crate::checks::owner::test_support::retain_admission(&broker.checks(), &receipt)?;
-    }
 
     let answer = hold().await?;
     let successor = hold().await?;
@@ -2861,20 +2691,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         scope,
         completed_check_fixture(&fixture.session, check)?,
     )?;
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        let receipt = std::fs::read(
-            checks_root
-                .join("owner-receipts")
-                .join(format!("{check}.json")),
-        )?;
-        let broker = controller.broker.lock().await;
-        crate::checks::owner::test_support::retain_admission(&broker.checks(), &receipt)?;
-        let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-        assert_eq!(
-            broker.checks().pending_exchange_checks(&store, &original)?,
-            [check]
-        );
-    }
 
     // Keep collection and input delivery separate while the first native turn settles.
     fixture
@@ -3094,9 +2910,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let (_, answer) = checked.response().context("missing final reply")?;
     assert_eq!(answer.text(), final_reply);
     assert_eq!(next.prompt, "Start the next exchange");
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return fixture.finish().await;
-    }
     let page = history
         .indexed_transcript_page(&fixture.session, None, 8, &WidthProfile::default())?
         .context("indexed transcript")?;
@@ -3153,9 +2966,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
 #[tokio::test]
 async fn echoed_check_steering_preserves_next_prompt_admission() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
-    if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
     let fixture = DelegatingSession::start("echoed-check-steering").await?;
     let hold = fixture
         .control(MockResponseCommand::Hold {
@@ -3206,102 +3016,6 @@ async fn echoed_check_steering_preserves_next_prompt_admission() -> Result<()> {
     fixture.finish().await
 }
 
-/// Check steering into an older reopened owner on the legacy backend.
-#[tokio::test]
-async fn check_results_steer_resumed_exchange_below_newer_history() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
-        return Ok(());
-    }
-    let fixture = DelegatingSession::start("resumed-check-owner").await?;
-    fixture.submit("original", "Set up the checks")?;
-    let owner = fixture.settled_exchanges(1).await?[0].id.clone();
-    fixture.submit("question", "Which command ran?")?;
-    fixture.settled_exchanges(2).await?;
-    let hold = fixture
-        .control(MockResponseCommand::Hold {
-            mode: None,
-            any_session: false,
-        })
-        .await?;
-    let barrier = hold["id"].as_str().context("mock hold")?.to_owned();
-    let inbox = &fixture.controller.observer.check_inbox;
-    submit_check_result(&fixture.controller, &owner, "first")?;
-    fixture
-        .controller
-        .exchange_owner
-        .input_ready(fixture.sink.clone())
-        .await?;
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: barrier.clone(),
-        })
-        .await?;
-    submit_check_result(&fixture.controller, &owner, "second")?;
-    fixture
-        .controller
-        .exchange_owner
-        .input_ready(fixture.sink.clone())
-        .await?;
-    let steered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let changed = inbox.changed.notified();
-            if inbox.snapshot()?.messages.iter().all(|message| {
-                message.id != "check-result:second"
-                    || message.delivery() == crate::input::InputDelivery::Accepted
-            }) {
-                return Ok::<_, anyhow::Error>(());
-            }
-            changed.await;
-        }
-    })
-    .await;
-    steered.context("second result never reached the resumed turn")??;
-    let controller = &fixture.controller;
-    let control = controller
-        .coordinator
-        .control
-        .clone()
-        .acquire_owned()
-        .await?;
-    let followup = "Why did that command wait?";
-    let input = queued_offer_input(controller, "followup", followup, None)?;
-    let offered = controller
-        .exchange_owner
-        .offer_steering(
-            crate::exchange::SteeringDeliveryOffer {
-                direct: None,
-                input,
-                control,
-                order: Arc::new(tokio::sync::Semaphore::new(1))
-                    .acquire_owned()
-                    .await?,
-            },
-            fixture.sink.clone(),
-        )
-        .await?;
-    fixture
-        .control(MockResponseCommand::Release { id: barrier })
-        .await?;
-    assert!(
-        !offered,
-        "user prompt was steered into the older check exchange"
-    );
-    let exchanges = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        fixture.settled_exchanges(3),
-    )
-    .await
-    .context("queued follow-up did not start a new exchange")??;
-    assert_eq!(exchanges.len(), 3);
-    assert_eq!(exchanges[2].prompt, followup);
-    assert_eq!(exchanges[0].id, owner);
-    assert_eq!(exchanges[0].turn.len(), 2);
-    assert_eq!(exchanges[1].turn.len(), 1);
-    assert_eq!(exchanges[2].turn.len(), 1);
-    fixture.finish().await
-}
-
 /// A result addressed to a closed exchange cannot reach another exchange's provider turn.
 #[tokio::test]
 async fn check_result_waits_for_its_own_exchange() -> Result<()> {
@@ -3332,7 +3046,7 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
         .await?;
     submit_check_result(controller, &origin, "deferred")?;
     let inbox = &controller.observer.check_inbox;
-    if crate::storage::database::EVENT_HISTORY_ACTIVE {
+    {
         drop(control);
         fixture
             .control(MockResponseCommand::Release { id: barrier })
@@ -3350,50 +3064,6 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
         assert_eq!(exchanges[1].turn.len(), 1);
         return fixture.finish().await;
     }
-    let message = inbox.snapshot()?.messages.remove(0);
-    let offered = controller
-        .exchange_owner
-        .offer_steering(
-            crate::exchange::SteeringDeliveryOffer {
-                direct: None,
-                input: InputRevision {
-                    id: InputId::new(message.id)?,
-                    revision: message.revision,
-                },
-                control,
-                order: Arc::new(tokio::sync::Semaphore::new(1))
-                    .acquire_owned()
-                    .await?,
-            },
-            fixture.sink.clone(),
-        )
-        .await?;
-    assert!(!offered, "another exchange accepted the result");
-    assert_eq!(
-        inbox.snapshot()?.messages[0].delivery(),
-        crate::input::InputDelivery::Queued
-    );
-    fixture
-        .control(MockResponseCommand::Release { id: barrier })
-        .await?;
-    loop {
-        let changed = inbox.changed.notified();
-        if inbox.snapshot()?.messages.is_empty() {
-            break;
-        }
-        changed.await;
-    }
-    let exchanges = fixture.settled_exchanges(2).await?;
-    assert_eq!(
-        exchanges
-            .iter()
-            .find(|exchange| exchange.id == origin)
-            .context("check owner")?
-            .turn
-            .len(),
-        2
-    );
-    fixture.finish().await
 }
 
 /// A prompt submitted while the parent continues after its children steers that continuation.

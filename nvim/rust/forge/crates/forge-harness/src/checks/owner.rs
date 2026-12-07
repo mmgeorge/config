@@ -332,19 +332,7 @@ impl CheckSupervisor {
         store: &crate::storage::SqliteStore,
         exchange: &crate::exchange::Exchange,
     ) -> anyhow::Result<Vec<String>> {
-        if store.uses_event_history() {
-            return store.pending_event_check_results(&exchange.session_id, &exchange.id);
-        }
-        self.read_result_sources(|source| {
-            source
-                .runs_by_exchange
-                .get(&exchange.id)
-                .into_iter()
-                .flatten()
-                .filter(|run| !exchange.has_complete_check_result(run))
-                .cloned()
-                .collect()
-        })
+        return store.pending_event_check_results(&exchange.session_id, &exchange.id);
     }
 
     fn read_result_sources<T>(
@@ -379,9 +367,7 @@ impl CheckSupervisor {
 
     /// List admitted runs whose result authority Stop retired, ordered by run ID.
     pub(super) fn retired_runs(&self) -> anyhow::Result<Vec<String>> {
-        if crate::storage::database::EVENT_HISTORY_ACTIVE
-            && crate::storage::state::database(&self.data_root).exists()
-        {
+        if crate::storage::state::database(&self.data_root).exists() {
             return crate::storage::HistoryReader::current(&self.data_root)?
                 .retired_event_check_results(&self.session_id);
         }
@@ -520,11 +506,9 @@ impl CheckOwnerRuns {
 
     /// Retire the result authority of every tool check admitted before an explicit Stop.
     pub(crate) fn retire_results(&self) -> anyhow::Result<()> {
-        let no_results = if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        let no_results = {
             self.runner
                 .read_result_sources(|sources| sources.runs_by_exchange.is_empty())?
-        } else {
-            !self.runner.root.join("owner-receipts").try_exists()?
         };
         if no_results {
             return Ok(());
@@ -965,7 +949,7 @@ mod tests {
             std::fs::remove_file(unreadable)?;
         }
         assert!(owner.runner.retired_runs()?.is_empty());
-        if store.uses_event_history() {
+        {
             let mut writer = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
             for exchange in ["exchange", "other"] {
                 let mut exchange = store.load_exchange(exchange)?.context("check owner")?;
@@ -973,9 +957,6 @@ mod tests {
                 exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, 5)?;
                 writer.save_event_stopped_exchange(&exchange)?;
             }
-        } else {
-            owner.retire_results()?;
-            assert!(owner.result_sources()?.is_empty());
         }
         // The Stop retired the run, so the check tools can tell the model not to wait for it.
         assert_eq!(owner.runner.retired_runs()?, ["other-run", "run"]);
@@ -988,12 +969,6 @@ mod tests {
         receipt: &CheckToolReceipt,
     ) -> anyhow::Result<()> {
         let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
-        if !store.uses_event_history() {
-            return write_receipt(
-                &owner.receipt_path(&receipt.scope, &receipt.call_id)?,
-                receipt,
-            );
-        }
         let session = &owner.runner.session_id;
         let exchange_id = receipt.scope.exchange_id.as_str();
         let mut exchange = crate::storage::test::running_exchange(exchange_id);

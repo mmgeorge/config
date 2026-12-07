@@ -45,37 +45,15 @@ impl SqliteStore {
         link: Link,
         now_ms: i64,
     ) -> Result<()> {
-        if self.uses_event_history() {
-            let transaction =
-                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-            question::link_status_question(&transaction, session, &link, now_ms)?;
-            transaction.commit()?;
-            return Ok(());
-        }
-        link.validate()?;
-        self.connection.execute(
-            "INSERT INTO status_question(session_id,workspace,base,input_id,payload)
-             VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-            params![
-                session,
-                link.scope.workspace,
-                link.scope.base,
-                link.input_id,
-                serde_json::to_string(&link)?
-            ],
-        )?;
-        Ok(())
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        question::link_status_question(&transaction, session, &link, now_ms)?;
+        transaction.commit()?;
+        return Ok(());
     }
 
     /// List links scoped to one session, worktree and base, in submission order.
     pub(crate) fn status_question_list(&self, session: &str, scope: Scope) -> Result<Vec<Link>> {
-        if self.uses_event_history() {
-            return question::status_links(&self.connection, session, &scope);
-        }
-        self.list_payload(
-            "SELECT payload FROM status_question WHERE session_id=?1 AND workspace=?2 AND base=?3
-             ORDER BY rowid",
-            params![session, scope.workspace, scope.base],
-        )
+        return question::status_links(&self.connection, session, &scope);
     }
 }

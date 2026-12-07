@@ -30,8 +30,10 @@ impl SqliteStore {
         &mut self,
         candidates: impl IntoIterator<Item = (String, Cleanup)>,
     ) -> Result<()> {
-        let version_root =
-            crate::storage::state::version_directory(&self.data_root, self.connection.version());
+        let version_root = crate::storage::state::version_directory(
+            &self.data_root,
+            crate::storage::state::VERSION,
+        );
         let state_root = version_root
             .parent()
             .context("history version has no state directory")?;

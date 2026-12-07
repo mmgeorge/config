@@ -4,17 +4,17 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 
-/// Select the format with event-backed history and version-scoped ownership.
-pub(in crate::storage) const HISTORY_SCHEMA: crate::storage::database::HistorySchema =
-    crate::storage::database::HistorySchema {
-        version: 107,
-        initialize: |connection| {
-            initialize(connection, 107)?;
-            connection.pragma_update(None, "journal_mode", "WAL")?;
-            Ok(())
-        },
-        validate: |connection| validate(connection, 107),
-    };
+/// Initialize the current history schema and enable WAL for writers.
+pub(in crate::storage) fn initialize_current(connection: &mut Connection) -> Result<()> {
+    initialize(connection, crate::storage::state::VERSION)?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(())
+}
+
+/// Verify that a reader opened the current history schema.
+pub(in crate::storage) fn validate_current(connection: &Connection) -> Result<()> {
+    validate(connection, crate::storage::state::VERSION)
+}
 
 const SCHEMA: &str = r#"
     CREATE TABLE session (

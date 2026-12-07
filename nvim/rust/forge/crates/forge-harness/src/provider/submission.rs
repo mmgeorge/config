@@ -2636,7 +2636,7 @@ mod tests {
         let earlier = request("earlier instruction\nwith exact whitespace\n");
         let later = request("new instruction replaces earlier scope");
         let owner = earlier.owner()?;
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        {
             let mut history = SqliteStore::open(directory.path())?;
             history.save_session(&test::session(
                 &earlier.harness_session_id,
@@ -2836,7 +2836,7 @@ mod tests {
         )?;
         let first = request("first");
         let owner = first.owner()?;
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
+        {
             let mut history = SqliteStore::open(directory.path())?;
             history.save_session(&test::session(&first.harness_session_id, &first.workspace))?;
             for text in ["first", "second", "third", "fourth"] {

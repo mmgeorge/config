@@ -689,12 +689,6 @@ impl ExchangeDriver {
         // interrupt does not reach their sessions.
         let mut interrupt = !child_work;
         let result = (|| -> anyhow::Result<_> {
-            let native_children = broker.live_native_child_parents();
-            let native_child_work = native_children
-                .as_ref()
-                .is_ok_and(|children| !children.is_empty());
-            provider_work |= native_child_work;
-            interrupt &= !native_child_work;
             let mut observed = Vec::new();
             let task = services.tasks.current();
             if let Some(pause) = pause {
@@ -724,14 +718,11 @@ impl ExchangeDriver {
                 // interrupt and termination goes into `route`, the send's progress into
                 // `stage`, and every blocker of an interrupt into `kind`.
                 let foreground = state.foreground.as_ref();
-                let blockers = [
-                    (child_work, "child_work"),
-                    (native_child_work, "native_child_work"),
-                ]
-                .into_iter()
-                .filter_map(|(blocks, name)| blocks.then_some(name))
-                .collect::<Vec<_>>()
-                .join(",");
+                let blockers = [(child_work, "child_work")]
+                    .into_iter()
+                    .filter_map(|(blocks, name)| blocks.then_some(name))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 trace.record(
                     session_id,
                     "exchange.stop.path",
@@ -756,14 +747,9 @@ impl ExchangeDriver {
                         broker.owner_stop_children()?;
                     }
                 }
-                if !crate::storage::database::EVENT_HISTORY_ACTIVE {
-                    state.check_runs.retire_results()?;
-                    services.check_inbox.retire_stopped_check_inputs(None)?;
-                }
                 checks?;
             }
             let task = task?;
-            let native_children = native_children?;
             let mut input = Vec::new();
             if restore
                 && !active
@@ -894,7 +880,6 @@ impl ExchangeDriver {
                 broker.owner_commit_stop(
                     restored_input.as_deref(),
                     unrecorded_provider_work,
-                    native_children,
                     true,
                 )?
             } else {
@@ -903,9 +888,8 @@ impl ExchangeDriver {
                     Vec::new(),
                 )
             };
-            if crate::storage::database::EVENT_HISTORY_ACTIVE
-                && let CancellationOutcome::Cancelled { exchange }
-                | CancellationOutcome::Retracted { exchange } = &outcome
+            if let CancellationOutcome::Cancelled { exchange }
+            | CancellationOutcome::Retracted { exchange } = &outcome
             {
                 let cleanup = (|| -> anyhow::Result<()> {
                     let runs = services

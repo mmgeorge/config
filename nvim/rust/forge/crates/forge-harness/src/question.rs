@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 /// Disposable question-record format validated before session owners start.
@@ -614,36 +614,13 @@ impl QuestionController {
         selection: &crate::exchange::command::ExchangeContinuationSelection,
     ) -> Result<bool> {
         let connection = self.writer.connection()?;
-        if crate::storage::event_questions::enabled(&connection)? {
+        {
             return crate::storage::event_questions::continuation_current(
                 &connection,
                 &self.session_id,
                 selection,
             );
         }
-        let latest: Option<String> = connection.query_row("SELECT id FROM exchange_record WHERE session_id=?1 AND agent_id=?2 ORDER BY ordinal DESC LIMIT 1", params![self.session_id,crate::session::HarnessSession::primary_agent_id(&self.session_id)], |row| row.get(0)).optional()?;
-        if latest.as_deref() != Some(selection.id().as_str()) {
-            return Ok(false);
-        }
-        let payload: Option<String> = connection
-            .query_row(
-                "SELECT payload FROM exchange_record WHERE session_id=?1 AND id=?2",
-                params![self.session_id, selection.id().as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(false);
-        };
-        let exchange = crate::storage::decode_exchange_history(&connection, &payload)?;
-        let task: Option<String> = connection.query_row(
-            "SELECT json_extract(payload,'$.session.active_task') FROM session_record WHERE id=?1",
-            [&self.session_id],
-            |row| row.get(0),
-        )?;
-        let task: Option<crate::task::Task> =
-            task.map(|task| serde_json::from_str(&task)).transpose()?;
-        Ok(selection.validate(&exchange, task.as_ref()).is_ok())
     }
 
     /// Revoke cancelled chat continuations while keeping optional questions answerable.
@@ -881,10 +858,8 @@ impl QuestionController {
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(task) = task {
-            let query = if crate::storage::event_questions::enabled(&transaction)? {
+            let query = {
                 "SELECT json_extract(task,'$.id'), json_extract(task,'$.revision') FROM session WHERE id=?1 AND task IS NOT NULL"
-            } else {
-                "SELECT json_extract(payload,'$.session.active_task.id'), json_extract(payload,'$.session.active_task.revision') FROM session_record WHERE id=?1 AND json_type(payload,'$.session.active_task')='object'"
             };
             let current: Option<(String, String)> = transaction
                 .query_row(query, [&self.session_id], |row| {
@@ -2027,11 +2002,7 @@ fn task_attribution_is_current(
     let Some(task) = task else {
         return Ok(true);
     };
-    let sql = if crate::storage::event_questions::enabled(connection)? {
-        "SELECT json_extract(task,'$.id') FROM session WHERE id=?1 AND deleted=0"
-    } else {
-        "SELECT json_extract(payload,'$.session.active_task.id') FROM session_record WHERE id=?1"
-    };
+    let sql = { "SELECT json_extract(task,'$.id') FROM session WHERE id=?1 AND deleted=0" };
     let current: Option<Option<String>> = connection
         .query_row(sql, [session], |row| row.get(0))
         .optional()?;
@@ -2466,7 +2437,7 @@ mod tests {
 
     fn question_fixture(exchange_ids: &[&str]) -> Result<tempfile::TempDir> {
         let (root, mut store, _tasks) = crate::task::SessionTaskController::test_goal();
-        if store.uses_event_history() {
+        {
             for id in exchange_ids {
                 let mut exchange = crate::storage::test::running_exchange(id);
                 exchange.ordinal = store.next_exchange_ordinal(&exchange.session_id)?;
@@ -2783,15 +2754,9 @@ mod tests {
             ],
         )?;
         let connection = crate::storage::test::raw_connection(root.path())?;
-        let corrupt_other_exchange = if crate::storage::event_questions::enabled(&connection)? {
+        let corrupt_other_exchange = {
             "UPDATE session_event SET details='{}'
              WHERE session_id=?1 AND exchange_id='unrelated' AND kind='question_opened'"
-        } else {
-            "UPDATE session_question_revision SET payload='invalid'
-             WHERE session_id=?1 AND question_id IN (
-                 SELECT question_id FROM session_question_record
-                 WHERE session_id=?1 AND exchange_id='unrelated'
-             )"
         };
         assert_eq!(connection.execute(corrupt_other_exchange, ["session"])?, 1);
         let rows = controller.exchange_questions("live")?;
@@ -2856,13 +2821,9 @@ mod tests {
         assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
         assert!(controller.outbox()?.is_empty());
         let connection = crate::storage::test::raw_connection(root.path())?;
-        let refuse_receipt = if crate::storage::event_questions::enabled(&connection)? {
+        let refuse_receipt = {
             "CREATE TRIGGER fail_question_receipt BEFORE INSERT ON session_event
              WHEN NEW.kind='question_operation' AND NEW.item_id='failed-receipt'
-             BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;"
-        } else {
-            "CREATE TRIGGER fail_question_receipt BEFORE INSERT ON session_question_operation
-             WHEN NEW.operation_id='failed-receipt'
              BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;"
         };
         connection.execute_batch(refuse_receipt)?;

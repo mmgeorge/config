@@ -15,7 +15,7 @@ use super::*;
 #[test]
 fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
     store.lock_session("session", "owner")?;
     let mut exchange = crate::storage::test::running_exchange("exchange");

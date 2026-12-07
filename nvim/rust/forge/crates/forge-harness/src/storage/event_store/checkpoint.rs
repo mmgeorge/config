@@ -76,9 +76,8 @@ impl IndexedCheckpointDiff {
         &self,
         root: &std::path::Path,
     ) -> Result<(CheckpointRecord, CheckpointRecord, ObjectStore)> {
-        let schema = super::HISTORY_SCHEMA;
-        let history = crate::storage::database::HistoryConnection::read_only_schema(root, schema)?;
-        let objects = ObjectStore::open_version(root, schema.version)?;
+        let history = crate::storage::database::HistoryConnection::read_only(root)?;
+        let objects = ObjectStore::open(root)?;
         let snapshot = history.unchecked_transaction()?;
         let owner = ExchangeOwner {
             session_id: &self.session_id,
@@ -489,7 +488,7 @@ mod tests {
         use crate::timeline::TimelineOwner;
 
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         let session = session("session", "/workspace");
         store.save_session(&session)?;
         store.lock_session(&session.id, "owner")?;
@@ -604,7 +603,7 @@ mod tests {
         let successor = successor.context("first close successor")?;
 
         drop(store);
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         store.lock_session(&session.id, "replacement-owner")?;
         assert!(store.save_foreground_task_close(&first, None)?.is_none());
         let (count, retained) = charged(&store)?;
@@ -646,7 +645,7 @@ mod tests {
         };
 
         let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(directory.path())?;
+        let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&session("session", "/workspace"))?;
         let mut exchange = running_exchange("review");
         store.save_event_exchange_opening(&exchange)?;
@@ -793,7 +792,7 @@ mod tests {
     fn ordinary_checkpoint_writes_reuse_the_manifest_and_commit_the_close_atomically() -> Result<()>
     {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open_event_history(root.path())?;
+        let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("prior", "/workspace"))?;
         store.save_session(&session("session", "/workspace"))?;
         let mut checkpoint = CheckpointRecord {

@@ -136,14 +136,13 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
 
 #[test]
 fn ordinary_settings_and_configuration_apis_use_event_session_state() -> Result<()> {
-    use super::super::schema::HISTORY_SCHEMA;
     use crate::{
         session::SessionStore,
         storage::{SqliteStore, database::HistoryConnection},
     };
 
     let root = tempfile::tempdir()?;
-    let mut history = SqliteStore::open_event_history(root.path())?;
+    let mut history = SqliteStore::open(root.path())?;
     let session = fixture_session(
         "settings-session",
         root.path().to_str().context("workspace path")?,
@@ -152,7 +151,6 @@ fn ordinary_settings_and_configuration_apis_use_event_session_state() -> Result<
     let mut session = history.acquire_session_lease(&session.id, "editor")?;
     let mut settings = SettingsStore::with_layer_view(HistoryConnection::open_attaching(
         root.path(),
-        HISTORY_SCHEMA,
         preferences::attach_writable,
     )?)?;
     let get =
@@ -206,10 +204,7 @@ fn ordinary_settings_and_configuration_apis_use_event_session_state() -> Result<
         session.model
     );
 
-    let reader = SettingsStore::with_layer_view(HistoryConnection::read_only_schema(
-        root.path(),
-        HISTORY_SCHEMA,
-    )?)?;
+    let reader = SettingsStore::with_layer_view(HistoryConnection::read_only(root.path())?)?;
     let current = get(&reader)?;
     assert_eq!(current.revision, revision + 1);
     assert_eq!(current.desired.lsp_tools, Some(false));

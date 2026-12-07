@@ -79,7 +79,7 @@ impl StateLease {
         let started = Instant::now();
         let _admission = super::bootstrap_lock(root, "state")?;
         let lease = version_lock(root, version)?;
-        if version == super::event_store::HISTORY_SCHEMA.version {
+        if version == VERSION {
             // Clear holds admission during its exclusive lease. An exclusive owner that
             // overlaps this admission is maintenance, which yields to the held gate.
             wait_for_lock(&lease, File::try_lock_shared, started)
@@ -327,9 +327,7 @@ fn clear_version_lock(root: &Path, version: u32) -> Result<File> {
     let Err(error) = lease.try_lock() else {
         return Ok(lease);
     };
-    if version == super::event_store::HISTORY_SCHEMA.version
-        && matches!(error, std::fs::TryLockError::WouldBlock)
-    {
+    if version == VERSION && matches!(error, std::fs::TryLockError::WouldBlock) {
         // Under admission, a shared probe distinguishes maintenance from live owners.
         match lease.try_lock_shared() {
             Err(std::fs::TryLockError::WouldBlock) => {

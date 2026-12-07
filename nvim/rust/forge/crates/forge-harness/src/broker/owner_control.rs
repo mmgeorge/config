@@ -368,17 +368,15 @@ impl HarnessBroker {
                     crate::exchange::ExchangeOutcome::Cancelled,
                     self.clock.now_ms(),
                 )?;
-                if self.store.uses_event_history() {
+                {
                     self.store.save_event_exchange_close(&exchange)?;
-                } else {
-                    self.store.save_exchange(&exchange)?;
                 }
                 self.save_session()?;
                 events.push(self.event(
                     "exchange_complete",
                     json!({"id":exchange.id,"state":exchange.state()}),
                 )?);
-                if self.store.uses_event_history() {
+                {
                     self.publish_indexed_settlement(exchange, &mut events)?;
                 }
                 Ok((None, events))
@@ -386,11 +384,8 @@ impl HarnessBroker {
             ExchangeState::Running => {
                 let outcome = crate::exchange::ExchangeOutcome::Cancelled;
                 let now = self.clock.now_ms();
-                if self.store.uses_event_history() {
+                {
                     self.persist_finalization_entry(&mut exchange, outcome, now)?;
-                } else {
-                    exchange.begin_finalization(outcome, now)?;
-                    self.store.save_exchange(&exchange)?;
                 }
                 Ok((self.begin_prior_finalization()?, events))
             }
@@ -478,7 +473,6 @@ impl HarnessBroker {
         &mut self,
         restored_input: Option<&str>,
         unrecorded_provider_work: bool,
-        child_parents: std::collections::HashSet<String>,
         observe_pending: bool,
     ) -> Result<(CancellationOutcome, Vec<SessionEvent>)> {
         let mut events = if observe_pending {
@@ -486,12 +480,9 @@ impl HarnessBroker {
         } else {
             Vec::new()
         };
-        for parent in child_parents {
-            self.cancel_observed_children_of(&parent);
-        }
+
         let outcome = if let Some(mut exchange) = self.owner_current_exchange()? {
             self.interrupt_chat_questions(&exchange.id)?;
-            self.cancel_observed_children_of(&exchange.id);
             let outcome = if restored_input.is_some()
                 && exchange.input_message_id.as_deref() == restored_input
             {
@@ -513,17 +504,15 @@ impl HarnessBroker {
                     crate::exchange::ExchangeOutcome::Cancelled,
                     self.clock.now_ms(),
                 )?;
-                if self.store.uses_event_history() {
+                {
                     self.store.save_event_stopped_exchange(&exchange)?;
-                } else {
-                    self.store.save_exchange(&exchange)?;
                 }
                 events.push(self.event(
                     "exchange_complete",
                     json!({"id":exchange.id,"state":exchange.state()}),
                 )?);
                 let exchange_id = exchange.id.clone();
-                if self.store.uses_event_history() {
+                {
                     self.publish_indexed_settlement(exchange, &mut events)?;
                 }
                 CancellationOutcome::Cancelled {
@@ -587,10 +576,8 @@ impl HarnessBroker {
             exchange.cancellation_requested = true;
             let now_ms = self.clock.now_ms();
             exchange.pause(now_ms);
-            if self.store.uses_event_history() {
+            {
                 self.store.save_paused_exchange_clock(&exchange, now_ms)?;
-            } else {
-                self.store.save_exchange(&exchange)?;
             }
         }
         Ok(())
@@ -814,10 +801,7 @@ impl HarnessBroker {
                 json!({"id":exchange.id,"state":exchange.state()}),
             )?);
         }
-        if self.store.uses_event_history()
-            && disposition == super::ParkedDisposition::Closed
-            && exchange.is_finished()
-        {
+        if disposition == super::ParkedDisposition::Closed && exchange.is_finished() {
             self.publish_indexed_settlement(exchange, &mut events)?;
         }
         let patch = self.reconcile_timeline()?;
@@ -876,9 +860,6 @@ impl HarnessBroker {
     pub(crate) fn owner_task_outcome_notice(
         &self,
     ) -> Result<Option<crate::timeline::TimelineOwner>> {
-        if !self.store.uses_event_history() {
-            return Ok(None);
-        }
         Ok(self
             .owner_current_exchange()?
             .as_ref()

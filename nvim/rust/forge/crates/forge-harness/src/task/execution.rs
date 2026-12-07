@@ -56,7 +56,7 @@ impl SessionTaskController {
             title,
             terminal_request,
         } = settlement;
-        let indexed = store.uses_event_history();
+
         self.settle_with_effects(store, permit, now_ms, true, |task| {
             let (phase_completion, revised_manual, amendment_source, implementation_report) =
                 match kind {
@@ -64,7 +64,7 @@ impl SessionTaskController {
                         true,
                         None,
                         None,
-                        report.filter(|_| indexed).map(|node| {
+                        report.filter(|_| true).map(|node| {
                             crate::storage::ImplementationReportHistory {
                                 exchange_id: &exchange.id,
                                 turn_id,
@@ -110,7 +110,7 @@ impl SessionTaskController {
                     Some(anchor.clone()),
                     now_ms,
                 )?;
-                if indexed {
+                {
                     lifecycle.push(PlanLifecycleRecord {
                         title: plan.title.clone(),
                         anchor: Some(anchor),
@@ -153,7 +153,7 @@ impl SessionTaskController {
                 // its successor using workspace evidence from every turn in the exchange.
                 super::close::retain_progress(task, &exchange.id, false, None);
             }
-            let plan_amendment = if indexed && let Some((turn_id, artifact)) = amendment_source {
+            let plan_amendment = if let Some((turn_id, artifact)) = amendment_source {
                 Some(crate::storage::PlanAmendmentHistory {
                     turn_id,
                     artifact,

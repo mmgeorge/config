@@ -336,11 +336,7 @@ impl std::error::Error for ForegroundFailureContext {}
 
 impl HarnessBroker {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
-        if self.store.uses_event_history() {
-            self.store.save_event_foreground_failure(exchange, now_ms)
-        } else {
-            self.store.commit_exchange_history(exchange)
-        }
+        self.store.save_event_foreground_failure(exchange, now_ms)
     }
 
     fn persist_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
@@ -388,9 +384,7 @@ impl HarnessBroker {
         } else {
             error
         };
-        if error.is::<TurnCancelled>() {
-            self.cancel_observed_children_of(&transaction.state.interaction.id);
-        }
+        if error.is::<TurnCancelled>() {}
         if error.is::<TurnCancelled>() && transaction.collection.is_none() {
             transaction.collection = Some(ForegroundCollection::Cancel(
                 crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
@@ -995,7 +989,7 @@ impl HarnessBroker {
             .take()
             .expect("staged failure owner")
             .exchange;
-        let patch = if self.store.uses_event_history() && exchange.is_finished() {
+        let patch = if exchange.is_finished() {
             match self
                 .store
                 .has_exchange_summary(&self.session.id, &exchange.id)
@@ -1492,18 +1486,9 @@ impl HarnessBroker {
             // presentation. Publish the settled exchange through the same ordered
             // failure delivery before releasing its foreground owner.
             if failure.original.downcast_ref::<TurnRetracted>().is_none() {
-                // The failed turn reports nothing more for the native children it delegated to.
-                if let Err(error) =
-                    self.retire_observed_children_of(&transaction.state.interaction.id)
-                {
-                    failure
-                        .secondary
-                        .push(format!("retire failed exchange native agents: {error:#}"));
-                }
                 let interaction = &transaction.state.interaction;
                 let patch = (|| {
-                    if self.store.uses_event_history()
-                        && interaction.is_finished()
+                    if interaction.is_finished()
                         && self
                             .store
                             .has_exchange_summary(&self.session.id, &interaction.id)?
@@ -2238,10 +2223,8 @@ mod tests {
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         let (mut exchange, _, _, _) =
             broker.stage_interaction_for_turn("prompt", "prompt", true, 100, None)?;
-        if broker.store.uses_event_history() {
+        {
             broker.store.save_event_exchange_opening(&exchange)?;
-        } else {
-            broker.store.save_exchange(&exchange)?;
         }
         let exchange_id = exchange.id.clone();
         exchange.begin_finalization(crate::exchange::ExchangeOutcome::Failed, 100)?;

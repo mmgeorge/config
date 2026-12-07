@@ -16,7 +16,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
         .to_str()
         .context("fixture workspace is UTF-8")?;
     let root = session("root", workspace);
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::User)?;
     let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
@@ -30,7 +30,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
             .admit_agent_task(&agent, &conflict, &parent, None)
             .is_err()
     );
-    let other = SqliteStore::open_event_history(directory.path())?;
+    let other = SqliteStore::open(directory.path())?;
     let agents = other.list_agent_run(&root.id)?;
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].id, agent.id);
@@ -100,7 +100,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     drop(other);
     drop(store);
 
-    let reopened = SqliteStore::open_event_history(directory.path())?;
+    let reopened = SqliteStore::open(directory.path())?;
     let agents = reopened.list_agent_run(&root.id)?;
     assert_eq!(agents[0].inbox.len(), 2);
     let first = &agents[0].inbox[0];
@@ -126,7 +126,7 @@ fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Res
         .to_str()
         .context("fixture workspace is UTF-8")?;
     let root = session("root", workspace);
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::User)?;
     let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
@@ -135,7 +135,7 @@ fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Res
     store.admit_manual_agent_task(&agent, &task, &parent, None)?;
     store.start_agent_inbox_task(&agent, &task.id, &[])?;
 
-    let reopened = SqliteStore::open_event_history(directory.path())?;
+    let reopened = SqliteStore::open(directory.path())?;
     let read_parent = |session_id| -> Result<_> {
         let page = reopened
             .indexed_transcript_page(session_id, None, 10, &WidthProfile::default())?
@@ -431,7 +431,7 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
         .to_str()
         .context("fixture workspace is UTF-8")?;
     let root = session("root", workspace);
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     store.acquire_session_lease(&root.id, "previous")?;
     let agent = managed_agent(&root, AgentSource::Model)?;
@@ -459,7 +459,7 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
     transaction.commit()?;
     drop(store);
 
-    let mut reopened = SqliteStore::open_event_history(directory.path())?;
+    let mut reopened = SqliteStore::open(directory.path())?;
     reopened.acquire_session_lease(&root.id, "replacement")?;
     reopened.recover_event_work(&root.id, 4)?;
     reopened.recover_event_work(&root.id, 5)?;
@@ -503,7 +503,7 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
         .to_str()
         .context("fixture workspace is UTF-8")?;
     let root = session("root", workspace);
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     store.acquire_session_lease(&root.id, "previous")?;
     let agent = managed_agent(&root, AgentSource::Model)?;
@@ -549,7 +549,7 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
     store.save_event_finalization(&completing, 5)?;
     drop(store);
 
-    let mut reopened = SqliteStore::open_event_history(directory.path())?;
+    let mut reopened = SqliteStore::open(directory.path())?;
     reopened.acquire_session_lease(&root.id, "replacement")?;
     reopened.recover_event_work(&root.id, 6)?;
     let carried = reopened
@@ -618,7 +618,7 @@ fn accepted_report_authorizes_only_the_original_stopped_assignment() -> Result<(
         .to_str()
         .context("fixture workspace is UTF-8")?;
     let root = session("root", workspace);
-    let mut store = SqliteStore::open_event_history(directory.path())?;
+    let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::Model)?;
     let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);

@@ -217,17 +217,6 @@ fn transcript_rows(controller: &SessionController) -> Result<Vec<String>> {
     };
 
     let store = SqliteStore::read_only(&controller.data_root)?;
-    if !store.uses_event_history() {
-        let mut rows = Vec::new();
-        for entry in &controller.observer.snapshot()?.timeline {
-            if matches!(entry, crate::timeline::TimelineEntry::Exchange { .. }) {
-                rows.extend(crate::buffer::projection::tests::project_rows_expanded(
-                    entry,
-                )?);
-            }
-        }
-        return Ok(rows);
-    }
 
     let document = DocumentId("approval-test-document".into());
     let view = ViewId("approval-test-view".into());

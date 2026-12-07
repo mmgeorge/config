@@ -15,8 +15,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, RwLockReadGuard};
 use tokio::task::JoinSet;
 
 use crate::broker::{
-    BrokerRuntime, ForkOptions, HarnessBroker, InitializeRequest, TurnCancellation,
-    prepare_new_session, prepare_provider_fork,
+    BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation, prepare_new_session,
 };
 use crate::command::{CommandAdmission, CommandIdentity, ExecutionPermit, SessionCoordinator};
 use crate::protocol::{RuntimeMethod, validate_root_control};
@@ -262,15 +261,7 @@ impl HarnessService {
                 };
                 let history = {
                     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
-                    if store.uses_event_history() {
-                        crate::provider::text_generation::indexed_history(&store, &session_id)?
-                    } else {
-                        controller
-                            .presentation
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                            .conversation_history()?
-                    }
+                    { crate::provider::text_generation::indexed_history(&store, &session_id)? }
                 };
                 let request = controller.catalog_request.read().await.clone();
                 let text = controller
@@ -542,9 +533,7 @@ impl HarnessService {
             return Ok(json!({"path":path}));
         }
         use crate::buffer::session::PresentationRequest;
-        let indexed = if crate::storage::database::EVENT_HISTORY_ACTIVE
-            && matches!(&request, PresentationRequest::Open { .. })
-        {
+        let indexed = if matches!(&request, PresentationRequest::Open { .. }) {
             Some(crate::storage::HistoryReader::current(
                 &controller.data_root,
             )?)
@@ -3576,13 +3565,6 @@ async fn start_session_fork(
         .await
         .get(source_session_id)
         .cloned();
-    // A held execution permit means the source owns a running turn, which a native fork of its
-    // live conversation rejects and whose unfinished exchange the child must not copy.
-    let source_holds_turn = || {
-        source
-            .as_ref()
-            .is_some_and(|source| source.coordinator.execution.available_permits() == 0)
-    };
     if let Some(source) = &source {
         // Native fork rejects a thread whose children still execute, and the optimistic child
         // session would otherwise inherit their live rows with no runtime left to settle them.
@@ -3591,9 +3573,6 @@ async fn start_session_fork(
             "cannot fork while child agents are running; wait for them to finish or interrupt them"
         );
     }
-    // A turn that ends while the fork waits for the history writer may not have saved its
-    // finished exchange yet, so a source seen executing here stays executing for this fork.
-    let held_turn_before_preparation = source_holds_turn();
     let provider = match &source {
         Some(controller) => controller.provider_handle(),
         None => registry
@@ -3602,8 +3581,7 @@ async fn start_session_fork(
     };
     let descriptor = provider.descriptor();
     let data_root = std::path::Path::new(&registry.initialize.data_root);
-    let inherited = if crate::storage::database::EVENT_HISTORY_ACTIVE
-        && descriptor.capability.native_fork
+    let inherited = if descriptor.capability.native_fork
         && let Some(controller) = &source
         && let Some(exchange) = params.get("retained_exchange_id").and_then(Value::as_str)
         && !exchange.is_empty()
@@ -3645,7 +3623,7 @@ async fn start_session_fork(
     };
     let (mut preparation, mut idle_reservation, event_history) = {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
-        if store.uses_event_history() {
+        {
             let source_execution = source
                 .as_ref()
                 .map(|source| source.coordinator.execution.as_ref());
@@ -3665,21 +3643,6 @@ async fn start_session_fork(
                 (target, source_execution, checkpoint),
             )?;
             (preparation, reservation, true)
-        } else {
-            drop(store);
-            let preparation = prepare_provider_fork(
-                data_root,
-                &registry.initialize.client_id,
-                descriptor.kind.as_str(),
-                &descriptor.capability,
-                &session_id,
-                &params,
-                ForkOptions {
-                    target,
-                    source_is_executing: &|| held_turn_before_preparation || source_holds_turn(),
-                },
-            )?;
-            (preparation, None, false)
         }
     };
     if let Some((_, binding, reservation)) = inherited {

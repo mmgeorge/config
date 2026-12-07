@@ -125,43 +125,13 @@ impl HarnessBroker {
     fn settle_running_root_compactions(&mut self) -> Result<()> {
         let root_thread = crate::provider::ThreadOwner::root(&self.session.id).thread_id();
         let now_ms = self.clock.now_ms();
-        if self.store.uses_event_history() {
+        {
             return self.store.unconfirm_indexed_root_compactions(
                 &self.session.id,
                 root_thread.as_str(),
                 now_ms,
             );
         }
-        if let Some(mut exchange) = self.store.latest_exchange(&self.session.id)?
-            && exchange.compaction_started_at_ms().is_some()
-        {
-            exchange.unconfirm_compactions(Some(root_thread.as_str()), now_ms);
-            self.store.save_exchange(&exchange)?;
-        }
-        for mut record in self.store.list_session_event(&self.session.id)? {
-            let SessionEventKind::Compaction { compaction } = &mut record.detail else {
-                continue;
-            };
-            if compaction.state != crate::provider::CompactionState::Running
-                || compaction.thread_id != root_thread.as_str()
-            {
-                continue;
-            }
-            compaction.state = crate::provider::CompactionState::Unconfirmed;
-            compaction.completed_at_ms = Some(now_ms);
-            compaction.result.error.get_or_insert_with(|| {
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::ThreadCompact,
-                    forge_provider_api::ProviderFailureKind::Transport,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
-                    forge_provider_api::FailureDisposition::Uncertain,
-                )
-            });
-            self.store.save_session_event(&record)?;
-        }
-        Ok(())
     }
 
     /// Validate native compaction prerequisites before interrupting current exchange work.
@@ -212,19 +182,9 @@ impl HarnessBroker {
         ) {
             return Ok(None);
         }
-        let source = if self.store.uses_event_history() {
+        let source = {
             self.store
                 .indexed_automatic_compaction_source(&self.session.id)?
-        } else {
-            self.store.latest_exchange(&self.session.id)?.and_then(|exchange| {
-                exchange.turn.last().map(|turn| {
-                    let native_compacted = exchange.node_list.iter().any(|node| matches!(node,
-                        crate::exchange::ExchangeNode::Compaction { compaction, .. }
-                            if matches!(compaction.state, crate::provider::CompactionState::Completed | crate::provider::CompactionState::Running)
-                    ));
-                    (turn.id().to_owned(), native_compacted)
-                })
-            })
         };
         let Some((turn_id, native_compacted)) = source else {
             return Ok(None);
@@ -290,26 +250,16 @@ impl HarnessBroker {
             }),
         );
         let interrupted = match interrupted {
-            Some(id) if self.store.uses_event_history() => self
-                .store
-                .load_exchange_metadata(id.as_str())?
-                .filter(|exchange| exchange.state() == crate::exchange::ExchangeState::Running),
             Some(id) => self
                 .store
-                .load_exchange(id.as_str())?
+                .load_exchange_metadata(id.as_str())?
                 .filter(|exchange| exchange.state() == crate::exchange::ExchangeState::Running),
             None => None,
         };
         let record = match interrupted {
-            Some(exchange) if self.store.uses_event_history() => {
+            Some(exchange) => {
                 self.store
                     .open_indexed_restart_compaction(&exchange, &compaction, now)?;
-                CompactionRecord::Exchange(exchange.id.into())
-            }
-            Some(mut exchange) => {
-                exchange.collection = None;
-                exchange.observe_compaction(compaction.clone(), now);
-                self.store.save_exchange(&exchange)?;
                 CompactionRecord::Exchange(exchange.id.into())
             }
             None => {
@@ -399,14 +349,7 @@ impl HarnessBroker {
                     }
                     _ => None,
                 }),
-            CompactionRecord::Exchange(id) if self.store.uses_event_history() => {
-                self.store.load_indexed_restart_compaction(
-                    &self.session.id,
-                    id.as_str(),
-                    &state.compaction,
-                )?
-            }
-            CompactionRecord::Exchange(id) => self.store.load_exchange_compaction(
+            CompactionRecord::Exchange(id) => self.store.load_indexed_restart_compaction(
                 &self.session.id,
                 id.as_str(),
                 &state.compaction,
@@ -424,35 +367,21 @@ impl HarnessBroker {
                 self.store.save_session_event(record)
             }
             CompactionRecord::Exchange(id) => {
-                if self.store.uses_event_history() {
-                    return self
-                        .store
-                        .merge_indexed_restart_compaction(
-                            &self.session.id,
-                            id.as_str(),
-                            &state.compaction,
-                            self.clock.now_ms(),
-                        )
-                        .and_then(|retained| {
-                            anyhow::ensure!(
-                                retained,
-                                "the retained compaction attempt is missing from its exchange"
-                            );
-                            Ok(())
-                        });
-                }
-                anyhow::ensure!(
-                    self.store
-                        .update_exchange_compaction(
-                            &self.session.id,
-                            id.as_str(),
-                            &state.compaction,
-                            |retained| *retained = state.compaction.clone(),
-                        )?
-                        .is_some(),
-                    "the retained compaction attempt is missing from its exchange",
-                );
-                Ok(())
+                return self
+                    .store
+                    .merge_indexed_restart_compaction(
+                        &self.session.id,
+                        id.as_str(),
+                        &state.compaction,
+                        self.clock.now_ms(),
+                    )
+                    .and_then(|retained| {
+                        anyhow::ensure!(
+                            retained,
+                            "the retained compaction attempt is missing from its exchange"
+                        );
+                        Ok(())
+                    });
             }
         }
     }
@@ -691,7 +620,7 @@ mod tests {
         let capability = serde_json::to_value(&broker.capability)?;
         let resolved_model = broker.session.resolved_model.clone();
         let document = DocumentId("live-compaction".into());
-        if broker.store.uses_event_history() {
+        {
             broker.presentation.lock().unwrap().open_with_history(
                 &broker.store,
                 document.clone(),
@@ -713,7 +642,7 @@ mod tests {
         assert!(broker.session.native_compact);
         assert_eq!(broker.session.resolved_model, resolved_model);
         assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 100);
-        if broker.store.uses_event_history() {
+        {
             let live = broker.presentation.lock().unwrap().snapshot(&document)?;
             let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {
                 snapshot

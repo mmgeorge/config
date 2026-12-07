@@ -76,9 +76,6 @@ pub(super) async fn resume_waiting(
         return Ok(Some(gate));
     }
     let broker = child.broker.lock().await;
-    if !broker.uses_event_forks() {
-        return Ok(None);
-    }
     let ProviderForkState::WaitingForTurn {
         source_session_id,
         turn_id,

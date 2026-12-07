@@ -803,7 +803,7 @@ impl HarnessBroker {
                     answer: None,
                     created_at_ms: now_ms,
                 };
-                let effects = if self.store.uses_event_history() {
+                let effects = {
                     anyhow::ensure!(
                         scope.exchange_id.as_str() == interaction.id,
                         "plan submission belongs to another exchange"
@@ -814,11 +814,6 @@ impl HarnessBroker {
                             lifecycle: &lifecycle,
                             nodes: &nodes,
                         }),
-                        ..Default::default()
-                    }
-                } else {
-                    crate::storage::TaskEffects {
-                        lifecycle: vec![lifecycle.clone()],
                         ..Default::default()
                     }
                 };

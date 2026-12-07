@@ -261,8 +261,6 @@ impl ExchangeDriver {
             // A running turn may hold the broker for its whole duration. Reconnect then reads the
             // committed state with the last published runtime metadata instead of waiting.
             // The capture reads history and the publication outbox, so it runs on the blocking pool.
-            let execution_available = !self.commands.storage_unavailable()
-                && matches!(self.execution_state, ExecutionState::Ready);
             let capture_broker = broker.clone();
             let capture_services = services.clone();
             let (cursor, limit) = (request.cursor, request.limit);
@@ -277,8 +275,6 @@ impl ExchangeDriver {
                     &capture_services,
                     cursor,
                     limit,
-                    step,
-                    execution_available,
                 )
             })
             .await
@@ -385,15 +381,6 @@ impl ExchangeDriver {
                 session_id,
                 "exchange.check.owner_unavailable",
                 serde_json::json!({"reason":error.to_string()}),
-            );
-        }
-        if let Err(error) = services.publications.recover_interrupted_offers() {
-            let error = anyhow::Error::new(error);
-            self.startup_fail(services, "Recover publications", &error);
-            trace.record(
-                session_id,
-                "exchange.publication.recovery_failed",
-                serde_json::json!({"update_step":step,"reason":error.to_string()}),
             );
         }
         match self.commands.restore_task_delivery(services) {

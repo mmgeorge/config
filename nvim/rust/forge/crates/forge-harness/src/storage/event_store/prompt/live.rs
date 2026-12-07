@@ -13,9 +13,7 @@ use crate::provider::{
     session_execution::AcceptedInputDelivery,
     submission::{Submission, SubmissionRecord, SubmissionState, SubmissionStore},
 };
-use crate::storage::{
-    SqliteStore, database::EVENT_HISTORY_ACTIVE, objects::ObjectStore, writer::HistoryWriter,
-};
+use crate::storage::{SqliteStore, objects::ObjectStore, writer::HistoryWriter};
 
 use super::{
     PromptKey, State, Transition,
@@ -28,12 +26,6 @@ use crate::storage::event_store::{
 };
 
 impl SqliteStore {
-    /// Select canonical prompt persistence only after the event history schema has opened.
-    pub(crate) fn uses_event_prompts(connection: &Connection) -> Result<bool> {
-        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        Ok(version == super::super::schema::HISTORY_SCHEMA.version)
-    }
-
     /// Check durable acceptance using the original prompt, exchange and native receipt.
     pub(crate) fn has_event_prompt_acceptance(
         connection: &Connection,
@@ -82,9 +74,6 @@ impl SqliteStore {
         submission: Arc<Submission>,
         attempt_id: DeliveryAttemptId,
     ) -> Result<()> {
-        if !EVENT_HISTORY_ACTIVE {
-            return Ok(());
-        }
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
             HistoryWriter::for_root(&root)?.commit(move |transaction| {
@@ -780,10 +769,6 @@ impl SqliteStore {
         &self,
         before: Option<i64>,
     ) -> Result<Option<(i64, PromptDraft)>> {
-        ensure!(
-            self.uses_event_history(),
-            "indexed prompt recall is unavailable"
-        );
         self.read_snapshot(|| Ok(self.recall_event_prompts(before, 1)?.pop()))
     }
 
@@ -901,7 +886,7 @@ pub(in crate::storage::event_store) fn adoption_attachments(
     )?;
     crate::attachment::resolve_selections_in(
         root,
-        super::super::schema::HISTORY_SCHEMA.version,
+        crate::storage::state::VERSION,
         draft.attachments,
     )
 }
@@ -917,5 +902,5 @@ fn selection_metadata(objects: &ObjectStore, selected: &AttachmentSelection) -> 
 }
 
 fn event_objects(root: &Path) -> Result<ObjectStore> {
-    ObjectStore::open_version(root, super::super::schema::HISTORY_SCHEMA.version)
+    ObjectStore::open_version(root, crate::storage::state::VERSION)
 }

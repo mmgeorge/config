@@ -390,7 +390,6 @@ impl HarnessBroker {
             ForegroundSignal::CollectionStarted(disposition) => {
                 admission.begin_owner_collection(disposition)?;
                 if matches!(disposition, ForegroundCollection::Cancel(_)) {
-                    self.cancel_observed_children_of(&transaction.state.interaction.id);
                     // Saved with the pending collection below, so recovery after a host that ends
                     // mid-stop, as on an editor exit, settles the exchange cancelled.
                     transaction.state.interaction.cancellation_requested = true;
@@ -849,7 +848,7 @@ impl HarnessBroker {
                 continue;
             };
             if exchange.confirm_stopped_steering(id, receipt) {
-                if self.store.uses_event_history() {
+                {
                     let prompt = exchange
                         .input_node(id)
                         .context("confirmed steer is missing")?;
@@ -917,9 +916,7 @@ impl HarnessBroker {
         )? {
             events.push(self.event("input_changed", serde_json::to_value(update)?)?);
         }
-        if confirmed && !self.store.uses_event_history() {
-            self.store.save_exchange(&exchange)?;
-        }
+
         let rewind = if interrupted && !late_output {
             match self.prepare_stopped_opening_rewind(&exchange, &transaction.state.scope, &unread)
             {

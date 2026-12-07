@@ -463,16 +463,11 @@ mod tests {
         let unavailable = root.join("retained-object");
         std::fs::rename(&object, &unavailable)?;
         let reopened = SqliteStore::read_only(root)?;
-        let recalled = if reopened.uses_event_history() {
+        let recalled = {
             reopened
                 .recall_event_prompt(None)?
                 .context("prompt not recalled")?
                 .1
-        } else {
-            reopened
-                .list_prompt_history()?
-                .pop()
-                .context("prompt not recalled")?
         };
         assert_eq!(recalled, draft);
         let inputs = reopened.resolve_steering_attachments(recalled.attachments)?;

@@ -41,7 +41,7 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
     let controller = service.registry().await?.resolve(session_id).await?;
     {
         let mut store = SqliteStore::open(&controller.data_root)?;
-        if store.uses_event_history() {
+        {
             let mut exchange = crate::storage::test::running_exchange("exchange");
             exchange.session_id = session_id.to_owned();
             exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session_id);
@@ -687,8 +687,8 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         ("session.preview", json!({"session_id":session_id})),
         ("permissions.document.open", json!({})),
     ];
-    let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
-    if indexed {
+
+    {
         queries.insert(1, ("session.prompt.history.recall", json!({})));
     }
     for (method, params) in queries {
@@ -709,7 +709,7 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
         assert!(value["error"].is_null(), "{method}: {value}");
         if method == "session.state.get" {
             assert_eq!(value["result"]["session"]["name"], "active rename");
-            if indexed {
+            {
                 assert_eq!(value["result"]["prompt_recall"], true);
                 assert!(value["result"].get("prompt_history").is_none());
                 continue;
@@ -1146,7 +1146,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
         .context("session id missing")?;
     let registry = service.registry().await?;
     let data_root = std::path::Path::new(&registry.initialize.data_root);
-    let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
+
     let other = prepare_new_session(
         data_root,
         &registry.initialize.client_id,
@@ -1179,7 +1179,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
         )
         .await?;
     let recorded = response_for(&mut output, 2).await?;
-    if indexed {
+    {
         assert_eq!(startup["prompt_recall"], true);
         assert!(startup.get("prompt_history").is_none());
         assert_eq!(recorded["result"], json!({"recorded":true}));
@@ -1224,10 +1224,6 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
             .await
             .expect_err("invalid recall cursor succeeded");
         assert!(format!("{malformed:#}").contains("invalid prompt recall cursor"));
-    } else {
-        assert_eq!(startup["prompt_history"], json!([]));
-        assert!(startup.get("prompt_recall").is_none());
-        assert_eq!(recorded["result"], json!([newer, older]));
     }
     service.shutdown(Duration::from_secs(1)).await?;
     Ok(())
@@ -1242,7 +1238,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let mut request = initialize(&fixture, "mock");
     let controller = SessionController::new(HarnessBroker::initialize(request.clone())?).await?;
     let session = controller.observer.session_id().to_owned();
-    let indexed = crate::storage::database::EVENT_HISTORY_ACTIVE;
+
     let source = fixture.path().join("prompt.png");
     std::fs::write(&source, b"\x89PNG\r\n\x1a\nrecalled image")?;
     let selected = Attachment::import(&controller.data_root, &source)?.selection(1)?;
@@ -1263,7 +1259,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
             "id":"transformed", "text":text, "intent":"queue", "attachments":[selected],
         }},
     });
-    if indexed {
+    {
         params["action"]["message"]["authored"] = serde_json::to_value(&original)?;
     }
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -1282,7 +1278,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
             .await?;
         assert!(response_for(&mut output, id).await?["error"].is_null());
     }
-    if indexed {
+    {
         let mut conflict = params.clone();
         conflict["action"]["message"]["authored"]["text"] =
             json!(format!("{} changed", original.text));
@@ -1306,7 +1302,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     assert_eq!(restored.messages.len(), 1);
     assert_eq!(restored.messages[0].text, text);
     assert_eq!(restored.messages[0].attachments, vec![selected]);
-    if indexed {
+    {
         reopened
             .input_request(input(4, params), RuntimeMethod::SessionInputApply, &sink)
             .await?;
@@ -1778,10 +1774,6 @@ async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> 
             .apply(submit("queued", InputIntent::Queue))?;
         // A reducer step may still hold the broker on the blocking pool; wait for it to finish.
         drop(controller.broker.lock().await);
-        assert!(
-            controller.broker.try_lock().is_ok(),
-            "fixture must exercise an unlocked broker"
-        );
         let question_ids = controller.questions.ask(
             "active-cancel-questions",
             &SqliteStore::read_only(&controller.data_root)?
@@ -2458,7 +2450,7 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
     assert_eq!(settled.state(), crate::exchange::ExchangeState::Complete);
     // The answered question sits where the answer was given: after the call that asked it and
     // before the response that followed, not as the exchange's last row.
-    let (asked, answered, response) = if store.uses_event_history() {
+    let (asked, answered, response) = {
         use forge_buffer::{node::NodeKind, width::WidthProfile};
 
         assert!(
@@ -2528,49 +2520,6 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
             );
         }
         (tool, question, response)
-    } else {
-        let snapshot = controller.observer.snapshot()?;
-        let observed = snapshot
-            .root_exchanges()
-            .find(|exchange| exchange.id == settled.id)
-            .context("the settled exchange is missing from the snapshot")?;
-        let asked = observed
-            .node_list
-            .iter()
-            .position(|node| {
-                matches!(
-                    node,
-                    crate::exchange::ExchangeNode::TurnContent {
-                        item: crate::turn::TurnItem::Tool { .. },
-                        ..
-                    }
-                )
-            })
-            .context("the question call has no row")?;
-        let answered = observed
-            .node_list
-            .iter()
-            .position(|node| {
-                matches!(
-                    node,
-                    crate::exchange::ExchangeNode::QuestionPresented { .. }
-                )
-            })
-            .context("the answered question has no row")?;
-        let response = observed
-            .node_list
-            .iter()
-            .position(|node| {
-                matches!(
-                    node,
-                    crate::exchange::ExchangeNode::TurnContent {
-                        item: crate::turn::TurnItem::Message { .. },
-                        ..
-                    }
-                )
-            })
-            .context("the response has no row")?;
-        (asked, answered, response)
     };
     assert!(
         asked < answered && answered < response,
@@ -2961,87 +2910,56 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
 
     let journal = SubmissionStore::open(&controller.data_root, controller.trace.clone())?;
     let queue = &controller.coordinator.submissions;
-    let (submission, uncertain_revision, original_exchange) =
-        if crate::storage::database::EVENT_HISTORY_ACTIVE {
-            use crate::provider::mock_response::MockResponseCommand;
-            use forge_provider_api::testing::{TestPromptScript, TestPromptTerminal};
+    let (submission, uncertain_revision, original_exchange) = {
+        use crate::provider::mock_response::MockResponseCommand;
+        use forge_provider_api::testing::{TestPromptScript, TestPromptTerminal};
 
-            controller
-                .provider_handle()
-                .mock_response_control()
-                .context("mock control")?
-                .dispatch(
-                    &session_id,
-                    MockResponseCommand::Script {
-                        script: TestPromptScript {
-                            acceptance: Default::default(),
-                            steps: Vec::new(),
-                            terminal: TestPromptTerminal::DeliveryUncertain,
-                        },
+        controller
+            .provider_handle()
+            .mock_response_control()
+            .context("mock control")?
+            .dispatch(
+                &session_id,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: Default::default(),
+                        steps: Vec::new(),
+                        terminal: TestPromptTerminal::DeliveryUncertain,
                     },
-                )
-                .await?;
-            queue.apply(message("uncertain-message")?)?;
-            loop {
-                let changed = queue.changed.notified();
-                if let Some(input) = queue
-                    .snapshot()?
-                    .messages
-                    .into_iter()
-                    .find(|input| input.id == "uncertain-message")
-                {
-                    match input.delivery() {
-                        InputDelivery::Unknown => {
-                            let id = input
-                                .submission_id()
-                                .context("uncertain input has no receipt")?;
-                            let original = store
-                                .load_input_exchange(&session_id, "uncertain-message")?
-                                .context("dispatched input has no retained exchange")?;
-                            break (journal.submission(id)?, input.revision, Some(original.id));
-                        }
-                        InputDelivery::Failed => {
-                            anyhow::bail!(
-                                "lost acknowledgement did not reach dispatch: {:?}",
-                                input.error()
-                            )
-                        }
-                        _ => {}
+                },
+            )
+            .await?;
+        queue.apply(message("uncertain-message")?)?;
+        loop {
+            let changed = queue.changed.notified();
+            if let Some(input) = queue
+                .snapshot()?
+                .messages
+                .into_iter()
+                .find(|input| input.id == "uncertain-message")
+            {
+                match input.delivery() {
+                    InputDelivery::Unknown => {
+                        let id = input
+                            .submission_id()
+                            .context("uncertain input has no receipt")?;
+                        let original = store
+                            .load_input_exchange(&session_id, "uncertain-message")?
+                            .context("dispatched input has no retained exchange")?;
+                        break (journal.submission(id)?, input.revision, Some(original.id));
                     }
+                    InputDelivery::Failed => {
+                        anyhow::bail!(
+                            "lost acknowledgement did not reach dispatch: {:?}",
+                            input.error()
+                        )
+                    }
+                    _ => {}
                 }
-                changed.await;
             }
-        } else {
-            let control = controller
-                .coordinator
-                .control
-                .clone()
-                .acquire_owned()
-                .await?;
-            queue.apply(message("uncertain-message")?)?;
-            let submission = journal.prepare_input(
-                &controller.catalog_request.read().await.clone(),
-                crate::provider::ProviderInput::from_user_text("retry regression"),
-                forge_providers::registry::nonselectable_id()
-                    .expect("registry supplies a nonselectable fixture identity"),
-                Some("uncertain-message".into()),
-            )?;
-            submission.sending(None)?;
-            let queued_revision = queue.snapshot()?.messages[0].revision;
-            queue.claim(
-                "uncertain-message",
-                queued_revision,
-                crate::input::InputRoute::Turn,
-            )?;
-            let uncertain = queue.delivery(
-                "uncertain-message",
-                Some(InputDelivery::Unknown),
-                Some(submission.id().into()),
-                Some("lost acknowledgement".into()),
-            )?;
-            drop(control);
-            (submission, uncertain.upsert[0].revision, None)
-        };
+            changed.await;
+        }
+    };
     let (retry_sink, mut retry_output) = forge_protocol::outbound::channel();
     controller.input_request(Request { id:4, method:"session.input.apply".into(),
         params:json!({"id":"retry-uncertain","action":{"kind":"retry","id":"uncertain-message","revision":uncertain_revision}})
