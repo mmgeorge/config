@@ -350,7 +350,8 @@ impl SessionController {
                 .task_controller
                 .current()?
                 .context("planning task is missing")?;
-            let Some(command) = crate::task::command::SessionCommand::approved_revision(&current)?
+            let Some(mut command) =
+                crate::task::command::SessionCommand::approved_revision(&current)?
             else {
                 return Ok(AutomaticAcceptanceRecovery::Unchanged);
             };
@@ -365,6 +366,15 @@ impl SessionController {
                         .await;
                 }
                 return Ok(AutomaticAcceptanceRecovery::Unchanged);
+            }
+            if crate::task::command::SessionCommand::recorded_acceptance(&current).is_none()
+                && let crate::task::command::SessionAction::Execute { selection } =
+                    &mut command.action
+            {
+                let session = crate::storage::HistoryReader::current(&self.data_root)?
+                    .load_session(self.observer.session_id())?
+                    .context("session is missing")?;
+                selection.approval_mode = Some(session.approval_mode);
             }
             super::task_state::apply_command(
                 self,

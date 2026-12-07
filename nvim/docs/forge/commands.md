@@ -1948,9 +1948,9 @@ Every new Plan task starts with automatic acceptance off.
 Forge gives automated plan resolution one minute. If it expires, the agent receives a Harness bug diagnostic asking it to stop and report the error. Your draft stays available. Time spent reviewing a submitted revision is outside this limit.
 Use `/plan accept on` or `/plan accept off` at any time during a Plan or Implement task
 to change automatic acceptance without interrupting the agent. The winbar appends `pa`
-while it is on. Turning it on while a plan awaits review accepts that revision at once;
-turning it off withdraws an acceptance still waiting for its execution answers, and the plan
-returns to review. Turning it on again is a new acceptance that asks those questions again.
+while it is on. Turning it on while a plan awaits review accepts that revision using
+the session's current tool approval mode. Automatic acceptance skips the tool approval
+mode picker. Turning it off restores manual review for future submissions.
 Successful full submissions check this task setting; drafts and
 failed submissions never authorize implementation. The setting survives submissions,
 pauses, and restarts until changed or the task ends. Requesting changes leaves it

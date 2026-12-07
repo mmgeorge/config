@@ -5,6 +5,7 @@
 
 use super::super::{HarnessService, SessionController};
 use super::bootstrap::{initialize, service};
+use crate::session::SessionStore;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
@@ -100,6 +101,20 @@ impl ReviewFixture {
         })
         .await
         .with_context(|| format!("request {id} was never answered"))
+    }
+
+    async fn preview_lines(&self, id: u64) -> Result<Vec<String>> {
+        self.dispatch(id, "session.preview", json!({"session_id":self.session_id}))
+            .await?;
+        let response = self.response(id).await?;
+        let preview: forge_buffer::patch::BufferSnapshot =
+            serde_json::from_value(response["result"].clone())
+                .with_context(|| format!("preview failed: {response}"))?;
+        Ok(preview
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows().map(str::to_owned))
+            .collect())
     }
 
     fn plan(&self) -> Result<Option<crate::plan::PlanRecord>> {
@@ -744,15 +759,20 @@ async fn assert_revision_starts_its_own_exchange(discussion: Option<&str>) -> Re
     fixture.finish().await
 }
 
-/// Turning automatic acceptance off withdraws the acceptance it started, so no hidden
-/// execution question keeps the plan waiting for an answer.
+/// Turning automatic acceptance off also clears execution questions left by an older session.
 #[tokio::test]
-async fn automatic_acceptance_off_withdraws_its_pending_question() -> Result<()> {
+async fn automatic_acceptance_off_withdraws_legacy_pending_questions() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
-    fixture.plan_in_review().await?;
-    fixture.prompt(10, "/plan accept on").await?;
+    let plan = fixture.plan_in_review().await?;
     fixture
-        .settled("automatic acceptance", |fixture| {
+        .dispatch(
+            10,
+            "session.plan.accept",
+            json!({"plan_id":plan.id,"digest":plan.review_digest}),
+        )
+        .await?;
+    fixture
+        .settled("pending execution questions", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| {
                 plan.review_questions()
                     .is_some_and(|questions| questions.has_pending_decisions())
@@ -778,40 +798,56 @@ async fn automatic_acceptance_off_withdraws_its_pending_question() -> Result<()>
     fixture.finish().await
 }
 
-/// Enabling automatic acceptance again after `/plan accept off` withdrew its questions is a new
-/// acceptance: it asks the execution questions again, and answering them starts execution.
+/// Automatic acceptance keeps Ask mode and goes straight to execution.
 #[tokio::test]
-async fn automatic_acceptance_enabled_again_asks_again() -> Result<()> {
+async fn automatic_acceptance_keeps_ask() -> Result<()> {
+    automatic_acceptance_keeps_mode("/ask", crate::session::ApprovalMode::Ask).await
+}
+
+/// Automatic acceptance keeps Deny mode and goes straight to execution.
+#[tokio::test]
+async fn automatic_acceptance_keeps_deny() -> Result<()> {
+    automatic_acceptance_keeps_mode("/deny", crate::session::ApprovalMode::Deny).await
+}
+
+/// Automatic acceptance keeps Allow mode and goes straight to execution.
+#[tokio::test]
+async fn automatic_acceptance_keeps_allow() -> Result<()> {
+    automatic_acceptance_keeps_mode("/allow", crate::session::ApprovalMode::Allow).await
+}
+
+async fn automatic_acceptance_keeps_mode(
+    permission_command: &str,
+    mode: crate::session::ApprovalMode,
+) -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     fixture.plan_in_review().await?;
-    let questions_pending = |fixture: &ReviewFixture| {
-        Ok(fixture.plan()?.is_some_and(|plan| {
-            plan.review_questions()
-                .is_some_and(|questions| questions.has_pending_decisions())
-        }))
-    };
-    fixture.prompt(10, "/plan accept on").await?;
-    fixture
-        .settled("automatic acceptance", questions_pending)
-        .await?;
-    fixture.prompt(11, "/plan accept off").await?;
-    fixture
-        .settled("withdrawn acceptance", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_none()))
-        })
-        .await?;
-    fixture.prompt(12, "/plan accept on").await?;
-    fixture
-        .settled("second automatic acceptance", questions_pending)
-        .await?;
-    fixture.answer_acceptance(20).await?;
+    fixture.prompt(10, permission_command).await?;
+    let response = fixture.response(10).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    fixture.prompt(11, "/plan accept on").await?;
     fixture
         .settled("execution", |fixture| {
+            assert!(
+                fixture
+                    .plan()?
+                    .is_none_or(|plan| plan.review_questions().is_none()),
+                "automatic acceptance opened execution questions"
+            );
             Ok(fixture.task()?.kind() == crate::task::TaskKind::Implement)
         })
         .await?;
+    let task = fixture.task()?;
+    let choice = task
+        .plan_execution
+        .as_ref()
+        .context("missing execution choice")?;
+    assert_eq!(choice.execution.approval_mode, mode);
+    let session = fixture
+        .store()?
+        .load_session(&fixture.session_id)?
+        .context("missing session")?;
+    assert_eq!(session.approval_mode, mode);
     fixture.assert_execution_started_once()?;
     assert_eq!(fixture.stopped_acceptance_notices(), 0);
     fixture.finish().await
@@ -1077,21 +1113,10 @@ async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
         )),
         "reopened exchange omitted the submitted artifact"
     );
-    fixture
-        .dispatch(
-            20,
-            "session.preview",
-            json!({"session_id": fixture.session_id}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    let lines = response["result"]["lines"]
-        .as_array()
-        .with_context(|| format!("preview failed: {response}"))?;
+    let lines = fixture.preview_lines(20).await?;
     assert_eq!(
         lines
             .iter()
-            .filter_map(Value::as_str)
             .filter(|line| line.contains("Plan submitted") && line.contains("revision 1"))
             .count(),
         1,
@@ -1238,14 +1263,6 @@ async fn automatic_acceptance_in_review_revises_a_saved_comment_first() -> Resul
     let plan = fixture.plan_in_review().await?;
     fixture.save_comment(&plan, "Rename the callable to compute_total")?;
     fixture.prompt(20, "/plan accept on").await?;
-    fixture
-        .settled("acceptance questions", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
-        })
-        .await?;
-    fixture.answer_acceptance(21).await?;
     fixture
         .settled("revised acceptance", |fixture| {
             Ok(fixture.task()?.kind() == crate::task::TaskKind::Implement)
@@ -1931,8 +1948,7 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
 
 /// An acceptance that reaches the owner while the revision turn that submitted its revision has
 /// not settled waits for that turn and then runs. The mock provider holds the revision turn after
-/// its terminal event, and `/plan accept on` and the answered acceptance questions arrive in that
-/// window. The continuation is answered only once execution starts, and no acceptance finishes
+/// its terminal event, and `/plan accept on` arrives in that window. No acceptance finishes
 /// as failed, which would leave every later automatic recovery finding a finished command and
 /// the revision stranded in review.
 #[tokio::test(start_paused = true)]
@@ -2003,50 +2019,30 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
     assert_eq!(revised.model_revision, 2, "the revision was not submitted");
     fixture.prompt(21, "/plan accept on").await?;
     fixture.response(21).await?;
+    let operation_id = crate::task::command::SessionCommand::approved_revision(&fixture.task()?)?
+        .context("automatic approval was not eligible")?
+        .operation_id;
     fixture
-        .settled_while_running("acceptance questions", |fixture| {
+        .settled_while_running("acceptance reaching the owner", |fixture| {
             Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
+                .trace_events("plan.acceptance_")
+                .iter()
+                .any(|record| record["payload"]["command_id"] == operation_id.as_str()))
         })
         .await?;
-    let continue_id = fixture.answer_acceptance_questions(22).await?;
-    // The continuation's reply waits for the acceptance it starts, so the turn is released
-    // while that request is still being answered.
-    let operation_id = format!("continue-{continue_id}");
-    let settle_revision = async {
-        fixture
-            .settled_while_running("acceptance reaching the owner", |fixture| {
-                Ok(fixture
-                    .trace_events("plan.acceptance_")
-                    .iter()
-                    .any(|record| record["payload"]["command_id"] == operation_id.as_str()))
-            })
-            .await?;
-        assert_ne!(
-            fixture.task()?.kind(),
-            crate::task::TaskKind::Implement,
-            "execution started before the revision turn settled"
-        );
-        control
-            .dispatch(
-                &fixture.session_id,
-                MockResponseCommand::Release {
-                    id: "revision-unsettled".into(),
-                },
-            )
-            .await?;
-        Ok::<(), anyhow::Error>(())
-    };
-    let (continuation, settlement) =
-        tokio::join!(fixture.continue_acceptance(continue_id), settle_revision);
-    continuation?;
-    settlement?;
-    let continued = fixture.response(continue_id).await?;
-    assert!(
-        continued.get("error").is_none(),
-        "the acceptance failed while the revision turn settled: {continued}"
+    assert_ne!(
+        fixture.task()?.kind(),
+        crate::task::TaskKind::Implement,
+        "execution started before the revision turn settled"
     );
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Release {
+                id: "revision-unsettled".into(),
+            },
+        )
+        .await?;
     fixture
         .settled("accepted revision", |fixture| {
             Ok(fixture.task()?.kind() == crate::task::TaskKind::Implement
@@ -2905,21 +2901,10 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         .store()?
         .latest_exchange(&fixture.session_id)?
         .context("amendment has no originating exchange")?;
-    fixture
-        .dispatch(
-            25,
-            "session.preview",
-            json!({"session_id":fixture.session_id}),
-        )
-        .await?;
-    let preview = fixture.response(25).await?;
-    let lines = preview["result"]["lines"]
-        .as_array()
-        .with_context(|| format!("preview failed: {preview}"))?;
+    let lines = fixture.preview_lines(25).await?;
     assert!(
         lines
             .iter()
-            .filter_map(Value::as_str)
             .any(|line| line.contains("Plan revision requested · revision 2")),
         "the saved preview omitted the amendment heading: {lines:?}"
     );
