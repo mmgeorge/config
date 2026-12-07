@@ -947,6 +947,8 @@ impl HarnessService {
             let root = PathBuf::from(&registry.initialize.data_root);
             let preview: crate::broker::SessionPreviewRequest =
                 serde_json::from_value(request.params)?;
+            let request_id = Some(request.id);
+            let submitted = Instant::now();
             let result = self
                 .repositories
                 .reads
@@ -954,7 +956,12 @@ impl HarnessService {
                     root.as_os_str().len() + preview.session_id.len(),
                     move |cancellation| {
                         cancellation.check()?;
-                        Ok(serde_json::to_value(preview.read(&root)?)?)
+                        preview.trace_phase(request_id, "read_queue", submitted);
+                        let snapshot = preview.read(&root, request_id)?;
+                        let started = Instant::now();
+                        let result = serde_json::to_value(snapshot)?;
+                        preview.trace_phase(request_id, "encode_result", started);
+                        Ok(result)
                     },
                 )
                 .await?

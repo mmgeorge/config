@@ -34,6 +34,7 @@ local METADATA_FIELD = {
   ms = true, elapsed_ms = true, duration_ms = true, count = true, rows = true, bytes = true, spans = true,
   retained_buffer = true, open_setup_ms = true, response_setup_ms = true, response_ms = true,
   render_ms = true, delivery_ms = true, buffer_setup_ms = true, source_reset_ms = true,
+  apply_wait_ms = true, buffer_apply_ms = true,
   fold_projection_ms = true, source_layout_ms = true, comment_layout_ms = true, comment_buffer_ms = true,
   comment_guard_ms = true, source_paint_ms = true, answer_layout_ms = true, commands_ms = true,
   source_bytes = true, result_bytes = true, file_count = true, hunk_count = true, changed_lines = true,

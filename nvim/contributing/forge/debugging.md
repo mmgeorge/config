@@ -175,6 +175,16 @@ and missing-entry draft recovery. These editor-local records use the same
 to show the host log. The loop watcher runs only while a Harness transcript is
 displayed. Changing `/log` updates both detailed and sparse recording.
 
+For a slow `/sessions` preview, enable `/log trace` and highlight a saved session.
+`session.preview.response` in `harness-perf.log` measures from the picker highlight
+handler through the response callback, including editor queuing and transport.
+`session.preview.shown` measures through float placement and records time before
+buffer application, time applying the buffer, time placing the float, and the
+row count. Match the request ID and saved session ID to `session.preview.phase`
+in the saved session's host log. The host phases cover read queue wait, obtaining
+the history reader, loading session metadata, reading settings, projecting history,
+building the snapshot, and converting it to the response value.
+
 For a slow plan open, look for `plan.review.open_ready` in `harness-perf.log`.
 Info records opens taking at least 100 ms. Trace records every completed attachment.
 `elapsed_ms` runs from opening the review through installing its commands.

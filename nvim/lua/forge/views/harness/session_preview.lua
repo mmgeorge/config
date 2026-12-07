@@ -3,7 +3,14 @@ local SessionPreview = {}
 local buffer = require("forge.buffer")
 local input = require("forge.input")
 local notifications = require("forge.infra.notifications")
+local perf = require("forge.infra.perf")
 local layout = require("forge.views.harness.layout")
+
+---@class ForgeSessionPreviewTiming
+---@field started integer
+---@field received integer
+---@field request_id integer?
+---@field session_id string
 
 local active = nil
 local padding_namespace = vim.api.nvim_create_namespace("ForgeHarnessSessionPreviewPadding")
@@ -15,8 +22,9 @@ local padding_namespace = vim.api.nvim_create_namespace("ForgeHarnessSessionPrev
 local preview_zindex = 60
 
 ---@param preview table
+---@return boolean
 local function show(preview)
-  if not vim.api.nvim_win_is_valid(preview.transcript_win) then return end
+  if not vim.api.nvim_win_is_valid(preview.transcript_win) then return false end
   local height = preview.visible_height and preview.visible_height - 1
     or vim.api.nvim_win_get_height(preview.transcript_win)
   -- The float starts at the transcript's first text row. Its blank bottom border covers the
@@ -53,6 +61,7 @@ local function show(preview)
     preview.status_suspended = true
     preview.status_view:suspend(true)
   end
+  return true
 end
 
 ---@param preview table
@@ -93,6 +102,8 @@ local function apply_pending(preview)
     return active == preview and preview.pending == pending and (not pending.is_current or pending.is_current())
   end
   preview.applying = true
+  local timing = pending.timing
+  local apply_started = timing and perf.now()
   buffer.apply_async(preview.replica, pending.snapshot, current, function(result)
     preview.applying = false
     if active ~= preview then return end
@@ -104,9 +115,18 @@ local function apply_pending(preview)
     preview.pending = nil
     if not still_current then return end
     if result.kind ~= "Applied" then hide(preview) return end
+    local render_started = timing and perf.now()
     preview.visible_height = pending.visible_height
     vim.b[preview.buffer].forge_transcript_guides = pending.snapshot.show_transcript_guides
-    show(preview)
+    if show(preview) and timing then
+      local finished = perf.now()
+      perf.event("harness", "session.preview.shown", { request_id = timing.request_id, session_id = timing.session_id,
+        elapsed_ms = perf.elapsed_ms(timing.started, finished),
+        apply_wait_ms = perf.elapsed_ms(timing.received, apply_started),
+        buffer_apply_ms = perf.elapsed_ms(apply_started, render_started),
+        render_ms = perf.elapsed_ms(render_started, finished),
+        rows = vim.api.nvim_buf_line_count(preview.buffer) })
+    end
   end)
 end
 
@@ -123,7 +143,8 @@ end
 ---@param visible_height? integer Rows from the transcript window's top edge that the picker leaves
 ---  uncovered; absent when nothing covers the window.
 ---@param is_current? fun(): boolean Whether the picker still highlights the requested session.
-function SessionPreview.render(snapshot, visible_height, is_current)
+---@param timing? ForgeSessionPreviewTiming
+function SessionPreview.render(snapshot, visible_height, is_current, timing)
   if not active or not vim.api.nvim_buf_is_valid(active.buffer) then return end
   if visible_height and visible_height < 2 then hide(active) return end
   local has_text = vim.iter(snapshot.block):any(function(block)
@@ -135,7 +156,7 @@ function SessionPreview.render(snapshot, visible_height, is_current)
       metadata = { decoration = {}, target = {}, editable_region = {} },
     } } }
   end
-  active.pending = { snapshot = snapshot, visible_height = visible_height, is_current = is_current }
+  active.pending = { snapshot = snapshot, visible_height = visible_height, is_current = is_current, timing = timing }
   apply_pending(active)
 end
 

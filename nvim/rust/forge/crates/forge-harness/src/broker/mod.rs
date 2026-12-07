@@ -130,7 +130,7 @@ use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -357,23 +357,48 @@ pub(crate) struct SessionPreview {
 
 impl SessionPreviewRequest {
     /// Read a saved timeline without opening a session controller or acquiring its lease.
-    pub(crate) fn read(&self, data_root: &Path) -> Result<SessionPreview> {
+    pub(crate) fn read(&self, data_root: &Path, request_id: Option<u64>) -> Result<SessionPreview> {
+        let started = Instant::now();
         let session_id = self.session_id.as_str();
         let store = crate::storage::HistoryReader::current(data_root)?;
+        self.trace_phase(request_id, "history_reader", started);
+        let started = Instant::now();
         let session = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
+        self.trace_phase(request_id, "load_session", started);
+        let started = Instant::now();
         let settings = crate::settings::SettingsStore::read_only(data_root)?.get(
             &session.workspace,
             session_id,
             &session.provider,
         )?;
+        self.trace_phase(request_id, "read_settings", started);
+        let started = Instant::now();
         let entries = match store.indexed_session_preview(session_id, &self.width)? {
             Some(page) => page.entries,
             None => self.project_legacy(&store, data_root, &session.workspace)?,
         };
+        self.trace_phase(request_id, "project_history", started);
+        let started = Instant::now();
+        let transcript = crate::buffer::session::preview_snapshot(session_id, entries)?;
+        self.trace_phase(request_id, "build_snapshot", started);
         Ok(SessionPreview {
-            transcript: crate::buffer::session::preview_snapshot(session_id, entries)?,
+            transcript,
             show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
         })
+    }
+
+    /// Record a completed preview phase in the saved session's diagnostic log.
+    pub(crate) fn trace_phase(
+        &self,
+        request_id: Option<u64>,
+        phase: &'static str,
+        started: Instant,
+    ) {
+        if let Some(request_id) = request_id {
+            tracing::trace!(target: "forge::harness", event_name = "session.preview.phase",
+                session_id = self.session_id.as_str(), request_id, phase,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     fn project_legacy(
@@ -4103,7 +4128,7 @@ impl HarnessBroker {
             RuntimeMethod::SessionPreview => Ok((
                 serde_json::to_value(
                     serde_json::from_value::<SessionPreviewRequest>(params)?
-                        .read(&self.data_root)?,
+                        .read(&self.data_root, None)?,
                 )?,
                 Vec::new(),
             )),

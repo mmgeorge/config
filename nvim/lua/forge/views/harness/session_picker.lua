@@ -6,6 +6,7 @@ local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 local session = require("forge.session")
 local session_preview = require("forge.views.harness.session_preview")
+local perf = require("forge.infra.perf")
 local session_navigation = require("forge.views.harness.session_navigation")
 
 local active = nil
@@ -75,14 +76,25 @@ local function request_preview(instance, entry, visible_height)
     return
   end
   local function is_current() return active == instance and generation == instance.preview_generation end
+  local started = perf.enabled("harness") and perf.now() or nil
   local width = valid_window and require("forge.width").capture(window) or nil
-  client.request({ method = "session.preview", params = { session_id = entry.id, width = width } }, function(result, request_error)
-    if not is_current() then return end
+  local request_id
+  request_id = client.request({ method = "session.preview", params = { session_id = entry.id, width = width } }, function(result, request_error)
+    local current = is_current()
+    local timing
+    if started then
+      local received = perf.now()
+      timing = { started = started, received = received, request_id = request_id, session_id = entry.id }
+      perf.event("harness", "session.preview.response", { request_id = request_id, session_id = entry.id,
+        elapsed_ms = perf.elapsed_ms(started, received),
+        status = not current and "superseded" or request_error and "failed" or "received" })
+    end
+    if not current then return end
     if request_error then
       notifications.error(request_error, "Session preview")
       return
     end
-    if result then session_preview.render(result, instance.preview_height, is_current) end
+    if result then session_preview.render(result, instance.preview_height, is_current, timing) end
   end)
 end
 
