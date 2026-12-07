@@ -25,7 +25,6 @@ local PickerLayout = {}
 ---@field highlight_selected_text boolean Whether selection receives foreground styling.
 ---@field search_start? integer Rendered search editor anchor.
 ---@field input_start? integer Rendered input editor anchor.
----@field footer_line? integer Rendered inline footer row when present.
 ---@field content_column? integer Zero-based display column of page content.
 ---@field content_width? integer Display width allocated to page content.
 ---@field body_start_by_line? table<integer, integer> Byte offset of page content on each composed row.
@@ -208,7 +207,7 @@ end
 ---@param page ForgePickerPage
 ---@param selected_index integer
 ---@param width integer
----@param options? { input_visible?: boolean, search_visible?: boolean, footer?: string, wrap_footer?: boolean, field_by_option?: table<string, string>, field_message?: string }
+---@param options? { input_visible?: boolean, search_visible?: boolean, field_by_option?: table<string, string>, field_message?: string }
 ---@return table
 function PickerLayout.build(page, selected_index, width, options)
   options = options or {}
@@ -358,8 +357,10 @@ function PickerLayout.build(page, selected_index, width, options)
   for index, option in ipairs(page.option_list) do
     if option.section and option.section ~= previous_section then
       if not page.compact_sections and #lines > 0 and lines[#lines] ~= "" then lines[#lines + 1] = "" end
-      section_line[#section_line + 1] = #lines + 1
-      lines[#lines + 1] = section_prefix .. option.section
+      if option.section ~= "" then
+        section_line[#section_line + 1] = #lines + 1
+        lines[#lines + 1] = section_prefix .. option.section
+      end
       previous_section = option.section
     end
     local key = option.key and (option.key .. "  ") or ""
@@ -478,35 +479,26 @@ function PickerLayout.build(page, selected_index, width, options)
       content_range[#content_range + 1] = { first = first, last = #lines, group = "ForgePickerHint" }
     end
   end
-  -- Keep the gap in the fixed suffix when the footer moves to the window border.
+  -- Keep the space above the border footer in the fixed suffix.
   lines[#lines + 1] = ""
-  local footer_line = #lines + 1
-  local footer = "  " .. (options.footer or "? help")
-  if options.wrap_footer then
-    append(lines, wrap(footer, usable_width, "  "))
-    content_range[#content_range + 1] = { first = footer_line, last = #lines, group = "ForgePickerHint" }
-  else
-    lines[#lines + 1] = footer
-  end
   return {
     lines = lines,
-    header_height = header_height,
+    header_height = page.read_only and body_end or header_height,
     body_end = body_end,
-    option_range = option_range,
+    option_range = page.read_only and {} or option_range,
     primary_range = primary_range,
     child_range = child_range,
     section_line = section_line,
     content_range = content_range,
     content_span_list = content_span_list,
     content_focus_line = content_focus_line,
-    scroll_range = page.scroll_content and content_end >= content_start
-      and { first = content_start, last = content_end } or nil,
+    scroll_range = page.read_only and body_end >= content_start and { first = content_start, last = body_end }
+      or page.scroll_content and content_end >= content_start and { first = content_start, last = content_end } or nil,
     selected_index = selected_index,
     highlight_selected_line = page.highlight_selected_line == true,
     highlight_selected_text = page.highlight_selected_text ~= false,
     search_start = search_start,
     input_start = input_start,
-    footer_line = footer_line,
   }
 end
 
@@ -609,7 +601,7 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
   for _, row in ipairs(frame.section_line) do
     if row_map[row] then projected.section_line[#projected.section_line + 1] = row_map[row] end
   end
-  for _, field in ipairs({ "search_start", "input_start", "footer_line" }) do
+  for _, field in ipairs({ "search_start", "input_start" }) do
     projected[field] = row_map[frame[field]]
   end
   -- Rows past the window's edges scroll into view with the selection; the frame names the ones it

@@ -3725,20 +3725,32 @@ async fn same_codex_account(rpc: &NativeRpc, workspace: &str) -> Result<bool, Pr
     let project = rpc
         .request("config/read", json!({"cwd":workspace}), operation)
         .await?;
+    Ok(codex_account_scope_matches(&defaults, &project))
+}
+
+fn codex_account_scope_matches(defaults: &Value, project: &Value) -> bool {
     let configs = [defaults.get("config"), project.get("config")];
-    Ok(configs.iter().all(|config| {
+    configs.iter().all(|config| {
         config.is_some_and(|config| {
-            matches!(config.get("model_provider"), Some(Value::Null))
-                || config.get("model_provider").and_then(Value::as_str) == Some("openai")
-        }) && config.is_some_and(|config| {
-            config.get("openai_base_url").is_none_or(Value::is_null)
-                && config.get("chatgpt_base_url").is_none_or(Value::is_null)
+            let provider = config.get("model_provider");
+            // Codex can include its default backend URL in the effective config.
+            let chatgpt_base = config.get("chatgpt_base_url");
+            (matches!(provider, Some(Value::Null))
+                || provider.and_then(Value::as_str) == Some("openai"))
+                && config.get("openai_base_url").is_none_or(Value::is_null)
+                && (chatgpt_base.is_none_or(Value::is_null)
+                    || matches!(
+                        chatgpt_base.and_then(Value::as_str),
+                        Some(
+                            "https://chatgpt.com/backend-api" | "https://chatgpt.com/backend-api/"
+                        )
+                    ))
                 && config
                     .pointer("/model_providers/openai")
                     .is_none_or(Value::is_null)
         })
     }) && defaults.pointer("/config/forced_chatgpt_workspace_id")
-        == project.pointer("/config/forced_chatgpt_workspace_id"))
+        == project.pointer("/config/forced_chatgpt_workspace_id")
 }
 
 #[derive(serde::Deserialize)]
@@ -6822,6 +6834,24 @@ fn isolated_config() -> Value {
 #[cfg(test)]
 mod quota_tests {
     use super::*;
+
+    #[test]
+    fn usage_accepts_codex_default_chatgpt_endpoint_for_account_scope() {
+        let defaults = json!({"config":{"model_provider":null}});
+        let mut project = json!({"config":{
+            "model_provider": "openai",
+            "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+            "model_providers": {},
+        }});
+        assert!(codex_account_scope_matches(&defaults, &project));
+
+        project["config"]["chatgpt_base_url"] = json!("https://proxy.example/backend-api/");
+        assert!(!codex_account_scope_matches(&defaults, &project));
+
+        project["config"]["chatgpt_base_url"] = json!("https://chatgpt.com/backend-api");
+        project["config"]["forced_chatgpt_workspace_id"] = json!("different");
+        assert!(!codex_account_scope_matches(&defaults, &project));
+    }
 
     #[test]
     fn usage_groups_codex_resets_without_counting_legacy_buckets() {

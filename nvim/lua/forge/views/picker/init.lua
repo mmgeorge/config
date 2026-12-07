@@ -264,8 +264,8 @@ local function action_list(instance, input_only)
   return input_only and vim.tbl_filter(function(action) return action.input == true end, actions) or actions
 end
 
-local function input_footer(instance)
-  local segment_list = {}
+local function input_hints(instance)
+  local hint_list = {}
   local input_actions = action_list(instance, true)
   local overridden = {}
   for _, action in ipairs(input_actions) do
@@ -281,14 +281,60 @@ local function input_footer(instance)
   }) do
     local key = picker_keys(instance, command.id)[1]
     if key and not overridden[key] and (command.id ~= "return_to_options" or picker_state.page(instance.state, instance.spec).question_input) then
-      segment_list[#segment_list + 1] = key .. " " .. command.label
+      hint_list[#hint_list + 1] = { text = key .. " " .. command.label }
     end
   end
   for _, action in ipairs(input_actions) do
     local key = action.command and picker_keys(instance, action.command)[1] or action.key
-    if key then segment_list[#segment_list + 1] = key .. " " .. (action.label or action.desc or action.id or "action") end
+    if key then hint_list[#hint_list + 1] = { text = key .. " " .. (action.label or action.desc or action.id or "action") } end
   end
-  return table.concat(segment_list, "  ")
+  return hint_list
+end
+
+function Picker._border_footer(instance, page, width)
+  local hints = {}
+  local function add(key, label, pinned)
+    if key then hints[#hints + 1] = { text = key .. " " .. label, pinned = pinned } end
+  end
+  if instance.input_visible and not instance.options_focused then
+    hints = input_hints(instance)
+  else
+    local specs = command_specs.view_spec_by_id.picker
+    if instance.spec.show_close_hint then add(picker_keys(instance, "close")[1], specs.close.label) end
+    local actions = page.read_only and {} or action_list(instance, false)
+    local function add_actions(after_help)
+      for _, action in ipairs(actions) do
+        if action.show_hint and (action.show_hint == "after_help") == after_help then
+          local command = action.command and specs[action.command]
+          local key = action.command and picker_keys(instance, action.command)[1] or action.key
+          add(key, action.label or (command and command.label) or action.desc or action.id or "action")
+        end
+      end
+    end
+    add_actions(false)
+    for _, spec in ipairs(command_specs.view_specs.picker) do
+      if spec.pinned then add(picker_keys(instance, spec.id)[1], spec.label, true) end
+    end
+    if page.search and page.search.show_hint then add(picker_keys(instance, "search")[1], specs.search.label) end
+    add_actions(true)
+  end
+
+  -- Reserve space for shared pins before deciding which contextual hints fit.
+  local included, segments = {}, {}
+  local available = width - 2
+  local count = 0
+  for _, pinned in ipairs({ true, false }) do
+    for index, hint in ipairs(hints) do
+      local size = vim.fn.strdisplaywidth(hint.text) + (count > 0 and 2 or 0)
+      if (hint.pinned == true) == pinned and size <= available then
+        included[index], available, count = true, available - size, count + 1
+      end
+    end
+  end
+  for index, hint in ipairs(hints) do
+    if included[index] then segments[#segments + 1] = hint.text end
+  end
+  return #segments > 0 and table.concat(segments, "  ") or nil
 end
 
 local function clear_modal_keymaps(instance)
@@ -454,38 +500,13 @@ render_view = function(instance)
     end
   end
   local input_visible = instance.input_visible == true
-  local help_keys = picker_keys(instance, "help")
-  local footer = #help_keys > 0 and (table.concat(help_keys, "/") .. " help") or ""
-  local before_help, after_help = {}, {}
-  for _, action in ipairs(action_list(instance, false)) do
-    if action.show_hint then
-      local command = action.command and command_specs.view_spec_by_id.picker[action.command]
-      local key = action.command and picker_keys(instance, action.command)[1] or action.key
-      local hints = action.show_hint == "after_help" and after_help or before_help
-      local label = action.label or (command and command.label) or action.desc or action.id or "action"
-      if key then hints[#hints + 1] = key .. " " .. label end
-    end
-  end
-  if page.search and page.search.show_hint then
-    local key = picker_keys(instance, "search")[1]
-    if key then table.insert(after_help, 1, key .. " " .. command_specs.view_spec_by_id.picker.search.label) end
-  end
-  if #before_help > 0 then footer = vim.trim(table.concat(before_help, "  ") .. "  " .. footer) end
-  if #after_help > 0 then footer = vim.trim(footer .. "  " .. table.concat(after_help, "  ")) end
-  if instance.spec.show_close_hint then
-    local close_key = picker_keys(instance, "close")[1]
-    if close_key then footer = vim.trim(close_key .. " close  " .. footer) end
-  end
+  local border_footer = Picker._border_footer(instance, page, width)
   local available_height = window_height(instance.spec, math.huge, bounds.height)
   local geometry = page_navigation.measure(instance.spec.page_list, instance.spec.page_navigation, width, available_height)
-  local wrap_footer = instance.spec.page_navigation
-    and vim.fn.strdisplaywidth(footer or "") > geometry.content_width - 4
   local frame = layout.build(page, selected, geometry.content_width, {
     input_visible = input_visible,
     search_visible = (not page.search or not page.search.start_in_normal
       or instance.search_visible or valid_window(instance.search_win)) == true,
-    footer = input_visible and not instance.options_focused and input_footer(instance) or footer,
-    wrap_footer = wrap_footer,
     field_by_option = instance.state.field_by_page[page.id] or {},
     field_message = instance.field_editor and (instance.field_editor.error
       or instance.field_editor.pending and "Saving setting…") or nil,
@@ -505,11 +526,6 @@ render_view = function(instance)
   end
   frame.input_height = page.input_height or config.options.picker.input_height
   local height = window_height(instance.spec, math.max(#frame.lines + geometry.header_height, geometry.minimum_height), bounds.height)
-  local border_footer
-  if not wrap_footer and (#frame.lines > height - geometry.header_height or instance.spec.page_navigation) then
-    border_footer = vim.trim(table.remove(frame.lines, frame.footer_line))
-    frame.footer_line = nil
-  end
   local previous = instance.frame and instance.frame.page_id == page.id and instance.frame or nil
   local option_offset = previous and previous.selected_index == selected
     and (instance.option_offset or previous.option_offset) or 0
@@ -842,6 +858,7 @@ local function move_page(instance, delta)
 end
 
 local function move_selection(instance, delta)
+  if picker_state.page(instance.state, instance.spec).read_only then return end
   picker_state.move(instance.state, instance.spec, delta)
   render_view(instance)
 end
@@ -943,14 +960,12 @@ install_keymaps = function(instance)
       enter_insert_mode(instance, instance.search_win)
     end)
   end
-  command_set.register(set, "previous", function()
-    move_selection(instance, -1)
-  end)
-  command_set.register(set, "next", function()
-    move_selection(instance, 1)
-  end)
-  command_set.register(set, "select", function() confirm(instance, false) end)
-  command_set.register(set, "feedback", function() confirm(instance, true) end)
+  if not page.read_only then
+    command_set.register(set, "previous", function() move_selection(instance, -1) end)
+    command_set.register(set, "next", function() move_selection(instance, 1) end)
+    command_set.register(set, "select", function() confirm(instance, false) end)
+    command_set.register(set, "feedback", function() confirm(instance, true) end)
+  end
   local question_input = page.question_input
   if question_input then
     command_set.register(set, "comment_answer", function() confirm(instance, true) end)
@@ -964,7 +979,9 @@ install_keymaps = function(instance)
   command_set.register(set, "page_next", function() move_page(instance, 1) end)
   command_set.register(set, "scroll_previous", function() Picker.scroll_content(-1) end)
   command_set.register(set, "scroll_next", function() Picker.scroll_content(1) end)
-  command_set.register(set, "focus_input", function() focus_input(instance) end)
+  if not page.read_only then
+    command_set.register(set, "focus_input", function() focus_input(instance) end)
+  end
   command_set.register(set, "close", function() Picker.close(true, "user") end)
   if page.field_navigation then
     for _, entry in ipairs({ { "next_field", 1 }, { "previous_field", -1 } }) do
@@ -996,8 +1013,10 @@ install_keymaps = function(instance)
       end
     end
   end
-  install_option_keymaps(instance, instance.buf, true)
-  install_action_keymaps(instance, instance.buf, true)
+  if not page.read_only then
+    install_option_keymaps(instance, instance.buf, true)
+    install_action_keymaps(instance, instance.buf, true)
+  end
 end
 
 ---@param instance table
@@ -1139,6 +1158,18 @@ function Picker.open(spec)
       if active == instance then vim.schedule(function() if active == instance then render_view(instance) end end) end
     end,
     desc = "Keep the picker anchored to its host surface",
+  })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = resize_group,
+    buffer = instance.buf,
+    callback = function()
+      if active == instance and vim.api.nvim_get_current_win() == instance.win
+        and instance.spec.page_list[instance.state.page_index].read_only then
+        local cursor = vim.api.nvim_win_get_cursor(instance.win)
+        if cursor[1] ~= 1 or cursor[2] ~= 0 then vim.api.nvim_win_set_cursor(instance.win, { 1, 0 }) end
+      end
+    end,
+    desc = "Keep the cursor out of read-only picker rows",
   })
   -- The picker floats in its host's tab while the user may work in another. Its hidden cursor must
   -- not follow the user there, and Insert mode, which is global, must not follow the user back:

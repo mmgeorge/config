@@ -28,6 +28,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field header_title? string Window title for this page, independent of its tab label.
 ---@field header_title_suffix? string Preserve this suffix when fitting a page title beside its counter.
 ---@field option_list? table[] Page option rows.
+---@field read_only? boolean Present rows as scrollable content without selection or confirmation.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
 ---@field field_descriptions? boolean Show focused-field help beneath the list. Defaults to true.
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.
@@ -164,6 +165,7 @@ end
 ---@return integer
 function PickerState.selected_index(state, spec)
   local page = PickerState.page(state, spec)
+  if page.read_only then return 0 end
   local count = math.max(1, #page.option_list)
   local selected = state.selected_index_by_page[page.id] or page.selected_index or 1
   selected = math.max(first_index(page), math.min(count, selected))
@@ -176,7 +178,7 @@ end
 ---@param delta integer
 function PickerState.move(state, spec, delta)
   local page = PickerState.page(state, spec)
-  if #page.option_list == 0 then return end
+  if page.read_only or #page.option_list == 0 then return end
   local selected = PickerState.selected_index(state, spec)
   if selected == 0 then
     state.selected_index_by_page[page.id] = delta > 0 and 1 or #page.option_list

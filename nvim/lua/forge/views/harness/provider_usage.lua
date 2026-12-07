@@ -1,4 +1,5 @@
 local client = require("forge.client")
+local picker = require("forge.views.picker")
 local session = require("forge.session")
 
 local M = {}
@@ -55,8 +56,9 @@ local M = {}
 ---@field value ForgeProviderUsage?
 
 ---@class ForgeProviderUsagePanel
----@field win integer
 ---@field close fun()
+
+local next_owner = 0
 
 local session_unit = {
   credits = "credits",
@@ -83,8 +85,20 @@ local function duration(seconds)
   return ("%dd %dh"):format(math.floor(hours / 24), hours % 24)
 end
 
-local function reset_date(timestamp)
-  return os.date("%b %d, %Y at %I:%M %p %Z", timestamp)
+local function calendar_date(timestamp, now)
+  local format = os.date("%Y", timestamp) == os.date("%Y", now) and "%b %d" or "%b %d, %Y"
+  return (tostring(os.date(format, timestamp)):gsub(" 0(%d)", " %1", 1))
+end
+
+local function reset_date(timestamp, now)
+  local time = tostring(os.date("%I:%M %p", timestamp)):gsub("^0", "")
+  local zone = tostring(os.date("%Z", timestamp))
+  local region, season = zone:match("^(%a+) (%a+) Time$")
+  if (region == "Pacific" or region == "Mountain" or region == "Central" or region == "Eastern")
+    and (season == "Standard" or season == "Daylight") then
+    zone = region:sub(1, 1) .. season:sub(1, 1) .. "T"
+  end
+  return calendar_date(timestamp, now) .. " at " .. time .. (zone ~= "" and (" " .. zone) or "")
 end
 
 local function observation_age(timestamp, now)
@@ -141,129 +155,160 @@ local function blocked(window)
   return window.status == "exhausted" or window.status == "disabled"
 end
 
+local function is_credit_balance(provider, window)
+  return provider == "codex" and window.id == "credits"
+end
+
 ---@param group ForgeUsageGroup
 ---@return ForgeUsageWindow[]
-local function ordered_windows(group)
+local function ordered_windows(group, provider)
   local windows = {}
   for _, window in ipairs(group.windows) do
-    if blocked(window) then windows[#windows + 1] = window end
+    if blocked(window) and not is_credit_balance(provider, window) then windows[#windows + 1] = window end
   end
   for _, window in ipairs(group.windows) do
-    if not blocked(window) then windows[#windows + 1] = window end
+    if not blocked(window) and not is_credit_balance(provider, window) then windows[#windows + 1] = window end
   end
   return windows
 end
 
-local function reset_text(timestamp, estimated, now)
+local function reset_fields(timestamp, estimated, now)
   if not timestamp then return "Reset time unavailable" end
-  local date = reset_date(timestamp)
+  local date = reset_date(timestamp, now)
   if estimated then date = date .. " (estimated)" end
-  if timestamp <= now then return "Awaiting refresh · Reset " .. date end
-  return "Resets in " .. duration(timestamp - now) .. " · " .. date
+  if timestamp <= now then return "Awaiting refresh", "Reset " .. date end
+  return "Resets in " .. duration(timestamp - now), date
 end
 
----@param rows string[]
+local function row(label, value, reset, section)
+  return { label = label, columns = { label, value or "", reset or "" }, section = section }
+end
+
+local function notice(label, section)
+  return { label = label, columns = {}, wrap_label = true, section = section }
+end
+
+---@param rows table[]
 ---@param window ForgeUsageWindow
-local function append_window(rows, window, copilot, observed_at, now)
-  local fields = { window.label }
+local function append_window(rows, window, copilot, observed_at, now, section)
+  local remaining = ""
   local fraction = window.remaining_fraction
   if fraction then
     local cells = math.floor(fraction * 10 + 0.5)
-    fields[#fields + 1] = ("%s%s  %.0f%% left"):format(string.rep("█", cells), string.rep("░", 10 - cells), fraction * 100)
+    remaining = ("%s%s  %.0f%% left"):format(string.rep("█", cells), string.rep("░", 10 - cells), fraction * 100)
   elseif window.status ~= "unlimited" then
-    fields[#fields + 1] = "Percentage unavailable"
+    remaining = "Percentage unavailable"
   end
-  fields[#fields + 1] = status_label[window.status]
+  local reset, date
   if window.resets_at or window.status ~= "unlimited" then
-    fields[#fields + 1] = reset_text(window.resets_at, window.reset_estimated, now)
+    reset, date = reset_fields(window.resets_at, window.reset_estimated, now)
   end
+  local status = status_label[window.status]
+  if remaining == "" then remaining, status = status or "", nil end
+  rows[#rows + 1] = row(window.label, remaining, reset, section)
+  if date or status then rows[#rows + 1] = row("", status, date) end
   if window.observed_at and window.observed_at ~= observed_at then
-    fields[#fields + 1] = observation_age(window.observed_at, now)
+    rows[#rows + 1] = row("", observation_age(window.observed_at, now))
   end
-  rows[#rows + 1] = table.concat(fields, " · ")
-  if window.balance then
-    local balance = balance_fields(window.balance, copilot)
-    if #balance > 0 then rows[#rows + 1] = "  " .. table.concat(balance, " · ") end
+  for _, value in ipairs(window.balance and balance_fields(window.balance, copilot) or {}) do
+    rows[#rows + 1] = row("", value)
   end
+
   local additional = window.additional_usage
-  if additional then
-    local extra = additional.balance and balance_fields(additional.balance, copilot) or {}
-    if additional.in_use then extra[#extra + 1] = "Active"
-    elseif additional.allowed ~= nil then extra[#extra + 1] = additional.allowed and "Allowed" or "Disabled" end
-    if additional.resets_at then extra[#extra + 1] = reset_text(additional.resets_at, false, now) end
-    if #extra > 0 then rows[#rows + 1] = "  Additional usage   " .. table.concat(extra, " · ") end
+  if not additional then return end
+  local extra = additional.balance and balance_fields(additional.balance, copilot) or {}
+  if additional.in_use then extra[#extra + 1] = "Active"
+  elseif additional.allowed ~= nil then extra[#extra + 1] = additional.allowed and "Allowed" or "Disabled" end
+  reset, date = nil, nil
+  if additional.resets_at then reset, date = reset_fields(additional.resets_at, false, now) end
+  if #extra > 0 or reset then
+    rows[#rows + 1] = row("Additional usage", extra[1], reset)
+    if date or extra[2] then rows[#rows + 1] = row("", extra[2], date) end
+    for index = 3, #extra do rows[#rows + 1] = row("", extra[index]) end
+  end
+end
+
+---@param rows table[]
+---@param resets ForgeEarnedResets
+local function append_earned_resets(rows, resets, now)
+  rows[#rows + 1] = row("Earned resets", ("%d available"):format(resets.available_count), nil, "")
+  local expiry_count = {}
+  for _, expiry in ipairs(resets.expiries or {}) do
+    if type(expiry) == "number" then
+      local date = tostring(os.date("%Y-%m-%d", expiry))
+      local entry = expiry_count[date] or { timestamp = expiry, count = 0 }
+      entry.count = entry.count + 1
+      expiry_count[date] = entry
+    end
+  end
+  local known_count = 0
+  local dates = vim.tbl_keys(expiry_count)
+  table.sort(dates)
+  for _, date in ipairs(dates) do
+    local expiry = expiry_count[date]
+    local count = expiry.count
+    known_count = known_count + count
+    rows[#rows + 1] = row("", ("%d %s %s"):format(
+      count, count == 1 and "expires" or "expire", calendar_date(expiry.timestamp, now)))
+  end
+  if known_count > 0 and known_count < resets.available_count then
+    rows[#rows + 1] = row("", ("%d with expiry unavailable"):format(resets.available_count - known_count))
   end
 end
 
 ---@param reading ForgeProviderUsage?
 ---@param provider string
 ---@param now integer
----@return string[]
+---@return table[]
 local function format_rows(reading, provider, now)
-  local rows = { "", "This session   Usage unavailable", "", "Account limits" }
   if not reading then
-    rows[#rows + 1] = "Usage unavailable for this provider session"
-    return rows
+    return { row("This session", "Usage unavailable"), notice("Usage unavailable for this provider session", "Account limits") }
   end
   local copilot = provider == "copilot"
-  local amounts = {}
-  for _, amount in ipairs(reading.session_usage) do
+  local rows = {}
+  for index, amount in ipairs(reading.session_usage) do
     local text = amount_text(amount.amount, session_unit[amount.unit]) .. " used"
       .. copilot_used_equivalent(amount.amount, copilot and amount.unit == "ai_credits")
     if amount.estimated then text = text .. " · Provider estimate" end
     if reading.source == "observed" and amount.observed_at then
       text = text .. " · " .. observation_age(amount.observed_at, now)
     end
-    amounts[#amounts + 1] = text
+    rows[#rows + 1] = row(index == 1 and "This session" or "", text)
   end
-  if #amounts > 0 then rows[2] = "This session   " .. table.concat(amounts, " · ") end
+  if #rows == 0 then rows[1] = row("This session", "Usage unavailable") end
+  local section = "Account limits"
   if reading.source ~= "queried" then
     local age = observation_age(reading.observed_at, now)
-    rows[#rows + 1] = reading.source == "cached" and ("Cached reading" .. (age and " · " .. age or ""))
-      or age or "Latest provider observation"
+    rows[#rows + 1] = notice(reading.source == "cached" and ("Cached reading" .. (age and " · " .. age or ""))
+      or age or "Latest provider observation", section)
+    section = nil
   end
   local has_windows = false
   for _, group in ipairs(reading.groups) do
     if #group.windows > 0 then
       has_windows = true
-      if group.label or group.active then
-        rows[#rows + 1] = (group.label or "Model quota") .. (group.active and " · Active model" or "")
+      if group.label then
+        rows[#rows + 1] = notice(group.label .. (group.active and " · Active model" or ""), section)
+        section = nil
       end
-      for _, window in ipairs(ordered_windows(group)) do
-        append_window(rows, window, copilot, reading.observed_at, now)
+      for _, window in ipairs(ordered_windows(group, provider)) do
+        append_window(rows, window, copilot, reading.observed_at, now, section)
+        section = nil
       end
-    end
-  end
-  if not has_windows then rows[#rows + 1] = "Quota data unavailable" end
-  local resets = reading.earned_resets
-  if resets then
-    rows[#rows + 1] = ""
-    rows[#rows + 1] = "Earned resets available   " .. resets.available_count
-    local expiry_count = {}
-    for _, expiry in ipairs(resets.expiries or {}) do
-      if type(expiry) == "number" then
-        local date = os.date("%Y-%m-%d", expiry)
-        if type(date) == "string" then
-          local entry = expiry_count[date] or { timestamp = expiry, count = 0 }
-          entry.count = entry.count + 1
-          expiry_count[date] = entry
+      for _, window in ipairs(group.windows) do
+        if is_credit_balance(provider, window) then
+          local balance = window.balance and window.balance.remaining
+          local available = balance and (balance .. " left")
+            or status_label[window.status] or (window.status == "available" and "Available") or "Balance unavailable"
+          rows[#rows + 1] = row(window.label, available, nil, section)
+          section = nil
         end
       end
     end
-    local known_count = 0
-    local dates = vim.tbl_keys(expiry_count)
-    table.sort(dates)
-    for _, date in ipairs(dates) do
-      local expiry = expiry_count[date]
-      local count = expiry.count
-      known_count = known_count + count
-      rows[#rows + 1] = ("  %d %s %s"):format(
-        count, count == 1 and "expires" or "expire", os.date("%b %d, %Y", expiry.timestamp))
-    end
-    if known_count > 0 and known_count < resets.available_count then
-      rows[#rows + 1] = ("  %d with expiry unavailable"):format(resets.available_count - known_count)
-    end
   end
+  if not has_windows then rows[#rows + 1] = notice("Quota data unavailable", section) end
+  local resets = reading.earned_resets
+  if resets then append_earned_resets(rows, resets, now) end
   return rows
 end
 
@@ -289,7 +334,7 @@ function M.winbar(state)
   end
   for _, group in ipairs(report.groups) do
     if group.active or not group.label or not has_active_group then
-      for _, window in ipairs(ordered_windows(group)) do
+      for _, window in ipairs(ordered_windows(group, state.session and state.session.provider)) do
         local label = short_window_labels[window.label] or window.label
         if group.label and #report.groups > 1 and not has_active_group then
           label = group.label .. " " .. label
@@ -315,8 +360,9 @@ function M.winbar(state)
 end
 
 ---@param state ForgeHarnessPresentationState
+---@param host table
 ---@param refresh_winbar fun()
-function M.open(state, refresh_winbar)
+function M.open(state, host, refresh_winbar)
   local target = state.session
   if not target then return end
   local id, provider, epoch = target.id, target.provider, state.runtime_epoch
@@ -327,87 +373,71 @@ function M.open(state, refresh_winbar)
       and not state.switching_provider and not state.initial_snapshot_pending and not state.host_error
   end
 
-  local previous = state.provider_usage_panel
-  if previous then previous.close() end
-  local origin = vim.api.nvim_get_current_win()
-  local function selected()
-    return session.selected_harness() == state
+  next_owner = next_owner + 1
+  local owner = "harness-usage:" .. next_owner
+  local provider_name = target.provider_label or ({
+    codex = "Codex", claude = "Claude Code", copilot = "GitHub Copilot", antigravity = "Antigravity",
+  })[provider] or provider or "Provider"
+  local panel = { close = function()
+    if picker.is_open(owner) then picker.close() end
+  end }
+  local timer
+  local function dispose()
+    if state.provider_usage_panel == panel then state.provider_usage_panel = nil end
+    if timer then timer:stop() timer:close() timer = nil end
   end
-
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  local width = math.max(1, math.floor(vim.o.columns * 0.85))
-  local height = math.max(1, math.floor(vim.o.lines * 0.65))
-  vim.cmd.stopinsert()
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor", width = width, height = height, style = "minimal", border = "rounded",
-    row = math.floor((vim.o.lines - height) / 2), col = math.floor((vim.o.columns - width) / 2),
-  })
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-  local timer = assert(vim.uv.new_timer())
-  ---@type ForgeProviderUsagePanel
-  local panel
-  local function close()
-    if state.provider_usage_panel ~= panel then return end
-    state.provider_usage_panel = nil
-    timer:stop()
-    timer:close()
-    local restore = selected() and vim.api.nvim_get_current_win() == win
-    if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
-    if restore and vim.api.nvim_win_is_valid(origin) then vim.api.nvim_set_current_win(origin) end
-  end
-  panel = { win = win, close = close }
-  state.provider_usage_panel = panel
-  vim.keymap.set("n", "<Esc>", close, { buffer = buf, nowait = true, desc = "Close provider usage" })
-  vim.api.nvim_create_autocmd("WinClosed", { pattern = tostring(win), once = true, callback = function()
-    if state.provider_usage_panel == panel then
-      state.provider_usage_panel = nil
-      timer:stop()
-      timer:close()
-    end
-  end })
 
   local reading = current_reading(state)
-  local status = "Refreshing usage…"
-  local rendered
-  local function redraw()
+  local loading = "Refreshing usage…"
+  local status = matches() and loading or nil
+  local function contents()
     local report = reading and reading.value
-    local rows = not report and status == "Refreshing usage…" and { "", "", status }
-      or format_rows(report, provider, os.time())
-    local provider_name = target.provider_label or ({
-      codex = "Codex", claude = "Claude Code", copilot = "GitHub Copilot", antigravity = "Antigravity",
-    })[provider] or provider or "Provider"
-    rows[1] = provider_name .. " usage" .. (report and report.plan and (" · " .. report.plan) or "")
-    if status and rows[3] ~= status then table.insert(rows, 3, status) end
-    if vim.deep_equal(rows, rendered) then return end
-    rendered = rows
-    vim.api.nvim_win_call(win, function()
-      local view = vim.fn.winsaveview()
-      vim.bo[buf].modifiable = true
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, rows)
-      vim.bo[buf].modifiable = false
-      vim.fn.winrestview(view)
-    end)
+    local subtitle = provider_name .. (report and report.plan and (" · " .. report.plan) or "")
+    local rows = not report and status == loading and {} or format_rows(report, provider, os.time())
+    if status then table.insert(rows, 1, notice(status)) end
+    return subtitle, rows
   end
-  if not matches() then status = nil end
-  redraw()
+  local function picker_spec(subtitle, rows)
+    return {
+      owner = owner,
+      host = host,
+      page_list = { {
+        id = "usage", title = "Usage", subtitle = subtitle, option_list = rows,
+        read_only = true, wrap_column = 2, flexible_column = 2,
+      } },
+      on_dispose = dispose,
+    }
+  end
+  local subtitle, rendered = contents()
+  picker.open(picker_spec(subtitle, rendered))
+  state.provider_usage_panel = panel
   if not matches() then return end
+  local function redraw()
+    local title, rows = contents()
+    if title == subtitle and vim.deep_equal(rows, rendered) then return end
+    subtitle, rendered = title, rows
+    picker.update(picker_spec(subtitle, rendered))
+  end
+  local function current()
+    return matches() and session.selected_harness() == state and picker.is_open(owner)
+  end
+  timer = assert(vim.uv.new_timer())
   timer:start(1000, 1000, vim.schedule_wrap(function()
     if state.provider_usage_panel ~= panel then return end
-    if not matches() or not selected() then
-      close()
+    if not current() then
+      panel.close()
+      dispose()
     else
       redraw()
     end
     refresh_winbar()
   end))
   client.request({ session_id = id, method = "session.provider.usage.get" }, function(result, failure)
-    if not matches() or not selected() or state.provider_usage_panel ~= panel then return end
+    if not current() then return end
     if failure then
       status = (reading and reading.value and "Stale reading · " or "") .. "Refresh failed · " .. failure:gsub("%s+", " ")
     else
-      reading = { matches = matches, value = result }
+      reading = { matches = matches, value = type(result) == "table" and result or nil }
       state.provider_usage = reading
       status = nil
     end

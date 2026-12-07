@@ -1088,11 +1088,13 @@ defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
 Enter `/usage` to inspect the active provider's account limits and native
-session consumption. It works during a turn. The panel shows available quota
-windows, reset countdowns, and earned resets with their reported expiry dates.
+session consumption. It works during a turn. The read-only Usage picker shows
+session consumption above the account limits. Each quota window has its own
+meter and reset column. Earned resets are grouped by local expiry date.
 Copilot AI credits used include an approximate dollar equivalent. The
-transcript winbar shows a compact quota summary after a reading. Open
-`/usage` again to refresh it. Press Escape to close the panel.
+transcript winbar summarizes quota windows and available earned resets after a reading. Open
+`/usage` again to refresh it. Press Escape to close the picker. The bottom border
+shows the configured help shortcut, which defaults to `?`.
 
 The provider determines which data is available. Claude Code reports the last
 observed limits and estimated session cost on its stream. Codex and Copilot

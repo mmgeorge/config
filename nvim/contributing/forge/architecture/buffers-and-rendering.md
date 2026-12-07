@@ -181,8 +181,11 @@ Status keeps file bodies separately from visible rows. If a generation change di
 ## Conventions
 
 The shared picker owns its modal buffer, mappings, input overlays, and cleanup.
-The layout reserves one blank row before the hint controls in its fixed suffix,
-so the gap stays visible when the options scroll and the hints move to the border.
+The Usage picker shares that lifecycle and stops its reset countdown timer on disposal.
+A picker page with `read_only = true` uses the shared column and section layout
+for scrollable content and leaves row selection and confirmation disabled. An
+empty section heading adds a gap between groups.
+The layout reserves one blank row above the border footer in its fixed suffix.
 Options can supply structured `child_field_list` entries with `label` and `value`
 strings. The shared layout aligns their value column using display-cell widths,
 preserves nested label indentation, and wraps values beneath that column. Labels
@@ -194,8 +197,7 @@ reserves two header rows before `layout.build` wraps the page, and
 `page_navigation.compose` adds category text after `layout.viewport` selects
 visible content. Tabs leave the full popup width available to settings. When the
 labels do not fit, the strip retains the active tab and nearby categories, with
-arrows indicating more categories. Navigation still reaches every page. Action
-hints wrap inside narrow popups and remain visible while content scrolls.
+arrows indicating more categories. Navigation still reaches every page.
 Composition shifts row anchors and preserves content byte offsets, so Unicode
 tab labels do not displace highlights or input overlays.
 
@@ -217,9 +219,11 @@ so different tabs can use the same subsection label without misrouting fields. O
 retain automatically sized focused-field help beneath the list.
 Configuration pages also set `toggle_on_confirm = true`: Enter toggles boolean
 fields and activates other fields. Space retains its generic toggle binding.
-The shared picker shows the help shortcut in its normal-selection footer.
-Search pages can show their configured search binding there from the same
-command spec that installs the mapping. A page can also reserve a display-cell
+The shared picker renders command hints in the bottom border. Shared command
+specs mark the default pins and supply the labels and configured keys for
+hints and mappings. Pages can request contextual hints. The footer fits whole
+hints to the available width, keeping shared pins ahead of contextual hints.
+The help popup continues to list every available mapping. A page can also reserve a display-cell
 fraction for one column so its width depends on the frame width even as search
 changes the visible rows.
 Item counts and keyboard-settling notices appear in the title. The help popup

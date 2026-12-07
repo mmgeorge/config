@@ -666,8 +666,7 @@ T["footer_and_help_describe_session_commands"] = function()
   require("forge.views.harness.session_picker").open({ transcript_win = vim.api.nvim_get_current_win() })
   wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
   local instance = picker._state_for_test()
-  local footer = instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line]
-    or vim.api.nvim_win_get_config(instance.win).footer[1][1]
+  local footer = vim.api.nvim_win_get_config(instance.win).footer[1][1]
   eq(vim.trim(footer), "? help  / search  p pin  <CR> select  <S-CR> new tab  A archive  J delete  <C-a> archived")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     eq((mapping.desc or ""):find("planning", 1, true), nil, { fail_reason = mapping.lhs .. " says " .. tostring(mapping.desc) })

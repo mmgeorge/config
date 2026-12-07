@@ -47,7 +47,7 @@ local function shift_rows(frame, amount)
   end
   for index, line in ipairs(frame.section_line or {}) do frame.section_line[index] = line + amount end
   for _, span in ipairs(frame.content_span_list or {}) do span.line = span.line + amount end
-  for _, name in ipairs({ "search_start", "input_start", "footer_line", "content_hint_line" }) do
+  for _, name in ipairs({ "search_start", "input_start", "content_hint_line" }) do
     if frame[name] then frame[name] = frame[name] + amount end
   end
 end

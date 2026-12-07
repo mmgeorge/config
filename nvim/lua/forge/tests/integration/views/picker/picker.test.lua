@@ -114,7 +114,8 @@ T["picker"] = function()
     local styled_frame = layout.build(styled_page, 20, 100)
     eq(styled_frame.lines[1]:find("Location", 1, true), 3, { fail_reason = "unkeyed columns must align with the title inset" })
     eq(styled_frame.lines[2]:find("foo.rs", 1, true), 3, { fail_reason = "unkeyed values must align with their headings" })
-    eq(styled_frame.footer_line, styled_frame.body_end + 2, { fail_reason = "The footer gap should sit outside the results" })
+    eq(#styled_frame.lines, styled_frame.body_end + 1, { fail_reason = "The footer gap should sit outside the results" })
+    eq(styled_frame.lines[#styled_frame.lines], "")
     styled_frame = layout.viewport(styled_frame, 8)
     local styled_buf = buffer.scratch()
     require("forge.views.picker.render").apply(styled_buf, styled_frame)
@@ -375,9 +376,10 @@ T["picker"] = function()
     eq(input_prompt_gutter.str, "❯ ", { fail_reason = "feedback input should render its prompt in the gutter" })
     eq(#vim.api.nvim_buf_get_extmarks(active.input_buf, -1, 0, -1, { details = true }), 0,
       { fail_reason = "feedback input should not shift buffer text with inline virtual text" })
-    assert(active.frame.lines[active.frame.footer_line]:find("<Tab> options", 1, true) ~= nil,
+    local input_footer = expanded_config.footer[1][1]
+    assert(input_footer:find("<Tab> options", 1, true) ~= nil,
       "open input help should expose Tab option focus")
-    assert(active.frame.lines[active.frame.footer_line]:find("<C-c> clear", 1, true) ~= nil,
+    assert(input_footer:find("<C-c> clear", 1, true) ~= nil,
       "open input help should expose Ctrl-c clearing")
     eq(vim.api.nvim_get_current_win(), active.input_win,
       { fail_reason = "opening attached input should transfer focus into its editor" })
@@ -595,7 +597,8 @@ T["picker"] = function()
     local function title() return vim.inspect(vim.api.nvim_win_get_config(active.win).title) end
     local function border_footer() return vim.trim(vim.api.nvim_win_get_config(active.win).footer[1][1]) end
     eq(border_footer(), "? help")
-    eq(active.frame.footer_line, nil, { fail_reason = "overflowing picker duplicated its footer in scrollable content" })
+    eq(buffer.find_row(active.buf, "? help"), nil,
+      { fail_reason = "overflowing picker duplicated its footer in scrollable content" })
     eq(buffer.line(active.buf, vim.api.nvim_win_get_height(active.win)), "",
       { fail_reason = "A blank row should separate the options from the border footer" })
     assert(title():find("1 of 50", 1, true), "overflowing picker did not show its first selected item")
@@ -607,10 +610,11 @@ T["picker"] = function()
     overflow_spec.page_list[1].option_list = { { label = "Only option" } }
     picker.update(overflow_spec)
     active = picker._state_for_test()
-    assert(active.frame.footer_line ~= nil, "short picker did not restore its inline footer")
-    eq(buffer.line(active.buf, active.frame.footer_line - 1), "",
-      { fail_reason = "A blank row should separate the options from the inline footer" })
-    eq(vim.trim(active.frame.lines[active.frame.footer_line]), "? help")
+    eq(border_footer(), "? help")
+    eq(buffer.find_row(active.buf, "? help"), nil,
+      { fail_reason = "short picker duplicated its border footer in the buffer" })
+    eq(buffer.line(active.buf, vim.api.nvim_win_get_height(active.win)), "",
+      { fail_reason = "A blank row should separate the options from the border footer" })
     assert(title():find("1 of 1", 1, true), "counter retained the old total")
     overflow_spec.page_list[1].option_list = {}
     picker.update(overflow_spec)
@@ -987,8 +991,8 @@ T["navigation"] = function()
         local frame = layout.build(page, selected, width)
         local help = frame.content_range[1]
         eq(help.last - help.first + 1, 2)
-        eq(frame.footer_line - help.last, 2)
-        eq(frame.lines[frame.footer_line - 1], "")
+        eq(#frame.lines - help.last, 1)
+        eq(frame.lines[#frame.lines], "")
         eq(#frame.lines, #first_frame.lines, { fail_reason = "help resized the picker" })
         eq(frame.option_range, first_frame.option_range, { fail_reason = "help displaced setting rows" })
         for _, line in ipairs(frame.lines) do assert(vim.fn.strdisplaywidth(line) <= width) end
@@ -1000,7 +1004,7 @@ T["navigation"] = function()
         local visible = layout.viewport(frame, 7)
         local visible_help = visible.content_range[1]
         eq(visible_help.last - visible_help.first + 1, 2)
-        eq(visible.footer_line - visible_help.last, 2)
+        eq(#visible.lines - visible_help.last, 1)
         eq(#visible.lines, 7)
       end
     end
@@ -1010,6 +1014,8 @@ T["navigation"] = function()
   local function tab_navigation_survives_resize()
     local spec = field_spec(function() end)
     spec.page_list[1].option_list[1].fields[1].value = string.rep("界", 600) .. "tail"
+    local action_label = "show advanced settings for the selected configuration"
+    spec.action_list = { { key = "K", label = action_label, desc = action_label, show_hint = true, callback = function() end } }
     -- Headless Neovim without an attached UI ignores 'columns' and 'lines' for window layout, and the
     -- picker sizes itself from its host windows. Resize the host window itself; a neighboring split
     -- absorbs the columns it releases.
@@ -1020,6 +1026,9 @@ T["navigation"] = function()
     vim.api.nvim_set_current_win(host)
     vim.api.nvim_win_set_width(host, host_width)
     picker.open(spec)
+    local wide = picker._state_for_test()
+    local wide_footer = vim.api.nvim_win_get_config(wide.win).footer[1][1]
+    eq(vim.trim(wide_footer), "K " .. action_label .. "  ? help")
     vim.api.nvim_win_set_width(host, 52)
     vim.api.nvim_win_set_height(host, 14)
     picker.update(spec)
@@ -1028,6 +1037,10 @@ T["navigation"] = function()
     assert(instance.frame.lines[1]:find("[模型]", 1, true), "active category tab is missing")
     local footer = vim.api.nvim_win_get_config(instance.win).footer
     eq(vim.trim(footer[1][1]), "? help", { fail_reason = "narrow layout clipped its help shortcut" })
+    eq(buffer.find_row(instance.buf, action_label), nil)
+    keymap.invoke("?", { buffer = instance.buf })
+    eq(buffer.find_row(0, action_label) ~= nil, true, { fail_reason = "narrow footer hid the action from help" })
+    keymap.invoke("q")
     assert(#instance.frame.lines <= vim.api.nvim_win_get_height(instance.win), "footer displaced visible content outside the popup")
     assert(instance.frame.option_scroll_max > 0, "long field became unreachable")
     keymap.invoke("<PageDown>", { buffer = picker._state_for_test().buf })

@@ -15,7 +15,11 @@ adapter preserves missing fields and marks cached or estimated values before
 the editor renders them.
 
 Codex reads rate limits and, where supported, thread usage from the active
-app-server. Claude reads observations retained by the serving process from
+app-server. For an account-wide rate limit read, the adapter verifies that the
+thread uses the default first-party account. Codex may report the standard
+ChatGPT backend URL explicitly in effective configuration. That URL is valid
+default-account evidence alongside the provider and workspace checks.
+Claude reads observations retained by the serving process from
 its initialize reply, quota events, and cumulative result estimates. Copilot
 queries quota and session metrics through the bound SDK session. Antigravity
 uses its structured local quota command when the executable and profile

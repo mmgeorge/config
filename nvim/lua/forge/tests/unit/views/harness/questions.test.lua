@@ -329,8 +329,7 @@ T["questions"] = function()
   eq(buffer.line(instance.input_buf, 1), clarification)
   local before_second_clarification = #sent
   local editor = instance.input_buf
-  local input_hints = (instance.frame.footer_line and instance.frame.lines[instance.frame.footer_line])
-    or vim.api.nvim_win_get_config(instance.win).footer[1][1]
+  local input_hints = vim.api.nvim_win_get_config(instance.win).footer[1][1]
   eq(input_hints:find("<Esc> options", 1, true) ~= nil, true)
   for _, key in ipairs({ "<C-c>", "<C-f>" }) do
     eq(keymap.find(key, { buffer = editor }), nil)

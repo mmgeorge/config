@@ -6494,6 +6494,7 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
       source = "queried",
       session_usage = { { amount = "12.4", unit = "credits", estimated = true } },
       groups = { { active = true, windows = {
+        { id = "credits", label = "Credits", status = "exhausted", balance = { remaining = "0", unit = "credits" } },
         { label = "5-hour", duration_minutes = 300, remaining_fraction = 0.73, resets_at = now + 7200 },
         { label = "Weekly", duration_minutes = 10080, resets_at = now + 172800 },
         { label = "Monthly", remaining_fraction = 0.42 },
@@ -6503,17 +6504,33 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
     },
   })
   local state, panel_win, panel_buf = usage_fixture("codex")
+  eq(require("forge.views.picker").is_open(), true)
   eq(requests[1].spec.session_id, "usage-session")
   eq(#requests, 1)
   eq(buffer.text(state.composer_buf), "")
   eq(#state.pending_submit, 0)
   eq(state.activity.foreground_id, "existing-turn")
-  eq(buffer.lines(panel_buf)[1], "Codex usage · ChatGPT Pro")
-  eq(buffer.find_row(panel_buf, "This session   12.4 credits used · Provider estimate")
-    < buffer.find_row(panel_buf, "Account limits"), true)
+  eq(buffer.find_row(panel_buf, "Codex · ChatGPT Pro") ~= nil, true)
+  local lines = buffer.lines(panel_buf)
+  local session_row = assert(buffer.find_row(panel_buf, "12.4 credits used"))
+  local account_row = assert(buffer.find_row(panel_buf, "Account limits"))
+  eq(session_row < account_row, true)
+  eq(lines[session_row]:match("^%s+This session%s+(.+)$"), "12.4 credits used · Provider estimate")
+  eq(lines[account_row - 1], "")
+  local weekly_row = assert(buffer.find_row(panel_buf, "Weekly"))
+  local credits_row = assert(buffer.find_row(panel_buf, "Credits"))
+  eq(weekly_row < credits_row, true)
+  eq(lines[credits_row]:match("^%s+Credits%s+(.+)$"), "0 left")
+  local reset_row = assert(buffer.find_row(panel_buf, "Resets in"))
+  local reset_column = assert(lines[reset_row]:find("Resets in", 1, true))
+  eq(vim.fn.strdisplaywidth(lines[reset_row]:sub(1, reset_column - 1)), #(lines[reset_row + 1]:match("^%s*") or ""))
+  local earned_row = assert(buffer.find_row(panel_buf, "Earned resets"))
+  eq(lines[earned_row - 1], "")
+  eq(lines[earned_row]:match("^%s+Earned resets%s+(.+)$"), "3 available")
+  eq(lines[earned_row + 1]:find("2 expire", 1, true), lines[earned_row]:find("3 available", 1, true))
   for _, text in ipairs({
     "███████░░░  73% left", "Percentage unavailable", "Reset time unavailable", "Awaiting refresh",
-    "Earned resets available   3", "2 expire", "1 with expiry unavailable",
+    "1 with expiry unavailable",
   }) do
     eq(buffer.find_row(panel_buf, text) ~= nil, true)
   end
@@ -6521,6 +6538,15 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   eq(winbar:find("5h 73%%", 1, true) ~= nil, true)
   eq(winbar:find("3 resets available", 1, true) ~= nil, true)
   eq(winbar:find("84%%", 1, true), nil)
+  eq(winbar:find("Credits", 1, true), nil)
+  local namespace = vim.api.nvim_get_namespaces().ForgePicker
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(panel_buf, namespace, 0, -1, { details = true })) do
+    eq(mark[4].hl_group == "ForgePickerSelected" or mark[4].line_hl_group == "ForgePickerSelectedLine", false)
+  end
+  local cursor = vim.api.nvim_win_get_cursor(panel_win)
+  vim.cmd.normal("j")
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = panel_buf })
+  eq(vim.api.nvim_win_get_cursor(panel_win), cursor)
   keymap.invoke("<Esc>", { window = panel_win, buffer = panel_buf })
   eq(vim.api.nvim_win_is_valid(panel_win), false)
   eq(vim.api.nvim_get_current_win(), state.composer_win)
@@ -6546,16 +6572,21 @@ T["usage_formats_copilot_credit_equivalents"] = function()
     },
   })
   local _, _, panel_buf = usage_fixture("copilot")
-  eq(buffer.lines(panel_buf)[2], "This session   6.8 AI credits used (~$0.07) · 2 premium requests used")
+  local lines = buffer.lines(panel_buf)
+  local session_row = assert(buffer.find_row(panel_buf, "6.8 AI credits used (~$0.07)"))
+  eq(lines[session_row]:match("^%s+This session%s+(.+)$"), "6.8 AI credits used (~$0.07)")
+  eq(vim.trim(lines[session_row + 1]), "2 premium requests used")
   for _, text in ipairs({
-    "  420 of 1500 AI credits used (~$4.20) · 1080 left",
-    "  Additional usage   0.75 AI credits used (<$0.01)",
-    "  5 premium requests used",
+    "420 of 1500 AI credits used (~$4.20)",
+    "1080 left",
+    "5 premium requests used",
   }) do
     local row = buffer.find_row(panel_buf, text)
     eq(row ~= nil, true)
-    eq(buffer.lines(panel_buf)[row], text)
+    eq(vim.trim(buffer.lines(panel_buf)[row]), text)
   end
+  local additional_row = assert(buffer.find_row(panel_buf, "Additional usage"))
+  eq(lines[additional_row]:match("^%s+Additional usage%s+(.+)$"), "0.75 AI credits used (<$0.01)")
 end
 
 T["usage_ignores_late_reply_after_session_switch"] = function()

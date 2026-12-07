@@ -78,9 +78,6 @@ function PickerRender.apply(buf, frame)
       highlight_row(buf, frame, line, "ForgePickerText")
     end
   end
-  if frame.footer_line then
-    highlight_row(buf, frame, frame.footer_line, "ForgePickerHint")
-  end
 end
 
 return PickerRender

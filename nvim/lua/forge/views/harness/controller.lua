@@ -2547,7 +2547,7 @@ function M.submit()
   if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
   if text == "/usage" then
     set_composer_text(state.composer_buf, "")
-    provider_usage.open(state, function() M.with_state(state, function() write_winbar(state) end) end)
+    provider_usage.open(state, picker_host(state), function() M.with_state(state, function() write_winbar(state) end) end)
     return
   end
   if text == "/context" then
