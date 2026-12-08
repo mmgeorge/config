@@ -12,6 +12,15 @@ local M = {}
 ---@field groups ForgeUsageGroup[]
 ---@field earned_resets ForgeEarnedResets?
 
+---@class ForgeTokenAmount
+---@field count string?
+---@field partial boolean
+
+---@class ForgeSessionTokenReport
+---@field total ForgeTokenAmount[]
+---@field main ForgeTokenAmount[]
+---@field subagents ForgeTokenAmount[]
+
 ---@class ForgeSessionUsageAmount
 ---@field amount string
 ---@field unit "credits"|"ai_credits"|"usd"|"premium_requests"
@@ -110,23 +119,36 @@ end
 ---@param used string
 ---@param confirmed_ai_credits boolean
 ---@return string
+local function rounded_decimal(amount, places)
+  local whole, fraction = amount:match("^(%d+)%.?(%d*)$")
+  if not whole then return amount end
+  local digits = whole .. (fraction .. string.rep("0", places)):sub(1, places)
+  if fraction:sub(places + 1, places + 1) >= "5" then
+    local prefix, nines = digits:match("^(.-)(9*)$")
+    local digit = (tonumber(prefix:sub(-1)) or 0) + 1
+    digits = prefix:sub(1, -2) .. digit .. nines:gsub("9", "0")
+  end
+  if places == 0 then return digits end
+  return digits:sub(1, -places - 1) .. "." .. digits:sub(-places)
+end
+
 local function copilot_used_equivalent(used, confirmed_ai_credits)
   if not confirmed_ai_credits then return "" end
-  local cents, fraction = used:match("^(%d+)%.?(%d*)$")
-  if not cents then return "" end
-  cents = cents:gsub("^0+", "")
-  if cents == "" and fraction:find("[1-9]") then return " (<$0.01)" end
-  -- At one cent per credit, rounding to whole credits gives the displayed cents.
-  if fraction:sub(1, 1) >= "5" then
-    local prefix, nines = cents:match("^(.-)(9*)$")
-    local digit = (tonumber(prefix:sub(-1)) or 0) + 1
-    cents = prefix:sub(1, -2) .. digit .. nines:gsub("9", "0")
-  end
+  local whole, fraction = used:match("^(%d+)%.?(%d*)$")
+  if not whole then return "" end
+  if not whole:find("[1-9]") and fraction:find("[1-9]") then return " (<$0.01)" end
+  local cents = rounded_decimal(used, 0):gsub("^0+", "")
   cents = string.rep("0", math.max(0, 3 - #cents)) .. cents
   return " (~$" .. cents:sub(1, -3) .. "." .. cents:sub(-2) .. ")"
 end
 
+local function display_amount(amount, unit)
+  if unit == "AI credits" or unit == "credits" then return rounded_decimal(amount, 2) end
+  return amount
+end
+
 local function amount_text(amount, unit)
+  amount = display_amount(amount, unit)
   return unit == "USD" and ("$" .. amount .. " USD") or (amount .. " " .. unit)
 end
 
@@ -136,7 +158,9 @@ end
 local function balance_fields(balance, copilot)
   local fields = {}
   if balance.used then
-    local used = balance.allowance and (balance.used .. " of " .. balance.allowance) or balance.used
+    local used = balance.allowance
+      and (display_amount(balance.used, balance.unit) .. " of " .. display_amount(balance.allowance, balance.unit))
+      or balance.used
     if balance.unit == "USD" and balance.allowance then used = balance.used .. " of $" .. balance.allowance end
     fields[#fields + 1] = amount_text(used, balance.unit) .. " used"
       .. copilot_used_equivalent(balance.used, copilot and balance.unit == "AI credits")
@@ -145,6 +169,7 @@ local function balance_fields(balance, copilot)
   end
   if balance.remaining then
     fields[#fields + 1] = (balance.used and balance.allowance and balance.remaining
+      and display_amount(balance.remaining, balance.unit)
       or amount_text(balance.remaining, balance.unit)) .. " left"
   end
   return fields
@@ -188,23 +213,37 @@ local function notice(label, section)
   return { label = label, columns = {}, wrap_label = true, section = section }
 end
 
+local function reported_spend(balance)
+  return balance and balance.used and balance.used:find("[1-9]") ~= nil
+end
+
 ---@param rows table[]
 ---@param window ForgeUsageWindow
 local function append_window(rows, window, copilot, observed_at, now, section)
+  if window.status == "unlimited" then
+    local balance = window.balance
+    local value = "Unlimited"
+    if balance and reported_spend(balance) then value = value .. " · " .. balance_fields(balance, copilot)[1] end
+    rows[#rows + 1] = row(window.label, value, nil, section)
+    if window.observed_at and window.observed_at ~= observed_at then
+      rows[#rows + 1] = row("", observation_age(window.observed_at, now))
+    end
+    local additional = window.additional_usage and window.additional_usage.balance
+    if additional and reported_spend(additional) then
+      rows[#rows + 1] = row("Additional usage", balance_fields(additional, copilot)[1])
+    end
+    return
+  end
   local remaining = ""
   local fraction = window.remaining_fraction
   if fraction then
     local cells = math.floor(fraction * 10 + 0.5)
     remaining = ("%s%s  %.0f%% left"):format(string.rep("█", cells), string.rep("░", 10 - cells), fraction * 100)
-  elseif window.status ~= "unlimited" then
+  else
     remaining = "Percentage unavailable"
   end
-  local reset, date
-  if window.resets_at or window.status ~= "unlimited" then
-    reset, date = reset_fields(window.resets_at, window.reset_estimated, now)
-  end
+  local reset, date = reset_fields(window.resets_at, window.reset_estimated, now)
   local status = status_label[window.status]
-  if remaining == "" then remaining, status = status or "", nil end
   rows[#rows + 1] = row(window.label, remaining, reset, section)
   if date or status then rows[#rows + 1] = row("", status, date) end
   if window.observed_at and window.observed_at ~= observed_at then
@@ -256,16 +295,39 @@ local function append_earned_resets(rows, resets, now)
   end
 end
 
+---@param amount ForgeTokenAmount
+local function token_text(amount)
+  if not amount.count then return "Unavailable" end
+  local count = amount.count:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+  return count .. (amount.partial and " (partial)" or "")
+end
+
+---@param spend ForgeSessionTokenReport?
+---@param token_status string?
 ---@param reading ForgeProviderUsage?
+---@param provider_status string?
 ---@param provider string
 ---@param now integer
 ---@return table[]
-local function format_rows(reading, provider, now)
+local function format_rows(spend, token_status, reading, provider_status, provider, now)
+  local rows = {}
+  if spend then
+    rows[1] = row("Session tokens", "Input", "Output")
+    rows[2] = row("Total", token_text(spend.total[1]), token_text(spend.total[2]))
+    rows[3] = row("  Main agent", token_text(spend.main[1]), token_text(spend.main[2]))
+    rows[4] = row("  Subagents", token_text(spend.subagents[1]), token_text(spend.subagents[2]))
+  elseif token_status then
+    rows[1] = notice(token_status, "Session tokens")
+  end
+  if provider_status then rows[#rows + 1] = notice(provider_status, #rows > 0 and "" or nil) end
   if not reading then
-    return { row("This session", "Usage unavailable"), notice("Usage unavailable for this provider session", "Account limits") }
+    if not provider_status then
+      rows[#rows + 1] = notice("Usage unavailable for this provider session", "Account limits")
+    end
+    return rows
   end
   local copilot = provider == "copilot"
-  local rows = {}
+  local first = #rows + 1
   for index, amount in ipairs(reading.session_usage) do
     local text = amount_text(amount.amount, session_unit[amount.unit]) .. " used"
       .. copilot_used_equivalent(amount.amount, copilot and amount.unit == "ai_credits")
@@ -273,9 +335,9 @@ local function format_rows(reading, provider, now)
     if reading.source == "observed" and amount.observed_at then
       text = text .. " · " .. observation_age(amount.observed_at, now)
     end
-    rows[#rows + 1] = row(index == 1 and "This session" or "", text)
+    rows[#rows + 1] = row(index == 1 and "Provider session" or "", text, nil, index == 1 and first > 1 and "" or nil)
   end
-  if #rows == 0 then rows[1] = row("This session", "Usage unavailable") end
+  if #rows < first then rows[first] = row("Provider session", "Usage unavailable", nil, first > 1 and "" or nil) end
   local section = "Account limits"
   if reading.source ~= "queried" then
     local age = observation_age(reading.observed_at, now)
@@ -298,7 +360,7 @@ local function format_rows(reading, provider, now)
       for _, window in ipairs(group.windows) do
         if is_credit_balance(provider, window) then
           local balance = window.balance and window.balance.remaining
-          local available = balance and (balance .. " left")
+          local available = balance and (display_amount(balance, "credits") .. " left")
             or status_label[window.status] or (window.status == "available" and "Available") or "Balance unavailable"
           rows[#rows + 1] = row(window.label, available, nil, section)
           section = nil
@@ -390,11 +452,12 @@ function M.open(state, host, refresh_winbar)
   local reading = current_reading(state)
   local loading = "Refreshing usage…"
   local status = matches() and loading or nil
+  local spend
+  local token_status = matches() and "Reading session tokens…" or nil
   local function contents()
     local report = reading and reading.value
     local subtitle = provider_name .. (report and report.plan and (" · " .. report.plan) or "")
-    local rows = not report and status == loading and {} or format_rows(report, provider, os.time())
-    if status then table.insert(rows, 1, notice(status)) end
+    local rows = format_rows(spend, token_status, report, status, provider, os.time())
     return subtitle, rows
   end
   local function picker_spec(subtitle, rows)
@@ -443,6 +506,16 @@ function M.open(state, host, refresh_winbar)
     end
     redraw()
     refresh_winbar()
+  end)
+  client.request({ session_id = id, method = "session.usage.tokens.get" }, function(result, failure)
+    if not current() then return end
+    if failure then
+      token_status = "Token usage unavailable · " .. failure:gsub("%s+", " ")
+    else
+      spend = result
+      token_status = nil
+    end
+    redraw()
   end)
 end
 

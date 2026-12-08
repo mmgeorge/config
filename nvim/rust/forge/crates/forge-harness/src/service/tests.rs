@@ -1682,6 +1682,19 @@ async fn provider_usage_routes_outside_the_prompt_queue() -> Result<()> {
     let reply = response_for(&mut output, 2).await?;
     assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
     assert!(reply.get("error").is_none(), "{reply}");
+    service
+        .dispatch(
+            Some(session_id.clone()),
+            Request {
+                id: 3,
+                method: "session.usage.tokens.get".into(),
+                params: json!({}),
+            },
+            &sink,
+        )
+        .await?;
+    let reply = response_for(&mut output, 3).await?;
+    assert!(reply["result"]["main"].is_array(), "{reply}");
     let after = history
         .latest_exchange(&session_id)?
         .context("active exchange")?;

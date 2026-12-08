@@ -1,0 +1,14 @@
+{
+  "main": [
+    { "count": "52000", "partial": false },
+    { "count": "8100", "partial": false }
+  ],
+  "subagents": [
+    { "count": "32000", "partial": false },
+    { "count": "4300", "partial": true }
+  ],
+  "total": [
+    { "count": "84000", "partial": false },
+    { "count": "12400", "partial": true }
+  ]
+}

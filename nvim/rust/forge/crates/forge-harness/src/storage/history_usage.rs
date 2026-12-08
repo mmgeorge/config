@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::exchange::{
@@ -11,6 +12,76 @@ use crate::provider::ScopeOwner;
 use forge_provider_api::{TurnAddress, TurnUsageReport};
 
 use super::SqliteStore;
+
+/// A known token subtotal and whether it omits any measurements.
+#[derive(Clone, Copy, Default)]
+struct TokenAmount {
+    sum: u128,
+    known: bool,
+    partial: bool,
+}
+
+impl TokenAmount {
+    fn add(&mut self, (sum, partial): (Option<u128>, bool)) {
+        self.sum += sum.unwrap_or_default();
+        self.known |= sum.is_some();
+        self.partial |= partial;
+    }
+
+    fn reported(self) -> ReportedTokenAmount {
+        ReportedTokenAmount {
+            count: (self.known || !self.partial).then(|| self.sum.to_string()),
+            partial: self.partial,
+        }
+    }
+}
+
+/// Token expenditure grouped by original execution owner.
+#[derive(Default)]
+pub(crate) struct SessionTokenSpend {
+    total: [TokenAmount; 2],
+    main: [TokenAmount; 2],
+    subagents: [TokenAmount; 2],
+}
+
+/// Displayable token amounts in input and output order, using decimal strings for exact counts.
+#[derive(Serialize)]
+pub(crate) struct SessionTokenReport {
+    total: [ReportedTokenAmount; 2],
+    main: [ReportedTokenAmount; 2],
+    subagents: [ReportedTokenAmount; 2],
+}
+
+#[derive(Serialize)]
+struct ReportedTokenAmount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<String>,
+    partial: bool,
+}
+
+impl SessionTokenSpend {
+    /// Add the canonical input and output measurements for one native turn.
+    pub(super) fn add(&mut self, child: bool, spend: [(Option<u128>, bool); 2]) {
+        let owner = if child {
+            &mut self.subagents
+        } else {
+            &mut self.main
+        };
+        for (index, amount) in spend.into_iter().enumerate() {
+            owner[index].add(amount);
+            self.total[index].add(amount);
+        }
+    }
+
+    /// Format the measured subtotals for transport without losing integer precision.
+    pub(crate) fn report(self) -> SessionTokenReport {
+        SessionTokenReport {
+            total: self.total.map(TokenAmount::reported),
+            main: self.main.map(TokenAmount::reported),
+            subagents: self.subagents.map(TokenAmount::reported),
+        }
+    }
+}
 
 pub(crate) enum SettledUsage {
     Unresolved,
@@ -87,6 +158,73 @@ mod tests {
             store.save_event_exchange_opening(&exchange)?;
         }
         Ok(exchange)
+    }
+
+    #[test]
+    fn session_token_spend_matches_editor_recording() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = SqliteStore::open(root.path())?;
+        for (owner, path) in [
+            ("session", None),
+            ("child", Some("/root/child")),
+            ("nested", Some("/root/child/nested")),
+            ("unrelated", None),
+        ] {
+            store.save_session(&super::super::test::session(owner, "D:/work"))?;
+            if let Some(path) = path {
+                store.connection().execute(
+                    "UPDATE session SET purpose = json_object(
+                         'kind', 'managed_child', 'root_session_id', 'session',
+                         'agent_path', ?2, 'profile', 'worker'
+                     ) WHERE id = ?1",
+                    params![owner, path],
+                )?;
+            }
+            store.save_agent_run(&crate::agent::Agent::primary(owner, 0))?;
+        }
+
+        for (owner, exchange_id, ordinal, input, output) in [
+            ("session", "main", 1, 52_000, Some(8_100)),
+            ("child", "first", 1, 20_000, Some(2_000)),
+            ("child", "follow-up", 2, 8_000, None),
+            ("nested", "nested", 1, 4_000, Some(2_300)),
+            ("unrelated", "other", 1, 18_000, Some(10_000)),
+        ] {
+            let mut exchange = super::super::test::running_exchange(exchange_id);
+            exchange.session_id = owner.into();
+            exchange.agent_id = format!("{owner}:agent:primary");
+            exchange.ordinal = ordinal;
+            store.save_event_exchange_opening(&exchange)?;
+            let address = crate::turn::test_support::address(&exchange, "observed");
+            start_usage_turn(&mut store, &mut exchange, &address, 30)?;
+            let report = TurnUsageReport::tokens(
+                UsageReportId::new("tokens")?,
+                None,
+                35,
+                Some(TokenUsage {
+                    input: Some(input),
+                    output,
+                    ..Default::default()
+                }),
+                None,
+                None,
+            )?;
+            let mutation = exchange
+                .metrics
+                .prepare_usage_report(&address, &report)?
+                .context("token report must add new accounting")?;
+            store.save_usage_report(&exchange, &mutation)?;
+
+            let queued = crate::turn::test_support::address(&exchange, "queued");
+            super::super::test::seed_event_turn_request(&store, &queued.scope, 32)?;
+        }
+
+        let result = serde_json::to_value(store.session_token_spend("session")?.report())?;
+        assert_eq!(result["total"][0]["count"], "84000");
+        assert_eq!(result["total"][1]["count"], "12400");
+        assert_eq!(result["subagents"][1]["partial"], true);
+        forge_recorded_fixtures::assert_matches_recording("session-token-spend.json", &result);
+        Ok(())
     }
 
     fn start_usage_turn(

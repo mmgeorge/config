@@ -968,6 +968,20 @@ impl ExchangeMetrics {
         self.accounting.usage()
     }
 
+    /// Get observed input and output subtotals and whether each omits measurements.
+    pub(crate) fn turn_spend(
+        &self,
+        turn: &forge_provider_api::TurnId,
+    ) -> [(Option<u128>, bool); 2] {
+        self.turn_owner
+            .get(turn)
+            .map_or([(None, true); 2], |address| {
+                self.accounting
+                    .turn_spend(address)
+                    .map(|total| total.reported())
+            })
+    }
+
     /// Get the identity of all durable baseline, report, and completion inputs.
     pub(crate) fn accounting_fingerprint(&self) -> AccountingFingerprint {
         self.accounting_fingerprint

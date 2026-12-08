@@ -50,6 +50,13 @@ impl MeasurementTotal {
             .flatten()
     }
 
+    pub(super) fn reported(self) -> (Option<u128>, bool) {
+        (
+            (self.count > self.missing).then_some(self.sum),
+            self.count == 0 || self.missing > 0,
+        )
+    }
+
     fn replace(&mut self, value: Option<u64>, add: bool) {
         let single = Self::one(value);
         *self = if add {
@@ -573,6 +580,13 @@ impl AccountingIndex {
 
     pub fn usage(&self) -> TokenUsage {
         self.tokens.value()
+    }
+
+    pub(super) fn turn_spend(&self, address: &TurnAddress) -> [MeasurementTotal; 2] {
+        let Some(turn) = self.turns.get(address) else {
+            return Default::default();
+        };
+        [turn.token.0[0], turn.token.0[3]]
     }
 
     pub fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {

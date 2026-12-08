@@ -1107,12 +1107,20 @@ input, cached share, output, and throughput from those headings. The setting
 defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
-Enter `/usage` to inspect the active provider's account limits and native
-session consumption. It works during a turn. The read-only Usage picker shows
-session consumption above the account limits. Each quota window has its own
-meter and reset column. Earned resets are grouped by local expiry date.
-Copilot AI credits used include an approximate dollar equivalent. The
-transcript winbar summarizes quota windows and available earned resets after a reading. Open
+Enter `/usage` to inspect token usage and the active provider's account limits,
+even during a turn. The picker shows total input and output tokens, followed by
+**Main agent** and **Subagents**. The subagent row includes all Forge-managed
+descendants and their follow-up runs. A number marked **partial** excludes
+unreported usage. **Unavailable** means no count was reported for that column.
+Tokens from history inherited by a fork are not charged to the new session.
+
+The **Provider session** row is a separate native meter. It is not a combined
+bill for the session and its subagents. The **Account limits** section shows
+balances and reset dates for metered quotas. Unlimited quotas omit reset dates
+and overage settings but retain reported nonzero spend. Credits display two
+decimal places. Copilot AI credits used also show an approximate dollar
+equivalent. Earned resets are grouped by local expiry date.
+The transcript winbar summarizes quota windows and available earned resets after a reading. Open
 `/usage` again to refresh it. Press Escape to close the picker. The bottom border
 shows the configured help shortcut, which defaults to `?`.
 

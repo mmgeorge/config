@@ -121,6 +121,11 @@ Wire version 67 adds the control request `session.stop`. The request envelope
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 68 adds `session.usage.tokens.get`. The response groups input and
+output token counts under `total`, `main`, and `subagents`. Counts are decimal
+strings to preserve integer precision, and a partial measurement omits `count`
+when no subtotal is known. The provider usage response is unchanged.
+
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
 ## Flow control

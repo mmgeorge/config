@@ -3091,6 +3091,20 @@ async fn route_request(
             .await?;
         return Ok(());
     }
+    if method == RuntimeMethod::SessionUsageTokensGet {
+        drop(admission.take());
+        let root = controller.data_root.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>(crate::storage::HistoryReader::current(&root)?
+                .session_token_spend(&session_id)?
+                .report())
+        })
+        .await??;
+        message_sink
+            .send_response(Response::success(request.id, report)?)
+            .await?;
+        return Ok(());
+    }
     if method == RuntimeMethod::SessionProviderContextGet {
         drop(admission.take());
         return context::respond(&controller, request, message_sink).await;

@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     exchange::{Exchange, ExchangeMetrics, UsageMutation},
     provider::ThreadOwner,
-    storage::{SqliteStore, history_usage::SettledUsage},
+    storage::{
+        SqliteStore,
+        history_usage::{SessionTokenSpend, SettledUsage},
+    },
 };
 
 use super::turn::{TurnOwner, addressed_owner};
@@ -18,6 +21,56 @@ struct Observation {
 }
 
 impl SqliteStore {
+    /// Sum committed token expenditure for the root and its managed descendants.
+    pub(crate) fn session_token_spend(&self, root: &str) -> Result<SessionTokenSpend> {
+        self.read_snapshot(|| {
+            let mut statement = self.connection.prepare_cached(
+                "WITH owners(id, child) AS (
+                     SELECT id, 0 FROM session WHERE id = ?1 AND deleted = 0
+                     UNION ALL
+                     SELECT id, 1 FROM session
+                     WHERE deleted = 0 AND json_extract(purpose, '$.root_session_id') = ?1
+                 )
+                 SELECT owner.id, owner.child, exchange.id, request.turn_id
+                 FROM owners AS owner
+                 JOIN exchange ON exchange.session_id = owner.id
+                 JOIN session_event AS request ON request.exchange_id = exchange.id
+                     AND request.kind = 'turn_requested'
+                 WHERE EXISTS (
+                     SELECT 1 FROM session_event AS evidence
+                     WHERE evidence.turn_id = request.turn_id AND (
+                         evidence.kind = 'turn_usage' OR
+                         (evidence.kind = 'turn_timing' AND
+                          json_extract(evidence.details, '$.native_started_at_ms') IS NOT NULL)
+                     )
+                 )
+                 ORDER BY exchange.id, request.event_id",
+            )?;
+            let mut rows = statement.query([root])?;
+            let mut spend = SessionTokenSpend::default();
+            let mut exchange = String::new();
+            let mut metrics = ExchangeMetrics::default();
+            while let Some(row) = rows.next()? {
+                let exchange_id = row.get_ref(2)?.as_str()?;
+                if exchange != exchange_id {
+                    metrics = ledger(
+                        &self.connection,
+                        row.get_ref(0)?.as_str()?,
+                        exchange_id,
+                        i64::MAX,
+                    )?;
+                    exchange.clear();
+                    exchange.push_str(exchange_id);
+                }
+                spend.add(
+                    row.get(1)?,
+                    metrics.turn_spend(&TurnId::new(row.get::<_, String>(3)?)?),
+                );
+            }
+            Ok(spend)
+        })
+    }
+
     /// Preserve a report under the same attempt that accepted it in memory.
     pub(in crate::storage) fn save_event_usage_report(
         &mut self,
