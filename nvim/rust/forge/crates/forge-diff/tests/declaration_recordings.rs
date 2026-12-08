@@ -91,13 +91,15 @@ export class Layer {
   @writer()
   protected writeFields(firstValue: string, secondValue: string): void { record(firstValue, secondValue) }
 
-  @property({ overridePolicy(value) { return value } }) label: string;
+  @property({ overridePolicy(value) { return value }, }) label: string = "default";
 }
 "#;
     let overview = DeclarationOverview::extract(path, source).unwrap();
     assert!(overview.contains("get capabilities(): boolean;"));
     assert!(overview.contains("overridePolicy(value: string);"));
+    assert!(overview.contains("overridePolicy(value);,"));
     assert!(!overview.contains("return value"));
+    assert!(!overview.contains("\"default\""));
     assert!(DeclarationOverview::extract(path, &overview).is_err());
     let index = DeclarationIndex::extract(path, &overview).unwrap();
     assert!(!index.incomplete);

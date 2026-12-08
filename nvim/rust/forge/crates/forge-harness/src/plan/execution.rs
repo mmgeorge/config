@@ -271,7 +271,17 @@ impl PlanExecutionRecord {
 
     /// Describe the work bound to the accepted semantic contract.
     pub fn instructions(&self) -> String {
-        "Implement the accepted revision in the project workspace. Read its effective check selections, planned cases, and manual actions. Use the configured check tools as appropriate, fix failures, and report what you ran or did not run. When the work is ready, call plan_complete. If the contract should change, edit the supplied plan directory and call plan_submit with a reason. The current revision still applies until the amendment is accepted.".into()
+        "Implement the accepted revision in the project workspace. Run validation only \
+         through check_run using saved definitions from check_definition_list (shown in /checks). \
+         The accepted revision's effective check selections, planned cases, and manual actions \
+         define the required verification. Do not treat older revisions, checkpoint summaries, \
+         or suggested commands as additional completion requirements. Fix required check \
+         failures and report what you ran or did not run. Once the accepted work and its \
+         required verification are ready, call plan_complete even if no files needed changing. \
+         Report any blocker the tool returns. If the contract should change, edit the supplied \
+         plan directory and call plan_submit with a reason. The current revision still applies \
+         until the amendment is accepted."
+            .into()
     }
 
     /// Append an event at the execution's current causal position.

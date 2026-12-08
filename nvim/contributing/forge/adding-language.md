@@ -31,7 +31,7 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 
 The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and verify with [the host fixture](verification-by-area.md#agent-lsp-tools).
 
-When projection emits a declaration form the bundled source grammar rejects, adapt the plan parse in `crates/forge-diff/src/syntax/plan_surrogate.rs`. Do not rewrite repository source or save parser placeholders in the plan. Add a regression that extracts the source, formats and reparses the plan, and compares declaration contracts. If the repair changes text lengths, verify that navigation still uses the original plan's token positions.
+When projection emits a declaration form the bundled source grammar rejects, adapt the plan parse in `crates/forge-diff/src/syntax/plan_surrogate.rs`. Do not rewrite repository source or save parser placeholders in the plan. If validation instead changes tokens on re-projection, check that extraction visits retained syntax before discarding bodies or initializers. For example, a TypeScript field's retained decorator arguments can contain methods even when extraction discards the field initializer. Add a regression that extracts the source, formats and reparses the plan, and compares declaration contracts. If the repair changes text lengths, verify that navigation still uses the original plan's token positions.
 
 ## Acceptance checks
 

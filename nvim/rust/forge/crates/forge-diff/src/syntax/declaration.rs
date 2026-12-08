@@ -945,15 +945,14 @@ impl Projection<'_> {
             }
             if design.role == Some("design.value") {
                 if let Some(body) = design.body {
-                    return source[node.start_byte()..body.start_byte()]
+                    return self
+                        .value_prefix(node, body.start_byte(), formatted)
                         .trim()
                         .to_owned();
                 }
                 if let Some(value) = design.value {
-                    let prefix = source[node.start_byte()..value.start_byte()]
-                        .trim_end()
-                        .trim_end_matches('=')
-                        .trim_end();
+                    let declaration = self.value_prefix(node, value.start_byte(), formatted);
+                    let prefix = declaration.trim_end().trim_end_matches('=').trim_end();
                     return format!("{prefix}{terminal}");
                 }
             }
@@ -995,6 +994,20 @@ impl Projection<'_> {
             position = child.end_byte();
         }
         result.push_str(&source[position..node.end_byte()]);
+        result
+    }
+
+    /// Strip executable bodies from decorators before discarding the field initializer.
+    fn value_prefix(&self, node: Node<'_>, end: usize, formatted: bool) -> String {
+        let mut result = String::new();
+        let mut position = node.start_byte();
+        let mut cursor = node.walk();
+        for decorator in node.children_by_field_name("decorator", &mut cursor) {
+            result.push_str(&self.source[position..decorator.start_byte()]);
+            result.push_str(&self.node(decorator, formatted));
+            position = decorator.end_byte();
+        }
+        result.push_str(&self.source[position..end]);
         result
     }
 }
