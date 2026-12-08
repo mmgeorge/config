@@ -149,7 +149,7 @@ impl InputJournal {
         snapshot: &InputSnapshot,
         receipt: Option<(&str, &str, &InputUpdate)>,
         submitted: impl IntoIterator<Item = &'input str>,
-        removed: &std::collections::HashSet<&str>,
+        removed: &std::collections::HashMap<&str, Option<&str>>,
     ) -> Result<Vec<(String, crate::storage::PromptId)>> {
         let mut connection = self.writer.connection()?;
 

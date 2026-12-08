@@ -653,6 +653,8 @@ Internal check-result deliveries retain receipt and replay evidence but have no 
 
 Replies produced while exchange-owned check results are outstanding stay inside the exchange's Thought fold as commentary. The exchange stays open through those checks and their deliveries. Its final reply appears outside the fold after the provider receives the last result. On reopen, the indexed reader uses saved message dependencies and delivery positions to keep the same boundary. User replies and question answers still establish their own response boundaries. [Exchange completion](project-checks.md#exchange-completion)
 
+On restore, a steering confirmation needs an admitted prompt stream to produce a user row. A host-generated input can carry a native steering confirmation without a prompt stream. Checks appear in Checks, child reports in Agents, question replies with their questions, and task transitions in their notices.
+
 An active check is status, not history. `TimelineStream::update_checks` replaces only the status during a run, and it removes the status atomically when it inserts the final result. Completed results form one Checks root that groups runs by Formatting, Lint, Type checking, Tests, Builds, and Custom. Tests and Builds list executions directly in recorded order; other categories group by source file or target.
 
 Each build run owns its log, parsed diagnostics, quickfix action, and artifacts. Each test run owns its log, runner failure, and case groups. Case groups compress single-child ancestry from adapter metadata without merging different case IDs. The renderer puts failed and incomplete cases first and folds passed and skipped cases by default.

@@ -20,7 +20,7 @@ enum Undo {
     Replace(usize, Box<InputMessage>),
     Delivery(usize, Box<DeliveryUndo>),
     Content(usize, Box<ContentUndo>),
-    Insert(usize, Box<InputMessage>),
+    Insert(usize, Box<InputMessage>, Option<String>),
     Remove(usize),
     Swap(usize, usize),
 }
@@ -42,11 +42,14 @@ impl<'queue> QueueMutation<'queue> {
         self.snapshot
     }
 
-    pub(super) fn removed_ids(&self) -> std::collections::HashSet<&str> {
+    pub(super) fn removed_submissions(&self) -> std::collections::HashMap<&str, Option<&str>> {
         self.undo
             .iter()
             .filter_map(|edit| match edit {
-                Undo::Insert(_, message) | Undo::Replace(_, message) => Some(message.id.as_str()),
+                Undo::Insert(_, message, submission) => {
+                    Some((message.id.as_str(), submission.as_deref()))
+                }
+                Undo::Replace(_, message) => Some((message.id.as_str(), None)),
                 _ => None,
             })
             .collect()
@@ -102,12 +105,21 @@ impl<'queue> QueueMutation<'queue> {
     }
 
     pub(super) fn remove(&mut self, index: usize) -> &InputMessage {
+        self.remove_with_submission(index, None)
+    }
+
+    pub(super) fn remove_with_submission(
+        &mut self,
+        index: usize,
+        submission: Option<String>,
+    ) -> &InputMessage {
         self.undo.push(Undo::Insert(
             index,
             Box::new(self.snapshot.messages.remove(index)),
+            submission,
         ));
         match self.undo.last().expect("staged removal") {
-            Undo::Insert(_, message) => message,
+            Undo::Insert(_, message, _) => message,
             _ => unreachable!("staged removal"),
         }
     }
@@ -171,7 +183,7 @@ impl Drop for QueueMutation<'_> {
                 Undo::Content(index, prior) => {
                     self.snapshot.messages[index].restore_content(*prior)
                 }
-                Undo::Insert(index, message) => self.snapshot.messages.insert(index, *message),
+                Undo::Insert(index, message, _) => self.snapshot.messages.insert(index, *message),
                 Undo::Remove(index) => {
                     self.snapshot.messages.remove(index);
                 }

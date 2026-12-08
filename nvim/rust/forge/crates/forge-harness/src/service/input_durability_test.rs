@@ -2888,6 +2888,19 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .context("next input")?;
     assert_eq!(next.delivery(), crate::input::InputDelivery::Queued);
 
+    // The provider barrier observes dispatch. Wait for the owner's acceptance before
+    // releasing the reply that this case expects to follow the delivered result.
+    let inbox = &controller.observer.check_inbox;
+    loop {
+        let changed = inbox.changed.notified();
+        if SqliteStore::read_only(&controller.data_root)?
+            .pending_event_check_results(&fixture.session, &original.id)?
+            .is_empty()
+        {
+            break;
+        }
+        changed.await;
+    }
     fixture
         .control(MockResponseCommand::Release {
             id: follow_up.as_str().to_owned(),
@@ -2911,11 +2924,12 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let page = history
         .indexed_transcript_page(&fixture.session, None, 8, &WidthProfile::default())?
         .context("indexed transcript")?;
-    let first = page
+    let check_entry = page
         .entries
-        .first()
+        .iter()
+        .find(|entry| entry.entry.id == checked.id)
         .context("check exchange document entry")?;
-    let blocks = &first.entry.block;
+    let blocks = &check_entry.entry.block;
     let finals: Vec<_> = blocks
         .iter()
         .filter(|block| {
@@ -2927,7 +2941,11 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
                 .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
         })
         .collect();
-    assert_eq!(finals.len(), 1);
+    assert_eq!(
+        finals.len(),
+        1,
+        "saved check exchange needs its final response"
+    );
     assert!(finals[0].text.rows().any(|row| row.contains(final_reply)));
     let with_thoughts = history
         .indexed_transcript_expansion(
@@ -2969,6 +2987,127 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         close < start,
         "the next native turn began before the check exchange closed"
     );
+    fixture.finish().await
+}
+
+/// A steering send can settle before the owner observes its acceptance notification.
+#[tokio::test]
+async fn settled_check_steering_releases_the_exchange_before_its_echo() -> Result<()> {
+    use crate::input::{InputDelivery, InputDeliveryGuard, InputRoute};
+    use crate::provider::mock_response::MockResponseCommand;
+
+    let fixture = DelegatingSession::start("settled-check-steering").await?;
+    let hold = fixture
+        .control(MockResponseCommand::Hold {
+            mode: None,
+            any_session: false,
+        })
+        .await?;
+    let barrier = hold["id"].as_str().context("mock hold")?.to_owned();
+    fixture.submit("start", "Run the check")?;
+    fixture
+        .control(MockResponseCommand::Wait {
+            id: barrier.clone(),
+        })
+        .await?;
+    let controller = &fixture.controller;
+    let control = controller.coordinator.control.acquire().await?;
+    let mut store = SqliteStore::open(&controller.data_root)?;
+    let exchange = loop {
+        if let Some(exchange) = store.latest_exchange(&fixture.session)?
+            && !exchange.turn.is_empty()
+        {
+            break exchange;
+        }
+        tokio::task::yield_now().await;
+    };
+    let scope = &exchange.turn[0].provider().scope;
+    let run = "settled";
+    let checks_root = controller.broker.lock().await.checks().root.clone();
+    retain_completed_check_fixture(
+        &mut store,
+        &checks_root,
+        &exchange,
+        scope,
+        completed_check_fixture(&fixture.session, run)?,
+    )?;
+    submit_check_result(controller, &exchange.id, run)?;
+    let inbox = &controller.observer.check_inbox;
+    let id = "check-result:settled";
+    let message = inbox
+        .claim(id, 1, InputRoute::Steering)?
+        .context("claimed check")?
+        .message;
+    let receipt = controller.submission_store.prepare_input(
+        &controller.catalog_request.read().await.clone(),
+        crate::provider::ProviderInput::new(message.turn().context("typed check result")?.clone()),
+        controller.provider_handle().descriptor().kind.clone(),
+        Some(id.into()),
+    )?;
+    inbox
+        .delivery_if_current(
+            id,
+            InputDeliveryGuard::Claimed(message.revision),
+            Some(InputDelivery::Delivering),
+            Some(receipt.id().into()),
+            None,
+        )?
+        .context("bound receipt")?;
+    let attempt = receipt.record()?.attempt_id;
+    receipt.bind_steering_scope(attempt.clone(), scope.clone())?;
+    SqliteStore::persist_provider_steering_claim(
+        &controller.data_root,
+        scope.clone(),
+        receipt.clone(),
+        attempt,
+    )
+    .await?;
+    receipt.sending(None)?;
+    receipt.accepted(None)?;
+    // Apply the completed send first, as when its wake wins over the receipt watch.
+    inbox
+        .delivery_if_current(
+            id,
+            InputDeliveryGuard::Receipt(receipt.receipt_id()),
+            None,
+            Some(receipt.id().into()),
+            None,
+        )?
+        .context("settled receipt")?;
+    assert!(
+        store
+            .pending_event_check_results(&fixture.session, &exchange.id)?
+            .is_empty(),
+        "accepted steering still holds the exchange open"
+    );
+    // Earlier hosts could retain the native confirmation as if it were a prompt.
+    // Its missing prompt stream records that the provider input had no user text.
+    let connection = crate::storage::test::raw_connection(&controller.data_root)?;
+    connection.execute(
+        "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
+         SELECT session_id, exchange_id, turn_id, 'steer-admission:' || event_id,
+                'steering_confirmed', occurred_at_ms, json_object('prompt_id', item_id)
+         FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = 'steering_requested'",
+        rusqlite::params![fixture.session, id],
+    )?;
+    let reopened = store
+        .load_exchange(&exchange.id)?
+        .context("restored exchange")?;
+    let inputs: Vec<_> = reopened
+        .input_nodes()
+        .filter(|input| input.id == id)
+        .collect();
+    assert_eq!(
+        inputs.len(),
+        1,
+        "duplicate steering input in restored exchange"
+    );
+    assert!(inputs[0].is_check_result(), "check became a user prompt");
+    drop(control);
+    fixture
+        .control(MockResponseCommand::Release { id: barrier })
+        .await?;
+    assert_eq!(fixture.settled_exchanges(1).await?[0].id, exchange.id);
     fixture.finish().await
 }
 

@@ -21,6 +21,8 @@ On the indexed history backend, the supervisor commits the check row, admission 
 
 A check-result delivery asks the agent to give a self-contained answer if it plans to finish. Earlier replies can be folded inside Thought while the agent waits for check results. [Exchange content](timeline.md#exchange-content)
 
+When a steering send settles before its acceptance notification or native echo, the inbox commits the provider's acceptance receipt as it removes the result. A complete result releases its run's settlement obligation at that point.
+
 The result inbox reads the original exchange header to authorize delivery.
 New messages capture outstanding result IDs from the receipt index for their
 own exchange. The exchange also indexes candidate responses by awaited run.

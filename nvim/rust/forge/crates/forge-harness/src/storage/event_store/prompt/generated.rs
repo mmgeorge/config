@@ -2,7 +2,11 @@ use anyhow::{Context, Result, ensure};
 use forge_provider_api::{InvocationScope, SubmissionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use crate::broker::{Clock, SystemClock};
 use crate::exchange::InputConsumption;
@@ -131,7 +135,7 @@ impl SqliteStore {
         checks: bool,
         messages: &[InputMessage],
         admission: Option<(&str, &str)>,
-        removed: &HashSet<&str>,
+        removed: &HashMap<&str, Option<&str>>,
     ) -> Result<()> {
         let pending = pending_inputs(connection, session)?;
         let mut retained = HashSet::new();
@@ -183,9 +187,22 @@ impl SqliteStore {
                     message.purpose,
                     InputPurpose::ExplicitQuestionContinuation { .. }
                         | InputPurpose::QuestionContinuation { .. }
-                ) && !removed.contains(id)
+                ) && !removed.contains_key(id)
             {
                 continue;
+            }
+            // Settlement can reach the owner before the receipt watch or native echo.
+            // Preserve proven acceptance in the same transaction that removes the input.
+            if let Some(Some(submission)) = removed.get(id) {
+                let record =
+                    Self::event_prompt_receipt(root, &SubmissionId::try_from(*submission)?)?;
+                verify_receipt(&record, session, id)?;
+                if matches!(record.delivery, SendAttemptState::Accepted { .. }) {
+                    let scope = delivery_scope(&record)
+                        .context("accepted generated input has no admitted dispatch")?;
+                    acknowledge(connection, session, existing, &record, scope, false)?;
+                    continue;
+                }
             }
             settle(connection, session, existing, Transition::Retire)?;
         }

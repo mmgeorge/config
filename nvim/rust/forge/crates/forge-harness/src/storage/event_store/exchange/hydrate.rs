@@ -538,8 +538,9 @@ fn restore_items(
          FROM session_event AS visible
          WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
            AND (kind IN ('message_opened', 'commentary_opened', 'native_input_echo_opened',
-                         'tool_opened', 'steering_unconfirmed', 'steering_confirmed', 'steering_adopted')
-               OR (kind = 'prompt_accepted' AND stream_id IS NOT NULL)
+                         'tool_opened', 'steering_adopted')
+               OR (kind IN ('prompt_accepted', 'steering_unconfirmed', 'steering_confirmed')
+                   AND stream_id IS NOT NULL)
                OR (kind IN ('plan_lifecycle', 'plan_amendment_submitted') AND stream_id IS NOT NULL))
            AND (kind = 'tool_opened' OR ?4) AND event_id <= ?5
            AND (kind NOT IN ('prompt_accepted', 'steering_unconfirmed') OR NOT EXISTS (

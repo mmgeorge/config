@@ -488,7 +488,7 @@ impl SessionInputQueue {
                     mutation.snapshot(),
                     receipt,
                     submitted,
-                    &mutation.removed_ids(),
+                    &mutation.removed_submissions(),
                 )?;
             mutation.bind_authored(prompts);
         }
@@ -1940,7 +1940,7 @@ impl SessionInputQueue {
                 mutation.set_suspended(true);
             }
         } else {
-            mutation.remove(index);
+            mutation.remove_with_submission(index, submission_id);
             update.removed.push(id.into());
         }
         mutation.advance(&mut update);
