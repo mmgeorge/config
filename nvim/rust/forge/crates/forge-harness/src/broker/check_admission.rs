@@ -578,7 +578,6 @@ impl AutomaticCheckRefresh {
                 return Ok(AutomaticCheckRefreshResult::Running(self));
             }
         }
-        self.supervisor.refresh_changes().await?;
         Ok(AutomaticCheckRefreshResult::Ready(self))
     }
 }
@@ -711,8 +710,6 @@ mod tests {
                 root,
             },
             broker.presentation(),
-            broker.store.objects.clone(),
-            broker.repositories.clone(),
             broker.trace.clone(),
         )?;
         Ok((workspace, data, broker, exchange))

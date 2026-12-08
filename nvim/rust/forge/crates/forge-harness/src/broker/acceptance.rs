@@ -1642,15 +1642,17 @@ mod tests {
         let current = broker.current_execution()?.unwrap();
         assert_eq!(current.state, PlanExecutionState::Active);
         assert_eq!(current.generation, execution.generation);
+        let workspace = broker.prepare_plan_completion_workspace(&pending)?.run().await?;
         assert!(
             broker
                 .settle_execution_phase(
                     (*pending).clone(),
-                    &broker.prepare_workspace_capture().run_reserved().await?,
+                    &workspace,
                     &mut fixture.exchange
                 )
                 .is_err()
         );
+        drop(workspace);
         assert_eq!(
             broker.current_execution()?.unwrap().state,
             PlanExecutionState::Active
@@ -1667,7 +1669,13 @@ mod tests {
                 "late writer",
             )?;
         }
-        let checkpoint = broker.prepare_workspace_capture().run_reserved().await?;
+        let reservation = broker.prepare_plan_completion_workspace(&pending)?.run().await;
+        if changed {
+            assert!(reservation.err().context("changed workspace passed validation")?.to_string().contains("Workspace changed"));
+            assert_eq!(broker.current_execution()?.unwrap().state, PlanExecutionState::Active);
+            return Ok(());
+        }
+        let reservation = reservation?;
         assert!(
             crate::checks::CheckReservation::acquire(
                 &(fixture._workspace.path()).join("harness-state"),
@@ -1676,27 +1684,13 @@ mod tests {
             )
             .is_err()
         );
-        let result =
-            broker.settle_execution_phase((*pending).clone(), &checkpoint, &mut fixture.exchange);
-        if changed {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Workspace changed")
-            );
-            assert_eq!(
-                broker.current_execution()?.unwrap().state,
-                PlanExecutionState::Active
-            );
-        } else {
-            let committed = result?;
-            assert_eq!(committed["status"], "complete");
-            let replay =
-                broker.settle_execution_phase(*pending, &checkpoint, &mut fixture.exchange)?;
-            assert_eq!(replay["status"], "complete");
-        }
-        drop(checkpoint);
+        let committed =
+            broker.settle_execution_phase((*pending).clone(), &reservation, &mut fixture.exchange)?;
+        assert_eq!(committed["status"], "complete");
+        let replay =
+            broker.settle_execution_phase(*pending, &reservation, &mut fixture.exchange)?;
+        assert_eq!(replay["status"], "complete");
+        drop(reservation);
         let _writer = crate::checks::CheckReservation::acquire(
             &(fixture._workspace.path()).join("harness-state"),
             fixture._workspace.path(),

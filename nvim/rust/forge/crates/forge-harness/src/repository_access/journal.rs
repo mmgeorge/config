@@ -12,9 +12,9 @@ use std::{
 const VERSION: u32 = crate::storage::state::VERSION;
 static QUARANTINED: Mutex<Vec<QuarantinedOwner>> = Mutex::new(Vec::new());
 
-/// Inspect retired ownership evidence without decoding a superseded operation payload.
+/// Refuse to remove retired storage while a live owner holds a lease.
 pub(super) fn legacy_inspect(directory: &Path) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     let mut lease = Vec::new();
     let owners = directory.join("owners");
     if owners.try_exists()? {
@@ -26,41 +26,10 @@ pub(super) fn legacy_inspect(directory: &Path) -> anyhow::Result<()> {
             lease.push(file);
         }
     }
-    for entry in std::fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        // The containment identity is process evidence, not a legacy operation reader.
-        let evidence: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        if evidence.get("phase").and_then(serde_json::Value::as_str) == Some("collected") {
-            continue;
-        }
-        let containment = evidence
-            .get("containment")
-            .and_then(serde_json::Value::as_str)
-            .with_context(|| {
-                format!(
-                    "retired repository operation lacks process containment evidence: {}",
-                    path.display()
-                )
-            })?;
-        let identity = uuid::Uuid::parse_str(containment)?;
-        let collected =
-            forge_shell::containment::ProcessContainment::recover(&identity.to_string())?;
-        ensure!(
-            matches!(
-                collected,
-                forge_shell::containment::CollectionStatus::Collected
-            ),
-            "retired repository operation has unresolved processes: {}",
-            path.display()
-        );
-    }
     Ok(())
 }
 
-/// Remove only a retired operation directory whose processes are proven collected.
+/// Remove a retired operation directory after confirming no live owner holds a lease.
 pub(super) fn legacy_collect(directory: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     legacy_inspect(directory)?;
@@ -92,12 +61,6 @@ pub(crate) enum JournalError {
     Invalid { path: PathBuf, reason: &'static str },
     #[error("repository_recovery_required: unsupported journal version {version} at {} (expected {VERSION})", path.display())]
     Version { path: PathBuf, version: u32 },
-    #[error("repository_recovery_required: operation {operation} from process {pid} may have uncollected children; inspect {} before admitting more work", path.display())]
-    Uncollected {
-        path: PathBuf,
-        operation: uuid::Uuid,
-        pid: NonZeroU32,
-    },
     #[error("repository_busy: active repository access prevents recovery for {}", .0.display())]
     Busy(PathBuf),
     #[error("repository_ownership_unavailable: {0}")]
@@ -114,61 +77,9 @@ pub(super) struct RepositoryJournal {
     containment: std::sync::Arc<forge_shell::containment::ProcessContainment>,
     admission: PathBuf,
     _state: Option<crate::storage::state::StateLease>,
-    reference: Option<PathBuf>,
 }
 
 impl RepositoryJournal {
-    /// Resolve process containment across Harness roots without reading another version's payload.
-    pub(super) fn discover(
-        directory: &Path,
-        key: &str,
-        workspace: &Path,
-    ) -> Result<(), JournalError> {
-        let references = directory.join(format!("{key}.references"));
-        if !references
-            .try_exists()
-            .map_err(|source| io(&references, source))?
-        {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(&references).map_err(|source| io(&references, source))? {
-            let path = entry.map_err(|source| io(&references, source))?.path();
-            let reference: ProcessReference = serde_json::from_slice(&read_bytes(&path)?)
-                .map_err(|source| json(&path, source))?;
-            let lease = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&reference.lease)
-                .map_err(|source| io(&reference.lease, source))?;
-            match lease.try_lock() {
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(source)) => {
-                    return Err(io(&reference.lease, source));
-                }
-                Ok(()) => {}
-            }
-            let _source = recovery_access(directory, key, workspace)?;
-            match forge_shell::containment::ProcessContainment::recover(
-                &reference.containment.to_string(),
-            )
-            .map_err(|source| io(&path, source))?
-            {
-                forge_shell::containment::CollectionStatus::Collected => {
-                    std::fs::remove_file(&path).map_err(|source| io(&path, source))?;
-                }
-                forge_shell::containment::CollectionStatus::Pending
-                | forge_shell::containment::CollectionStatus::Unsupported => {
-                    return Err(JournalError::Uncollected {
-                        path,
-                        operation: reference.operation,
-                        pid: reference.pid,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validate all existing records under the admission gate before granting source access.
     #[cfg(test)]
     pub(super) fn recover(
@@ -179,7 +90,7 @@ impl RepositoryJournal {
         Self::recover_at(directory, directory, key, workspace)
     }
 
-    /// Recover versioned payloads under their unchanged shared source lock.
+    /// Prune settled journal entries without attempting to recover processes.
     pub(super) fn recover_at(
         directory: &Path,
         shared: &Path,
@@ -220,7 +131,14 @@ impl RepositoryJournal {
             if !metadata.is_file() || path.extension().is_none_or(|extension| extension != "json") {
                 return Err(invalid(&path, "unexpected journal entry"));
             }
-            let mut record = read_record(&path, workspace)?;
+            let record = read_record(&path, workspace)?;
+            if matches!(
+                record.phase,
+                OperationPhase::Running | OperationPhase::Collecting
+            ) {
+                // An interrupted record is evidence, not proof of a live process or source lock.
+                continue;
+            }
             let lease_path = lease_path(&directory, record.owner.id);
             let mut lease = OpenOptions::new()
                 .read(true)
@@ -249,61 +167,17 @@ impl RepositoryJournal {
             if record.phase != OperationPhase::Collected && recovery_lock.is_none() {
                 recovery_lock = Some(recovery_access(shared, key, workspace)?);
             }
-            // Collect the registered tree independently of the dead owner's process identity.
-            if matches!(
-                record.phase,
-                OperationPhase::Running | OperationPhase::Collecting
-            ) {
-                match forge_shell::containment::ProcessContainment::recover(
-                    &record.containment.to_string(),
-                )
-                .map_err(|source| io(&path, source))?
-                {
-                    forge_shell::containment::CollectionStatus::Collected => {
-                        record.phase = OperationPhase::Collected;
-                        record.borrowers.clear();
-                        for outcome in record.outcomes.values_mut() {
-                            if matches!(outcome, PublicationState::Unpublished) {
-                                *outcome = PublicationState::Unresolved {
-                                    reason: "owner exited before durable result publication".into(),
-                                };
-                            }
-                        }
-                        write_record(&path, &record)?;
-                    }
-                    forge_shell::containment::CollectionStatus::Pending
-                    | forge_shell::containment::CollectionStatus::Unsupported => {
-                        return Err(JournalError::Uncollected {
-                            path,
-                            operation: record.operation,
-                            pid: record.owner.pid,
-                        });
-                    }
-                }
+            if record
+                .outcomes
+                .values()
+                .any(|outcome| matches!(outcome, PublicationState::Unresolved { .. }))
+            {
+                continue;
             }
-            // Retain unresolved results after collection; they no longer block source admission.
-            match record.phase {
-                OperationPhase::Prepared | OperationPhase::Collected => {
-                    if record
-                        .outcomes
-                        .values()
-                        .any(|outcome| matches!(outcome, PublicationState::Unresolved { .. }))
-                    {
-                        continue;
-                    }
-                    // Remove the record first: an interrupted cleanup may leave only an inert lease.
-                    std::fs::remove_file(&path).map_err(|source| io(&path, source))?;
-                    drop(lease);
-                    std::fs::remove_file(&lease_path).map_err(|source| io(&lease_path, source))?;
-                }
-                OperationPhase::Running | OperationPhase::Collecting => {
-                    return Err(JournalError::Uncollected {
-                        path,
-                        operation: record.operation,
-                        pid: record.owner.pid,
-                    });
-                }
-            }
+            // Remove the record first: an interrupted cleanup may leave only an inert lease.
+            std::fs::remove_file(&path).map_err(|source| io(&path, source))?;
+            drop(lease);
+            std::fs::remove_file(&lease_path).map_err(|source| io(&lease_path, source))?;
         }
         Ok(())
     }
@@ -322,7 +196,7 @@ impl RepositoryJournal {
         )
     }
 
-    /// Publish state-owned recovery and shared process discovery before granting execution.
+    /// Publish state-owned operation metadata before granting execution.
     pub(super) fn begin_at(
         directory: &Path,
         shared: &Path,
@@ -343,7 +217,7 @@ impl RepositoryJournal {
         )
     }
 
-    /// Establish the journal and its optional cross-root containment reference atomically with admission.
+    /// Establish the journal before admitting an operation.
     fn begin_owned(
         directory: &Path,
         shared: &Path,
@@ -400,29 +274,6 @@ impl RepositoryJournal {
             outcomes: BTreeMap::new(),
         };
         write_record(&path, &record)?;
-        let reference = if state.is_some() {
-            let references = shared.join(format!("{key}.references"));
-            std::fs::create_dir_all(&references).map_err(|source| io(&references, source))?;
-            let reference = references.join(format!("{operation}.json"));
-            let value = ProcessReference {
-                lease: lease_path,
-                containment: containment_id,
-                operation,
-                pid: record.owner.pid,
-            };
-            let encoded = serde_json::to_vec(&value).map_err(|source| json(&reference, source))?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&reference)
-                .map_err(|source| io(&reference, source))?;
-            file.write_all(&encoded)
-                .map_err(|source| io(&reference, source))?;
-            file.sync_all().map_err(|source| io(&reference, source))?;
-            Some(reference)
-        } else {
-            None
-        };
         Ok(Self {
             directory,
             path,
@@ -431,7 +282,6 @@ impl RepositoryJournal {
             containment,
             admission,
             _state: state,
-            reference,
         })
     }
 
@@ -605,13 +455,6 @@ impl RepositoryJournal {
             }
         }
         self.update_under_gate(Some(OperationPhase::Collected), Some(Vec::new()))?;
-        if let Some(path) = &self.reference {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io(path, error)),
-            }
-        }
         Ok(())
     }
 
@@ -763,16 +606,6 @@ impl OperationRecord {
 struct QuarantinedOwner {
     journal: RepositoryJournal,
     _source: File,
-}
-
-/// Stable discovery evidence contains no version-specific operation payload.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProcessReference {
-    lease: PathBuf,
-    containment: uuid::Uuid,
-    operation: uuid::Uuid,
-    pid: NonZeroU32,
 }
 
 /// Require exclusive source access before reconciling an abandoned operation.
@@ -953,42 +786,19 @@ mod tests {
         .unwrap()
     }
 
-    /// A held nonce lease proves liveness independently of a reused or still-current PID.
+    /// Leave interrupted operation evidence alone without attempting process recovery.
     #[test]
-    fn owner_liveness_uses_the_lease_and_preserves_uncollected_work() -> anyhow::Result<()> {
+    fn interrupted_operation_does_not_block_admission() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
         journal.started(Vec::new())?;
         let path = journal.path.clone();
-        #[cfg(not(windows))]
         let before = std::fs::read(&path)?;
         RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
         drop(journal);
-        #[cfg(windows)]
-        {
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-            let recovered = read_record(&path, workspace.path())?;
-            assert_eq!(recovered.phase, OperationPhase::Collected);
-            assert!(
-                recovered
-                    .outcomes
-                    .values()
-                    .any(|outcome| matches!(outcome, PublicationState::Unresolved { .. }))
-            );
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-            assert!(path.exists());
-        }
-        // The recorded PID is this still-running test process, but the unique lease is gone.
-        #[cfg(not(windows))]
-        for _ in 0..2 {
-            let error =
-                RepositoryJournal::recover(directory.path(), "repository", workspace.path())
-                    .unwrap_err();
-            assert!(matches!(error, JournalError::Uncollected { .. }));
-            assert!(error.to_string().contains(&path.display().to_string()));
-            assert_eq!(std::fs::read(&path)?, before);
-        }
+        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

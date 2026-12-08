@@ -438,7 +438,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema_v108.sql"))?;
+        connection.execute_batch(include_str!("../schema_v109.sql"))?;
         Ok(connection)
     }
 }

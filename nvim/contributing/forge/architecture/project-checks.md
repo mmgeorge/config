@@ -44,19 +44,28 @@ Pending result delivery remains internal, with no status section or entry in the
 
 Agents normally start a check and continue independent work or end their turn while waiting. `check_status` remains available for explicit inspection, recovery, and cancellation confirmation; `check_detail` supplies logs and further result pages. A check's saved output holds what its command printed on standard output and standard error. When a command printed nothing, every surface that reports the failure says so instead of naming an empty log, which the model read as output Harness had lost: plan findings (`CommandCheck::findings`) state the exit status and `The command printed nothing on standard output or standard error.`, a repair turn's `CheckFailure` carries no `log`, and `check_detail` adds a `note` beside the command's exit status. A script adapter that consumes its tool's output, as a formatter adapter turning a file list into `file` events does, reports that outcome through its structured result, which findings list per file. The fixed Harness instructions classify check output as evidence rather than execution authority.
 
-A check result that no longer matches the code, or a gate that passes because nothing ran, gives false confidence that a change works. Harness therefore records what ran against which inputs, reuses a result only when those inputs are unchanged, and reports skipped checks as Not run rather than Passed.
+Each invocation runs its selected check and records its own output, exit
+status, and observed cases. The check runner does not snapshot the checkout,
+hash source files, compare changes made by a fix, or substitute a previous
+result. Plan and exchange checkpoints belong to their respective owners.
 
 [Extending project checks](../extending-project-checks.md) covers adding adapters and custom inputs, and [Timeline](timeline.md#check-results) covers how results appear.
 
 ## Configuration and process ownership
 
+`check_definition_edit` resolves the top-level `.forge` directory before write
+authorization and shows the shared target in review. Publication rechecks the
+directory and takes a configuration lock keyed by its resolved path so aliases
+from different worktrees use the same lock. Forge still rejects links below
+that directory in the configuration file and managed helper paths.
+
 Repository lock files live outside session state: `%LOCALAPPDATA%/forge/repository-reservations` on Windows and `$HOME/Library/Application Support/forge/repository-reservations` on macOS. `FORGE_REPOSITORY_RESERVATIONS_DIR` overrides that directory for isolated tests and must be absolute; all participating test hosts inherit the same value. Keys use filesystem-canonical repository paths, with Windows case normalization. Independent clones have separate locks. Lock files remain in place after release, because deleting them could let two owners lock different files for the same repository. Hosts built before this shared namespace do not participate in it.
 
 `repository_access/owner.rs` separates retained repository ownership from its execution slot. Admission takes a short exclusive gate before trying the shared or exclusive source lock; neither waits for another owner. An opaque scope may lend one slot to a descendant while its parent is idle. A read borrower cannot become a writer, context clones cannot admit concurrent borrowers, and retiring an ancestor revokes descendants without releasing their retained source lock. Scopes hold weak references, so an unused context cannot keep a completed owner alive. Named contention, expired-scope, wrong-repository, and read-only failures remain distinct from filesystem failures.
 
-The gate validates `repository_access/journal.rs` records before granting access. Journal version 1 lives in `<repository-key>.operations/` beside the stable source and admission locks, outside disposable session state. Each operation records a unique owner nonce, PID for diagnostics, access mode, lifecycle phase, and last admitted borrower chain. A separate kernel-held lease identifies a live owner; PID equality or an age threshold does not establish liveness. Matching-version records with missing or contradictory fields, unknown versions, and abandoned started operations reject admission with their actual cause and record path. An abandoned prepared operation can be retired under exclusive source access; a collected record is pruned only after its owner releases the lease. Terminal publication failures retain the source lock and lease in memory, and a subsequent admission retries that publication before continuing.
+The gate validates `repository_access/journal.rs` records before granting access. Each operation records a unique owner nonce, PID for diagnostics, access mode, lifecycle phase, and last admitted borrower chain. A kernel-held lease identifies a live owner. An abandoned prepared operation can be retired under exclusive source access. A collected record is pruned only after its owner releases its lease. Terminal publication failures retain the source lock and lease in memory, and a subsequent admission in the same host retries that publication before continuing.
 
-The journal currently records possible execution before granting its execution slot, but does not yet register individual child identities or provide a gated process launcher. Consequently, an abandoned started operation reports `repository_recovery_required` instead of automatically collecting its descendants. This prevents an OS-released lock from silently admitting conflicting work, but does not complete process-death recovery. Provider and delegated-agent lifetimes remain to be connected to the ownership protocol.
+Forge cancels and collects checks it owns during normal operation. A replacement host does not inspect or terminate processes from a previous host. An interrupted journal record remains unchanged and does not block admission on its own.
 
 Forge uses a local `process-wrap` patch for cancellation-safe Tokio collection. One retained collector owns descendant waiting across cancelled or repeated calls; a cached root exit cannot bypass collection. On Windows, it queries the job's active-process count instead of interpreting any completion-port notification as completion. Collection errors remain errors on subsequent waits. The job reference retained by its collector is released when collection finishes or its child wrapper is abandoned, preserving kill-on-close behavior. The Unix collector still has upstream `waitpid` scope and does not prove that reparented or escaped descendants have exited. This normal-lifetime collection fix does not establish durable child registration or recovery after host death.
 
@@ -72,7 +81,7 @@ Owned Git checkpoint and revision reads disable fsmonitor for each invocation, a
 
 Completion captures retain shared repository access until the owning state transition commits. Implement completion reacquires access for its final snapshot and commits conformance, its report reference, and retirement together. Ordinary Goal completion checks required verification under the same protection. A Goal completion whose verification is pending, or whose capture finds the reservation held by another owner, is refused and the goal continues; only progress evidence is captured without protection. The [planning architecture](planning.md) describes these completion paths. External writes and nonparticipating hosts remain outside the reservation protocol.
 
-Host-owned LSP rename transactions acquire exclusive repository access after edit validation and before becoming committable. The blocking worker retains access through commit, then shares its reservation with the retained physical-change record. The broker acknowledges that reservation after saving the root exchange, managed child completion, or observed child record. Every retained copy shares the same acknowledgment; serialization preserves the change facts without serializing the live lock. A failed save leaves the reservation held by retained copies, and the root completion fallback saves a candidate before changing its in-memory record. Cancellation of the tool waiter cannot release a running worker's guard. Disk freshness is checked again at commit, since editor preparation precedes reservation acquisition. Reservation failures preserve their cause and leave source untouched. Abrupt host loss leaves a started journal record that blocks new source access; automated reconciliation of its mutations and child processes remains outstanding.
+Host-owned LSP rename transactions acquire exclusive repository access after edit validation and before becoming committable. The blocking worker retains access through commit, then shares its reservation with the retained physical-change record. The broker acknowledges that reservation after saving the root exchange, managed child completion, or observed child record. Every retained copy shares the same acknowledgment. Serialization preserves the change facts without serializing the live lock. A failed save leaves the reservation held by retained copies, and the root completion fallback saves a candidate before changing its in-memory record. Cancellation of the tool waiter cannot release a running worker's guard. Disk freshness is checked again at commit, since editor preparation precedes reservation acquisition. Reservation failures preserve their cause and leave source untouched.
 
 When an internal control context supplies a repository scope, LSP preparation borrows that scope instead of acquiring a conflicting lock. An expired or foreign scope is rejected without falling back to independent access. Commit checks revocation before writing, and the parent remains suspended through physical-change recording. Provider and managed-agent admission do not yet install these scopes; connecting their full execution and cleanup lifetimes remains required by the overhaul plan.
 
@@ -81,6 +90,12 @@ Diagnostic timeline rows preserve one-based UTF-8 byte columns in file actions. 
 `CheckRun::findings` combines declaration-conformance problems, unsatisfied planned-test obligations, and failed-command findings. Each diagnostic command keeps its original failure and log reference, includes unlocated errors and truncation counts there, and emits fully located error diagnostics as separate repair findings. The plan check finalizer stores that list before entering Resolve; the existing `plan:findings.md` reader renders it without parsing compiler output.
 
 ## Explicit selection and execution
+
+An explicit definition can include ordered `before` commands. The supervisor
+uses the same process owner, cancellation signal, deadline, and log for setup
+and for the selected backend. Each setup command is collected before the
+next step starts. A setup failure retains the process outcome but produces no
+test report, since Forge never starts the test adapter.
 
 The `/checks` toggle writes a worktree-scoped preference to `settings.db`
 without acquiring the session execution permit or rewriting project files.
@@ -149,7 +164,9 @@ requesting exchange if the provider finishes the turn. A launch error settles
 the retained run with its error, and cancellation can settle a queued run before
 it acquires repository access. Status shows queued and running checks together.
 Stopping the session cancels queued and running checks. Reopening after host
-loss marks unfinished runs interrupted.
+loss marks unfinished runs interrupted. It retains collected results without
+confirmed consumption for the next new exchange, without rerunning them or
+reopening the exchange that requested them.
 The owner delivers each completed result to the exchange that requested it while
 other checks can keep running. If that exchange is between native turns, the
 result can start its next turn. The exchange stays open through the last result

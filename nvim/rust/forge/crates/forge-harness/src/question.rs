@@ -313,6 +313,32 @@ struct QuestionState {
     observed_tool_messages: BTreeSet<String>,
 }
 
+/// Drain historical question deliveries and clear authority to continue interrupted work.
+pub(crate) fn recover_deliveries(
+    connection: &Connection,
+    session_id: &str,
+    mut retain: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let mut state = journal::load_state(connection, session_id)?;
+    if state.outbox.is_empty() && state.clarification_outbox.is_empty()
+        && state.explicit_continuation.is_none() && state.chat_continuation.is_empty()
+    {
+        return Ok(());
+    }
+    for reply in state.outbox.drain(..) {
+        retain(&reply.id, &serde_json::to_string(&reply)?)?;
+    }
+    for message in state.clarification_outbox.drain(..) {
+        if let Some(input) = message.turn() {
+            retain(&message.id, &serde_json::to_string(input)?)?;
+        }
+    }
+    state.explicit_continuation = None;
+    state.chat_continuation.clear();
+    advance_revision(&mut state)?;
+    journal::save(connection, session_id, &state)
+}
+
 /// Retain one automatic continuation for an interrupted chat request.
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum ChatContinuation {

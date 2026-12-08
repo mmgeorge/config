@@ -133,8 +133,7 @@ local function resume_session(instance, entry, selection)
     return
   end
   if entry.provider ~= current_session.provider then
-    -- Wait for the destination provider before replacing the source view. Keep the picker
-    -- open on a refusal so the user can make another selection.
+    -- Keep the picker open until the destination session has loaded.
     local started = require("forge.views.harness").switch_provider(entry.provider, {
       kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
       insert = selection.insert, on_settled = open_mode == "current" and selection.close or nil,

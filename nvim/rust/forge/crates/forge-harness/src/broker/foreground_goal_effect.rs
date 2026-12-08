@@ -309,8 +309,6 @@ mod tests {
                 root,
             },
             Arc::clone(&broker.presentation),
-            broker.store.objects.clone(),
-            Arc::clone(&broker.repositories),
             broker.trace.clone(),
         )?;
         Ok(())

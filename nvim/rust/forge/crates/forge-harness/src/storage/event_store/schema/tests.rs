@@ -1,7 +1,7 @@
 use super::*;
 use crate::storage::{database::HistoryConnection, preferences, state};
 
-const VERSION: u32 = 108;
+const VERSION: u32 = 109;
 
 #[test]
 fn planned_visibility_and_recovery_reads_use_indexed_seeks() -> Result<()> {
@@ -131,7 +131,7 @@ fn planned_visibility_and_recovery_reads_use_indexed_seeks() -> Result<()> {
 
 #[test]
 fn older_and_newer_databases_keep_their_version() -> Result<()> {
-    for existing_version in [107, 109] {
+    for existing_version in [108, 110] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -173,7 +173,7 @@ fn event_ids_remain_increasing_after_cleanup() -> Result<()> {
 
 #[test]
 fn matching_version_rejects_missing_or_incompatible_tables_on_both_open_modes() -> Result<()> {
-    for table in ["content_chunk", "exchange_summary"] {
+    for table in ["content_chunk", "exchange_summary", "session_recovery"] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let connection = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -222,20 +222,20 @@ fn matching_version_rejects_a_missing_index_on_both_open_modes() -> Result<()> {
 fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let older = state::StateLease::open_version(root, 107)?;
-    let older_directory = state::version_directory(root, 107);
-    let older_database = older_directory.join("harness.sqlite3");
+    let older = state::StateLease::open_version(root, 108)?;
+    let older_directory = state::version_directory(root, 108);
+    let older_database = older_directory.join("state.sqlite3");
     #[expect(
         clippy::disallowed_methods,
         reason = "create a retired version marker without the retired store implementation"
     )]
     let marker = Connection::open(&older_database)?;
-    marker.pragma_update(None, "user_version", 107)?;
+    marker.pragma_update(None, "user_version", 108)?;
     drop(marker);
     let older_contents = std::fs::read(&older_database)?;
     preferences::host_set(root, "shared-setting", &"retained")?;
     let current = HistoryConnection::open_attaching(root, preferences::attach)?;
-    assert_eq!(state::database(root), root.join("state/v108/state.sqlite3"));
+    assert_eq!(state::database(root), root.join("state/v109/state.sqlite3"));
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, VERSION);
     let session_count: i64 =
@@ -264,7 +264,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 }
 
 #[test]
-fn v108_declares_the_completed_history_store() -> Result<()> {
+fn v109_declares_the_required_history_store() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let writer = HistoryConnection::open_attaching(root, preferences::attach)?;
@@ -302,6 +302,7 @@ fn v108_declares_the_completed_history_store() -> Result<()> {
             "question_option",
             "session",
             "session_event",
+            "session_recovery",
             "skill_read",
             "steer",
             "subagent",

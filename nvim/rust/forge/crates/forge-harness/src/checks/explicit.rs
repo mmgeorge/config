@@ -33,8 +33,19 @@ pub struct Definition {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    before: Vec<BeforeCommand>,
     #[serde(flatten)]
     backend: Backend,
+}
+
+/// Run literal argv in a workspace-relative directory before the selected backend.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BeforeCommand {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
+    argv: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -49,6 +60,8 @@ enum Backend {
 struct RawDefinition {
     name: String,
     directory: Option<String>,
+    #[serde(default)]
+    before: Vec<BeforeCommand>,
     #[serde(rename = "ignore", default)]
     #[schemars(skip)]
     _legacy_ignore: Option<serde_json::Value>,
@@ -148,6 +161,7 @@ impl TryFrom<RawDefinition> for Definition {
         let RawDefinition {
             name,
             directory,
+            before,
             _legacy_ignore: _,
             command,
             builtin,
@@ -155,6 +169,10 @@ impl TryFrom<RawDefinition> for Definition {
         nonblank(&name, "check name")?;
         if let Some(directory) = &directory {
             super::config::relative_path(directory)?;
+        }
+        for (index, step) in before.iter().enumerate() {
+            step.validate()
+                .with_context(|| format!("{name}: before step {}", index + 1))?;
         }
         let backend = match (command, builtin) {
             (Some(command), None) => {
@@ -173,8 +191,23 @@ impl TryFrom<RawDefinition> for Definition {
         Ok(Self {
             name,
             directory,
+            before,
             backend,
         })
+    }
+}
+
+impl BeforeCommand {
+    /// Validate the executable and directory without resolving either at publication time.
+    fn validate(&self) -> Result<()> {
+        super::config::relative_path(self.directory.as_deref().unwrap_or("."))?;
+        let program = self.argv.first().context("argv needs a fixed executable")?;
+        nonblank(program, "executable")?;
+        ensure!(
+            self.argv.iter().all(|argument| !argument.contains('\0')),
+            "argv contains NUL"
+        );
+        Ok(())
     }
 }
 
@@ -666,6 +699,34 @@ pub(super) fn confined(workspace: &Path, relative: &str, file: bool) -> Result<P
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Preserve the ordered setup recipe and reject invalid executables and directories.
+    #[test]
+    fn before_commands_round_trip_and_validate() -> Result<()> {
+        let document = json!({
+            "name": "core-vitest",
+            "directory": "packages/core",
+            "builtin": "vitest",
+            "before": [
+                {"directory": ".", "argv": ["pnpm", "turbo", "run", "@arcgis/core#build-test-deps"]},
+                {"argv": ["pnpm", "verify", "literal argument"]}
+            ]
+        });
+        let definition: Definition = serde_json::from_value(document.clone())?;
+        assert_eq!(serde_json::to_value(definition)?, document);
+
+        for invalid in [
+            json!({"argv": []}),
+            json!({"directory": "../outside", "argv": ["pnpm"]}),
+            json!({"argv": ["pnpm", "\0"]}),
+        ] {
+            let mut invalid_document = document.clone();
+            invalid_document["before"][0] = invalid;
+            let error = serde_json::from_value::<Definition>(invalid_document).unwrap_err();
+            assert!(error.to_string().contains("core-vitest: before step 1"));
+        }
+        Ok(())
+    }
 
     /// Advertise only selectors the Vitest builtin will admit.
     #[test]

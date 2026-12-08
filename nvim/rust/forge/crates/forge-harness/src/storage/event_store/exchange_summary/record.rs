@@ -497,7 +497,7 @@ mod tests {
             reason = "exercise summary writes using a disposable schema"
         )]
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("../schema_v108.sql"))?;
+        connection.execute_batch(include_str!("../schema_v109.sql"))?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,

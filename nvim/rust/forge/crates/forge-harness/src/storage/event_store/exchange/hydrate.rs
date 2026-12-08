@@ -1139,11 +1139,7 @@ fn restore_phase(
         "SELECT kind, occurred_at_ms, details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2
             AND kind IN ('exchange_finalizing', 'exchange_closed') AND event_id <= ?3
-            AND event_id > MAX(?4, COALESCE((
-                SELECT MAX(event_id) FROM session_event
-                WHERE session_id = ?1 AND exchange_id = ?2
-                    AND kind = 'exchange_reopened' AND event_id <= ?3
-            ), ?4))
+            AND event_id > ?4
          ORDER BY event_id",
     )?;
     let rows = statement.query_map(

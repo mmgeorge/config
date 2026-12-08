@@ -176,7 +176,6 @@ impl RepositoryReservation {
                 "incompatible repository operation storage; run :ForgeHistoryClear before starting Harness",
             ));
         }
-        RepositoryJournal::discover(directory, &key, &workspace)?;
         let operations = crate::storage::state::directory(root).join("repository-operations");
         RepositoryJournal::recover_at(&operations, directory, &key, &workspace)?;
         let file = lock_file(&directory.join(format!("{key}.lock")))?;
@@ -569,19 +568,25 @@ fn lock(file: &File, workspace: &Path, mode: SourceLock) -> Result<(), Repositor
     }
 }
 
-/// Serialize check definition edits without reserving the repository's source.
-pub(crate) fn lock_check_config(workspace: &Path) -> anyhow::Result<File> {
-    let workspace = canonical_workspace(workspace)?;
-    let identity = workspace
+/// Serialize edits to a resolved check configuration directory across worktrees.
+pub(crate) fn lock_check_config(config_directory: &Path) -> anyhow::Result<File> {
+    let identity = config_directory
         .to_str()
         .ok_or(RepositoryAccessError::Unavailable(
-            "repository identity is not valid UTF-8",
+            "check configuration path is not valid UTF-8",
         ))?;
+    let normalized;
+    let identity = if cfg!(windows) {
+        normalized = identity.to_lowercase();
+        normalized.as_str()
+    } else {
+        identity
+    };
     let directory = reservation_directory()?;
     std::fs::create_dir_all(&directory)?;
     let key = crate::plan::digest(identity.as_bytes());
     let file = lock_file(&directory.join(format!("{key}.check-config.lock")))?;
-    lock(&file, &workspace, SourceLock::Exclusive)?;
+    lock(&file, config_directory, SourceLock::Exclusive)?;
     Ok(file)
 }
 
@@ -617,7 +622,7 @@ fn reservation_directory() -> Result<PathBuf, RepositoryAccessError> {
     Ok(directory.join("forge").join("repository-reservations"))
 }
 
-/// Block cutover while retired ownership lacks proof of complete process collection.
+/// Check that no live owner holds retired repository storage.
 pub(crate) fn reset_preflight() -> anyhow::Result<Vec<PathBuf>> {
     reset_preflight_at(&reservation_directory()?)
 }
@@ -664,7 +669,7 @@ fn reset_preflight_at(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
     }
     Ok(retired)
 }
-/// Collect dependent repository processes before removing any file in a state version.
+/// Remove retired repository metadata under exclusive repository access.
 pub(crate) fn clear_retired(path: &Path) -> anyhow::Result<()> {
     let directory = path
         .parent()
@@ -680,7 +685,7 @@ pub(crate) fn clear_retired(path: &Path) -> anyhow::Result<()> {
     super::journal::legacy_collect(path)
 }
 
-/// Collect dependent repository processes before removing any file in a state version.
+/// Reserve exclusive repository access while clearing versioned metadata.
 pub(crate) fn clear_version(version: &Path) -> anyhow::Result<RepositoryCleanup> {
     let operations = version.join("repository-operations");
     if !operations.try_exists()? {
@@ -688,7 +693,6 @@ pub(crate) fn clear_version(version: &Path) -> anyhow::Result<RepositoryCleanup>
     }
     let shared = reservation_directory()?;
     let mut gates = Vec::new();
-    let mut references = Vec::new();
     for entry in std::fs::read_dir(&operations)? {
         let path = entry?.path();
         let key = path
@@ -700,24 +704,7 @@ pub(crate) fn clear_version(version: &Path) -> anyhow::Result<RepositoryCleanup>
         let source = lock_file(&shared.join(format!("{key}.lock")))?;
         source.try_lock()?;
         super::journal::legacy_inspect(&path)?;
-        let discovery = shared.join(format!("{key}.references"));
-        if discovery.try_exists()? {
-            for reference in std::fs::read_dir(discovery)? {
-                let reference = reference?.path();
-                let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&reference)?)?;
-                if value
-                    .get("lease")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|lease| Path::new(lease).starts_with(version))
-                {
-                    references.push(reference);
-                }
-            }
-        }
         gates.push((gate, source));
-    }
-    for reference in references {
-        std::fs::remove_file(reference)?;
     }
     Ok(RepositoryCleanup { _gates: gates })
 }
@@ -730,6 +717,28 @@ pub(crate) struct RepositoryCleanup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leftover process reference must not prevent admission or be interpreted.
+    #[test]
+    fn repository_admission_ignores_previous_process_reference() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let identity = canonical_workspace(workspace.path())?;
+        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
+        let references = directory.path().join(format!("{key}.references"));
+        std::fs::create_dir(&references)?;
+        let old_reference = references.join("old.json");
+        std::fs::write(&old_reference, "not a process record")?;
+        let reservation = RepositoryReservation::acquire_in(
+            directory.path(),
+            workspace.path(),
+            RepositoryAccess::Read,
+        )?;
+        assert_eq!(std::fs::read_to_string(old_reference)?, "not a process record");
+        assert_eq!(std::fs::read_dir(references)?.count(), 1);
+        drop(reservation);
+        Ok(())
+    }
 
     /// Retired journals remain discoverable after every old session has been deleted.
     #[test]

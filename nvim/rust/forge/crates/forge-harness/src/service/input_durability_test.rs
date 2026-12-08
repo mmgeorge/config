@@ -180,9 +180,9 @@ async fn steering_receipt_is_bound_to_the_active_exchange_before_native_acceptan
     Ok(())
 }
 
-/// Recover a completed tool check into durable input without launching check commands.
+/// Reopen without replay, then attach the saved check to the next opening input.
 #[tokio::test]
-async fn completed_check_is_reconstructed_on_each_owner_restart() -> Result<()> {
+async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let broker = HarnessBroker::initialize(serde_json::from_value(json!({
@@ -220,25 +220,9 @@ async fn completed_check_is_reconstructed_on_each_owner_restart() -> Result<()> 
     }
     user_input.suspend(true, None)?;
     drop(broker);
-    let mut previous_input = None;
     for _ in 0..2 {
         let controller = receipt_test_controller_with_session(root.path(), &session).await?;
-        let snapshot = controller.observer.check_inbox.snapshot()?;
-        let [message] = snapshot.messages.as_slice() else {
-            anyhow::bail!("owner recovery did not queue the completed check once");
-        };
-        let message = message.clone();
-        assert_ne!(previous_input.as_ref(), Some(&message.id));
-        assert!(matches!(
-            &message.purpose,
-            crate::input::InputPurpose::CheckResult { exchange_id, run_id }
-                if exchange_id == &exchange.id && run_id == "completed-check"
-        ));
-        assert!(matches!(
-            message.turn().unwrap().kind(),
-            forge_provider_api::forge::TurnKind::CheckResult { result }
-                if result.checks[0].error.as_deref() == Some("fixture failure")
-        ));
+        assert!(controller.observer.check_inbox.snapshot()?.messages.is_empty());
         assert!(
             controller
                 .coordinator
@@ -250,10 +234,42 @@ async fn completed_check_is_reconstructed_on_each_owner_restart() -> Result<()> 
         let retained = crate::storage::HistoryReader::current(&controller.data_root)?
             .load_exchange(&exchange.id)?
             .context("parked result owner after shutdown")?;
-        assert!(retained.is_parked());
-        previous_input = Some(message.id);
+        assert_eq!(retained.state(), crate::exchange::ExchangeState::Interrupted);
         controller.finish_exchange_owner().await?;
     }
+    let controller = receipt_test_controller_with_session(root.path(), &session).await?;
+    let mock = controller.provider_handle().mock_response_control().context("mock control")?;
+    use crate::provider::mock_response::MockResponseCommand;
+    let held = mock.dispatch(&session, MockResponseCommand::Hold {
+        mode: None, any_session: false,
+    }).await?;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let reader = tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok::<(), anyhow::Error>(())
+    });
+    controller.attach_input(&sink).await?;
+    queued_offer_input(&controller, "fresh", "A new request", None)?;
+    let hold = held["id"].as_str().context("mock hold identity")?;
+    let delivered = mock.dispatch(&session, MockResponseCommand::Wait { id: hold.into() }).await?;
+    assert_eq!(delivered["prompt"], "A new request");
+    let history = SqliteStore::read_only(&controller.data_root)?;
+    let fresh = history.latest_exchange(&session)?.context("new exchange")?;
+    assert_ne!(fresh.id, exchange.id);
+    let db = crate::storage::test::raw_connection(&controller.data_root)?;
+    let turn: i64 = db.query_row("SELECT id FROM turn WHERE exchange_id = ?1", [&fresh.id], |row| row.get(0))?;
+    let input = history.admitted_turn_input(&session, &fresh.id, &turn.to_string())?
+        .context("new exchange input")?;
+    let context = forge_provider_api::forge::input_block(input.turn());
+    assert!(context.contains("<session_recovered>"), "{context}");
+    assert!(context.contains("fixture failure"), "{context}");
+    mock.dispatch(&session, MockResponseCommand::Release { id: hold.into() }).await?;
+    let permit = controller.coordinator.execution.clone().acquire_owned().await?;
+    drop(permit);
+    let remaining: usize = db.query_row("SELECT count(*) FROM session_recovery WHERE session_id = ?1", [&session], |row| row.get(0))?;
+    assert_eq!(remaining, 0);
+    controller.finish_exchange_owner().await?;
+    reader.abort();
     Ok(())
 }
 
@@ -284,9 +300,9 @@ fn park_check_fixture_exchange(
     store.save_paused_exchange_clock(exchange, 100)
 }
 
-/// Recovery keeps every collected run in admission order and outside the user queue.
+/// Recovery stores each collected run once and leaves both live queues empty.
 #[tokio::test]
-async fn check_result_replay_reconstructs_every_collected_run_in_order() -> Result<()> {
+async fn detached_recovery_collects_check_results_in_order() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let broker = HarnessBroker::initialize(serde_json::from_value(json!({
@@ -324,13 +340,12 @@ async fn check_result_replay_reconstructs_every_collected_run_in_order() -> Resu
         .exchange_owner
         .command_status(crate::exchange::command::CommandId::new("replay-barrier")?)
         .await?;
-    let messages = input.snapshot()?.messages;
-    let runs = messages
-        .iter()
-        .flat_map(|message| message.turn().unwrap().check_results())
-        .map(|result| result.run_id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(runs, ["first", "second", "third"]);
+    assert!(input.snapshot()?.messages.is_empty());
+    let db = crate::storage::test::raw_connection(&reopened.data_root)?;
+    let runs = db.prepare("SELECT item_id FROM session_recovery WHERE session_id = ?1 ORDER BY rowid")?
+        .query_map([&session.id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(runs, ["check-result:first", "check-result:second", "check-result:third"]);
     assert!(
         reopened
             .coordinator
@@ -454,10 +469,9 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
     park_check_fixture_exchange(&mut store, &mut exchange)?;
     drop(store);
     let queued_text = "Keep this follow-up paused while the check result runs";
-    let queue = broker.observer().input.clone();
-    drop(queue);
-    drop(broker);
-    let controller = receipt_test_controller_with_session(root.path(), &session.id).await?;
+    let recovered_run = completed_check_fixture(&session.id, "recovered")?;
+    enqueue_check_result(&broker.observer().check_inbox, crate::checks::completion::result(&recovered_run, &exchange.id))?;
+    let controller = SessionController::new(broker).await?;
     controller.trace.configure(crate::trace::LogLevel::Trace)?;
     let runner = controller.broker.lock().await.checks();
     let finish_first_check = crate::checks::hold_verification(runner.clone())?;
@@ -543,7 +557,7 @@ async fn check_result_reaches_mock_provider_while_other_checks_run() -> Result<(
                     matches!(message.delivery(), crate::input::InputDelivery::Failed)
                 }) {
                     anyhow::bail!(
-                        "recovered check result failed to dispatch: {:?} {:?}",
+                        "live check result failed to dispatch: {:?} {:?}",
                         message.delivery(),
                         message.error()
                     );

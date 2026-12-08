@@ -801,7 +801,7 @@ pub(crate) enum ForegroundSignal {
     AdmissionRequested,
     AdmissionPrepared,
     FinalizeEffectsRequested,
-    TerminalWorkspaceCompleted(Result<Box<execution::ReservedWorkspace>>),
+    TerminalWorkspaceCompleted(Result<Box<crate::checks::CheckReservation>>),
     PublicationDrained,
     QuestionCatalog(Result<Vec<crate::provider::ProviderModel>>),
     ProviderPrepared(Result<Arc<crate::provider::session_execution::SessionExecution>>),
@@ -1115,7 +1115,7 @@ pub(crate) enum ForegroundEffectDisposition {
 /// Own provider work that can run without retaining a broker guard.
 pub(crate) enum ForegroundJob {
     AdmissionWorkspace(foreground_workspace::AdmissionWorkspaceJob),
-    TerminalWorkspace(Box<execution::WorkspaceCaptureJob>),
+    TerminalWorkspace(Box<execution::PlanCompletionWorkspace>),
     ProviderPrepare(foreground_dispatch::ProviderPrepareJob),
     QuestionCatalog(Box<foreground_dispatch::QuestionModelCatalogJob>),
     Publication(PendingProviderDelivery),
@@ -1383,7 +1383,7 @@ impl ForegroundJob {
                 ))
             }
             Self::TerminalWorkspace(job) => Ok(ForegroundSignal::TerminalWorkspaceCompleted(
-                job.run_reserved().await.map(Box::new),
+                job.run().await.map(Box::new),
             )),
             Self::AdmissionWorkspace(job) => Ok(ForegroundSignal::AdmissionWorkspaceCompleted(
                 Box::new(job.run().await),
@@ -3013,7 +3013,6 @@ impl HarnessBroker {
             startup_started.elapsed().as_secs_f64() * 1000.0,
         );
         store.lock_session(&session.id, &request.client_id)?;
-        crate::provider::process_scope::recover(&data_root, &session.id)?;
         let submission_store =
             crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
         let exchanged_inputs = Default::default();
@@ -3103,8 +3102,6 @@ impl HarnessBroker {
                     .join("checks"),
             },
             Arc::clone(&presentation),
-            store.objects.clone(),
-            Arc::clone(&runtime.repositories),
             trace.clone(),
         )?;
         let plan_file = Arc::new(PlanFileStore::new(&data_root, &session.workspace).unwrap());
@@ -7000,7 +6997,6 @@ impl HarnessBroker {
                 self.check_runner.status(&id, 30_000, false).await?;
                 continue;
             }
-            self.check_runner.refresh_changes().await?;
             let mut run = self.check_runner.prepare_request(
                 self.store
                     .capture_timeline_owner(&self.session.id, &interaction.id)?,
@@ -7208,7 +7204,6 @@ impl HarnessBroker {
                 .unwrap_or(&interaction.id)
                 .clone();
             checkpoint.id = self.store.checkpoint_identity(&checkpoint)?;
-            self.check_runner.begin_changes(owner.clone(), &checkpoint)?;
             let checkpoint_id = self.store.save_initial_checkpoint(&checkpoint, interaction, &owner)?;
             interaction.check_owner = Some(owner);
             interaction.checkpoint_before = Some(checkpoint_id.clone());
@@ -7217,6 +7212,18 @@ impl HarnessBroker {
             {
                 self.task_controller.apply(&mut self.store, &task.permit(),
                     crate::task::TaskEvent::ExecutionBaselineCaptured(checkpoint_id), self.clock.now_ms())?;
+            }
+            if let Some(task) = self.task_controller.current()?
+                && matches!(&task.workflow, crate::task::WorkflowSnapshot::Goal { goal } if goal.observed_checkpoint.is_none())
+            {
+                self.task_controller.apply(
+                    &mut self.store,
+                    &task.permit(),
+                    crate::task::TaskEvent::GoalWorkspaceObserved(
+                        interaction.checkpoint_before.clone().context("goal opening checkpoint is missing")?,
+                    ),
+                    self.clock.now_ms(),
+                )?;
             }
             Ok(())
         });

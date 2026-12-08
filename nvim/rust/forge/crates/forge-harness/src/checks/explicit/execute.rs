@@ -28,6 +28,7 @@ pub(in crate::checks) struct ExecutionContext<'a> {
     pub adapter: AdapterContext<'a>,
     pub log: &'a Path,
     pub progress: &'a dyn ProgressSink,
+    pub setup: &'a tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// Retain the process result independently of observed test results.
@@ -59,6 +60,65 @@ pub(in crate::checks) trait CheckAdapter: Send + Sync {
         context: &ExecutionContext<'_>,
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError>;
+}
+
+/// Collect setup commands in order before starting the selected backend.
+pub(in crate::checks) async fn execute_with_before(
+    backend: &dyn CheckAdapter,
+    context: &ExecutionContext<'_>,
+    request: &Invocation,
+) -> Result<ExecutionResult, AdapterError> {
+    let processes = context.adapter.processes;
+    for (index, step) in backend.definition().before.iter().enumerate() {
+        let (program, args) = step.argv.split_first().expect("validated setup argv");
+        let label = format!(
+            "before step {}: {}",
+            index + 1,
+            crate::checks::invocation::display(program, args)
+        );
+        let directory = super::confined(
+            context.adapter.workspace,
+            step.directory.as_deref().unwrap_or("."),
+            false,
+        )
+        .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
+        processes.log_append(&format!("{label}\n")).await?;
+        context.setup.send_replace(Some(label.clone()));
+        let result = match processes
+            .spawn(ProcessSpec {
+                program,
+                args,
+                directory: &directory,
+                env: &[],
+                stdin: None,
+                log_stdout: true,
+            })
+            .await
+        {
+            Ok(mut process) => process.wait().await,
+            Err(error) => Err(error),
+        };
+        if matches!(&result, Ok(exit) if exit.success) {
+            continue;
+        }
+        let outcome = match outcome(result)? {
+            Outcome::Exited(exit) => Outcome::RunnerFailed(AdapterError::Command {
+                command: label,
+                code: exit.code,
+                stderr: "Setup failed. See the check log for command output.".into(),
+            }),
+            other => other,
+        };
+        return Ok(ExecutionResult {
+            outcome,
+            log: context.log.to_owned(),
+            test_report: None,
+        });
+    }
+    if !backend.definition().before.is_empty() {
+        context.setup.send_replace(None);
+    }
+    backend.execute(context, request).await
 }
 
 /// Run configured argv with closed stdin and capture its logs without a wire protocol.

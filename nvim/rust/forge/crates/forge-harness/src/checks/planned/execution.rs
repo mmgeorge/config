@@ -195,11 +195,6 @@ impl PlannedTestExecution {
         };
     }
 
-    /// Get whether the supplied source is the one used for exact resolution.
-    pub(in crate::checks) fn matches_snapshot(&self, snapshot: &str) -> bool {
-        matches!(&self.state, ResolutionState::Resolved { snapshot: expected, .. } if expected == snapshot)
-    }
-
     /// Retain each resolved case's own outcome rather than inferring it from its enclosing check.
     pub(in crate::checks) fn record_results<Context>(
         &mut self,

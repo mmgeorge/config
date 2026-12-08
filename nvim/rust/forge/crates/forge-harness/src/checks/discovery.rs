@@ -1,4 +1,4 @@
-//! Execute owner-admitted discovery against a validated workspace snapshot.
+//! Execute owner-admitted discovery using the selected check configuration.
 
 use super::{
     CheckCategory, CheckRunner, CheckSupervisor, ConfigSnapshot,
@@ -155,8 +155,6 @@ async fn collect(
         directory.starts_with(&workspace),
         "check directory escapes the project"
     );
-    let before = runner.changes.capture(&runner.session_id).await?;
-    inputs.validate(runner)?;
     let context = AdapterContext {
         workspace: &workspace,
         directory: &directory,
@@ -173,12 +171,7 @@ async fn collect(
             },
         )
         .await?;
-    let after = runner.changes.capture(&runner.session_id).await?;
     inputs.validate(runner)?;
-    ensure!(
-        before.id == after.id,
-        "check configuration, helpers, or workspace changed during discovery; discover again"
-    );
     Ok(result)
 }
 

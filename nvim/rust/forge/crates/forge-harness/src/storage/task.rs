@@ -166,7 +166,14 @@ impl SqliteStore {
             now_ms,
             |active| {
                 let (output, mut effects) =
-                    crate::task::settle_automatic_exchange(active, exchange, true)?;
+                    crate::task::settle_automatic_exchange(
+                        active,
+                        exchange,
+                        close.checkpoint.as_ref().map(|_| {
+                            exchange.checkpoint_diff_text.as_deref().is_some_and(|diff| !diff.is_empty())
+                        }),
+                        true,
+                    )?;
                 effects.foreground_close = Some(close);
                 Ok((output, effects))
             },

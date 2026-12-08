@@ -522,7 +522,12 @@ impl ConfigSnapshot {
 /// Invalid or unreadable files fail instead of enabling a fallback.
 pub(crate) fn read_document(workspace: &Path) -> Result<serde_json::Value> {
     let directory = checks_directory(workspace)?;
-    if let Some(document) = read_json_document(&directory, "checks.json")
+    read_document_at(workspace, &directory)
+}
+
+/// Load checks from a selected configuration directory, falling back to workspace settings.
+pub(super) fn read_document_at(workspace: &Path, directory: &Path) -> Result<serde_json::Value> {
+    if let Some(document) = read_json_document(directory, "checks.json")
         .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?
     {
         return Ok(document);
@@ -536,7 +541,7 @@ pub(crate) fn read_document(workspace: &Path) -> Result<serde_json::Value> {
 }
 
 /// Resolve the top-level `.forge` directory for reads without accepting links below it.
-fn checks_directory(workspace: &Path) -> Result<PathBuf> {
+pub(super) fn checks_directory(workspace: &Path) -> Result<PathBuf> {
     let directory = workspace.join(".forge");
     match std::fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -556,6 +561,19 @@ fn checks_directory(workspace: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(directory),
         Err(error) => Err(error).context("inspect .forge directory"),
     }
+}
+
+/// Validate a managed helper name and resolve it beneath the selected configuration directory.
+pub(super) fn helper_destination(directory: &Path, name: &str) -> Result<PathBuf> {
+    let relative = relative_path(name)?;
+    ensure!(
+        name.starts_with(".forge/checks/")
+            && relative.extension().is_some_and(|extension| extension == "nu"),
+        "helpers must be Nushell files under .forge/checks/"
+    );
+    let destination = directory.join(relative.strip_prefix(".forge")?);
+    reject_links(directory, &destination)?;
+    Ok(destination)
 }
 
 /// Read a JSON object from a regular file, treating only a missing file as absent.

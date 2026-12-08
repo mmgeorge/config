@@ -51,6 +51,6 @@ Host paths are relative to `nvim/rust/forge/crates/forge-harness/src/`.
 | Adapter contracts and catalog | `checks/adapter/` |
 | Discovery ownership and snapshot validation | `checks/discovery.rs`, `checks/owner.rs` |
 | Admission, execution, and retained category results | `checks/supervisor.rs` |
-| Evidence and automatic reuse | `checks/evidence.rs`, `checks/automatic.rs` |
+| Automatic repair notifications | `checks/automatic.rs` |
 | History and UI delivery | `checks/publication.rs` |
 | Catalog and previews | `checks/tools.rs`, `checks/preview.rs` |

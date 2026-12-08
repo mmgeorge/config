@@ -2,35 +2,29 @@ use anyhow::{Context, Result, ensure};
 use forge_provider_api::{InvocationScope, SubmissionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::{HashMap, HashSet}, path::Path};
 
 use crate::broker::{Clock, SystemClock};
 use crate::exchange::InputConsumption;
 use crate::input::{
-    InputDelivery, InputDraft, InputIntent, InputMessage, InputPurpose, InputRoute,
+    InputDelivery, InputMessage, InputPurpose, InputRoute,
     UserInputContent,
 };
 use crate::provider::{
     ScopeOwner,
     session_execution::AcceptedInputDelivery,
-    submission::{SendAttemptState, SubmissionRecord, SubmissionStore},
+    submission::{SendAttemptState, SubmissionRecord},
 };
 use crate::storage::{
     SqliteStore,
     event_store::{
         admission::row_id,
-        check::{CheckOwner, record as check_record},
         content,
         delivery::{
             self, Delivery, Opening, RecipientDelivery, RecoveryBoundary, Source, Transition,
         },
         exchange,
     },
-    objects::ObjectStore,
 };
 
 const STREAM_PREFIX: &str = "queued-input:";
@@ -59,74 +53,6 @@ struct Acceptance {
 }
 
 impl SqliteStore {
-    /// Rebuild a fresh internal check inbox from collected results under unfinished exchanges.
-    pub(crate) fn restore_collected_check_queue(
-        connection: &Connection,
-        root: &Path,
-        session: &str,
-        revision: u64,
-    ) -> Result<Vec<InputMessage>> {
-        for delivery in pending_inputs(connection, session)? {
-            if matches!(delivery.opening.source, Source::CheckResult { .. }) {
-                settle(connection, session, &delivery, Transition::Retire)?;
-            }
-        }
-        let mut messages = Vec::new();
-        let objects = ObjectStore::open_version(root, crate::storage::state::VERSION)?;
-        for exchange in exchange::unfinished_exchanges(connection, session)? {
-            let owner = exchange::ExchangeOwner {
-                session_id: session,
-                exchange_id: &exchange.exchange_id,
-            };
-            for run_id in check_record::replayable_results(connection, owner)? {
-                let saved = check_record::current(
-                    connection,
-                    CheckOwner {
-                        exchange: owner,
-                        check_id: &run_id,
-                    },
-                )?
-                .context("collected replay check has no saved row")?;
-                let run = saved
-                    .load_result(connection, &objects, owner)?
-                    .context("collected replay check has no saved result")?;
-                let turn = forge_provider_api::forge::TurnInput::new(
-                    forge_provider_api::forge::TurnKind::CheckResult {
-                        result: crate::checks::completion::result(&run, owner.exchange_id),
-                    },
-                );
-                let id = format!("check-replay:{}", uuid::Uuid::new_v4());
-                let message = InputMessage::restore_prompt(
-                    InputDraft {
-                        id,
-                        text: turn.label(),
-                        purpose: InputPurpose::CheckResult {
-                            exchange_id: owner.exchange_id.to_owned(),
-                            run_id: run_id.clone(),
-                        },
-                        attachments: Vec::new(),
-                        config: None,
-                        intent: InputIntent::Auto,
-                    },
-                    revision,
-                    Some(Box::new(turn)),
-                    InputDelivery::Queued,
-                    None,
-                    None,
-                    None,
-                )?;
-                connection.execute(
-                    "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms)
-                     VALUES (?1, ?2, ?3, 'check_replay_requested', ?4)",
-                    params![session, owner.exchange_id, run_id, SystemClock.now_ms()],
-                )?;
-                admit(connection, session, &message.id, &message)?;
-                messages.push(message);
-            }
-        }
-        Ok(messages)
-    }
-
     /// Persist one channel's generated queue changes without recording an editor notification.
     pub(crate) fn save_event_generated_queue(
         connection: &Connection,
@@ -235,34 +161,6 @@ impl SqliteStore {
             )?;
         }
         Ok(())
-    }
-
-    /// Restore pending workflow work with a fresh live send attempt.
-    pub(crate) fn restore_event_generated_queue(
-        connection: &Connection,
-        session: &str,
-        checks: bool,
-        revision: u64,
-        _submissions: &Arc<SubmissionStore>,
-    ) -> Result<Vec<InputMessage>> {
-        let mut messages = Vec::new();
-        for delivery in pending_inputs(connection, session)? {
-            let message = read_message(connection, &delivery)?;
-            if !belongs_to_channel(&message, checks) {
-                continue;
-            }
-            let turn = message.turn().cloned().map(Box::new);
-            messages.push(InputMessage::restore_prompt(
-                message.into_draft(),
-                revision,
-                turn,
-                InputDelivery::Queued,
-                None,
-                None,
-                None,
-            )?);
-        }
-        Ok(messages)
     }
 
     /// Load immutable source admissions used to deduplicate completed check batches.
@@ -603,6 +501,18 @@ fn read_message(connection: &Connection, delivery: &Delivery) -> Result<InputMes
         "generated delivery input identity changed"
     );
     Ok(message)
+}
+
+/// Distinguish an authored clarification from a workflow continuation command.
+pub(in crate::storage::event_store) fn recovered_clarification(
+    connection: &Connection,
+    delivery: &Delivery,
+) -> Result<Option<String>> {
+    let message = read_message(connection, delivery)?;
+    if !matches!(message.purpose, InputPurpose::Clarification { .. }) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(message.turn().context("clarification has no turn input")?)?))
 }
 
 fn is_check(message: &InputMessage) -> bool {

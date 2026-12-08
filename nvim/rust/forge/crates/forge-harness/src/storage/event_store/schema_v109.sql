@@ -1,4 +1,4 @@
--- Forge history schema for state version 108.
+-- Forge history schema for state version 109.
 -- Display source positions are stored ordering values. Only operational event
 -- anchors reference session_event through a foreign key.
 
@@ -17,6 +17,14 @@ CREATE TABLE session (
     updated_at_ms INTEGER NOT NULL,
     CHECK(session_type NOT IN (1, 3, 4, 5) OR parent_id IS NOT NULL)
 );
+
+CREATE TABLE session_recovery (
+    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    turn_id INTEGER REFERENCES turn(id) ON DELETE SET NULL,
+    PRIMARY KEY (session_id, item_id)
+) STRICT;
 
 CREATE TABLE fork (
     session_id TEXT NOT NULL PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,

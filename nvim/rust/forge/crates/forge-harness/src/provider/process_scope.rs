@@ -1,14 +1,13 @@
 //! Bind native processes to the selected conversation's runtime ownership.
 
 use std::{
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use forge_shell::{
-    containment::{CollectionStatus, ProcessContainment},
+    containment::ProcessContainment,
     process::ProcessOwner,
     process_tree::ProcessIdentity,
 };
@@ -32,20 +31,17 @@ struct Process {
     _state_lease: StateLease,
 }
 
-const EXTERNAL: &str = "adapter-owned";
-
-/// Register containment before any binding process can start and retain the proof through collection.
+/// Own native processes for a conversation in the current host.
 pub(super) struct ProcessScope {
     root: PathBuf,
-    record: PathBuf,
     state: Mutex<ProcessState>,
 }
 
 impl ProcessScope {
-    pub(super) fn new(root: &Path, session: &str) -> Self {
+    /// Create a process scope without inspecting any previous host.
+    pub(super) fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            record: record(root, session),
             state: Mutex::new(ProcessState::Open(None)),
         }
     }
@@ -114,7 +110,7 @@ impl ProcessScope {
         }
     }
 
-    /// Remove the crash-recovery record only after native collection and an empty containment.
+    /// Finish the live scope after native collection and an empty containment.
     pub(super) fn finish(&self) -> io::Result<()> {
         let mut state = self
             .state
@@ -124,31 +120,17 @@ impl ProcessScope {
             ProcessState::Open(process) | ProcessState::Closed(process) => process,
             ProcessState::Collected => return Ok(()),
         };
-        if let Some(process) = process {
-            if let Some(containment) = &process.containment
-                && !containment.collected()?
-            {
-                return Err(io::Error::other(
-                    "stopped conversation still owns native processes",
-                ));
-            }
-            remove_record(&self.record)?;
+        if let Some(containment) = process
+            .as_ref()
+            .and_then(|process| process.containment.as_ref())
+            && !containment.collected()?
+        {
+            return Err(io::Error::other(
+                "stopped conversation still owns native processes",
+            ));
         }
         *state = ProcessState::Collected;
         Ok(())
-    }
-
-    fn register(&self, identity: &str) -> io::Result<StateLease> {
-        let lease = StateLease::open(&self.root).map_err(io::Error::other)?;
-        let directory = self.record.parent().expect("scope record has a parent");
-        fs::create_dir_all(directory)?;
-        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-        pending.write_all(identity.as_bytes())?;
-        pending.as_file().sync_all()?;
-        pending
-            .persist_noclobber(&self.record)
-            .map_err(|error| error.error)?;
-        Ok(lease)
     }
 }
 
@@ -168,15 +150,15 @@ impl ProcessOwner for ProcessScope {
             ));
         };
         if process.is_none() {
+            let state_lease = StateLease::open(&self.root).map_err(io::Error::other)?;
             let identity = uuid::Uuid::new_v4().to_string();
             let containment = ProcessContainment::create(&identity)?;
-            let lease = self.register(&identity)?;
             *process = Some(Process {
                 containment: Some(containment),
                 members: Vec::new(),
                 unlisted: None,
                 runtime: None,
-                _state_lease: lease,
+                _state_lease: state_lease,
             });
         }
         process
@@ -195,13 +177,13 @@ impl ProcessOwner for ProcessScope {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
             ProcessState::Open(slot @ None) => {
-                let lease = self.register(EXTERNAL)?;
+                let state_lease = StateLease::open(&self.root).map_err(io::Error::other)?;
                 *slot = Some(Process {
                     containment: None,
                     members: Vec::new(),
                     unlisted: None,
                     runtime: None,
-                    _state_lease: lease,
+                    _state_lease: state_lease,
                 });
                 Ok(())
             }
@@ -231,83 +213,8 @@ impl ProcessOwner for ProcessScope {
         let Some(runtime) = forge_shell::process_tree::identity(process_id)? else {
             return Ok(());
         };
-        let directory = self.record.parent().expect("scope record has a parent");
-        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-        pending.write_all(external_record(runtime).as_bytes())?;
-        pending.as_file().sync_all()?;
-        pending.persist(&self.record).map_err(|error| error.error)?;
         process.runtime = Some(runtime);
         Ok(())
-    }
-}
-
-/// Write the record of an adapter-managed runtime whose process is known.
-fn external_record(runtime: ProcessIdentity) -> String {
-    format!("{EXTERNAL}:{}:{}", runtime.id, runtime.started)
-}
-
-/// Read the runtime process from a record [`external_record`] wrote.
-fn recorded_runtime(record: &str) -> Option<ProcessIdentity> {
-    let (id, started) = record
-        .strip_prefix(EXTERNAL)?
-        .strip_prefix(':')?
-        .split_once(':')?;
-    Some(ProcessIdentity {
-        id: id.parse().ok()?,
-        started: started.parse().ok()?,
-    })
-}
-
-/// Recover the former owner's process tree while holding the conversation's runtime lock.
-pub(crate) fn recover(root: &Path, session: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-
-    let path = record(root, session);
-    let identity = match fs::read_to_string(&path) {
-        Ok(identity) => identity,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("read prior conversation process ownership"),
-    };
-    // The previous host named its adapter-managed runtime, so the runtime's tree is findable
-    // without that host: end whatever of it still runs. The caller holds the session lock, so
-    // no live host owns these processes.
-    if let Some(runtime) = recorded_runtime(&identity) {
-        forge_shell::process_tree::terminate_tree(&[runtime])
-            .context("end the previous host's adapter-managed processes")?;
-        return remove_record(&path).context("retire prior conversation process ownership");
-    }
-    anyhow::ensure!(
-        identity != EXTERNAL,
-        "Forge cannot verify cleanup of the previous host's adapter-managed process"
-    );
-    match ProcessContainment::recover(&identity)
-        .context("recover prior conversation process ownership")?
-    {
-        CollectionStatus::Collected => {
-            remove_record(&path).context("retire prior conversation process ownership")
-        }
-        CollectionStatus::Pending => {
-            anyhow::bail!("the prior conversation still owns native processes")
-        }
-        CollectionStatus::Unsupported => anyhow::bail!(
-            "Forge cannot verify native process cleanup after the previous host exited on this platform"
-        ),
-    }
-}
-
-fn record(root: &Path, session: &str) -> PathBuf {
-    crate::storage::state::directory(root)
-        .join("session-owner")
-        .join(format!(
-            "{}.native",
-            crate::plan::digest(session.as_bytes())
-        ))
-}
-
-fn remove_record(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
     }
 }
 
@@ -315,58 +222,16 @@ fn remove_record(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Closing a scope stops new process admission without affecting a new scope.
     #[test]
-    fn adapter_owned_process_requires_proof_from_its_live_owner() -> anyhow::Result<()> {
+    fn stopped_process_scope_does_not_block_new_scope() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let owner = ProcessScope::new(root.path(), "chosen");
+        let owner = ProcessScope::new(root.path());
         owner.register_external()?;
         owner.stop()?;
         assert!(owner.register_external().is_err());
-        assert!(recover(root.path(), "chosen").is_err());
-        assert!(record(root.path(), "chosen").is_file());
-        recover(root.path(), "sibling")?;
+        ProcessScope::new(root.path()).register_external()?;
         owner.finish()?;
-        recover(root.path(), "chosen")?;
-        Ok(())
-    }
-
-    /// A host that exits without stopping its work leaves the record of a named runtime.
-    ///
-    /// The record once held no process, so the next host could prove nothing and refused the
-    /// session for good after an editor was killed while Copilot ran a command.
-    #[test]
-    fn recovery_retires_a_named_adapter_runtime_that_exited() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = record(root.path(), "chosen");
-        fs::create_dir_all(path.parent().expect("record has a parent"))?;
-        let exited = ProcessIdentity {
-            id: u32::MAX - 1,
-            started: 1,
-        };
-        fs::write(&path, external_record(exited))?;
-        assert_eq!(recorded_runtime(&external_record(exited)), Some(exited));
-        assert_eq!(recorded_runtime(EXTERNAL), None);
-        recover(root.path(), "chosen")?;
-        assert!(!path.exists());
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_process_scope_recovers_its_exact_job() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let owner = ProcessScope::new(root.path(), "chosen");
-        let sibling = ProcessScope::new(root.path(), "sibling");
-        let identity = uuid::Uuid::new_v4().to_string();
-        let process = ProcessContainment::create(&identity)?;
-        let lease = owner.register(&identity)?;
-        sibling.register_external()?;
-        drop(process);
-        drop(lease);
-        recover(root.path(), "chosen")?;
-        assert!(!record(root.path(), "chosen").exists());
-        assert!(record(root.path(), "sibling").is_file());
-        sibling.finish()?;
         Ok(())
     }
 }

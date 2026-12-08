@@ -17,13 +17,12 @@ pub(crate) struct ForegroundFinalization {
     goal_terminal_pending: bool,
     goal_continuing: bool,
     goal_request_rejected: bool,
-    phase_checkpoint: Option<Result<Box<execution::ReservedWorkspace>>>,
+    phase_checkpoint: Option<Result<Box<crate::checks::CheckReservation>>>,
     pub(crate) goal_waiting_questions: bool,
     checks: Option<check_admission::AutomaticCheckTransaction>,
     closing_checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
     closing_outcome: Option<crate::exchange::ExchangeOutcome>,
     waiting_for_check_results: bool,
-    checkpoint_needs_refresh: bool,
     check_result: Option<(Value, Vec<SessionEvent>)>,
     auto_compaction_job: Option<compaction::CompactionJob>,
     pub(crate) prepared_response: Option<Response>,
@@ -53,7 +52,6 @@ pub(super) enum FinalizationPhase {
     EffectsRequested,
     AwaitingPublication,
     InitialCheckpoint,
-    Checkpoint,
     Checks,
     ChecksRequested,
     ClarificationPublication,
@@ -128,7 +126,6 @@ impl ForegroundFinalization {
         self.goal_request_rejected = false;
         self.closing_checkpoint = None;
         self.closing_outcome = None;
-        self.checkpoint_needs_refresh = false;
         self.phase = FinalizationPhase::Effects;
         Ok(())
     }
@@ -199,7 +196,6 @@ impl ForegroundFinalization {
             closing_checkpoint: None,
             closing_outcome: None,
             waiting_for_check_results: false,
-            checkpoint_needs_refresh: false,
             check_result: None,
             auto_compaction_job: None,
             prepared_response: None,
@@ -383,11 +379,8 @@ impl ForegroundFinalization {
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
-        let job = broker.prepare_final_checkpoint(exchange, outcome)?;
-        self.phase = FinalizationPhase::Checkpoint;
-        Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
-            Box::new(job),
-        )))
+        self.phase = FinalizationPhase::Checks;
+        Ok(ForegroundAction::Wait)
     }
 
     pub(crate) fn checkpoint_completed(
@@ -397,20 +390,13 @@ impl ForegroundFinalization {
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
         anyhow::ensure!(
-            matches!(
-                self.phase,
-                FinalizationPhase::Checkpoint | FinalizationPhase::SettlementCheckpoint
-            ),
+            self.phase == FinalizationPhase::SettlementCheckpoint,
             "unexpected final checkpoint"
         );
         {
             if let Some(captured) = broker.stage_final_checkpoint(exchange, result?)? {
                 self.closing_checkpoint = Some(captured);
-                self.phase = if self.phase == FinalizationPhase::SettlementCheckpoint {
-                    FinalizationPhase::FinalDrain
-                } else {
-                    FinalizationPhase::Checks
-                };
+                self.phase = FinalizationPhase::FinalDrain;
                 return Ok(ForegroundAction::Wait);
             }
             let outcome = exchange
@@ -530,7 +516,6 @@ impl ForegroundFinalization {
         self.closing_checkpoint = None;
         self.closing_outcome = None;
         self.waiting_for_check_results = false;
-        self.checkpoint_needs_refresh = false;
         self.check_result = None;
         self.auto_compaction_job = None;
         self.prepared_response = None;
@@ -1445,7 +1430,7 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         admission: &mut foreground_dispatch::ForegroundAdmission,
     ) -> Result<ForegroundAction> {
-        if transaction.pending_execution_phase.is_some()
+        if let Some(pending) = &transaction.pending_execution_phase
             && transaction
                 .finalization
                 .as_ref()
@@ -1454,7 +1439,7 @@ impl HarnessBroker {
                 .is_none()
         {
             return Ok(ForegroundAction::Effect(ForegroundJob::TerminalWorkspace(
-                Box::new(self.prepare_workspace_capture()),
+                Box::new(self.prepare_plan_completion_workspace(pending)?),
             )));
         }
         if let Some(pending) = transaction.pending_execution_phase.as_ref() {
@@ -1481,7 +1466,7 @@ impl HarnessBroker {
                         )
                         .map(drop),
                     Err(error) => Err(execution::CompletionRefused(format!(
-                        "Completion could not capture the final workspace. {error:#}"
+                        "Completion could not verify the final workspace. {error:#}"
                     ))
                     .into()),
                 };
@@ -1802,13 +1787,15 @@ impl HarnessBroker {
             .context("finalization envelope is missing")?;
         // Commit the final publication barrier or admit an owned continuation.
         if finalization.phase == FinalizationPhase::FinalDrain {
-            if finalization.checkpoint_needs_refresh && finalization.closing_checkpoint.is_some() {
+            if self.checkpoint.is_some()
+                && finalization.closing_checkpoint.is_none()
+                && transaction.state.interaction.state() == ExchangeState::Finalizing
+            {
                 let exchange = &transaction.state.interaction;
                 let outcome = exchange
                     .finalization_outcome()
                     .context("missing admitted close outcome")?;
                 let job = self.prepare_final_checkpoint(exchange, outcome)?;
-                finalization.checkpoint_needs_refresh = false;
                 finalization.phase = FinalizationPhase::SettlementCheckpoint;
                 return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
                     Box::new(job),
@@ -1953,7 +1940,6 @@ impl HarnessBroker {
                 ForegroundJob::AutomaticCheckRefresh(Box::new(job)),
             )),
             AutomaticCheckAction::Run(job) => {
-                finalization.checkpoint_needs_refresh = true;
                 Ok(ForegroundAction::Effect(ForegroundJob::AutomaticCheckRun(
                     job,
                 )))
@@ -2481,6 +2467,20 @@ impl HarnessBroker {
                 self.finish_goal_effects(finalization)
             }
             ResultEffectAdmission::Apply(guard) => match &task.workflow {
+                crate::task::WorkflowSnapshot::Goal { .. }
+                    if self.checkpoint.is_some()
+                        && staged.output.goal_control.is_none()
+                        && !staged.output.evidence.structured_complete
+                        && !staged.output.evidence.structured_blocked =>
+                {
+                    self.commit_owned_execution_evidence(
+                        finalization,
+                        interaction,
+                        permit,
+                        guard,
+                        None,
+                    )
+                }
                 crate::task::WorkflowSnapshot::Goal { goal } => {
                     let previous_id = goal.observed_checkpoint.clone();
                     let previous = previous_id

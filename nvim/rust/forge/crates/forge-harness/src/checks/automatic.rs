@@ -10,7 +10,7 @@ pub(crate) struct AutomaticChecks {
     path: PathBuf,
     /// Task or exchange whose original change baseline remains authoritative.
     pub owner: String,
-    /// Last resolved automatic run, including reused evidence.
+    /// Last resolved automatic run.
     pub run_id: Option<String>,
     /// Failures already delivered to an automatic repair turn.
     pub delivered: Vec<String>,
@@ -100,10 +100,7 @@ impl AutomaticChecks {
             .map(|command| -> Result<String> {
                 Ok(crate::plan::digest(&serde_json::to_vec(&(
                     &command.command,
-                    command
-                        .evidence
-                        .as_ref()
-                        .map(|evidence| (&evidence.signature, &evidence.source_identity)),
+                    &command.context.as_ref().map(|context| &context.selection),
                     &command.error,
                 ))?))
             })
@@ -118,7 +115,7 @@ impl AutomaticChecks {
             {
                 return Ok(Some(prompt.clone()));
             }
-            self.blocked = Some("Automatic repair stopped: the same checks still fail without relevant input changes.".into());
+            self.blocked = Some("Automatic repair stopped: the same checks reported the same failures again.".into());
             self.save()?;
             return Ok(None);
         }

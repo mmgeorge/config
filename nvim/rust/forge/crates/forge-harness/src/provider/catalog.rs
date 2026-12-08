@@ -201,6 +201,14 @@ impl ProviderInput {
         &self.0.turn
     }
 
+    /// Attach session recovery context without altering the authored input.
+    pub(crate) fn set_session_recovery(
+        &mut self,
+        deliveries: Vec<forge_provider_api::forge::RecoveredDelivery>,
+    ) {
+        Arc::make_mut(&mut self.0).turn.set_session_recovery(deliveries);
+    }
+
     /// Attach current question context to the input selected for delivery.
     pub(crate) fn with_open_questions(
         mut self,

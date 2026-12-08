@@ -70,6 +70,53 @@ pub(super) struct ResolvedFile {
 }
 
 impl CheckpointRecord {
+    /// Find live source candidates without retaining new objects or reading clean blobs.
+    pub(crate) fn worktree_candidates(&self, workspace: &Path, data_root: &Path) -> Result<BTreeSet<String>> {
+        let mut paths: BTreeSet<_> = self.file.iter().map(|file| file.path.clone()).collect();
+        paths.extend(self.deleted.iter().cloned());
+        if let Some(retained) = &self.retained {
+            paths.extend(retained.files.keys().cloned());
+            let signature = forge_git::checkpoint::signature(workspace, &mut || Ok(()))?;
+            let inventory = forge_git::checkpoint::inventory(workspace, &signature, &mut || Ok(()))?;
+            paths.extend(inventory.candidate);
+            paths.extend(inventory.missing);
+            if self.tree != inventory.tree {
+                let previous = forge_git::checkpoint::tree_files(self.git_root(), self.tree.as_deref())?;
+                for path in previous.keys().chain(inventory.base.keys()) {
+                    if previous.get(path).map(|file| (&file.object_id, file.mode))
+                        != inventory.base.get(path).map(|file| (&file.object_id, file.mode))
+                    {
+                        paths.insert(path.clone());
+                    }
+                }
+            }
+            paths.retain(|path| !inventory.excluded.contains(path));
+        } else {
+            let workspace = dunce::canonicalize(workspace)?;
+            let data_root = dunce::canonicalize(data_root)?;
+            let mut directories = vec![workspace.clone()];
+            while let Some(directory) = directories.pop() {
+                for entry in std::fs::read_dir(directory)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path == data_root || entry.file_name() == ".git" {
+                        continue;
+                    }
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        directories.push(path);
+                    } else if kind.is_file() || kind.is_symlink() {
+                        let relative = path.strip_prefix(&workspace)?;
+                        let relative = relative.to_str().context("worktree path is not UTF-8")?;
+                        paths.insert(relative.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        paths.retain(|path| !self.excluded.contains(path));
+        Ok(paths)
+    }
+
     /// Locate the repository that owns this record's immutable Git sources.
     pub(super) fn git_root(&self) -> &Path {
         self.retained

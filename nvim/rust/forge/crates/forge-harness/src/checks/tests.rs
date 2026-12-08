@@ -81,8 +81,6 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
             root: data.into(),
         },
         Arc::new(Mutex::new(presentation)),
-        crate::storage::objects::ObjectStore::open(data).unwrap(),
-        Arc::new(forge_git::store::RepositoryStore::default()),
         Arc::new(crate::trace::TraceStore::open(data).unwrap()),
     )
     .unwrap()
@@ -341,18 +339,17 @@ fn undecodable_check_record_does_not_block_session_open() -> Result<()> {
     Ok(())
 }
 
-/// Replacing a downstream tool cannot reuse a script pass even when the recorded signature matches.
+/// Prepare the same selection twice without inheriting outcomes or inspecting a baseline.
 #[test]
-fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
+fn identical_checks_get_independent_runs() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    let tool = data.path().join("external-tool");
-    std::fs::write(&tool, "old tool")?;
+    std::fs::write(data.path().join("change-baseline.json"), "not a checkpoint")?;
     save_nextest(workspace.path());
     let runner = make_runner(workspace.path(), data.path());
-    let mut run = runner
-        .prepare(
+    let prepare = || {
+        runner.prepare(
             ConfigSnapshot::load(workspace.path())?,
             CheckAdmission {
                 owner: runner.session_owner(),
@@ -365,73 +362,19 @@ fn script_evidence_does_not_reuse_an_undeclared_tool_identity() -> Result<()> {
                 task_overrides: Default::default(),
                 inventory: super::ChangeInventory::Known(Vec::new()),
                 shell: Default::default(),
-                trigger: "evidence test".into(),
+                trigger: "independent check".into(),
                 task_id: Some("task".into()),
                 revision: 0,
             },
-        )?
-        .into_record();
-    run.commands[0].state = CheckState::Passed;
-    let checkpoint = crate::checkpoint::CheckpointRecord {
-        id: "snapshot".into(),
-        session_id: "checks-test".into(),
-        workspace: workspace.path().to_string_lossy().into_owned(),
-        head: "UNBORN".into(),
-        tree: None,
-        retained: None,
-        file: Vec::new(),
-        deleted: Vec::new(),
-        checkout: Default::default(),
-        excluded: Default::default(),
-        created_at_ms: 0,
+        )
     };
-    let inputs = evidence::CheckInputs::retained(&run, &run.commands[0])?;
-    let evidence = evidence::CheckEvidence {
-        checkpoint: checkpoint.clone(),
-        signature: inputs.signature()?,
-        source_identity: "same source snapshot".into(),
-    };
-    std::fs::write(tool, "replacement tool reporting the same version")?;
-    assert_eq!(evidence.signature, inputs.signature()?);
-    assert!(!inputs.reusable());
-    assert!(evidence.matches_inputs(&inputs.signature()?, &checkpoint)?);
-    assert_eq!(run.commands[0].state, CheckState::Passed);
-
-    // Invocation purpose, rather than the shared definition, owns evidence semantics.
-    let before = checkpoint.clone();
-    let mut after = checkpoint.clone();
-    after.id = "after-preparation".into();
-    let verified = evidence::CheckEvidence::capture(
-        &crate::storage::objects::ObjectStore::open(data.path())?,
-        &inputs,
-        before.clone(),
-        &after,
-    )?;
-    assert_eq!(verified.checkpoint.id, before.id);
-    run.commands[0].context.as_mut().unwrap().purpose = CheckPurpose::Prepare;
-    let inputs = evidence::CheckInputs::retained(&run, &run.commands[0])?;
-    let prepared = evidence::CheckEvidence::capture(
-        &crate::storage::objects::ObjectStore::open(data.path())?,
-        &inputs,
-        before,
-        &after,
-    )?;
-    assert_eq!(prepared.checkpoint.id, after.id);
-    assert_ne!(verified.signature, prepared.signature);
-    assert!(!evidence.matches_inputs(&inputs.signature()?, &checkpoint)?);
-    let restored: CheckRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
-    assert_eq!(
-        restored.commands[0].context.as_ref().unwrap().purpose,
-        CheckPurpose::Prepare
-    );
-    run.context
-        .as_mut()
-        .unwrap()
-        .snapshot
-        .config
-        .definitions
-        .clear();
-    assert!(evidence::CheckInputs::retained(&run, &run.commands[0]).is_err());
+    let first = prepare()?;
+    let second = prepare()?;
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.commands.len(), 1);
+    assert_eq!(second.commands[0].state, CheckState::Pending);
+    assert!(second.commands[0].evidence.is_none());
+    assert!(second.commands[0].reused_from.is_none());
     Ok(())
 }
 
@@ -463,6 +406,7 @@ async fn revoked_callback_cannot_write_check_configuration() -> Result<()> {
                 config: Vec::new(),
                 helpers: Vec::new(),
             },
+            workspace.path().join(".forge"),
             None,
             None,
             Some(&authority),
@@ -470,6 +414,68 @@ async fn revoked_callback_cannot_write_check_configuration() -> Result<()> {
         .await;
     assert!(result.is_err());
     assert_eq!(std::fs::read(workspace.path().join(".forge.json"))?, before);
+    Ok(())
+}
+
+/// Publish to the shared configuration without replacing the worktree link.
+#[cfg(unix)]
+#[tokio::test]
+async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let shared = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    crate::storage::layout::prepare(data.path())?;
+    let link = workspace.path().join(".forge");
+    std::os::unix::fs::symlink(shared.path(), &link)?;
+    let config = shared.path().join("checks.json");
+    let original = r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#;
+    std::fs::write(&config, original)?;
+    let runner = make_runner(workspace.path(), data.path());
+    let revision = runner.catalog(None)?["revision"].as_str().unwrap().to_owned();
+    let request: super::ConfigureChecks = serde_json::from_value(serde_json::json!({
+        "expected_revision": revision,
+        "config": [],
+        "helpers": [{"path": ".forge/checks/sample.nu", "source": "print 'shared'"}],
+    }))?;
+    let directory = super::config::checks_directory(workspace.path())?;
+
+    // Identical config bytes at a different destination do not authorize a retargeted link.
+    let other = tempfile::tempdir()?;
+    std::fs::write(other.path().join("checks.json"), original)?;
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(other.path(), &link)?;
+    let owner = || crate::timeline::TimelineOwner::session("checks-test");
+    let result = runner
+        .configure_with_authority(
+            owner(),
+            request.clone(),
+            directory.clone(),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(result.unwrap_err().to_string().contains("directory changed"));
+    assert_eq!(
+        std::fs::read_to_string(other.path().join("checks.json"))?,
+        original
+    );
+    assert!(!other.path().join("checks").exists());
+
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(shared.path(), &link)?;
+    runner
+        .configure_with_authority(owner(), request, directory, None, None, None)
+        .await?;
+    assert_eq!(
+        super::config::read_document(workspace.path())?["checks"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.path().join("checks/sample.nu"))?,
+        "print 'shared'"
+    );
+    assert_eq!(std::fs::read_link(&link)?, shared.path());
     Ok(())
 }
 /// Prefer the dedicated file, including an explicit empty list, and surface parse errors.

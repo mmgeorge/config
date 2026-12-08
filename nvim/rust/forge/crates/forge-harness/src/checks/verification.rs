@@ -4,7 +4,6 @@
 //! entries describe the old run and do not participate in check selection.
 
 use super::{CheckDefinition, CheckSelection};
-use crate::checkpoint::CheckpointRecord;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,16 +55,16 @@ pub(super) struct ResolutionRequirements {
 
 impl ResolutionRequirements {
     /// Record the source owner without introducing follow-up verification work.
-    pub(super) fn capture(session_id: &str, snapshot: &CheckpointRecord) -> Result<Self> {
+    pub(super) fn capture(session_id: &str, workspace: &Path, run_id: &str) -> Result<Self> {
         Ok(Self {
             record: RequirementsRecord {
                 version: VERSION,
                 session_id: session_id.to_owned(),
-                workspace: Path::new(&snapshot.workspace).canonicalize()?,
+                workspace: workspace.canonicalize()?,
                 generation: 0,
                 requirements: BTreeMap::new(),
             },
-            source_identity: snapshot.id.clone(),
+            source_identity: run_id.to_owned(),
         })
     }
 

@@ -138,6 +138,15 @@ async fn verify_cross_provider_root_open() -> Result<()> {
             },
             &sink,
         ));
+        if method == "session.resume" {
+            dispatch.await?;
+            let response = response_for(&mut output, id).await?;
+            assert_eq!(response["result"]["session"]["id"], saved.id, "{response}");
+            assert_eq!(response["result"]["session"]["provider"], alternate.as_str());
+            assert!(opening.try_acquire().is_err(), "reopen started the provider");
+            assert!(owner.active_invocation_snapshot()?.is_some());
+            continue;
+        }
         tokio::select! {
             started = opening.acquire() => started?.forget(),
             completed = &mut dispatch => {
@@ -163,9 +172,7 @@ async fn verify_cross_provider_root_open() -> Result<()> {
                 .await?,
             forge_provider_api::QueryContext::Binding(_)
         ));
-        if method == "session.resume" {
-            assert_eq!(session["id"], saved.id, "{response}");
-        } else {
+        {
             alternate_controller.attach_input(&sink).await?;
             Box::pin(submit_input(
                 &host,

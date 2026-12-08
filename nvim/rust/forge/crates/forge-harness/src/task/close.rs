@@ -64,6 +64,7 @@ pub(super) fn retain_progress(
 pub(crate) fn settle_automatic_exchange(
     active: &mut Option<Task>,
     exchange: &Exchange,
+    workspace_changed: Option<bool>,
     indexed: bool,
 ) -> Result<(Option<TaskKind>, TaskEffects<'static>)> {
     let Some(task) = active.as_mut() else {
@@ -107,7 +108,7 @@ pub(crate) fn settle_automatic_exchange(
             return Ok((Some(TaskKind::Plan), effects));
         }
         let evidence = TurnEvidence {
-            workspace_changed: progress.progressed,
+            workspace_changed: workspace_changed.unwrap_or(progress.progressed),
             ..Default::default()
         };
         let decision = match &mut task.workflow {

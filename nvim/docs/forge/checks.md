@@ -47,6 +47,9 @@ the run, `check_cancel` to cancel it while it is queued or running, and
 `check_detail` to inspect the collected result. The five-minute inactivity timer
 starts at execution, after the queue wait.
 A returned test report describes observed cases.
+Every invocation executes independently. Forge does not snapshot the checkout
+or inspect changed files before or after a check. A runner such as Cargo or
+Turbo can still use its own build cache.
 When no case report is available, a command's exit code reports only the
 command outcome. `docs/checks.md` uses one invocation JSON object per line, in
 execution order. Submission validates configuration and selector shape without
@@ -59,10 +62,11 @@ into `.forge/checks.json` and leave unrelated root settings in place. If both
 files exist, the dedicated file takes precedence, even if its list is empty.
 An invalid dedicated file produces an error rather than falling back.
 
-Worktrees can link a shared `.forge` directory. Forge reads definitions and
-helpers through the directory link but does not write through it. Edit shared
-definitions at the source. The checks file and managed helper paths inside
-`.forge` must not be links.
+Worktrees can link a shared `.forge` directory. `check_definition_edit` can
+publish definitions and managed helpers to that directory when the resolved
+destination is writable. In review mode, Forge shows the shared directory
+before writing. The edit affects every worktree that uses the directory.
+`checks.json` and managed helper paths inside `.forge` must not be links.
 
 For WebGIS, place the shared `.forge` directory beside the bare Git directory,
 in the same parent as `screenshots`. WezTerm links both directories when it
@@ -82,6 +86,25 @@ The live row shows the requested scope while the adapter builds or discovers tes
 
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
+
+Add `before` to a command check or builtin to run prerequisite commands
+before its selected operation. Each step takes literal `argv` and an optional
+repository-relative `directory`, which defaults to the repository root
+independently of the check's directory. Forge runs the steps in order for
+every executed selection. A step that fails stops the check before its main
+runner starts. Setup output appears in the check log.
+
+```json
+{
+  "name": "core-vitest",
+  "directory": "packages/core-packages/core",
+  "builtin": "vitest",
+  "before": [
+    {"argv": ["pnpm", "turbo", "run", "@arcgis/core#build-test-deps"]}
+  ]
+}
+```
+
 Press `Space` on a `/checks` row to hide or restore a check in the agent
 catalog, plan selection, and execution. Forge saves the preference for this
 worktree in `settings.db`. It does not edit `.forge/checks.json` or require
@@ -159,10 +182,10 @@ includes multiple modules, Forge asks Vitest to collect them before execution.
 A single module needs no extra collection pass. The run details retain
 individual results, durations, and failure messages.
 
-Browser tests run headless. Install the package and prepare any generated
-dependencies before invoking the builtin. In WebGIS, `webgis start` prepares
-those dependencies in the current worktree. The dev server does not need to
-stay running because Vitest starts its own test server.
+Browser tests run headless. Install the package and any required browser before
+invoking the builtin. Use `before` to prepare generated dependencies as part of
+the check, or prepare them separately. The dev server does not need to stay
+running because Vitest starts its own test server.
 
 ## Edit and inspect
 

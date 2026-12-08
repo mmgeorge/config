@@ -4,7 +4,7 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ## Timeline stream
 
-### Saved timeline hydration in v108
+### Saved timeline hydration
 
 The saved timeline reader hydrates completed transcripts, previews, fold bodies, and historical row targets with zero reads from `session_event`. Local history uses exchange summaries and display rows under one SQLite snapshot. The reader opens the referenced byte ranges and artifacts on demand. It compares saved source positions directly to preserve the order of rows that share a display timestamp or receive a late placement.
 

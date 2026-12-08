@@ -136,7 +136,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v108.sql"))?;
+        connection.execute_batch(include_str!("schema_v109.sql"))?;
         let session_id = SessionId::from("session");
         let transaction = connection.transaction()?;
         transaction.execute(
@@ -203,7 +203,7 @@ mod tests {
     fn recall_walks_past_one_hundred_submissions_across_sessions() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema_v108.sql"))?;
+        connection.execute_batch(include_str!("schema_v109.sql"))?;
         let transaction = connection.transaction()?;
         let first = SessionId::from("first");
         let other = SessionId::from("other");

@@ -150,7 +150,7 @@ T["provider_switch_resumes_a_saved_root_without_changing_the_default_from_sessio
   eq(harness.switch_provider("fixture_beta",
     { kind = "resume", session_id = "saved", persist_default = false, open_mode = "tab" }), true)
   eq(requests[1].spec, { session_id = "saved", method = "session.resume",
-    params = { session_id = "saved", wait_for_provider = true } })
+    params = { session_id = "saved" } })
   eq(destination, nil)
   requests[1].callback({ session = { id = "saved", provider = "fixture_beta" } })
   eq(destination.id, "saved")

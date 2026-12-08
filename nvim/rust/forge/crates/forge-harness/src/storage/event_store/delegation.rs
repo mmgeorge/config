@@ -231,21 +231,6 @@ pub(super) fn ready_reports(
         .collect()
 }
 
-/// Check whether a report can resume detached finalization without a new authorization.
-pub(super) fn has_automatic_report(
-    connection: &Connection,
-    parent: ExchangeOwner<'_>,
-) -> Result<bool> {
-    let ready = ready_reports(connection, parent)?;
-    if ready.is_empty() {
-        return Ok(false);
-    }
-    let stopped = pending_stopped_reports(connection, parent)?;
-    Ok(ready
-        .iter()
-        .any(|report| !stopped.contains(&report.child_exchange_id)))
-}
-
 /// Settle report delivery or retire a report before it opens.
 pub(super) fn settle_report(
     connection: &Connection,

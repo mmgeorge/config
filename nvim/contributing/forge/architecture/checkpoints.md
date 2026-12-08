@@ -6,7 +6,7 @@ Undoing an agent's work is only safe if Forge knows exactly what the files conta
 
 ## Capture
 
-A session with Git checkpoint capture enabled records a baseline before its first provider turn and a terminal checkpoint when it completes, fails, or cancels. Managed children and read-only Plan Review answer sessions skip both workspace snapshots. The parent session keeps its own Git checkpoint policy, and providers still record native conversation positions for forks.
+A session with Git checkpoint capture enabled records a baseline before the exchange's first provider turn and a terminal checkpoint when the exchange completes, fails, or cancels. On normal completion the finalizer waits for checks and their repair turns before capturing the closing state. Goal and Implement use that exchange comparison to assess progress for automatic continuation. Managed children and read-only Plan Review answer sessions skip both workspace snapshots. The parent session keeps its own Git checkpoint policy, and providers still record native conversation positions for forks.
 
 If a host stops mid-exchange in a session with capture enabled, no owner remains to take the terminal checkpoint. Recovery leaves that exchange finalizing, and the next session start captures the terminal checkpoint before publishing the session. That comparison includes changes made while no host ran. The first baseline includes pre-existing staged and unstaged content. `CheckpointRecord` stores a Git tree ID, complete content overrides, deletions, modes, sampled checkout conversion rules, and Git LFS exclusions. Status refreshes a private index copy through `GIT_INDEX_FILE`. LFS paths are never opened, filtered, or restored.
 

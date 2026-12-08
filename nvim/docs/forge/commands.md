@@ -95,11 +95,11 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-When upgrading to v108, close editors still running the old Forge host and run
-`:ForgeHistoryClear` before starting new work. The v108 host opens a fresh
-`state/v108/` directory. Clearing history deletes saved sessions, transcripts,
-and plans in every unlocked version. Persistent preferences and permissions
-survive the clear.
+The v109 host opens a fresh `state/v109/` directory. It does not migrate or
+open v108 sessions, transcripts, or plans. Editors still running the old host
+can finish using their own store. `:ForgeHistoryClear` is optional and deletes
+history in unlocked versions. Persistent preferences and permissions stay
+outside the versioned store.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
@@ -1016,9 +1016,11 @@ open until that session has rendered, then the session replaces it in one step.
 If the chosen session already has a tab, `Shift-Enter` focuses it. Startup recovery
 and the provider switch's **Resume session…** share the session navigation shortcuts.
 On first launch, recovery opens the session in the new tab already waiting for it.
-The destination composer takes the mode yours had when you opened the picker. Forge resumes
-the chat with its saved provider in the running host. Other tabs can keep working, and later
-editor starts still use the saved default provider.
+The destination composer takes the mode yours had when you opened the picker. Opening a
+detached session shows its saved transcript without starting the provider. Forge closes
+unfinished exchanges, pauses active tasks, and keeps unconfirmed deliveries as context for
+the next new exchange. It does not resend the original prompt or rerun checks. Selecting a
+live session leaves its work running.
 In `/sessions`, press uppercase `S` in Normal mode to stop the highlighted active
 session. Forge cancels its running work, closes its tab if open, and keeps the
 saved conversation under **Inactive**. You can resume the conversation later.
@@ -1421,10 +1423,9 @@ cannot restart, the session shows an error, later commands fail immediately, and
 session must be reopened. Commands and prompts that were waiting for the restart fail
 at that moment with the same error rather than when you leave Neovim. To reopen the
 session, select it in `/sessions` and press `Enter`, even when it is the session you
-are viewing. Harness stops the failed session, rebuilds its own provider connection,
-and loads it again from storage; the transcript and the queue survive, and the queue
-stays paused until you send or resume. Choosing a working session only focuses it.
-A reopen rebuilds the session's connection. If the shared provider runtime remains
+are viewing. Harness retires the failed session's connection and loads the transcript
+from storage. It prepares a new connection only when an operation needs the provider.
+Choosing a working session only focuses it. If the shared provider runtime remains
 unavailable, you can use `/provider` to open a chat with another provider.
 A prompt Harness refuses before it reaches the provider, such as a bare `/read` or a
 typed answer while a question needs its own reply, stays in the queue marked failed with
@@ -1781,6 +1782,7 @@ it does not automatically duplicate an uncertain send.
 selected check and saves the worktree preference in `settings.db`. `●` means available and
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
+Press `Enter` on a check to open its saved JSON definition.
 `/checks edit on` and
 `/checks edit off` toggle check-editing permission without sending a prompt.
 Request configuration changes in chat after enabling editing. The `forge-checks`

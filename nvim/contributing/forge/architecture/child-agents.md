@@ -102,9 +102,10 @@ list, so a child's more recent activity cannot change which conversation
 startup opens. The root's agent catalog addresses each child independently.
 
 On reopen, the root acquires its managed children's runtime locks before
-collecting their prior native process scopes. History recovery interrupts their
+settling their saved history. It does not inspect processes from a previous host.
+History recovery interrupts their
 unfinished assignments and returns their attached messages. The closing transaction publishes their interrupted outcomes to their assigning sessions. A report still attached to a detached parent turn returns to its recipient inbox. The root's usual
-finalizer captures the shared workspace checkpoint after child work has stopped.
+finalizer captures the shared workspace checkpoint after settling the child records.
 
 Two drains read that channel: the active root turn and the idle controller task. The idle task takes the broker lock for one command at a time through `drain_next_agent_command`, so a slow command, such as a child cleanup retry, does not also hold back the session requests and root events waiting behind the rest of the queue. The idle drain still applies child events and completions while a root turn runs, but it has no parent exchange to authenticate a model request against. It therefore hands any model request whose authority is still live to the turn through `AgentCoordinator::defer_to_foreground`, which the turn reads first. `AgentForegroundClaim`, held by each `ForegroundTransaction`, marks that a turn owns those requests. When the claim drops, the idle drain receives the leftovers and rejects them as unauthenticated. Before this hand-off, the idle drain could win the race and reject every `agent_spawn` with "agent request has no active authenticated root authority".
 

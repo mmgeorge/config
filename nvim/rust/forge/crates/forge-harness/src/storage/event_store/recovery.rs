@@ -17,7 +17,6 @@ use super::{
     exchange::{self, LocalClose, PendingWork, UnfinishedExchange},
     question::{self, CurrentQuestion},
     session,
-    state_code::StateCode,
     tool::{ToolFinish, ToolOwner},
     turn::{InterruptionCause, TurnFinish, TurnOwner},
 };
@@ -242,7 +241,7 @@ pub(super) fn interrupt_detached(
 }
 
 impl SqliteStore {
-    /// Settle local detached activity after the replacement owner has recovered its process scope.
+    /// Settle local detached activity under the replacement owner's session lock.
     pub(in crate::storage) fn recover_event_work(
         &mut self,
         session_id: &str,
@@ -253,16 +252,12 @@ impl SqliteStore {
             "recovery requires the session lock"
         );
 
-        // Claim all child scopes before collecting any processes or publishing recovery state.
+        // Claim all child scopes before publishing recovery state.
         let children = delegation::managed_child_ids(&self.connection, session_id)?;
         let _child_leases = children
             .iter()
             .map(|child| self.acquire_runtime_lock(child))
             .collect::<Result<Vec<_>>>()?;
-        for child in &children {
-            crate::provider::process_scope::recover(&self.data_root, child)
-                .with_context(|| format!("recover the prior runtime of managed child {child}"))?;
-        }
 
         // Settle child work before preparing the parent for workspace finalization.
         let transaction = self
@@ -293,6 +288,26 @@ impl SqliteStore {
             delegation::recover_assignments(&transaction, session_id, child, now_ms)?;
         }
         let unresolved = interrupt_detached(&transaction, session_id, now_ms)?;
+        super::recovery_packet::capture_deliveries(
+            &transaction, session_id, &unresolved.deliveries, now_ms,
+        )?;
+        crate::question::recover_deliveries(&transaction, session_id, |id, payload| {
+            super::recovery_packet::retain(&transaction, session_id, id, payload)
+        })?;
+        for pending in &unresolved.questions {
+            if unresolved.exchanges.iter().any(|work| work.exchange_id == pending.exchange_id) {
+                question::withdraw(
+                    &transaction,
+                    session_id,
+                    &pending.id,
+                    pending.content.revision,
+                    crate::question::QuestionResolution::Retired {
+                        reason: "The exchange was interrupted when its session owner stopped.".into(),
+                    },
+                    now_ms,
+                )?;
+            }
+        }
         for exchange in &unresolved.exchanges {
             let owner = exchange::ExchangeOwner {
                 session_id,
@@ -301,6 +316,10 @@ impl SqliteStore {
             let cancellation_requested =
                 exchange::runtime::clock_observation(&transaction, owner, i64::MAX)?
                     .is_some_and(|clock| clock.cancellation_requested);
+            if !cancellation_requested {
+                super::recovery_packet::capture_checks(&transaction, &self.objects, owner)?;
+                super::recovery_packet::capture_steering(&transaction, owner)?;
+            }
             for check in check::record::runs_in_order(&transaction, owner)? {
                 if check.result.is_none() {
                     check::record::interrupt_detached(
@@ -314,55 +333,21 @@ impl SqliteStore {
                     )?;
                 }
             }
-            if !cancellation_requested {
-                delivery::child_report::recover(&transaction, owner, now_ms)?;
-            }
-            let required_question_pending = unresolved.questions.iter().any(|question| {
-                question.exchange_id == exchange.exchange_id
-                    && question.opening.requirement
-                        == crate::question::QuestionRequirement::Required
-            });
-            if matches!(
-                exchange.state,
-                ExchangeState::Running | ExchangeState::Finalizing
-            ) && !cancellation_requested
-                && (!check::record::replayable_results(&transaction, owner)?.is_empty()
-                    || match exchange.state {
-                        ExchangeState::Finalizing => {
-                            delegation::has_automatic_report(&transaction, owner)?
-                        }
-                        _ => !delivery::child_report::ready(&transaction, owner)?.is_empty(),
-                    })
-            {
-                if exchange.state == ExchangeState::Finalizing {
-                    let exchange_id = row_id(owner.exchange_id)?;
-                    transaction.execute(
-                        "UPDATE exchange SET state = ?3
-                         WHERE id = ?1 AND session_id = ?2 AND state = ?4",
-                        params![
-                            exchange_id,
-                            session_id,
-                            StateCode(ExchangeState::Running),
-                            StateCode(ExchangeState::Finalizing),
-                        ],
-                    )?;
-                    transaction.execute(
-                        "INSERT INTO session_event
-                            (session_id, exchange_id, kind, occurred_at_ms)
-                         VALUES (?1, ?2, 'exchange_reopened', ?3)",
-                        params![session_id, exchange_id, now_ms],
-                    )?;
-                }
-                exchange::runtime::pause_detached_exchange(&transaction, owner, now_ms)?;
+            check::retire_outstanding(&transaction, owner, now_ms)?;
+            if exchange.state == ExchangeState::Queued {
+                owner.close(
+                    &transaction, now_ms, ExchangeOutcome::Interrupted,
+                    Some(InterruptionCause::OwnerLost), PendingWork::default(),
+                )?;
                 continue;
             }
-            if exchange.state != ExchangeState::Running {
+            if exchange.state == ExchangeState::Finalizing {
+                if !cancellation_requested {
+                    owner.interrupt_finalization(&transaction, now_ms)?;
+                }
                 continue;
             }
             exchange::runtime::pause_detached_exchange(&transaction, owner, now_ms)?;
-            if required_question_pending && !cancellation_requested {
-                continue;
-            }
             delegation::retire_pending_reports(&transaction, owner, now_ms)?;
             if cancellation_requested {
                 owner.begin_finalization(&transaction, now_ms, ExchangeOutcome::Cancelled)?;

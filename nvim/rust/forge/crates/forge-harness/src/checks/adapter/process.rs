@@ -9,6 +9,7 @@ use tokio::{
     task::JoinHandle,
     time::Instant,
 };
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const READ_SIZE: usize = 8192;
 const LINE_LIMIT: usize = 8 * 1024 * 1024;
@@ -87,7 +88,7 @@ impl AdapterProcesses {
     }
 
     /// Append adapter event output to the command log owned by this launcher.
-    pub(super) async fn log_append(&self, text: &str) -> Result<(), AdapterError> {
+    pub(in crate::checks) async fn log_append(&self, text: &str) -> Result<(), AdapterError> {
         let mut log = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -183,6 +184,10 @@ impl AdapterProcesses {
             None => crate::process::spawn_owned(command),
         }
         .map_err(AdapterError::Launch)?;
+        let pid = child.id();
+        let check_log = self.log.clone();
+        tracing::info!(target: "forge::harness", event_name = "check.process.started",
+            ?pid, log = %check_log.display(), "Started check process");
         let stdin = child.stdin().take();
         let mut stdout = child
             .stdout()
@@ -200,7 +205,7 @@ impl AdapterProcesses {
         let watchdog = self.watchdog.clone();
         let (stop, mut stopped) = watch::channel(false);
         let (send, recv) = mpsc::channel(16);
-        let worker = tokio::spawn(async move {
+        let collect = async move {
             let input = async move {
                 if let (Some(mut stdin), Some(request)) = (stdin, request) {
                     stdin.write_all(&request).await?;
@@ -234,7 +239,11 @@ impl AdapterProcesses {
                         _ = cancellation(&mut cancelled, &mut stopped) => return Err(AdapterError::Cancelled),
                         _ = tokio::time::sleep_until(deadline) => return Err(AdapterError::Timeout),
                         result = &mut exit, if status.is_none() => {
-                            status = Some(result.map_err(AdapterError::Process)?);
+                            let exit = result.map_err(AdapterError::Process)?;
+                            tracing::info!(target: "forge::harness", event_name = "check.process.exit_collected",
+                                ?pid, log = %check_log.display(), exit_code = ?exit.code(),
+                                stdout_done, stderr_done, "Collected check process exit");
+                            status = Some(exit);
                         }
                         result = &mut input, if !input_done => {
                             result.map_err(AdapterError::Process)?;
@@ -246,6 +255,10 @@ impl AdapterProcesses {
                         result = stdout.read(&mut stdout_buffer), if !stdout_done && pending.is_none() => {
                             let count = result.map_err(AdapterError::Process)?;
                             stdout_done = count == 0;
+                            if stdout_done {
+                                tracing::info!(target: "forge::harness", event_name = "check.process.stdout_eof",
+                                    ?pid, log = %check_log.display(), "Check process stdout reached EOF");
+                            }
                             if count > 0 {
                                 watchdog.update();
                                 stdout_log.write_all(&stdout_buffer[..count]).await.map_err(AdapterError::Storage)?;
@@ -259,6 +272,10 @@ impl AdapterProcesses {
                         result = stderr.read(&mut stderr_buffer), if !stderr_done => {
                             let count = result.map_err(AdapterError::Process)?;
                             stderr_done = count == 0;
+                            if stderr_done {
+                                tracing::info!(target: "forge::harness", event_name = "check.process.stderr_eof",
+                                    ?pid, log = %check_log.display(), "Check process stderr reached EOF");
+                            }
                             if count > 0 {
                                 watchdog.update();
                                 stderr_tail.append(&stderr_buffer[..count]);
@@ -284,6 +301,9 @@ impl AdapterProcesses {
                 })
             };
             let result = operation.await;
+            tracing::info!(target: "forge::harness", event_name = "check.process.drain_finished",
+                ?pid, log = %check_log.display(), succeeded = result.is_ok(),
+                "Check process collection and output drain finished");
             if result.is_err() {
                 // Collect the owned tree before exposing an interrupted or failed command.
                 child.start_kill().map_err(AdapterError::Process)?;
@@ -295,7 +315,8 @@ impl AdapterProcesses {
             }
             drop(owner);
             result
-        });
+        };
+        let worker = tokio::spawn(collect.in_current_span().with_current_subscriber());
         Ok(AdapterProcess {
             worker: Some(worker),
             stop,

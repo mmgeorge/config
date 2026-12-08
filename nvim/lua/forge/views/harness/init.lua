@@ -396,7 +396,7 @@ function M.switch_provider(provider, destination)
   else
     local session_id = destination.session_id
     client.request({ session_id = session_id, method = "session.resume",
-      params = { session_id = session_id, wait_for_provider = true } }, complete)
+      params = { session_id = session_id } }, complete)
   end
   return true
 end

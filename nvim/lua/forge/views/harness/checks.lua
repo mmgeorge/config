@@ -3,6 +3,7 @@ local client = require("forge.client")
 local picker = require("forge.views.picker")
 local field = require("forge.views.picker.field")
 local notifications = require("forge.infra.notifications")
+local source_actions = require("forge.views.harness.source_actions")
 local owner = "forge-harness-checks"
 local category_priority = { typecheck = 0, test = 1, format = 2, lint = 3, build = 4, custom = 5 }
 
@@ -44,6 +45,69 @@ local category_priority = { typecheck = 0, test = 1, format = 2, lint = 3, build
 ---@param value any
 ---@return boolean
 local function present(value) return type(value) == "table" or type(value) == "string" end
+
+---Get the source location of a saved check without requiring a JSON parser installation.
+---@param workspace string
+---@param name string
+---@return {path: string, line: integer, column: integer}?
+local function definition_location(workspace, name)
+  local path = ".forge/checks.json"
+  if vim.fn.filereadable(vim.fs.joinpath(workspace, path)) ~= 1 then path = ".forge.json" end
+  local filename = vim.fs.joinpath(workspace, path)
+  local buffer = vim.fn.bufnr(filename)
+  local ok, lines
+  if buffer ~= -1 and vim.api.nvim_buf_is_loaded(buffer) then
+    ok, lines = true, vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
+  else
+    ok, lines = pcall(vim.fn.readfile, filename)
+  end
+  if not ok then
+    notifications.error(lines, "Harness checks")
+    return nil
+  end
+
+  local text = table.concat(lines, "\n")
+  local strings = vim.regex([[\v"([^"\\]|\\.)*"]])
+  local offset = 0
+  local stack = {}
+  local previous_key
+  while offset < #text do
+    local byte = text:sub(offset + 1, offset + 1)
+    if byte == '"' then
+      local start, finish = strings:match_str(text:sub(offset + 1))
+      if start ~= 0 then break end
+      local decoded, value = pcall(vim.json.decode, text:sub(offset + 1, offset + finish))
+      if not decoded then
+        notifications.error(value, "Harness checks")
+        return nil
+      end
+      local next_token = text:match("^%s*(.)", offset + finish + 1)
+      if next_token == ":" then
+        previous_key = value
+      elseif #stack == 3 and stack[2] == "checks" and stack[3] == "{" and previous_key == "name" and value == name then
+        local prefix = text:sub(1, offset)
+        local line = select(2, prefix:gsub("\n", "")) + 1
+        return { path = path, line = line, column = #(prefix:match("[^\n]*$") or "") + 1 }
+      else
+        previous_key = nil
+      end
+      offset = offset + finish
+    else
+      if byte == "{" or byte == "[" then
+        stack[#stack + 1] = #stack == 1 and byte == "[" and previous_key == "checks" and "checks" or byte
+        previous_key = nil
+      elseif byte == "}" or byte == "]" then
+        stack[#stack] = nil
+        previous_key = nil
+      elseif byte == "," then
+        previous_key = nil
+      end
+      offset = offset + 1
+    end
+  end
+  notifications.warn(("Check %q was not found in %s."):format(name, path), "Harness checks")
+  return nil
+end
 
 ---@param state ForgeHarnessPresentationState
 ---@param host table
@@ -334,6 +398,7 @@ function Checks.open(state, host)
     return { owner = owner, host = host,
       page_list = {
         { id = "checks", title = "Project checks · " .. (load_error and "Unavailable" or catalog.configured and (present(catalog.snapshot) and "Configured" or "Configuration error") or "Unconfigured"),
+          confirm_description = "Open selected check definition",
           column_headers = explicit and { "Check", "Category", "Directory" } or { "Check", "Category", "Auto", "Directory" },
           option_list = rows,
           empty_text = "No checks configured. Enable /checks edit on, then request configuration in chat.",
@@ -356,6 +421,14 @@ function Checks.open(state, host)
       on_confirm = function(result)
         local option = result.option
         if option.id == "cancel" then request("session.turn.cancel", {}) return false end
+        local check = option.value
+        if result.page.id == "checks" and check and check.explicit then
+          local workspace = state.session.workspace
+          local location = definition_location(workspace, check.name)
+          if not location then return false end
+          vim.schedule(function() source_actions.open_file(workspace, location) end)
+          return true
+        end
         return false
       end,
       action_list = {

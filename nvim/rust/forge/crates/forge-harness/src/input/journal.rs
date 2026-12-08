@@ -36,53 +36,26 @@ impl InputJournal {
         format!("{prefix}_{suffix}")
     }
 
-    /// Load active queue metadata and durable duplicate-detection records for one owner.
+    /// Start with an empty runtime queue while retaining durable duplicate-detection records.
     pub(super) fn load(&self) -> Result<(InputState, bool)> {
         let mut connection = self.writer.connection()?;
         {
-            let submissions = crate::provider::submission::SubmissionStore::open(
-                &self.root,
-                std::sync::Arc::new(crate::trace::TraceStore::open(&self.root)?),
-            )?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Keep a random owner-specific starting point within the exact integer range of the editor.
             let bytes = uuid::Uuid::new_v4();
             let owner_revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
             let checks = self.channel == super::InputChannel::CheckResults;
-            let mut snapshot = InputSnapshot {
+            let snapshot = InputSnapshot {
                 revision: owner_revision,
                 control_revision: owner_revision,
                 ..Default::default()
             };
-            let restored = if checks {
-                SqliteStore::restore_collected_check_queue(
-                    &transaction,
-                    &self.root,
-                    &self.session_id,
-                    owner_revision,
-                )?
-            } else {
-                SqliteStore::restore_event_generated_queue(
-                    &transaction,
-                    &self.session_id,
-                    checks,
-                    owner_revision,
-                    &submissions,
-                )?
-            };
-            snapshot.messages.extend(restored);
             let admissions =
                 SqliteStore::event_generated_admissions(&transaction, &self.session_id, checks)?;
             transaction.commit()?;
-            let submitted = snapshot
-                .messages
-                .iter()
-                .map(|message| message.id.clone())
-                .collect();
             let mut state = InputState {
                 snapshot,
-                submitted,
                 ..InputState::default()
             };
             for (id, mut message) in admissions {

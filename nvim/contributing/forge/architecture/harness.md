@@ -434,7 +434,7 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-Version 108 stores history in `state/v108/state.sqlite3`. The writer commits each exchange and turn under its durable ID, and writes the saved display facts in the same transaction as the corresponding lifecycle or activity observation. At exchange close it commits the collapsed summary. For a forkable turn it seals the timeline manifest with the turn's final display writes. Retention follows each surviving manifest through its display versions, stream ranges, and artifacts. [Saved timeline hydration](timeline.md#saved-timeline-hydration-in-v108)
+Version 109 stores history in `state/v109/state.sqlite3`. The writer commits each exchange and turn under its durable ID, and writes the saved display facts in the same transaction as the corresponding lifecycle or activity observation. At exchange close it commits the collapsed summary. For a forkable turn it seals the timeline manifest with the turn's final display writes. Retention follows each surviving manifest through its display versions, stream ranges, and artifacts. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
 
 The `session_event` ledger supplies operational evidence for recovery, delivery, and native checkpoint workflows. The saved display reader resolves local and inherited rows and their targets directly from persisted display facts and referenced content. A historical action that subsequently changes execution or history validates its authority through the owning workflow.
 
@@ -454,12 +454,14 @@ compaction status uses the latest root compaction opening and that operation's
 newest revision. An update to an earlier compaction leaves the latest operation
 as the status owner.
 
-The session owner holds the live user queue. Restart restores workflow work
-from its owners and leaves user resend explicit. The check owner saves collected
-results with their run IDs and dispatches them in the owning exchange. Restart
-replays collected results for an unfinished, eligible exchange, including
-previously acknowledged results. Closing the exchange or retiring its delivery
-on Stop ends replay eligibility. [Check collection and delivery](project-checks.md#exchange-completion)
+The session owner holds the live user queue. A replacement owner closes
+unfinished exchanges and pauses active workflow tasks. It moves unconfirmed
+deliveries into the required `session_recovery` table and retires their original
+delivery records. The next new exchange records the packet with its first
+provider turn and carries it in `<session_recovered>`. A confirmed start clears
+the claim. Closing an exchange before confirmation releases it. Live check
+delivery remains tied to the exchange that requested the check.
+[Check collection and delivery](project-checks.md#exchange-completion)
 
 Usage reports have their own rows keyed by exchange and accounting position.
 Streaming updates validate the exact provider turn and the prior report before

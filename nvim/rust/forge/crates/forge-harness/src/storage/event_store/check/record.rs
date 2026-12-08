@@ -617,42 +617,8 @@ mod tests {
             replayable_results(&transaction, EXCHANGE)?,
             ["first", "second"]
         );
-        let restored = crate::storage::SqliteStore::restore_collected_check_queue(
-            &transaction,
-            directory.path(),
-            EXCHANGE.session_id,
-            7,
-        )?;
-        let run_ids = restored
-            .iter()
-            .flat_map(|input| {
-                input
-                    .turn()
-                    .into_iter()
-                    .flat_map(|turn| turn.check_results())
-            })
-            .map(|result| result.run_id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(run_ids, ["first", "second"]);
-        assert_eq!(
-            super::super::pending_result_ids(&transaction, EXCHANGE)?,
-            ["first", "second"]
-        );
-
         check("first").append(&transaction, 22, "check_retired", None)?;
         assert_eq!(replayable_results(&transaction, EXCHANGE)?, ["second"]);
-        let restored_again = crate::storage::SqliteStore::restore_collected_check_queue(
-            &transaction,
-            directory.path(),
-            EXCHANGE.session_id,
-            8,
-        )?;
-        assert_eq!(restored_again.len(), 1);
-        assert_ne!(restored_again[0].id, restored[1].id);
-        assert_eq!(
-            super::super::pending_result_ids(&transaction, EXCHANGE)?,
-            ["second"]
-        );
         transaction.execute(
             "UPDATE exchange SET state = ?1, closed_at_ms = 23 WHERE id = ?2",
             params![
@@ -689,7 +655,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("../schema_v108.sql"))?;
+        connection.execute_batch(include_str!("../schema_v109.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                  id, workspace_path, name, session_type, provider, settings, deleted,

@@ -28,6 +28,7 @@ pub use standing::{
     Aside, ChildAgent, ExecuteTask, GoalTask, PausedTask, PausedTaskKind, Permissions, PlanTask,
     REJECT_ALL_GUIDANCE, ReadAccess, Task, Toolset, WriteAccess,
 };
+pub use turn::RecoveredDelivery;
 pub use turn::{
     AgentMessage, AgentResult, AgentTask, AnswerValue, CheckFailure, CheckRepair, Notice,
     PendingPlanReview, PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanFeedback,

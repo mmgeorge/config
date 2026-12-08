@@ -9,8 +9,6 @@ pub(crate) struct PlanProgressJob {
     workspace: PathBuf,
     before: crate::plan::PlanExecutionRecord,
     permit: crate::task::TaskPermit,
-    previous: Option<crate::checkpoint::CheckpointRecord>,
-    capture: execution::WorkspaceCaptureJob,
 }
 
 /// Retain the captured authority with a fully computed progress observation.
@@ -21,7 +19,6 @@ pub(crate) struct PlanProgressResult {
     execution: crate::plan::PlanExecutionRecord,
     permit: crate::task::TaskPermit,
     document: crate::plan::PlanDocument,
-    checkpoint: Option<crate::checkpoint::CheckpointRecord>,
     changed: bool,
 }
 
@@ -34,8 +31,6 @@ impl PlanProgressJob {
             workspace,
             before,
             permit,
-            previous,
-            capture,
         } = self;
         let scan_files = files.clone();
         let scan_session = session_id.clone();
@@ -59,19 +54,8 @@ impl PlanProgressJob {
         })
         .await
         .context("execution progress scan worker failed")??;
-        let checkpoint = if previous.is_some() {
-            Some(capture.run().await?)
-        } else {
-            None
-        };
-        let mut changed = previous
-            .as_ref()
-            .zip(checkpoint.as_ref())
-            .map(|(before, after)| before.changed_paths(after))
-            .transpose()?
-            .is_some_and(|paths| !paths.is_empty());
         let mut execution = before.clone();
-        changed |= execution.observed_source != progress.source_digest;
+        let changed = execution.observed_source != progress.source_digest;
         execution.observed_source = progress.source_digest.clone();
         execution.observed_document_version = document.version;
         execution.progress = progress;
@@ -88,7 +72,6 @@ impl PlanProgressJob {
             execution,
             permit,
             document,
-            checkpoint,
             changed,
         })
     }
@@ -103,24 +86,12 @@ impl HarnessBroker {
         let Some(execution::ExecutionCapture { permit, record }) = self.capture_execution()? else {
             return Ok(None);
         };
-        let previous = record
-            .observed_checkpoint
-            .as_ref()
-            .or(record.baseline_checkpoint.as_ref())
-            .map(|id| {
-                self.store
-                    .load_checkpoint(id)?
-                    .context("execution progress checkpoint is missing")
-            })
-            .transpose()?;
         Ok(Some(PlanProgressJob {
             files: self.plan_file.clone(),
             session_id: self.session.id.clone(),
             workspace: PathBuf::from(&self.session.workspace),
             before: record,
             permit,
-            previous,
-            capture: self.prepare_workspace_capture(),
         }))
     }
 
@@ -133,7 +104,6 @@ impl HarnessBroker {
             mut execution,
             permit,
             document,
-            checkpoint,
             changed,
         } = result;
         anyhow::ensure!(
@@ -157,19 +127,12 @@ impl HarnessBroker {
         {
             return Err(crate::task::StaleTask.into());
         }
-        if let Some(checkpoint) = &checkpoint {
-            execution.observed_checkpoint = Some(self.store.checkpoint_identity(checkpoint)?);
-        }
-        let effects = crate::storage::TaskEffects {
-            checkpoint: checkpoint.into_iter().collect(),
-            ..Default::default()
-        };
         self.task_controller.apply_with_plan_document(
             &mut self.store,
             &permit,
             self.plan_file.guard_working_document(&document),
             crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
-            effects,
+            crate::storage::TaskEffects::default(),
             self.clock.now_ms(),
         )?;
         Ok(changed)

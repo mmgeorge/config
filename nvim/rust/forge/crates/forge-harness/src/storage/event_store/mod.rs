@@ -39,6 +39,7 @@ pub(crate) use projection::{
 mod prompt;
 pub(crate) mod question;
 mod recovery;
+mod recovery_packet;
 mod retention;
 pub use retention::reclaim_idle_objects;
 mod schema;

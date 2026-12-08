@@ -1,16 +1,14 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 use anyhow::{Result, ensure};
 use serde_json::json;
 
 use crate::{
-    buffer::session::SessionPresentation,
     checkpoint::{CheckpointFile, CheckpointRecord},
-    checks::{CheckRun, CheckState, CheckSupervisor, CheckSupervisorContext},
+    checks::{CheckRun, CheckState},
     session::SessionStore,
     storage::{SqliteStore, objects::ObjectStore, state::version_directory},
     timeline::TimelineOwner,
@@ -264,20 +262,11 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
     let orphan = store
         .objects
         .path(&store.objects.put(b"unreferenced content")?)?;
-    let check_supervisor = CheckSupervisor::open(
-        CheckSupervisorContext {
-            session_id: session.id.clone(),
-            data_root: root.path().to_owned(),
-            workspace,
-            root: check_root.clone(),
-        },
-        Arc::new(Mutex::new(SessionPresentation::new(session.id.clone()))),
-        store.objects.clone(),
-        Arc::new(forge_git::store::RepositoryStore::default()),
-        Arc::new(crate::trace::TraceStore::open(root.path())?),
+    fs::create_dir_all(&check_root)?;
+    fs::write(
+        check_root.join("change-baseline.json"),
+        serde_json::to_vec(&json!({"owner":"check-owner","checkpoint":manifest(&baseline)}))?,
     )?;
-    check_supervisor.begin_changes("check-owner".into(), &manifest(&baseline))?;
-    drop(check_supervisor);
 
     let mut run = check_run("session-run", TimelineOwner::session(&session.id), &capture);
     run.commands

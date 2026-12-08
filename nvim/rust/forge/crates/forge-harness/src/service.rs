@@ -3971,21 +3971,10 @@ async fn resume_session(
         .and_then(Value::as_str)
         .context("session.resume requires session_id")?;
     let controller = registry.resolve_reopening(target_session_id).await?;
-    let wait_for_provider = request.params["wait_for_provider"] == true;
-    if wait_for_provider {
-        registry
-            .await_provider_fork(target_session_id, &controller, message_sink)
-            .await?;
-        controller.wait_for_provider(message_sink).await?;
-    }
     let snapshot = controller.observer.client_snapshot()?;
     message_sink
         .send_response(Response::success(request.id, snapshot)?)
         .await?;
-    if !wait_for_provider {
-        fork_boundary::resume_waiting(&registry, &controller, message_sink).await?;
-        controller.start_provider(message_sink).await;
-    }
     Ok(())
 }
 

@@ -231,13 +231,11 @@ itself does not terminate: it sends the provider's interrupt and keeps the
 process, and the processes an interrupt leaves running are the provider's to
 end ([Exchanges and cancellation](harness.md#exchanges-and-cancellation)). The
 containment described here is therefore not a way to stop a turn, and no Stop
-rule may be built on it. Recovery checks the job under the session owner lock
-before admitting a replacement. When a platform cannot recover containment,
-Forge retains the ownership record and reports the unavailable session.
+rule may be built on it. Forge only cleans up processes that the current host
+owns. A replacement host does not inspect the previous host's processes.
 Configured Copilot commands and valid `COPILOT_CLI_PATH` overrides use this
-owned launch. For SDK-discovered Copilot runtimes, the SDK retains the only
-process handle, and Forge refuses recovery after abrupt exit if the record
-still requires proof.
+owned launch. For SDK-discovered Copilot runtimes, the SDK retains the process
+handle.
 
 The job does not hold every process the conversation starts. Windows places a
 packaged application, such as the Store build of `pwsh` behind its
@@ -268,16 +266,11 @@ as a detached child of a command wrapper that had exited before the Stop.
 A Copilot runtime the SDK discovers and starts itself has no Forge job.
 `CopilotRuntime::start` registers it with `ProcessOwner::register_external` and
 then names its process with `ProcessOwner::adopt_external`, using the id the SDK
-reports. `ProcessScope` writes that identity into the session's ownership
-record (`adapter-owned:<id>:<creation time>`), captures the runtime's tree in
+reports. `ProcessScope` retains that identity in memory, captures the runtime's tree in
 `close_admission`, and ends it in `stop` through
 `process_tree::terminate_tree`, exactly as it does for a job's members. Before
 the runtime was named, a stopped Copilot command kept running, because the
 runtime ends its `pwsh` wrapper and nothing reached the command behind it.
-`process_scope::recover` reads the same record after a host exit and ends
-whatever of the named tree still runs. A record that names no process, written
-in the moment between registration and adoption, still refuses the session,
-because nothing identifies what the previous host left behind.
 
 Copilot is the only adapter that ends processes as part of a Stop's interrupt, and
 it does so on purpose. Copilot's cancel for a shell task

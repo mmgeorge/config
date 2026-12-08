@@ -438,12 +438,7 @@ pub(super) fn pending_result_ids(
              AND finished.session_id = ?2 AND finished.exchange_id = ?1 AND finished.kind = 'check_finished'
              AND json_extract(finished.details, '$.origin') = 'owner_lost')
            AND NOT EXISTS (SELECT 1 FROM session_event AS delivered WHERE delivered.item_id = run.id
-             AND delivered.session_id = ?2 AND delivered.exchange_id = ?1 AND delivered.kind = 'check_result_delivered'
-             AND delivered.event_id > COALESCE((
-                 SELECT max(replay.event_id) FROM session_event AS replay
-                 WHERE replay.session_id = ?2 AND replay.exchange_id = ?1
-                   AND replay.item_id = run.id AND replay.kind = 'check_replay_requested'
-             ), 0))
+             AND delivered.session_id = ?2 AND delivered.exchange_id = ?1 AND delivered.kind = 'check_result_delivered')
          ORDER BY run.admitted_at_ms, run.id",
     )?;
     Ok(statement

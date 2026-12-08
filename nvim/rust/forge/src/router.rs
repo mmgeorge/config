@@ -1396,6 +1396,7 @@ impl HostRouter {
                     .map(|value| value.as_bool().context("services_only must be a boolean"))
                     .transpose()?
                     .unwrap_or(false);
+                let reopening = request.params.get("session_id").is_some_and(Value::is_string);
                 let initialize = serde_json::from_value(request.params)?;
                 let response = if services_only {
                     self.host
@@ -1414,7 +1415,8 @@ impl HostRouter {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 sink.send_response(response).await?;
-                if let Some(session_id) = opened_session
+                if !reopening
+                    && let Some(session_id) = opened_session
                     && let Err(error) = self
                         .host
                         .harness

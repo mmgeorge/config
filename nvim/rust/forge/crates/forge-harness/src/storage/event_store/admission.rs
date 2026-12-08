@@ -338,6 +338,26 @@ impl SqliteStore {
         Ok(scope)
     }
 
+    /// Attach any recovered context to a new exchange's opening request.
+    pub(crate) fn admit_foreground_scope(
+        &mut self,
+        request: &mut ProviderRequest,
+        provider: &str,
+        exchange_id: ExchangeId,
+        prompt_id: Option<PromptId>,
+        requested_at_ms: i64,
+    ) -> Result<InvocationScope> {
+        let packet = super::recovery_packet::opening_packet(
+            &self.connection,
+            super::exchange::ExchangeOwner {
+                session_id: &request.harness_session_id,
+                exchange_id: exchange_id.as_str(),
+            },
+        )?;
+        request.input.set_session_recovery(packet);
+        self.admit_provider_scope(request, provider, exchange_id, prompt_id, requested_at_ms)
+    }
+
     /// Allocate a native successor without retaining the broker or history writer across dispatch.
     pub(crate) fn admit_provider_successor(
         root: &std::path::Path,
@@ -393,6 +413,12 @@ fn allocate_scope(
         (!request.effort.is_empty()).then_some(request.effort.as_str()),
         requested_at_ms,
         &input,
+    )?;
+    super::recovery_packet::claim(
+        transaction,
+        owner.session_id().as_str(),
+        turn_id.as_str(),
+        request.input.turn().session_recovery(),
     )?;
     Ok(InvocationScope {
         thread_id: owner.thread_id(),
@@ -696,7 +722,7 @@ mod tests {
     fn store() -> Result<Connection> {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.execute_batch(include_str!("schema_v108.sql"))?;
+        connection.execute_batch(include_str!("schema_v109.sql"))?;
         connection.execute_batch(
             "INSERT INTO session (
                 id, workspace_path, name, session_type, provider, settings,

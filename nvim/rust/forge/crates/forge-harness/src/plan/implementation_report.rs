@@ -58,14 +58,39 @@ impl ImplementationReport {
         }
     }
 
-    /// Inspect only accepted paths and checkpoint changes, retaining immutable source identities.
+    /// Inspect checkpoint changes in report fixtures.
+    #[cfg(test)]
     pub fn capture(
-        mut self,
+        self,
         original: &DeclarationDesign,
         initial: Option<&CheckpointRecord>,
         current: Option<&CheckpointRecord>,
         objects: &ObjectStore,
         workspace: &Path,
+    ) -> Result<(Self, BTreeMap<String, String>)> {
+        let paths = match (initial, current) {
+            (Some(initial), Some(current)) => initial.changed_paths(current)?.into_iter().collect(),
+            _ => BTreeSet::new(),
+        };
+        self.inspect(original, initial, objects, workspace, paths, |path| {
+            match current {
+                Some(current) => current
+                    .read(objects, path)
+                    .and_then(|bytes| bytes.map(String::from_utf8).transpose().map_err(Into::into)),
+                None => super::workspace_source(workspace, path),
+            }
+        })
+    }
+
+    /// Build the report from the same path inventory as conformance.
+    pub(crate) fn inspect(
+        mut self,
+        original: &DeclarationDesign,
+        initial: Option<&CheckpointRecord>,
+        objects: &ObjectStore,
+        workspace: &Path,
+        changed_paths: BTreeSet<String>,
+        source_at: impl Fn(&str) -> Result<Option<String>>,
     ) -> Result<(Self, BTreeMap<String, String>)> {
         let report = &mut self;
         let parsed = original.parsed()?;
@@ -75,12 +100,10 @@ impl ImplementationReport {
             .chain(original.baseline.keys())
             .cloned()
             .collect::<BTreeSet<_>>();
-        if let (Some(initial), Some(current)) = (initial, current) {
-            paths.extend(initial.changed_paths(current)?);
-        }
-        if initial.is_none() || current.is_none() {
+        paths.extend(changed_paths);
+        if initial.is_none() {
             report.unavailable.push(
-                "Workspace-wide comparison unavailable without both execution checkpoints.".into(),
+                "Workspace-wide comparison unavailable without an execution baseline.".into(),
             );
         }
         let mut digests = BTreeMap::new();
@@ -93,14 +116,7 @@ impl ImplementationReport {
                 });
                 continue;
             }
-            let source = if let Some(current) = current {
-                current
-                    .read(objects, &path)
-                    .and_then(|bytes| bytes.map(String::from_utf8).transpose().map_err(Into::into))
-            } else {
-                super::workspace_source(workspace, &path)
-            };
-            let source = match source {
+            let source = match source_at(&path) {
                 Ok(source) => source,
                 Err(error) => {
                     report.unavailable.push(format!("{path}: {error:#}"));

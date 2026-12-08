@@ -31,7 +31,6 @@ pub(in crate::checks) async fn resolve_run(
         expected.digest == current.digest && expected.helper_digest == current.helper_digest,
         "check configuration or helpers changed before planned test resolution"
     );
-    let before = supervisor.changes.capture(&supervisor.session_id).await?;
     validate_inputs(supervisor, run, inputs)?;
     let scopes = run
         .planned_tests
@@ -39,8 +38,7 @@ pub(in crate::checks) async fn resolve_run(
         .context("planned inventory missing")?
         .test_scopes()
         .clone();
-    let captured =
-        super::inputs::ResolutionInputs::capture(supervisor, run, inputs.clone(), &before, scopes)?;
+    let captured = super::inputs::ResolutionInputs::capture(supervisor, run, inputs.clone(), scopes)?;
     let participants: Vec<String> = captured
         .participants()
         .into_iter()
@@ -104,21 +102,17 @@ pub(in crate::checks) async fn resolve_run(
         }
     }
 
-    // Reject mixed inventories before any selected case can execute.
-    let after = supervisor.changes.capture(&supervisor.session_id).await?;
+    // Keep the selected commands bound to the configuration used for discovery.
     let current = ConfigSnapshot::load(&supervisor.workspace)?;
     validate_inputs(supervisor, run, inputs)?;
     let planned = run
         .planned_tests
         .as_mut()
         .context("planned inventory missing")?;
-    planned.resolve(before.id.clone(), &inventories, &expected.config);
+    planned.resolve(run.id.clone(), &inventories, &expected.config);
     deadline.check()?;
-    if before.id != after.id
-        || expected.digest != current.digest
-        || expected.helper_digest != current.helper_digest
-    {
-        planned.invalidate("Workspace, check configuration, or helpers changed during planned test resolution; run Check again".into());
+    if expected.digest != current.digest || expected.helper_digest != current.helper_digest {
+        planned.invalidate("Check configuration or helpers changed during planned test resolution. Run Check again.".into());
         return Ok(());
     }
     let selections = planned.selections();
@@ -217,13 +211,12 @@ async fn discover_owned(
     }
 }
 
-/// Invalidate per-case evidence when execution observes a different source or configuration.
-pub(in crate::checks) async fn finish_run(
+/// Record observed cases against the admitted configuration.
+pub(in crate::checks) fn finish_run(
     supervisor: &CheckSupervisor,
     run: &mut PreparedCheckRun,
     inputs: &DiscoveryInputs,
 ) -> Result<()> {
-    let after = supervisor.changes.capture(&supervisor.session_id).await?;
     validate_inputs(supervisor, run, inputs)?;
     let current = ConfigSnapshot::load(&supervisor.workspace)?;
     let planned = run
@@ -231,11 +224,10 @@ pub(in crate::checks) async fn finish_run(
         .as_mut()
         .context("planned inventory missing")?;
     planned.record_results(&run.commands);
-    if !planned.matches_snapshot(&after.id)
-        || current.digest != run.context.snapshot.digest
+    if current.digest != run.context.snapshot.digest
         || current.helper_digest != run.context.snapshot.helper_digest
     {
-        planned.invalidate("Workspace, check configuration, or helpers changed after planned test resolution; run Check again".into());
+        planned.invalidate("Check configuration or helpers changed after planned test resolution. Run Check again.".into());
     }
     Ok(())
 }

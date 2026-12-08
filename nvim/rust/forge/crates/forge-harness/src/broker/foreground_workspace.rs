@@ -99,7 +99,13 @@ impl HarnessBroker {
             runtime.exchange_id == staged.exchange.id,
             "workspace preparation crosses exchange ownership"
         );
-        let work = if staged.mode == PromptMode::ExecutePlan && runtime.checkpoint.is_some() {
+        let goal_needs_baseline = matches!(
+            self.task_controller.current()?.as_ref().map(|task| &task.workflow),
+            Some(crate::task::WorkflowSnapshot::Goal { goal }) if goal.observed_checkpoint.is_none()
+        );
+        let work = if (staged.mode == PromptMode::ExecutePlan || goal_needs_baseline)
+            && runtime.checkpoint.is_some()
+        {
             WorkspaceWork::Initial(runtime.checkpoint.take().expect("checkpoint checked above"))
         } else {
             let Some(task) = self.task_controller.current()? else {

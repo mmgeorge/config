@@ -90,8 +90,8 @@ impl HarnessBroker {
             Some(input_id) => self.authored_prompt_id(input_id)?,
             None => None,
         };
-        let scope = self.store.admit_provider_scope(
-            &request,
+        let scope = self.store.admit_foreground_scope(
+            &mut request,
             self.provider.descriptor().kind.as_str(),
             crate::provider::ExchangeId::from(staged.exchange.id.as_str()),
             prompt_id,

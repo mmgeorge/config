@@ -21,7 +21,7 @@ use super::super::exchange::{
     self, ExchangeOwner,
     host_effect::{self, RetainedHostChange},
 };
-use super::super::recovery;
+use super::super::{recovery, recovery_packet};
 use super::super::turn::InterruptionCause;
 use super::{Admission, Assignment, Opening, content, session};
 
@@ -812,6 +812,11 @@ pub(in crate::storage::event_store) fn recover_assignments(
     // Finish the child's local execution before closing assignments or returning input.
     let mut outstanding = recovery::interrupt_detached(connection, child_session_id, now_ms)?;
     outstanding.tools.clear();
+    recovery_packet::capture_deliveries(connection, child_session_id, &outstanding.deliveries, now_ms)?;
+    outstanding.deliveries.clear();
+    crate::question::recover_deliveries(connection, child_session_id, |id, payload| {
+        recovery_packet::retain(connection, child_session_id, id, payload)
+    })?;
     if outstanding.exchanges.is_empty() {
         return Ok(());
     }
@@ -837,6 +842,7 @@ pub(in crate::storage::event_store) fn recover_assignments(
             session_id: child_session_id,
             exchange_id: &work.exchange_id,
         };
+        recovery_packet::capture_steering(connection, owner)?;
         ensure!(
             session::record::subagent_root(connection, &parent_session_id)? == root_session_id,
             "recovery assignment has a foreign parent"

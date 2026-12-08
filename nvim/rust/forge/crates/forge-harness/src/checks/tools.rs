@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -51,7 +51,10 @@ pub(crate) struct ConfigureChecks {
 }
 
 enum DefinitionEdit {
-    Replace(ConfigureChecks),
+    Replace {
+        request: ConfigureChecks,
+        directory: PathBuf,
+    },
     EditOne {
         check_id: String,
         expected_revision: String,
@@ -342,8 +345,10 @@ impl CheckToolScope {
                     "check setup cannot race active agents"
                 );
                 let request = ConfigureChecks::deserialize(arguments)?;
-                let review = request.review(&self.runner.workspace, &ignored)?;
-                let original = super::config::read_document(&self.runner.workspace)?;
+                let workspace = &self.runner.workspace;
+                let directory = super::config::checks_directory(workspace)?;
+                let review = request.review(workspace, &directory, &ignored)?;
+                let original = super::config::read_document_at(workspace, &directory)?;
                 let proposed = serde_json::to_value(&request.config)?;
                 let visible = visible_checks(&original["checks"], &ignored);
                 let before = definitions_by_name(&visible);
@@ -360,18 +365,16 @@ impl CheckToolScope {
                     .iter()
                     .map(|helper| helper.path.clone())
                     .collect();
-                let target_list = std::iter::once(CHECK_CONFIG_PATH)
-                    .chain(request.helpers.iter().map(|helper| helper.path.as_str()))
-                    .map(
-                        |path| crate::permissions::matcher::PermissionTarget::Write {
-                            path: self
-                                .runner
-                                .workspace
-                                .join(path)
-                                .to_string_lossy()
-                                .into_owned(),
-                        },
-                    )
+                let destinations = request
+                    .helpers
+                    .iter()
+                    .map(|helper| super::config::helper_destination(&directory, &helper.path))
+                    .collect::<Result<Vec<_>>>()?;
+                let target_list = std::iter::once(directory.join("checks.json"))
+                    .chain(destinations)
+                    .map(|path| crate::permissions::matcher::PermissionTarget::Write {
+                        path: path.to_string_lossy().into_owned(),
+                    })
                     .collect();
                 self.authorize(self.permission, target_list, &self.authorization)
                     .await?;
@@ -413,6 +416,7 @@ impl CheckToolScope {
                         self.runner
                             .exchange_owner(self.scope.exchange_id.as_str())?,
                         request,
+                        directory,
                         delivery.lifecycle.as_ref(),
                         Some(&self.editing),
                         self.task_authority.as_ref(),
@@ -564,10 +568,11 @@ impl CheckToolScope {
 impl ConfigureChecks {
     fn review(
         &self,
-        workspace: &std::path::Path,
+        workspace: &Path,
+        directory: &Path,
         ignored: &std::collections::BTreeSet<String>,
     ) -> Result<String> {
-        let document = super::config::read_document(workspace)?;
+        let document = super::config::read_document_at(workspace, directory)?;
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&document)?) == self.expected_revision,
             "{CHECK_CONFIG_PATH} configuration changed since setup began"
@@ -578,6 +583,12 @@ impl ConfigureChecks {
         let mut detail = String::from(
             "Approve these project check changes and managed helper updates. No checks will run.\n\n",
         );
+        if directory != workspace.join(".forge") {
+            detail.push_str(&format!(
+                "Shared configuration directory: `{}`\n",
+                directory.display()
+            ));
+        }
         detail.push_str("\n### Raw configuration diff\n");
         detail.push_str(&super::review::fenced(
             "raw-diff",
@@ -593,13 +604,7 @@ impl ConfigureChecks {
             detail.push_str("Check definitions are unchanged.\n");
         }
         for helper in &self.helpers {
-            let relative = super::config::relative_path(&helper.path)?;
-            ensure!(
-                helper.path.starts_with(".forge/checks/") && relative.file_name().is_some(),
-                "helpers must be files under .forge/checks/"
-            );
-            let destination = workspace.join(relative);
-            super::config::reject_links(workspace, &destination)?;
+            let destination = super::config::helper_destination(directory, &helper.path)?;
             let previous = match std::fs::read(&destination) {
                 Ok(source) => Some(source),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -710,7 +715,6 @@ impl CheckSupervisor {
         let document = super::config::read_document(&self.workspace)?;
         let revision = crate::plan::digest(&serde_json::to_vec(&document)?);
         let overrides = self.overrides(task_id)?;
-        let changes = self.changes.files()?;
         let ignored = self.ignored_checks()?;
         let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
             let mut snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
@@ -736,7 +740,7 @@ impl CheckSupervisor {
             Err(error) => json!({
                 "configured":configured, "revision":revision, "snapshot":null,
                 "error":format!("{error:#}"), "overrides":overrides, "history":self.history()?,
-                "active_run":self.active()?, "task_id":task_id, "changed_files":changes,
+                "active_run":self.active()?, "task_id":task_id, "changed_files":null,
                 "applicability":[]
             }),
         })
@@ -820,7 +824,6 @@ impl CheckSupervisor {
             );
         }
         let overrides = self.overrides(task_id.as_deref())?;
-        let changes = self.changes.files()?;
         for definition in &mut snapshot.config.definitions {
             if let Some(auto) = overrides.auto.get(&definition.id) {
                 definition.auto = *auto;
@@ -836,10 +839,7 @@ impl CheckSupervisor {
                 request,
                 overrides: overrides.enabled.clone(),
                 task_overrides: overrides,
-                inventory: changes.map_or(
-                    super::ChangeInventory::Untracked,
-                    super::ChangeInventory::Known,
-                ),
+                inventory: super::ChangeInventory::Untracked,
                 shell,
                 trigger,
                 task_id,
@@ -852,13 +852,14 @@ impl CheckSupervisor {
         &self,
         owner: crate::timeline::TimelineOwner,
         request: ConfigureChecks,
+        directory: PathBuf,
         sink: Option<&crate::broker::publication::SessionUpdateSink>,
         editing: Option<&AtomicBool>,
         authority: Option<&crate::tools::TaskAuthority>,
     ) -> Result<Value> {
         self.publish_definitions(
             owner,
-            DefinitionEdit::Replace(request),
+            DefinitionEdit::Replace { request, directory },
             sink,
             editing,
             authority,
@@ -948,13 +949,24 @@ impl CheckSupervisor {
             self.active()?.is_none(),
             "check setup cannot change an active run"
         );
-        let config_lock = crate::repository_access::lock_check_config(&self.workspace)?;
-        let destination = self.workspace.join(CHECK_CONFIG_PATH);
-        super::config::reject_links(&self.workspace, &destination)
-            .context("Check edits require a local .forge directory and checks.json file")?;
-        let original = super::config::read_document(&self.workspace)?;
+        let directory = match &edit {
+            DefinitionEdit::Replace { directory, .. } => directory.clone(),
+            DefinitionEdit::EditOne { .. } => self.workspace.join(".forge"),
+        };
+        let validate_directory = || -> Result<()> {
+            ensure!(
+                super::config::checks_directory(&self.workspace)? == directory,
+                "check configuration directory changed or is not local to this editor"
+            );
+            Ok(())
+        };
+        validate_directory()?;
+        let config_lock = crate::repository_access::lock_check_config(&directory)?;
+        validate_directory()?;
+        let destination = directory.join("checks.json");
+        let original = super::config::read_document_at(&self.workspace, &directory)?;
         let expected_revision = match &edit {
-            DefinitionEdit::Replace(request) => &request.expected_revision,
+            DefinitionEdit::Replace { request, .. } => &request.expected_revision,
             DefinitionEdit::EditOne {
                 expected_revision, ..
             } => expected_revision,
@@ -965,7 +977,7 @@ impl CheckSupervisor {
         );
         let mut document = original.clone();
         let (definition_count, captured_helpers) = match edit {
-            DefinitionEdit::Replace(request) => {
+            DefinitionEdit::Replace { request, .. } => {
                 let checks = request.replacement(&document["checks"], &self.ignored_checks()?)?;
                 let definition_count = checks.as_array().map_or(0, Vec::len);
                 document["checks"] = checks;
@@ -994,30 +1006,11 @@ impl CheckSupervisor {
         let mut helpers = Vec::new();
         let mut helper_path = std::collections::BTreeSet::new();
         for helper in captured_helpers {
-            let relative = super::config::relative_path(&helper.path)?;
-            ensure!(
-                helper.path.starts_with(".forge/checks/")
-                    && relative
-                        .extension()
-                        .is_some_and(|extension| extension == "nu"),
-                "helpers must be Nushell files under .forge/checks/"
-            );
-            let destination = self.workspace.join(relative);
+            let destination = super::config::helper_destination(&directory, &helper.path)?;
             ensure!(
                 helper_path.insert(destination.clone()),
                 "duplicate helper path: {}",
                 helper.path
-            );
-            super::config::reject_links(&self.workspace, &destination)?;
-            let mut ancestor = destination.parent().context("helper has no parent")?;
-            while !ancestor.exists() {
-                ancestor = ancestor.parent().context("helper has no existing parent")?;
-            }
-            ensure!(
-                ancestor
-                    .canonicalize()?
-                    .starts_with(self.workspace.canonicalize()?),
-                "helper escapes the project"
             );
             let previous = match std::fs::read(&destination) {
                 Ok(source) => Some(source),
@@ -1034,11 +1027,11 @@ impl CheckSupervisor {
         }
         let replacement = serde_json::to_vec_pretty(&document)?;
         ensure!(
-            super::config::read_document(&self.workspace)? == original,
+            super::config::read_document_at(&self.workspace, &directory)? == original,
             "{CHECK_CONFIG_PATH} configuration changed during validation"
         );
-        let directory = destination.parent().context("checks file has no parent")?;
         for (path, previous, _) in &helpers {
+            super::config::reject_links(&directory, path)?;
             ensure!(
                 std::fs::read(path).ok().as_ref() == previous.as_ref(),
                 "helper changed during validation"
@@ -1048,32 +1041,36 @@ impl CheckSupervisor {
             editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
             "Check editing was disabled before configuration publication"
         );
-        let commit = || {
+        let commit = |written_helpers: &mut usize| {
+            validate_directory()?;
             ensure!(
                 editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
                 "Check editing was disabled before configuration publication"
             );
             ensure!(
-                super::config::read_document(&self.workspace)? == original,
+                super::config::read_document_at(&self.workspace, &directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             for (path, previous, _) in &helpers {
+                super::config::reject_links(&directory, path)?;
                 ensure!(
                     std::fs::read(path).ok().as_ref() == previous.as_ref(),
                     "helper changed before setup publication"
                 );
             }
-            super::config::reject_links(&self.workspace, &destination)?;
-            std::fs::create_dir_all(directory)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+            std::fs::create_dir_all(&directory)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
             temporary.write_all(&replacement)?;
             for (path, _, source) in &helpers {
-                super::config::reject_links(&self.workspace, path)?;
+                validate_directory()?;
+                super::config::reject_links(&directory, path)?;
                 std::fs::create_dir_all(path.parent().unwrap())?;
                 std::fs::write(path, source)?;
+                *written_helpers += 1;
             }
+            validate_directory()?;
             ensure!(
-                super::config::read_document(&self.workspace)? == original,
+                super::config::read_document_at(&self.workspace, &directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             temporary
@@ -1082,9 +1079,11 @@ impl CheckSupervisor {
             Ok::<_, anyhow::Error>(())
         };
         let publication = || {
-            let result = commit();
+            let mut written_helpers = 0;
+            let result = commit(&mut written_helpers);
             if result.is_err() {
-                for (path, previous, source) in &helpers {
+                for (path, previous, source) in &helpers[..written_helpers] {
+                    super::config::reject_links(&directory, path)?;
                     if std::fs::read(path).ok().as_ref() == Some(source) {
                         if let Some(previous) = previous {
                             std::fs::write(path, previous)?;
@@ -1187,7 +1186,8 @@ mod review_tests {
                 expected_digest: None,
             }],
         };
-        let detail = request.review(workspace.path(), &Default::default())?;
+        let directory = workspace.path().join(".forge");
+        let detail = request.review(workspace.path(), &directory, &Default::default())?;
         assert!(detail.contains("Raw configuration diff"));
         assert!(detail.contains("--partition"));
         assert!(detail.contains(".forge/checks/example.nu"));
@@ -1198,7 +1198,11 @@ mod review_tests {
         assert!(!workspace.path().join(".forge/checks/example.nu").exists());
         let mut stale = request;
         stale.expected_revision = "stale".into();
-        assert!(stale.review(workspace.path(), &Default::default()).is_err());
+        assert!(
+            stale
+                .review(workspace.path(), &directory, &Default::default())
+                .is_err()
+        );
         Ok(())
     }
 }

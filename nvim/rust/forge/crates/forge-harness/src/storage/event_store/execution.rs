@@ -137,6 +137,7 @@ pub(in crate::storage) fn commit_native_start(
             access_label: access_label.map(str::to_owned),
         },
     )?;
+    super::recovery_packet::acknowledge(connection, session_id, owner.turn_id)?;
     super::delivery::child_report::acknowledge_turn(
         connection,
         super::exchange::ExchangeOwner {
@@ -204,6 +205,7 @@ pub(in crate::storage) fn commit_terminal(
     // Settle every visible dependency before assigning the cutoff event ID.
     commit_collection(connection, owner, terminal)?;
     if matches!(result.outcome(), crate::turn::TurnOutcome::Completed { .. }) {
+        super::recovery_packet::acknowledge(connection, session_id, owner.turn_id)?;
         super::delivery::child_report::acknowledge_turn(
             connection,
             super::exchange::ExchangeOwner {

@@ -3756,12 +3756,9 @@ impl ProviderBridge {
                 Arc::new(HostSession {
                     provider_closed: self.closed.clone(),
                     forced_termination: OnceCell::new(),
-                    process_scope: owner.is_root().then(|| {
-                        Arc::new(super::process_scope::ProcessScope::new(
-                            &self.root,
-                            owner.session_id().as_str(),
-                        ))
-                    }),
+                    process_scope: owner
+                        .is_root()
+                        .then(|| Arc::new(super::process_scope::ProcessScope::new(&self.root))),
                     initialized: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     observed_contexts: Default::default(),

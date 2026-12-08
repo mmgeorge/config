@@ -303,6 +303,29 @@ impl ExchangeOwner<'_> {
         )
     }
 
+    /// Replace an unfinished finalization with the detached recovery outcome.
+    pub(super) fn interrupt_finalization(
+        self,
+        connection: &Connection,
+        occurred_at_ms: i64,
+    ) -> Result<()> {
+        require_transaction(connection)?;
+        ensure!(self.state(connection)? == ExchangeState::Finalizing, "exchange is not finalizing");
+        let next = Finalization {
+            outcome: ExchangeOutcome::Interrupted,
+            cause: Some(InterruptionCause::OwnerLost),
+            finalization_error: None,
+        };
+        if self.finalization(connection)?.is_some_and(|(_, previous)| {
+            previous.outcome == next.outcome && previous.cause == next.cause
+        }) {
+            return Ok(());
+        }
+        self.append(connection, "exchange_finalizing", occurred_at_ms,
+            Some(&serde_json::to_string(&next)?), None)?;
+        Ok(())
+    }
+
     /// Return the cause associated with the current finalization outcome.
     pub(super) fn finalization_cause(
         self,
@@ -527,6 +550,7 @@ impl ExchangeOwner<'_> {
             return Ok(close.event_id);
         }
         self.require_settled_obligations(connection, independent_child)?;
+        super::recovery_packet::release(connection, self)?;
         pending.canonicalize()?;
         let closing_checkpoint_event_id = checkpoint::closing_in_cycle(connection, self, i64::MAX)?
             .map(|checkpoint| checkpoint.event_id);

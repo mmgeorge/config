@@ -20,17 +20,19 @@ pub(in crate::checks) struct ResolutionInputs {
 }
 
 impl ResolutionInputs {
-    /// Capture one source-bound input before requesting any exact inventory.
+    /// Bind discovery to the run rather than the contents of the checkout.
     pub(super) fn capture(
         supervisor: &CheckSupervisor,
         run: &crate::checks::PreparedCheckRun,
         discovery: DiscoveryInputs,
-        source: &crate::checkpoint::CheckpointRecord,
         test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
     ) -> Result<Self> {
-        let verification = ResolutionRequirements::capture(&supervisor.session_id, source)?;
+        let verification =
+            ResolutionRequirements::capture(&supervisor.session_id, &supervisor.workspace, &run.id)?;
         RawInputs {
-            source_snapshot: source.id.clone(),
+            // Older records use a checkpoint ID in this field. It only correlates the
+            // retained input and resolution, so new records use the run ID directly.
+            source_snapshot: run.id.clone(),
             discovery,
             context: run.context.clone(),
             test_scopes,
