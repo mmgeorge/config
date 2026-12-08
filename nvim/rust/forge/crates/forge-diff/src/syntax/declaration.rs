@@ -5,7 +5,7 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 use super::extract::{DeclarationFacts, attached_row};
 use super::imports::{ImportSet, ImportStatement};
 pub(super) use super::plan_surrogate::declaration_surrogate;
-use super::plan_surrogate::{PlanSurrogate, declaration_tree, for_language};
+use super::plan_surrogate::{PlanSurrogate, declaration_tree, for_language, source_declaration_tree};
 
 use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
 use super::{LanguageCapability, LanguageSpec};
@@ -176,10 +176,15 @@ impl DeclarationOverview {
 
     /// Project source declarations while excluding executable bodies and initializers.
     pub fn extract(path: &str, source: &str) -> Result<String, SyntaxError> {
-        Self::project(path, source, false)
+        Self::project(path, source, false, source_declaration_tree)
     }
 
-    fn project(path: &str, source: &str, formatted: bool) -> Result<String, SyntaxError> {
+    fn project(
+        path: &str,
+        source: &str,
+        formatted: bool,
+        parse_tree: fn(SyntaxLanguage, &str) -> Result<tree_sitter::Tree, SyntaxError>,
+    ) -> Result<String, SyntaxError> {
         if let Some(config) = ConfigurationFormat::for_path(path) {
             config.validate(path, source)?;
             return Ok(source.to_owned());
@@ -187,7 +192,7 @@ impl DeclarationOverview {
         let language = Self::language(path).ok_or_else(|| {
             SyntaxError::Query(format!("unsupported declaration language: {path}"))
         })?;
-        let tree = declaration_tree(language, source)?;
+        let tree = parse_tree(language, source)?;
         let mut invalid = tree.root_node();
         if invalid.has_error() {
             while !invalid.is_error() && !invalid.is_missing() {
@@ -297,7 +302,7 @@ impl DeclarationOverview {
         })?;
         let canonical = normalize(overview);
         let surrogate = declaration_surrogate(language, &canonical)?;
-        let projected = Self::project(path, &surrogate, false)?;
+        let projected = Self::project(path, &surrogate, false, declaration_tree)?;
         if projected
             .chars()
             .filter(|character| !character.is_whitespace())
@@ -388,7 +393,7 @@ impl DeclarationOverview {
 
     fn format(path: &str, overview: &str) -> Result<String, SyntaxError> {
         let language = Self::language(path).unwrap();
-        let text = Self::project(path, &declaration_surrogate(language, overview)?, true)?;
+        let text = Self::project(path, &declaration_surrogate(language, overview)?, true, declaration_tree)?;
         format_indentation(language, &text)
     }
 }
@@ -838,6 +843,10 @@ impl Projection<'_> {
             }
             let mut text = self.node(*node, true).trim().to_owned();
             if text.is_empty() {
+                continue;
+            }
+            if node.kind() == "decorator" {
+                attachment.push((node.start_position().row, true, text));
                 continue;
             }
             let group = if self

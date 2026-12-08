@@ -41,7 +41,9 @@ The registry compiles structural queries on first use and caches each capability
 
 Each syntax snapshot caches its complete root declaration list. Parsers and cursors stay local to each operation. Plan projection parses a separate tree and admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
 
-`PlanSurrogate` supplies grammar-specific repairs for body-free signatures and the coordinate-preserving Rust public macro substitution. It also synthesizes Lua function signatures and qualified table members from captured source nodes.
+Forge's declaration files use a language-specific plan format, not a separate grammar or compilable source. `forge-diff/src/syntax/plan_surrogate.rs` adapts that format to the bundled source grammars. For example, the TypeScript adapter supplies temporary method bodies for decorated signatures and methods inside decorator arguments, then maps the tree back to the original plan byte ranges. Capture still parses real TypeScript as source, and the temporary bodies never enter saved or displayed declaration text.
+
+`PlanSurrogate` also supplies the coordinate-preserving Rust public macro substitution and synthesizes Lua function signatures and qualified table members from captured source nodes.
 
 Lua functions assigned to bracket-indexed keys keep their assignment syntax in
 the plan. For example, `T["Interrupt"] = function(key) end` preserves the key

@@ -78,6 +78,44 @@ fn capture_failure_query_source_round_trip() {
 }
 
 #[test]
+fn typescript_decorated_methods_round_trip_through_plan_contract() {
+    let path = "layer.ts";
+    let source = r#"
+export class Layer {
+  @property({ readOnly: true })
+  get capabilities(): boolean { return true }
+
+  @property({ json: { overridePolicy(value: string) { return value } } })
+  override set renderer(value: string) { record(value) }
+
+  @writer()
+  protected writeFields(firstValue: string, secondValue: string): void { record(firstValue, secondValue) }
+
+  @property({ overridePolicy(value) { return value } }) label: string;
+}
+"#;
+    let overview = DeclarationOverview::extract(path, source).unwrap();
+    assert!(overview.contains("get capabilities(): boolean;"));
+    assert!(overview.contains("overridePolicy(value: string);"));
+    assert!(!overview.contains("return value"));
+    assert!(DeclarationOverview::extract(path, &overview).is_err());
+    let index = DeclarationIndex::extract(path, &overview).unwrap();
+    assert!(!index.incomplete);
+    let label = index.symbol.iter().find(|symbol| symbol.name == "label").unwrap();
+    let line = overview.lines().nth(label.position.line as usize - 1).unwrap();
+    assert_eq!(usize::try_from(label.position.column).unwrap(), line.find("label").unwrap());
+    let formatted = DeclarationOverview::format_with_width(path, &overview, 55)
+        .unwrap_or_else(|error| panic!("{error:?}\n{overview}"));
+    assert!(!formatted.contains("{}"), "{formatted}");
+    assert!(formatted.contains("writeFields(\n"), "{formatted}");
+    DeclarationOverview::present(path, &formatted).unwrap();
+    let expected = DeclarationContract::parse(path, &overview).unwrap();
+    let actual = DeclarationContract::parse(path, &formatted).unwrap();
+    assert!(expected.differences(&actual).is_empty());
+    assert!(DeclarationOverview::parse(path, source).is_err());
+}
+
+#[test]
 fn declaration_consumers_match_recordings() {
     let mut output = String::new();
     for (path, source, changed) in [

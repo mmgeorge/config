@@ -4,8 +4,20 @@ use super::extract::DeclarationFacts;
 use super::imports::ImportStatement;
 use super::{SyntaxError, SyntaxLanguage};
 
-/// Parse declarations with byte ranges into the original source, including Rust foreign types.
+/// Parse source or plan declarations with byte ranges into the input text.
 pub(super) fn declaration_tree(
+    language: SyntaxLanguage,
+    source: &str,
+) -> Result<tree_sitter::Tree, SyntaxError> {
+    let tree = source_declaration_tree(language, source)?;
+    if tree.root_node().has_error() && matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx) {
+        return TypeScript::repair_method_tree(language, source, tree);
+    }
+    Ok(tree)
+}
+
+/// Parse repository source without admitting TypeScript's plan-only method signatures.
+pub(super) fn source_declaration_tree(
     language: SyntaxLanguage,
     source: &str,
 ) -> Result<tree_sitter::Tree, SyntaxError> {
@@ -132,6 +144,89 @@ impl PlanSurrogate for Rust {
 }
 
 struct TypeScript;
+
+impl TypeScript {
+    /// Parse bodyless decorated methods and methods in decorator arguments without shifting tokens.
+    fn repair_method_tree(
+        language: SyntaxLanguage,
+        source: &str,
+        tree: tree_sitter::Tree,
+    ) -> Result<tree_sitter::Tree, SyntaxError> {
+        let mut delimiters = Vec::new();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.is_error()
+                && let Some(delimiter) = Self::method_terminator(node)
+            {
+                delimiters.push((delimiter.start_byte(), delimiter.start_position()));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor).filter(Node::has_error));
+        }
+        if delimiters.is_empty() {
+            return Ok(tree);
+        }
+
+        delimiters.sort_unstable();
+        delimiters.dedup();
+        let mut repaired = String::with_capacity(source.len() + delimiters.len());
+        let mut previous = 0;
+        for &(byte, _) in &delimiters {
+            repaired.push_str(&source[previous..byte]);
+            repaired.push_str("{}");
+            previous = byte + 1;
+        }
+        repaired.push_str(&source[previous..]);
+        let mut repaired_tree = source_declaration_tree(language, &repaired)?;
+        if repaired_tree.root_node().has_error() {
+            return Ok(tree);
+        }
+        // Give the temporary body the terminator's original span so consumers can slice plan text.
+        for (byte, point) in delimiters {
+            let restored_end = tree_sitter::Point::new(point.row, point.column + 1);
+            repaired_tree.edit(&tree_sitter::InputEdit {
+                start_byte: byte + 1,
+                old_end_byte: byte + 2,
+                new_end_byte: byte + 1,
+                start_position: restored_end,
+                old_end_position: tree_sitter::Point::new(point.row, point.column + 2),
+                new_end_position: restored_end,
+            });
+        }
+        Ok(repaired_tree)
+    }
+
+    /// Find the terminator of a recovered method signature, not an arbitrary syntax error.
+    fn method_terminator(node: Node<'_>) -> Option<Node<'_>> {
+        let mut cursor = node.walk();
+        let parameters = node.children(&mut cursor).find(|child| child.kind() == "formal_parameters")?;
+        if parameters.has_error() {
+            return None;
+        }
+        match node.parent()?.kind() {
+            "class_body" => {
+                let field = node.prev_named_sibling()?;
+                if field.kind() != "public_field_definition"
+                    || field.child_by_field_name("decorator").is_none()
+                    || field.child_by_field_name("value").is_some()
+                {
+                    return None;
+                }
+                node.next_sibling().filter(|child| child.kind() == ";")
+            }
+            "object" => {
+                let decorator = std::iter::successors(node.parent(), Node::parent)
+                    .any(|ancestor| ancestor.kind() == "decorator");
+                if !decorator {
+                    return None;
+                }
+                node.child(node.child_count().checked_sub(1)?)
+                    .filter(|child| child.kind() == ";")
+            }
+            _ => None,
+        }
+    }
+}
 
 impl PlanSurrogate for TypeScript {
     fn signature_source(
