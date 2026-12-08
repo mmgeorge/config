@@ -209,15 +209,19 @@ impl TaskSnapshot {
             .pending_revision_reason
             .take()
             .context("submitted revision reason is missing")?;
-        let (approval, title, edits, review_exchange) = match approval {
+        let resume_after_review = std::mem::take(&mut record.resume_after_review);
+        let (approval, title, edits, resume) = match approval {
             ExecutionRevisionApproval::Automatic => (
                 "automatic",
                 "Plan revision accepted (auto)",
                 Vec::new(),
-                None,
+                resume_after_review,
             ),
             ExecutionRevisionApproval::Manual { comment } => {
                 // Manual review settles a separately committed submission.
+                if record.state == PlanExecutionState::Paused {
+                    execution.continuation.reset();
+                }
                 record.generation += 1;
                 plan.user_revision += 1;
                 if let Some(comment) = comment {
@@ -227,7 +231,7 @@ impl TaskSnapshot {
                     "user",
                     "Plan revision accepted",
                     plan.manual_changes.clone(),
-                    anchor.as_ref().map(|anchor| anchor.exchange_id.clone()),
+                    true,
                 )
             }
         };
@@ -246,7 +250,6 @@ impl TaskSnapshot {
         });
         record.progress = Default::default();
         record.findings.clear();
-        let resume = std::mem::take(&mut record.resume_after_review);
         if resume {
             record.state = PlanExecutionState::Active;
         }
@@ -266,9 +269,6 @@ impl TaskSnapshot {
         self.observation_revision = TaskRevision::fresh();
         if resume {
             self.request_resume_entry(PlanPrompt::accepted(plan.model_revision, edits), now_ms)?;
-            if let Some(entry) = self.entry.as_mut() {
-                entry.review_exchange = review_exchange;
-            }
         }
         Ok(())
     }

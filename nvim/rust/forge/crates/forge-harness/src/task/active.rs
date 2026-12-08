@@ -393,8 +393,6 @@ pub struct TaskEntry {
     /// Typed provider input that starts or resumes the task.
     pub instruction: forge_provider_api::forge::TurnInput,
     pub delivery: TaskInputDelivery,
-    /// Keep review feedback and its revision turns in their originating exchange.
-    pub review_exchange: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionEntry>,
     /// A resumed entry continues an already announced task instead of starting it.
@@ -672,7 +670,6 @@ impl TaskSnapshot {
             id: TaskInputId::fresh(),
             instruction,
             delivery: TaskInputDelivery::Pending,
-            review_exchange: None,
             execution: None,
             resumed: false,
         });

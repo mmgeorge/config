@@ -9,7 +9,6 @@ use crate::{
     exchange::{
         Exchange, ExchangeOutcome, ExchangeResumePredecessor, ExchangeState, HistoryDisposition,
     },
-    plan::execution::PlanExecutionLifecycleEvent,
     provider::{
         ThreadOwner,
         submission::{SubmissionRecord, SubmissionState},
@@ -17,7 +16,6 @@ use crate::{
     question::{QuestionRecord, QuestionResolution},
     session::ApprovalMode,
     storage::SqliteStore,
-    task::{Task, TaskInputDelivery, WorkflowSnapshot},
 };
 
 use super::super::{question, steering, turn::TurnOwner};
@@ -35,7 +33,6 @@ pub(super) struct Resume {
 /// Carry the exact retained decision that can continue an already completed exchange.
 pub(crate) enum TerminalExchangeDecision<'decision> {
     RequiredAnswer(&'decision QuestionRecord),
-    PlanReview { task: &'decision Task },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,6 +42,7 @@ enum DecisionIdentity {
         question_id: String,
         message_id: String,
     },
+    // Keep decisions previously stored on reopened review exchanges readable.
     PlanReview {
         execution_id: String,
         entry_id: String,
@@ -259,72 +257,7 @@ fn verify_terminal_decision(
                 message_id: message_id.clone(),
             })
         }
-        TerminalExchangeDecision::PlanReview { task } => {
-            verify_plan_review(connection, owner, task, submission)
-        }
     }
-}
-
-fn verify_plan_review(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    task: &Task,
-    submission: &SubmissionRecord,
-) -> Result<DecisionIdentity> {
-    let retained: Task = crate::codec::from_str(
-        &SqliteStore::event_task_payload(connection, owner.session_id)?
-            .context("review task is missing")?,
-    )?;
-    let entry = task
-        .entry
-        .as_ref()
-        .context("review has no continuation entry")?;
-    let current = retained
-        .entry
-        .as_ref()
-        .context("retained review entry is missing")?;
-    let (
-        WorkflowSnapshot::Implement { execution },
-        WorkflowSnapshot::Implement { execution: saved },
-    ) = (&task.workflow, &retained.workflow)
-    else {
-        anyhow::bail!("review no longer owns an implementation task");
-    };
-    let accepted: Option<u32> = connection.query_row(
-        "SELECT accepted_revision FROM plan WHERE session_id=?1 AND id=?2",
-        params![owner.session_id, saved.record.plan_id],
-        |row| row.get(0),
-    )?;
-    let review = saved
-        .record
-        .lifecycle
-        .iter()
-        .rev()
-        .find(|event| matches!(event.event, PlanExecutionLifecycleEvent::Review { .. }));
-    ensure!(
-        retained.id == task.id && retained.revision == task.revision
-            && current.id == entry.id && current.resumed
-            && current.delivery == TaskInputDelivery::Pending
-            && current.review_exchange.as_deref() == Some(owner.exchange_id)
-            && submission.input_message_id.as_deref() == Some(current.id.as_str())
-            && submission.request.input.turn().kind() == current.instruction.kind()
-            && saved.record.id == execution.record.id
-            && saved.record.generation == execution.record.generation
-            && saved.record.revision == execution.record.revision
-            && saved.record.state == crate::plan::PlanExecutionState::Active
-            && saved.record.pending_revision_reason.is_none()
-            && accepted == Some(saved.record.revision)
-            && review.is_some_and(|review| {
-                review.anchor.as_ref().is_some_and(|anchor| anchor.exchange_id == owner.exchange_id)
-                    && matches!(&review.event, PlanExecutionLifecycleEvent::Review { revision, .. } if *revision == saved.record.revision)
-            }),
-        "review decision no longer authorizes this continuation"
-    );
-    Ok(DecisionIdentity::PlanReview {
-        execution_id: execution.record.id.clone(),
-        entry_id: entry.id.as_str().to_owned(),
-        revision: execution.record.revision,
-    })
 }
 
 /// Seek the control observation without rehydrating provider messages.

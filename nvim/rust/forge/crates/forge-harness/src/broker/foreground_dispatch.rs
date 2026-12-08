@@ -1930,20 +1930,13 @@ impl HarnessBroker {
             } else {
                 None
             };
-            let review = task_entry.and_then(|entry| entry.review_exchange.as_ref());
-
             // A review decision that starts its own exchange names the decision, not a resume.
-            let origin = match (&origin, task.entry.as_ref()) {
+            let origin = match (&origin, task_entry) {
                 (crate::exchange::ExchangeOpening::TaskContinuation { .. }, Some(entry))
-                    if review.is_none()
-                        && matches!(
-                            &admission.purpose,
-                            crate::input::InputPurpose::TaskEntry { start: None, .. }
-                        )
-                        && matches!(
-                            entry.instruction.kind(),
-                            forge_provider_api::forge::TurnKind::PlanReview { .. }
-                        ) =>
+                    if matches!(
+                        &admission.purpose,
+                        crate::input::InputPurpose::TaskEntry { start: None, .. }
+                    ) && PlanPrompt::is_review_decision(&entry.instruction) =>
                 {
                     crate::exchange::ExchangeOpening::task_continuation(entry.instruction.label())
                 }
@@ -1951,10 +1944,7 @@ impl HarnessBroker {
             };
             let mut exchange_admission = ExchangeAdmission::chat(text.clone());
             exchange_admission.opening = origin;
-            if review.is_none()
-                && task_entry
-                    .is_some_and(|entry| PlanPrompt::is_revision_request(&entry.instruction))
-            {
+            if task_entry.is_some_and(|entry| PlanPrompt::is_revision_request(&entry.instruction)) {
                 let plan_id = match &task.workflow {
                     crate::task::WorkflowSnapshot::Plan { plan } => &plan.artifact.id,
                     crate::task::WorkflowSnapshot::Implement { execution } => {
@@ -2001,19 +1991,10 @@ impl HarnessBroker {
                 || ProviderInput::from_user_text(text.clone()),
                 ProviderInput::new,
             );
-            if let Some(review) = review {
-                return self.stage_terminal_foreground_interaction(
-                    &text,
-                    mode,
-                    &crate::provider::ExchangeId::from(review.as_str()),
-                    input,
-                    crate::storage::TerminalExchangeDecision::PlanReview { task: &task },
-                );
-            }
             return self.stage_foreground_interaction(
                 &text,
                 mode,
-                review.is_none().then_some(&exchange_admission),
+                Some(&exchange_admission),
                 input,
             );
         }

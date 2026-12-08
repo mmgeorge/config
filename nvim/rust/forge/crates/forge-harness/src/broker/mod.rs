@@ -510,7 +510,6 @@ enum AddressedTerminal {
 
 enum TaskStartAcceptance {
     Replay,
-    ReviewOnly,
     Recorded(crate::timeline::SessionEventRecord),
 }
 
@@ -9932,10 +9931,6 @@ impl HarnessBroker {
                     TaskStartAcceptance::Replay => {
                         return Ok(AppliedProviderEvent::Effects(effects));
                     }
-                    TaskStartAcceptance::ReviewOnly => {
-                        runtime.active_wait = None;
-                        return Ok(AppliedProviderEvent::Effects(effects));
-                    }
                     TaskStartAcceptance::Recorded(event) => event,
                 };
                 runtime.active_wait = None;
@@ -10123,12 +10118,6 @@ impl HarnessBroker {
         prompt: &str,
         now_ms: i64,
     ) -> Result<TaskStartAcceptance> {
-        let review_only = self.task_controller.current()?.is_some_and(|task| {
-            task.entry.as_ref().is_some_and(|entry| {
-                entry.id.as_str() == input_id
-                    && entry.review_exchange.as_deref() == Some(interaction.id.as_str())
-            })
-        });
         let event = crate::timeline::SessionEventRecord {
             id: format!("{}:task-start:{input_id}", self.session.id),
             session_id: self.session.id.clone(),
@@ -10141,16 +10130,12 @@ impl HarnessBroker {
         };
         if !self
             .store
-            .save_task_start_acceptance(interaction, scope, &event, review_only)?
+            .save_task_start_acceptance(interaction, scope, &event, false)?
         {
             return Ok(TaskStartAcceptance::Replay);
         }
         interaction.observe_blocker("agent_wait".into(), false, now_ms);
-        Ok(if review_only {
-            TaskStartAcceptance::ReviewOnly
-        } else {
-            TaskStartAcceptance::Recorded(event)
-        })
+        Ok(TaskStartAcceptance::Recorded(event))
     }
 
     /// Persist a prepared acknowledgement, then apply its source edit to the live owner.

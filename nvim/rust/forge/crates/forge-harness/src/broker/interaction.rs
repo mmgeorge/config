@@ -569,7 +569,6 @@ impl HarnessBroker {
                 TerminalExchangeDecision::RequiredAnswer(question) => {
                     interaction.continue_required_question(question, now_ms)?;
                 }
-                TerminalExchangeDecision::PlanReview { .. } => interaction.revise_plan(now_ms)?,
             }
         } else if continuing {
             interaction.resume(now_ms)?;

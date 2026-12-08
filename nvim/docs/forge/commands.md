@@ -1939,6 +1939,10 @@ the planner to refresh and resubmit the plan with your saved feedback, or `n` to
 to the review. Press `oN` to request changes. Forge includes stale paths with your feedback
 in the planner's prompt.
 
+Accepting an implementation amendment resumes the same task in a new exchange, even
+if implementation was paused. The exchange that submitted the amendment keeps its
+review decision and checkpoint.
+
 The approval and change request popups both accept an optional comment. Press
 `Enter` or `Ctrl-S` in normal or insert mode to submit. Approval accepts an empty
 comment. A change request needs an overall comment, a saved or unsaved inline comment, or

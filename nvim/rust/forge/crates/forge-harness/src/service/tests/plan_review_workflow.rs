@@ -2766,6 +2766,145 @@ async fn auto_accepted_amendment_survives_submitting_turn_failure() -> Result<()
     fixture.finish().await
 }
 
+/// Start a separate exchange when the user accepts an implementation amendment.
+#[tokio::test]
+async fn manual_amendment_acceptance_starts_a_new_exchange() -> Result<()> {
+    accept_amendment_in_new_exchange(false).await
+}
+
+/// Treat approval as an explicit resume even if the implementation is paused at review.
+#[tokio::test]
+async fn paused_manual_amendment_acceptance_starts_a_new_exchange() -> Result<()> {
+    accept_amendment_in_new_exchange(true).await
+}
+
+/// Drive a manual review decision through the editor command and inspect its handoff.
+async fn accept_amendment_in_new_exchange(paused: bool) -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+
+    let fixture = ReviewFixture::open(true).await?;
+    let plan = fixture.plan_in_review().await?;
+    let control = fixture
+        .controller
+        .provider_handle()
+        .mock_response_control()
+        .context("mock controls missing")?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![
+                        TestPromptStep::Barrier {
+                            id: TestHoldId::new("write-amendment")?,
+                        },
+                        TestPromptStep::ToolCall {
+                            name: "plan_submit".into(),
+                            arguments: json!({"plan_id":plan.id,"reason":"Rename the callable."}),
+                        },
+                    ],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    fixture.accept_implementation(20).await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Wait {
+                id: "write-amendment".into(),
+            },
+        )
+        .await?;
+    let amendment = crate::storage::state::directory(&fixture.controller.data_root)
+        .join("plan-workspaces")
+        .join(&fixture.session_id)
+        .join("amendments/1")
+        .join(&plan.id)
+        .join("files/src/change.rs");
+    std::fs::write(
+        amendment,
+        "/// Apply the requested behavior.\npub fn apply_change();\n",
+    )?;
+    let source = fixture.root.path().join("src/change.rs");
+    std::fs::create_dir_all(source.parent().context("source path has no parent")?)?;
+    std::fs::write(source, "pub fn apply_change() {}\n")?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Release {
+                id: "write-amendment".into(),
+            },
+        )
+        .await?;
+    fixture
+        .settled("amendment review", |fixture| {
+            Ok(fixture.task()?.status() == crate::task::TaskStatus::Waiting)
+        })
+        .await?;
+    let store = fixture.store()?;
+    let pending = store.load_plan(&plan.id)?.context("amendment missing")?;
+    let review = store
+        .latest_exchange(&fixture.session_id)?
+        .context("amendment exchange missing")?;
+    assert_eq!(review.state(), crate::exchange::ExchangeState::Complete);
+    if paused {
+        fixture.pause()?;
+    }
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![TestPromptStep::ToolCall {
+                        name: "plan_complete".into(),
+                        arguments: json!({"summary":"Implemented the amended callable."}),
+                    }],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    fixture
+        .dispatch(
+            21,
+            "session.command.apply",
+            json!({"action":"execute","operation_id":"accept-amendment",
+                   "plan_id":plan.id,"digest":pending.review_digest}),
+        )
+        .await?;
+    let response = fixture.response(21).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    let resumed = store
+        .latest_exchange(&fixture.session_id)?
+        .context("implementation exchange missing")?;
+    assert_ne!(resumed.id, review.id, "approval must open a new exchange");
+    fixture
+        .settled("amended implementation", |fixture| {
+            Ok(fixture.controller.task_controller.current()?.is_none())
+        })
+        .await?;
+    let retained = store
+        .load_exchange(&review.id)?
+        .context("review disappeared")?;
+    assert_eq!(retained.state(), crate::exchange::ExchangeState::Complete);
+    assert_eq!(retained.turn.len(), review.turn.len());
+    let completed = store.list_plan_execution(&fixture.session_id)?;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].revision, 2);
+    assert_eq!(
+        completed[0].state,
+        crate::plan::PlanExecutionState::Complete
+    );
+    fixture.finish().await
+}
+
 /// Keep completion bound to the accepted revision while an independently authored amendment awaits review.
 #[tokio::test]
 async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
@@ -2945,8 +3084,13 @@ async fn rejected_amendment_keeps_the_accepted_contract() -> Result<()> {
         .store()?
         .latest_exchange(&fixture.session_id)?
         .context("amendment continuation disappeared")?;
-    assert_eq!(resumed.id, review_exchange.id);
-    assert!(resumed.turn.len() > review_exchange.turn.len());
+    assert_ne!(resumed.id, review_exchange.id);
+    let retained = fixture
+        .store()?
+        .load_exchange(&review_exchange.id)?
+        .context("review disappeared")?;
+    assert_eq!(retained.state(), crate::exchange::ExchangeState::Complete);
+    assert_eq!(retained.turn.len(), review_exchange.turn.len());
     fixture.finish().await
 }
 

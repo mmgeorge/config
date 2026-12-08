@@ -606,7 +606,6 @@ impl BrokerObserver {
             execution.record.state = PlanExecutionState::Active;
         }
         execution.record.generation += 1;
-        let review_exchange = anchor.as_ref().map(|anchor| anchor.exchange_id.clone());
         if let Some(anchor) = anchor {
             execution.record.append_lifecycle(
                 anchor,
@@ -620,10 +619,6 @@ impl BrokerObserver {
         }
         if resume {
             task.request_resume_entry(instruction, now_ms)?;
-            task.entry
-                .as_mut()
-                .context("review entry is missing")?
-                .review_exchange = review_exchange;
         }
         Ok(())
     }
@@ -1003,7 +998,7 @@ impl BrokerObserver {
             .review_digest
             .clone()
             .context("submitted plan digest is missing")?;
-        // Preserve the accepted execution identity and its explicit pause policy when approving a revision.
+        // Preserve the execution identity when a manual approval resumes implementation.
         if feedback.is_none()
             && let Some(current) = session.active_task.as_ref()
             && matches!(&current.workflow, crate::task::WorkflowSnapshot::Implement { execution }
