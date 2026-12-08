@@ -226,7 +226,7 @@ pub(super) fn project(
     document: &PlanDocument,
     width: &WidthProfile,
     annotations: ReviewAnnotationView<'_>,
-    syntax: &HashMap<(String, String), super::review_source::ReviewSyntax>,
+    syntax: &super::review_source::ReviewSyntaxCache,
     trace: Option<&ReviewTrace>,
     files: Option<&super::review_files::ReviewFiles>,
     selection: ReviewSelection<'_>,
@@ -244,7 +244,15 @@ pub(super) fn project(
         contextual,
         skipped,
         mut walkthrough,
-    } = rows(document, Some(width), syntax, true, trace, files, selection)?;
+    } = rows(
+        document,
+        Some(width),
+        &syntax.declaration,
+        true,
+        trace,
+        files,
+        selection,
+    )?;
     let check_rows = if body.is_none() {
         review_checks(document.design.as_ref(), width)?
     } else {
@@ -255,7 +263,8 @@ pub(super) fn project(
         .design
         .as_ref()
         .context("declaration review has no design")?;
-    let mut narrative = super::review_projection::narrative_rows(&source, width)?;
+    let mut narrative =
+        super::review_projection::narrative_rows(&source, width, &syntax.narrative)?;
     let narrative_spans = if body.is_none() {
         super::review_symbols::spans(design)
     } else {

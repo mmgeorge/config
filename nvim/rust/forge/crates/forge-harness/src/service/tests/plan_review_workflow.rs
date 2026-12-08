@@ -3359,6 +3359,95 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     fixture.finish().await
 }
 
+/// Keep fenced language captures on the same saved source row after reflow.
+#[tokio::test]
+async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
+    use crate::plan::review_document::ReadOnlyPlanReview;
+    use forge_buffer::identity::{DocumentId, ViewId};
+    use forge_buffer::patch::{BufferPatch, BufferSnapshot, apply_snapshot_reference};
+    use forge_buffer::width::WidthProfile;
+
+    let fixture = ReviewFixture::open(true).await?;
+    let files =
+        crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?;
+    let mut plan = crate::plan::test_fixture("review", "Review the example.");
+    let mut design = crate::plan::DeclarationDesign::scratch(
+        [(
+            "src/example.rs".into(),
+            "/// Identifies the declaration referenced in the example.\npub struct Example;\n"
+                .into(),
+        )]
+        .into(),
+    )?;
+    design.document.overview_markdown = Some(
+        concat!(
+            "| Name | Details |\n",
+            "| --- | --- |\n",
+            "| Example | This description occupies more table rows at the narrower review width. |\n\n",
+            "> ```rust\n> fn fenced() {}\n> ```\n",
+        )
+        .into(),
+    );
+    plan.design = Some(design);
+    files.write_working_document(&fixture.session_id, "review", &plan)?;
+    let (_, _, digest) = files.submit_document_revision(&fixture.session_id, "review", 1, 1)?;
+    let mut source =
+        files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
+    crate::service::analyze_plan_source(&mut source, &fixture.service.syntax, || Ok(()), None)
+        .await?;
+
+    let document = DocumentId("fence-review".into());
+    let view = ViewId("plan".into());
+    let review = ReadOnlyPlanReview::new(
+        document.clone(),
+        view.clone(),
+        source,
+        WidthProfile::default(),
+        None,
+    )?;
+    let snapshot = review.snapshot();
+    let require_highlight = |snapshot: &BufferSnapshot| {
+        let block = snapshot
+            .block
+            .iter()
+            .find(|block| {
+                block
+                    .text
+                    .row(0)
+                    .is_some_and(|row| row.ends_with("fn fenced() {}"))
+            })
+            .context("missing fenced source row")?;
+        let column = block.text.row(0).unwrap().find("fn").unwrap();
+        assert!(column > 0, "the quote prefix must shift the capture");
+        assert!(block.metadata.decoration.iter().any(|span| {
+            span.capture == "@keyword.function.rust"
+                && span.range.start.column == column
+                && span.range.end.column == column + 2
+        }));
+        assert!(
+            !block.metadata.target.is_empty(),
+            "the source row lost its anchor"
+        );
+        Ok::<_, anyhow::Error>((block.id.clone(), block.metadata.target.clone()))
+    };
+    let anchor = require_highlight(&snapshot)?;
+    let store = &fixture.controller.plan_review;
+    store.insert(review, store.admit(document.clone())?)?;
+    let reflowed = store.view(
+        &document,
+        view,
+        Some(WidthProfile {
+            columns: 36,
+            ..WidthProfile::default()
+        }),
+    )?;
+    let patch: BufferPatch = serde_json::from_value(reflowed["patch"].clone())?;
+    assert_ne!(patch.next_rows, patch.base_rows);
+    let reflowed = apply_snapshot_reference(&snapshot, &patch)?;
+    assert_eq!(require_highlight(&reflowed)?, anchor);
+    fixture.finish().await
+}
+
 /// Toggle complete behavior bodies and preserve signature diffs and navigation.
 #[tokio::test]
 async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<()> {

@@ -229,7 +229,7 @@ impl PlanReviewStore {
             // A visibility toggle can dismiss an unchanged contextual destination during analysis.
             return Ok(serde_json::json!({}));
         }
-        document.source.declaration_syntax.extend(handles);
+        document.source.syntax.declaration.extend(handles);
         let result = document.materialize_file(file)?;
         if let Some(trace) = &document.source.trace {
             trace.record("plan.review.file_body", started.elapsed(), 1);
@@ -1009,7 +1009,7 @@ impl EditablePlanReview<'_> {
         ) {
             let previous_parsed = previous.parsed()?;
             let current_parsed = current.parsed()?;
-            for ((path, side), handle) in &document.source.declaration_syntax {
+            for ((path, side), handle) in &document.source.syntax.declaration {
                 let (before, after) = if side == "baseline" {
                     (
                         previous.baseline.get(path).map(|file| &file.text),
@@ -1034,7 +1034,8 @@ impl EditablePlanReview<'_> {
                 };
                 if before.is_some() && before == after && before_calls == after_calls {
                     source
-                        .declaration_syntax
+                        .syntax
+                        .declaration
                         .insert((path.clone(), side.clone()), handle.clone());
                 }
             }
@@ -1715,7 +1716,7 @@ impl ReadOnlyPlanReview {
                     revision: &self.annotation_revision,
                     focused: None,
                 },
-                &self.source.declaration_syntax,
+                &self.source.syntax,
                 self.source.trace.as_ref(),
                 self.source.files.as_ref(),
                 super::design_review::ReviewSelection {
@@ -2834,7 +2835,7 @@ impl ReadOnlyPlanReview {
                 revision: &self.annotation_revision,
                 focused: None,
             },
-            &self.source.declaration_syntax,
+            &self.source.syntax,
             self.source.trace.as_ref(),
             self.source.files.as_ref(),
             super::design_review::ReviewSelection {

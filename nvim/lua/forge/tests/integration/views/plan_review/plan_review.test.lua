@@ -1354,6 +1354,15 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   vim.api.nvim_win_set_cursor(review.win, { 1, 0 })
   vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgePlanDiagrams" .. review.buf })
   wait_until(function() return placed end, "the cached diagram did not render inline")
+  local body = assert(buffer.find_row(review.buf, "flowchart TD"))
+  vim.api.nvim_win_set_cursor(review.win, { body, 0 })
+  vim.cmd.redraw({ bang = true })
+  local screen_row = vim.fn.screenpos(review.win, body, 1).row
+  local cells = {}
+  for column = 1, vim.api.nvim_win_get_width(review.win) do
+    cells[column] = vim.fn.screenstring(screen_row, column)
+  end
+  MiniTest.expect.equality(table.concat(cells):find("flowchart TD", 1, true), nil)
   on("flowchart TD", "b")
   MiniTest.expect.equality(#opened, 5)
   assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))

@@ -20,6 +20,7 @@ pub mod transcript;
 
 pub use failure::TranscriptProjectionFailure;
 pub use syntax::markdown_code_decorate;
+pub(crate) use syntax::{MarkdownCodeSource, markdown_code_apply};
 
 pub(crate) mod sections;
 

@@ -1,6 +1,7 @@
 use super::review_annotation::ReviewAnnotation;
 use super::review_source::PlanReviewSource;
 use super::{PlanNavigationAnchor, PlanReviewTarget};
+use crate::buffer::{MarkdownCodeSource, markdown_code_apply};
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange,
@@ -10,6 +11,7 @@ use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionId, RegionRevi
 use forge_buffer::markdown::MarkdownRenderer;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
+use forge_diff::syntax::SyntaxHandle;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -212,7 +214,7 @@ pub(crate) fn project(
                 revision,
                 focused,
             },
-            &source.declaration_syntax,
+            &source.syntax,
             source.trace.as_ref(),
             source.files.as_ref(),
             super::design_review::ReviewSelection {
@@ -346,7 +348,7 @@ pub(crate) fn project(
                 .is_some_and(|anchor| anchor.json_path == "/overview"),
             ..Default::default()
         };
-        if let Some(syntax) = &source.syntax {
+        if let Some(syntax) = &source.syntax.legacy {
             metadata.decoration.clear();
             forge_diff::projection::append_source_syntax_row(&mut metadata, syntax, row, 0, text)?;
         }
@@ -558,7 +560,7 @@ pub(crate) fn project(
             block.metadata.editable_region.clear();
         }
     }
-    let mut narrative = narrative_rows(&block, width)?;
+    let mut narrative = narrative_rows(&block, width, &source.syntax.narrative)?;
     let mut heights = HashMap::new();
     for row in &mut block {
         if let Some(rendered) = narrative.remove(&row.id) {
@@ -654,6 +656,7 @@ impl NarrativeRow {
 pub(super) fn narrative_rows(
     source: &[BufferBlock],
     width: &WidthProfile,
+    syntax: &HashMap<MarkdownCodeSource, Option<SyntaxHandle>>,
 ) -> Result<HashMap<BlockId, NarrativeRow>> {
     let mut result = HashMap::new();
     for run in source
@@ -670,14 +673,27 @@ pub(super) fn narrative_rows(
             text.push_str(row.text.row(0).context("plan narrative row is missing")?);
         }
         // The diagram view reads the authored Mermaid fences from these rows.
-        let rendered = if run[0].id.0.starts_with("plan:metadata:flows:") {
+        let mut rendered = if run[0].id.0.starts_with("plan:metadata:flows:") {
             MarkdownRenderer::source(run[0].id.clone(), &text, width)?
         } else {
             MarkdownRenderer::render_transcript(run[0].id.clone(), &text, width)?
         };
+        for code in &rendered.code {
+            if let Some(source) = MarkdownCodeSource::capture(code)
+                && let Some(Some(syntax)) = syntax.get(&source)
+            {
+                markdown_code_apply(&mut rendered.block.metadata, code, syntax)?;
+            }
+        }
         let display = rendered.block.text.wire_rows();
         let mut row_decoration = vec![Vec::new(); display.len()];
-        for item in &rendered.block.metadata.decoration {
+        for item in rendered
+            .block
+            .metadata
+            .decoration
+            .iter()
+            .chain(&rendered.block.metadata.visible_decoration)
+        {
             let first = item.range.start.row;
             let last = (item.range.end.row + 1).min(display.len());
             for position in first..last {

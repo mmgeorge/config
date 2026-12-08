@@ -8,7 +8,9 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 Submission validates the plan and saves its Markdown and navigation index. PlanReview loads these artifacts for the selected revision, verifies their identity, and projects the review into one compact block snapshot. The submitted overview appears in the author's order, followed by the generated Flows, declaration changes, Tests, and Checks sections where applicable. Manual checks appear where the author placed them in the overview.
 
-The host renders narrative regions with the shared Markdown renderer and maps their visible spans to the authored row identities used by review anchors. Declaration rows retain their diff coordinates. Flows retain their authored Mermaid fences because the diagram view reads those rows to find and place diagrams.
+The host renders narrative regions with the shared Markdown renderer and maps their visible spans to the authored row identities used by review anchors. When a review opens or refreshes, the host analyzes supported code fences and retains the results in memory by language and literal code. Reflow applies those captures at the new display positions before splitting the text into review blocks. Fences whose language is unsupported or whose analysis fails keep their Markdown code style. Declaration rows retain their diff coordinates.
+
+Flows retain their authored Mermaid fences because the diagram view reads those rows to find and place diagrams. Once the editor places a diagram, it conceals its source, including on the cursor line. The source toggle removes the diagram's concealment.
 
 The editor projects the Checks table from typed invocations at the attached view's width. It replaces the saved check blocks without changing their identities or the canonical text and line index used to verify a revision.
 

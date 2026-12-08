@@ -11,7 +11,7 @@ use forge_buffer::text::BufferText;
 use forge_diff::patch::UnifiedPatch;
 use forge_diff::presentation::patch_syntax::PatchHunkSource;
 use forge_diff::source::{Representation, SourceVersion};
-use forge_diff::syntax::{SyntaxEngine, SyntaxLanguage, SyntaxRequest};
+use forge_diff::syntax::{SyntaxEngine, SyntaxHandle, SyntaxLanguage, SyntaxRequest};
 use forge_diff::workers::WorkPriority;
 
 /// Captures one saved diff independently of the mutable presentation and its lock.
@@ -114,6 +114,44 @@ impl MarkdownSyntax {
     }
 }
 
+/// Identify a fenced code fragment independently of its rendered position.
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) struct MarkdownCodeSource {
+    language: SyntaxLanguage,
+    text: String,
+}
+
+impl MarkdownCodeSource {
+    /// Capture the literal code for a fence whose language supports syntax analysis.
+    pub(crate) fn capture(code: &MarkdownCode) -> Option<Self> {
+        let language = SyntaxLanguage::from_name(&code.language)?;
+        let text = code
+            .row
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(Self { language, text })
+    }
+
+    /// Analyze the fragment in its own language with the supplied deadline.
+    pub(crate) async fn analyze(
+        &self,
+        engine: &Arc<SyntaxEngine>,
+        deadline: Instant,
+    ) -> Result<SyntaxHandle> {
+        engine
+            .analyze(SyntaxRequest {
+                source: SourceVersion::new(self.text.as_bytes().to_vec(), Representation::Raw)?,
+                language: self.language,
+                priority: WorkPriority::Visible,
+                deadline: Some(deadline),
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("Markdown code syntax analysis failed: {error:?}"))
+    }
+}
+
 /// Append language captures at the byte positions of rendered Markdown code rows.
 pub async fn markdown_code_decorate(
     block: &mut BufferBlock,
@@ -122,39 +160,35 @@ pub async fn markdown_code_decorate(
     deadline: Instant,
 ) -> Result<()> {
     for code in code_blocks {
-        let Some(language) = SyntaxLanguage::from_name(&code.language) else {
+        let Some(source) = MarkdownCodeSource::capture(code) else {
             continue;
         };
-        let source = code
-            .row
-            .iter()
-            .map(|row| row.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let syntax = engine
-            .analyze(SyntaxRequest {
-                source: SourceVersion::new(source.into_bytes(), Representation::Raw)?,
-                language,
-                priority: WorkPriority::Visible,
-                deadline: Some(deadline),
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("Markdown code syntax analysis failed: {error:?}"))?;
-        for (index, row) in code.row.iter().enumerate() {
-            let first = block.metadata.visible_decoration.len();
-            forge_diff::projection::append_syntax_row(
-                &mut block.metadata,
-                &syntax,
-                index,
-                row.position.row,
-                &row.text,
-            )?;
-            for span in &mut block.metadata.visible_decoration[first..] {
-                span.range.start.column += row.position.column;
-                span.range.end.column += row.position.column;
-                // Preserve query precedence above the 110-priority Markdown code style.
-                span.priority = span.priority.saturating_add(20);
-            }
+        let syntax = source.analyze(engine, deadline).await?;
+        markdown_code_apply(&mut block.metadata, code, &syntax)?;
+    }
+    Ok(())
+}
+
+/// Place analyzed code captures at the byte positions of the current layout.
+pub(crate) fn markdown_code_apply(
+    metadata: &mut BlockMetadata,
+    code: &MarkdownCode,
+    syntax: &SyntaxHandle,
+) -> Result<()> {
+    for (index, row) in code.row.iter().enumerate() {
+        let first = metadata.visible_decoration.len();
+        forge_diff::projection::append_syntax_row(
+            metadata,
+            syntax,
+            index,
+            row.position.row,
+            &row.text,
+        )?;
+        for span in &mut metadata.visible_decoration[first..] {
+            span.range.start.column += row.position.column;
+            span.range.end.column += row.position.column;
+            // Preserve query precedence above the 110-priority Markdown code style.
+            span.priority = span.priority.saturating_add(20);
         }
     }
     Ok(())

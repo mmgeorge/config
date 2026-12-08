@@ -111,7 +111,7 @@ impl ReferenceContext {
                     revision: &HashMap::new(),
                     focused: None,
                 },
-                &source.declaration_syntax,
+                &source.syntax,
                 None,
                 None,
                 super::design_review::ReviewSelection {

@@ -739,7 +739,7 @@ function M.attach(options, callback)
   local function open_view(window)
     local columns = require("forge.window_presentation").capture(window)
     columns.number, columns.relativenumber, columns.statuscolumn = false, false, ""
-    local view = input.open(owner.replica, window, { columns = columns, virtualedit = "", conceal = { level = 3, cursor = "" },
+    local view = input.open(owner.replica, window, { columns = columns, virtualedit = "", conceal = { level = 3, cursor = "nvic" },
       wrapping = wrapping() })
     owner.views[window] = view
     if owner.ready and alive() then

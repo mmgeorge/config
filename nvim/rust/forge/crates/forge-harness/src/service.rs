@@ -397,7 +397,7 @@ impl HarnessService {
                     trace.record(
                         "plan.review.syntax",
                         syntax_started.elapsed(),
-                        source.declaration_syntax.len(),
+                        source.syntax.declaration.len(),
                     );
                 }
                 admission.check()?;
@@ -2795,6 +2795,7 @@ async fn analyze_plan_source(
     check: impl Fn() -> Result<()> + Send + Sync,
     trace: Option<&crate::plan::edit_trace::PlanEditTrace>,
 ) -> Result<()> {
+    source.analyze_narrative(syntax, &check).await?;
     if let Some(design) = &source.revision.document.design {
         let parsed = design.parsed()?;
         let paths = match &source.files {
@@ -2818,7 +2819,8 @@ async fn analyze_plan_source(
                 let Some(text) = text else { continue };
                 let stage = trace.map(|trace| trace.stage(&format!("syntax.{side}.{path}")));
                 if source
-                    .declaration_syntax
+                    .syntax
+                    .declaration
                     .contains_key(&(path.clone(), side.into()))
                 {
                     if let Some(stage) = stage {
@@ -2841,7 +2843,8 @@ async fn analyze_plan_source(
                     analyze_review_side(&path, &presentation, syntax, &check).await?
                 {
                     source
-                        .declaration_syntax
+                        .syntax
+                        .declaration
                         .insert((path.clone(), side.into()), handle);
                 } else {
                     if let Some(stage) = stage {
@@ -2855,7 +2858,7 @@ async fn analyze_plan_source(
             }
         }
     } else {
-        source.syntax = Some(
+        source.syntax.legacy = Some(
             syntax
                 .analyze(SyntaxRequest {
                     source: forge_diff::source::SourceVersion::new(

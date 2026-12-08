@@ -168,7 +168,8 @@ T["document"] = function()
   eq(gutter_count, 1, { fail_reason = "plan comment projection duplicated the snapshot gutter" })
   assert(not vim.wo.number and not vim.wo.relativenumber and vim.wo.signcolumn == "yes"
     and vim.wo.statuscolumn == "", "plan review did not hide editor line numbers")
-  assert(vim.wo.conceallevel == 3 and vim.wo.concealcursor == "", "plan review did not apply Markdown concealment")
+  eq({ vim.wo.conceallevel, vim.wo.concealcursor }, { 3, "nvic" },
+    { fail_reason = "PlanReview must conceal rendered source on the cursor line" })
   assert(vim.wo.breakindent and vim.wo.breakindentopt == "shift:0", "plan review lost source continuation indentation")
   local alternate = buffer_support.scratch()
   vim.api.nvim_win_set_buf(0, alternate)

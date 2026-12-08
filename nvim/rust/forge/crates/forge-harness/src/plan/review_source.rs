@@ -1,7 +1,16 @@
 use super::review_cache::PlanReviewRevision;
-use super::{PlanDocument, PlanFileStore, RenderedPlan, digest};
+use super::{PlanDocument, PlanFileStore, PlanSection, RenderedPlan, digest};
+use crate::buffer::MarkdownCodeSource;
 use anyhow::{Context, Result};
+use forge_buffer::identity::BlockId;
+use forge_buffer::markdown::MarkdownRenderer;
+use forge_buffer::width::WidthProfile;
+use forge_diff::syntax::{SyntaxEngine, SyntaxHandle};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 /// Native declarations and isolated Algorithm rows for one immutable file side.
@@ -10,6 +19,50 @@ pub(crate) struct ReviewSyntax {
     pub declaration: forge_diff::syntax::SyntaxHandle,
     /// Algorithm analysis with rows aligned to the displayed declaration source.
     pub algorithm: Option<forge_diff::syntax::SyntaxHandle>,
+}
+
+/// Retains syntax analysis for the lifetime of an open review revision.
+#[derive(Default)]
+pub(crate) struct ReviewSyntaxCache {
+    pub legacy: Option<SyntaxHandle>,
+    pub declaration: HashMap<(String, String), ReviewSyntax>,
+    /// A failed analysis keeps the plain code styling for each occurrence of the fragment.
+    pub narrative: HashMap<MarkdownCodeSource, Option<SyntaxHandle>>,
+}
+
+impl ReviewSyntaxCache {
+    /// Analyze the fenced code of one authored narrative region.
+    async fn analyze_fences(
+        &mut self,
+        text: &str,
+        engine: &Arc<SyntaxEngine>,
+        deadline: Instant,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if !text.contains("```") && !text.contains("~~~") {
+            return Ok(());
+        }
+        check()?;
+        let text = text.lines().collect::<Vec<_>>().join("\n");
+        let Ok(rendered) = MarkdownRenderer::render_transcript(
+            BlockId("plan:narrative".into()),
+            &text,
+            &WidthProfile::default(),
+        ) else {
+            return Ok(());
+        };
+        for code in &rendered.code {
+            if let Some(fragment) = MarkdownCodeSource::capture(code)
+                && let Entry::Vacant(entry) = self.narrative.entry(fragment)
+            {
+                check()?;
+                let analysis = entry.key().analyze(engine, deadline).await;
+                check()?;
+                entry.insert(analysis.ok());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum PlanReviewSource {
@@ -38,8 +91,7 @@ pub(crate) struct ReviewSourceData {
     pub path: std::path::PathBuf,
     pub workspace: std::path::PathBuf,
     pub(crate) revision: PlanReviewRevision,
-    pub syntax: Option<forge_diff::syntax::SyntaxHandle>,
-    pub declaration_syntax: std::collections::HashMap<(String, String), ReviewSyntax>,
+    pub syntax: ReviewSyntaxCache,
 }
 
 impl std::ops::Deref for ReviewSourceData {
@@ -50,7 +102,30 @@ impl std::ops::Deref for ReviewSourceData {
     }
 }
 
-impl ReviewSourceData {}
+impl ReviewSourceData {
+    /// Analyze the authored Markdown before publishing a review or refreshing its source.
+    pub(crate) async fn analyze_narrative(
+        &mut self,
+        engine: &Arc<SyntaxEngine>,
+        check: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if let Some(design) = &self.revision.document.design {
+            for section in design.document.sections() {
+                if !matches!(section.section, PlanSection::Flows | PlanSection::Tests) {
+                    self.syntax
+                        .analyze_fences(&section.text, engine, deadline, &check)
+                        .await?;
+                }
+            }
+        } else {
+            self.syntax
+                .analyze_fences(&self.revision.document.overview, engine, deadline, &check)
+                .await?;
+        }
+        Ok(())
+    }
+}
 
 /// Owns a working review source whose access mode cannot change during analysis.
 pub(crate) struct EditableReviewSource(ReviewSourceData);
@@ -207,8 +282,7 @@ impl PlanFileStore {
             path: path.with_extension("md"),
             workspace: self.workspace.clone(),
             revision: PlanReviewRevision::from_saved(document, saved, digest(&submitted))?,
-            syntax: None,
-            declaration_syntax: Default::default(),
+            syntax: Default::default(),
         }))
     }
 
@@ -270,8 +344,7 @@ impl PlanFileStore {
                 path: directory.join("working.md"),
                 workspace: self.workspace.clone(),
                 revision: PlanReviewRevision::from_saved(document, rendered, digest(&working))?,
-                syntax: None,
-                declaration_syntax: Default::default(),
+                syntax: Default::default(),
             },
         )))
     }

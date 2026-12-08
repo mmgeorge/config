@@ -1908,6 +1908,9 @@ default browser. The page fits the diagram to the window and has an
 Use `:ForgePlanDiagramSource` to switch between diagrams and source in the
 current review.
 
+Fenced code in the plan narrative uses syntax highlights for supported
+languages and retains them when the window width changes.
+
 Inline-code names in plan prose use declaration-kind colors when the proposed
 plan resolves them. Go to definition opens that proposed declaration, including
 private declarations hidden by the Public filter. Ambiguous names open a picker.
