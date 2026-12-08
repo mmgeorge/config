@@ -12,7 +12,12 @@ use crate::{
     },
 };
 
-use super::super::{delivery, question, session::observation};
+use super::super::{
+    admission::{read_id, row_id},
+    delivery, notice, question,
+    session::observation,
+    state_code::StateCode,
+};
 use super::ExchangeOwner;
 
 /// Freeze the owning exchange and its last event so a late result invalidates the prepared rollback.
@@ -35,14 +40,15 @@ impl SqliteStore {
             .query_row(
                 "WITH RECURSIVE ancestry(id) AS (
                  SELECT ?2 UNION
-                 SELECT delegation.parent_exchange_id FROM delegation JOIN ancestry
-                   ON delegation.child_exchange_id = ancestry.id
+                 SELECT child.assigning_exchange_id FROM exchange AS child JOIN ancestry
+                   ON child.id = ancestry.id
+                 WHERE child.assigning_exchange_id IS NOT NULL
              )
              SELECT exchange.id FROM ancestry JOIN exchange ON exchange.id = ancestry.id
              WHERE exchange.session_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM delegation WHERE child_exchange_id = exchange.id)",
-                params![session, selected],
-                |row| row.get(0),
+               AND exchange.assigning_exchange_id IS NULL",
+                params![session, row_id(selected)?],
+                |row| read_id(row, 0),
             )
             .optional()?
             .context("selected exchange has no checkpoint owner in this session")
@@ -58,8 +64,8 @@ impl SqliteStore {
             "WITH RECURSIVE tree(id, root) AS (
                  SELECT value, CAST(key AS INTEGER) FROM json_each(?1)
                  UNION
-                 SELECT delegation.child_exchange_id, tree.root
-                 FROM tree JOIN delegation ON delegation.parent_exchange_id = tree.id
+                 SELECT child.id, tree.root
+                 FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
              ), unique_scope AS (SELECT id, min(root) AS root FROM tree GROUP BY id)
              SELECT scope.id, scope.root, work.session_id, work.state,
                     opened.occurred_at_ms,
@@ -77,18 +83,19 @@ impl SqliteStore {
                   AND opened.session_id = work.session_id AND opened.kind = 'exchange_opened'
              ORDER BY scope.root, opened.event_id, scope.id",
         )?;
-        let mut rows = statement.query([serde_json::to_string(roots)?])?;
+        let root_rows = roots
+            .iter()
+            .map(|id| row_id(id))
+            .collect::<Result<Vec<_>>>()?;
+        let mut rows = statement.query([serde_json::to_string(&root_rows)?])?;
         let mut scope = Vec::new();
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
+            let id = read_id(row, 0)?;
             let root = usize::try_from(row.get::<_, i64>(1)?)?;
             let owner: Option<String> = row.get(2)?;
             let state = row
-                .get::<_, Option<String>>(3)?
-                .map(|state| {
-                    serde_json::from_value::<ExchangeState>(serde_json::Value::String(state))
-                })
-                .transpose()?;
+                .get::<_, Option<StateCode<ExchangeState>>>(3)?
+                .map(|code| code.0);
             let obligation = match (&owner, state, row.get::<_, bool>(6)?) {
                 (None, _, _) => Some(DescendantObligation::Missing),
                 (Some(owner), _, _) if roots[root] == id && owner != session_id => {
@@ -190,6 +197,12 @@ impl SqliteStore {
         if let Some(root) = rollback.roots.first()
             && let Some(first) = scope.iter().find(|entry| entry.id == *root)
         {
+            let opening: i64 = connection.query_row(
+                "SELECT opening_source_event_id FROM exchange WHERE id = ?1",
+                [row_id(&first.id)?],
+                |row| row.get(0),
+            )?;
+            notice::retire_standalone_tasks(connection, &session.id, opening, now)?;
             // The task timeline keeps the source event identity, including through historical cutoffs.
             connection.execute(
                 "INSERT INTO session_event (session_id,exchange_id,item_id,kind,occurred_at_ms,details)
@@ -232,8 +245,10 @@ fn snapshot(
     scope: &[RollbackExchange],
 ) -> Result<String> {
     let session: Option<String> = connection.query_row(
-        "SELECT json_array(id, workspace_path, name, purpose, provider, provider_thread_id, parent_id, fork_event_id,
-                fork_state, task, settings, deleted, created_at_ms, updated_at_ms,
+        "SELECT json_array(id, workspace_path, name, session_type, provider, provider_thread_id, parent_id,
+                (SELECT json_array(state, source_turn_id, provider_session_id, provider_checkpoint_id, error)
+                 FROM fork WHERE session_id = ?1),
+                task, settings, deleted, created_at_ms, updated_at_ms,
                 (SELECT max(event_id) FROM session_event WHERE session_id = ?1))
          FROM session WHERE id = ?1 AND deleted = 0",
         [session_id], |row| row.get(0),
@@ -311,7 +326,7 @@ mod tests {
         store.save_session(&session("session", "workspace"))?;
         let mut replacement = store.acquire_session_lease("session", "test-owner")?;
         let mut exchange = running_exchange("work");
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         exchange.finish(ExchangeOutcome::Complete, 15)?;
         store.save_event_exchange_close(&exchange)?;
         let roots = [exchange.id.clone()];

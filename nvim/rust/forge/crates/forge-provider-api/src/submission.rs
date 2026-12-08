@@ -2,10 +2,10 @@ use crate::ProviderError;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// Identify the journaled input handed to native transport.
+/// Identify the admitted input handed to native transport.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchTarget {
-    /// Input accountability remains with the identified durable journal entry.
+    /// Correlate the handoff with the owning logical input.
     Input(crate::SubmissionId),
 }
 
@@ -57,7 +57,7 @@ impl DispatchTracker {
         }
     }
 
-    /// Bind a journaled send exactly once after immutable configuration and callbacks are installed.
+    /// Bind a tracked send exactly once after installing its configuration and callbacks.
     pub fn track_input(
         &self,
         binding: crate::BindingId,
@@ -186,7 +186,7 @@ impl DispatchReporter {
         }
     }
 
-    /// Create a bound journal-input handoff channel for an adapter request.
+    /// Create a bound input handoff channel for an adapter request.
     pub fn channel(
         binding: crate::BindingId,
         scope: crate::InvocationScope,
@@ -216,7 +216,7 @@ impl DispatchReporter {
         });
     }
 
-    /// Validate the journal input and immutable request scope before adapter admission.
+    /// Validate the input attempt and immutable request scope before adapter admission.
     pub fn matches(
         &self,
         binding: &crate::BindingId,
@@ -294,9 +294,9 @@ enum DispatchProgress {
     Lost,
 }
 
-/// Commit host-owned delivery evidence around a native provider send.
+/// Report delivery evidence to the live owner of a native provider send.
 /// Each instance binds one immutable logical input and delivery attempt. A retry supplies
-/// a fresh instance; stale callbacks must validate that attempt atomically before journal writes.
+/// a fresh instance. Callbacks validate that attempt before changing its state.
 #[async_trait]
 pub trait InputReceipt: Send + Sync {
     /// Get the host-generated identity used for native input correlation.
@@ -305,7 +305,7 @@ pub trait InputReceipt: Send + Sync {
     /// Get this receipt's current immutable delivery attempt for native correlation.
     fn attempt_id(&self) -> Result<crate::DeliveryAttemptId, ProviderError>;
 
-    /// Commit opaque adapter recovery evidence before the provider receives input.
+    /// Record the adapter's send preparation before the provider receives input.
     async fn record_sending(
         self: Arc<Self>,
         token: Option<crate::RecoveryToken>,

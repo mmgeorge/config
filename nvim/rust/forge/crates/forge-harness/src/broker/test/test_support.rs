@@ -259,7 +259,7 @@ pub(in crate::broker) fn planning_question_broker(
     }
     let mut broker = HarnessBroker::initialize_with_clock(
         InitializeRequest {
-            background: None,
+            background: false,
             provider_launch_by_provider: Default::default(),
             config_dir: None,
             data_root: data_root.to_string_lossy().into_owned(),
@@ -306,11 +306,13 @@ pub(crate) async fn save_host_interrupted_exchange(
     let mut exchange = super::completed_interaction(id, &broker.session.id, Vec::new());
     exchange.phase = crate::exchange::ExchangePhase::Running;
     exchange.resume(50).unwrap();
-    let address = crate::turn::test_support::address(&exchange, "turn");
     {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
-        broker.store.save_event_exchange_opening(&exchange).unwrap();
+        broker
+            .store
+            .save_allocated_exchange_opening(&mut exchange, None, None)
+            .unwrap();
         let check_owner = format!("{id}:check");
         exchange.checkpoint_before = Some(
             broker
@@ -319,7 +321,8 @@ pub(crate) async fn save_host_interrupted_exchange(
                 .unwrap(),
         );
         exchange.check_owner = Some(check_owner);
-        crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 50).unwrap();
+        let address =
+            crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 50).unwrap();
         let start = exchange
             .observe_provider_evidence(
                 &address.scope.clone().into(),
@@ -387,14 +390,15 @@ pub(super) fn admit_child_fixture(
         &parent.id,
         100,
     )?;
-    parent.append_agent_task(&admission.task)?;
-    broker.store.admit_agent_task(
+    let task = broker.store.admit_manual_agent_task(
         &admission.agent,
         &admission.task,
         &parent,
         admission.continuation_authorization(),
     )?;
-    let admission = match admission.commit()? {
+    parent.id.clone_from(&task.parent_exchange_id);
+    parent.append_agent_task(&task)?;
+    let admission = match admission.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
     };
@@ -408,10 +412,23 @@ pub(super) fn child_address(
     owner: &crate::provider::ThreadOwner,
     task_id: &str,
 ) -> crate::provider::TurnAddress {
+    let reader = crate::storage::test::raw_connection(&broker.data_root)
+        .expect("open child fixture history");
+    let turn_id: i64 = reader
+        .query_row(
+            "SELECT COALESCE(
+            (SELECT id FROM turn WHERE exchange_id = ?1 ORDER BY id DESC LIMIT 1),
+            (SELECT seq + 1 FROM sqlite_sequence WHERE name = 'turn'),
+            1
+         )",
+            [task_id],
+            |row| row.get(0),
+        )
+        .expect("resolve child fixture turn");
     crate::provider::test_support::address(&crate::provider::InvocationScope {
         thread_id: broker.managed_execution_owner(owner).thread_id(),
         exchange_id: task_id.into(),
-        turn_id: forge_provider_api::TurnId::new(format!("fixture:{task_id}")).unwrap(),
+        turn_id: forge_provider_api::TurnId::new(turn_id.to_string()).unwrap(),
     })
 }
 
@@ -516,21 +533,20 @@ impl HarnessBroker {
             .provider_session_id
             .map(TryInto::try_into)
             .transpose()?;
-        let submission = self.submission_store.prepare(&request, provider)?;
-        let attempt_id = submission.record()?.attempt_id;
+        request.submission = Some(self.submission_store.prepare(&request, provider.clone())?);
         let now = self.clock.now_ms();
 
         agent.updated_at_ms = now;
         self.store
             .start_agent_inbox_task(&agent, task_id, &attached)?;
-        crate::storage::SqliteStore::persist_provider_turn_request(
-            &self.data_root,
-            scope.clone(),
-            submission,
-            attempt_id,
+        let allocated = self.store.admit_provider_scope(
+            &request,
+            provider.as_str(),
+            scope.exchange_id.clone(),
+            None,
             now,
-        )
-        .await?;
+        )?;
+        assert_eq!(allocated, *scope);
         let mut exchange = self
             .store
             .load_exchange(task_id)?

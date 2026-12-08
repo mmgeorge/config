@@ -319,8 +319,8 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
         let mut store = SqliteStore::open(&data_root)?;
         let mut retained = store.acquire_session_lease(&session, "shutdown-open-fixture")?;
         retained.provider_session_id = Some("retained-native-thread".into());
-        retained.provider_checkpoint_id = Some("retained-native-checkpoint".into());
         store.save_owned_session(&retained, "shutdown-open-fixture")?;
+        retain_resume_checkpoint(&data_root, &session, "retained-native-checkpoint")?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
     let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
@@ -383,11 +383,14 @@ async fn provider_startup_retains_saved_history_case(
         let broker = HarnessBroker::initialize(serde_json::from_value(parameters.clone())?)?;
         let session_id = broker.snapshot()?.session.id;
         drop(broker);
-        let mut store = SqliteStore::open(&fixture.path().join("data"))?;
+        let data_root = fixture.path().join("data");
+        let mut store = SqliteStore::open(&data_root)?;
         let mut session = store.acquire_session_lease(&session_id, "resume-fixture")?;
         session.provider_session_id = Some("missing-provider-thread".into());
-        session.provider_checkpoint_id = checkpoint.map(str::to_owned);
         store.save_owned_session(&session, "resume-fixture")?;
+        if let Some(checkpoint) = checkpoint {
+            retain_resume_checkpoint(&data_root, &session.id, checkpoint)?;
+        }
         store.rename_owned_session(
             &session.id,
             "resume-fixture",
@@ -395,7 +398,7 @@ async fn provider_startup_retains_saved_history_case(
             None,
             session.updated_at_ms + 1,
         )?;
-        if has_exchange {
+        let exchange_id = if has_exchange {
             let mut exchange: Exchange = serde_json::from_value(json!({
                 "id":"failed-exchange","session_id":session.id,"agent_id":session.primary_agent_id,
                 "ordinal":1,"prompt":"Keep this request","kind":"chat","state":"running",
@@ -404,13 +407,16 @@ async fn provider_startup_retains_saved_history_case(
                 "attributed_matches_checkpoint":false
             }))?;
             {
-                store.save_event_exchange_opening(&exchange)?;
+                store.save_allocated_exchange_opening(&mut exchange, None, None)?;
             }
             exchange.finish(ExchangeOutcome::Failed, 2)?;
             {
                 store.save_event_exchange_close(&exchange)?;
             }
-        }
+            Some(exchange.id)
+        } else {
+            None
+        };
         drop(store);
         let broker = HarnessBroker::initialize(serde_json::from_value(parameters)?)?;
         let controller = SessionController::new(broker).await?;
@@ -436,15 +442,33 @@ async fn provider_startup_retains_saved_history_case(
             expected
         );
         assert_eq!(persisted.name, "Renamed before the first exchange");
-        if has_exchange {
+        if let Some(exchange_id) = exchange_id {
             let original = reader
-                .load_exchange("failed-exchange")?
+                .load_exchange(&exchange_id)?
                 .context("missing saved exchange")?;
             assert_eq!(original.state(), ExchangeState::Failed);
             assert_eq!(original.prompt, "Keep this request");
         }
         controller.finish_exchange_owner().await?;
     }
+    Ok(())
+}
+
+/// Seed the retained native resume boundary independently of mutable session metadata.
+fn retain_resume_checkpoint(
+    data_root: &std::path::Path,
+    session_id: &str,
+    checkpoint: &str,
+) -> Result<()> {
+    crate::storage::test::raw_connection(data_root)?.execute(
+        "INSERT INTO session_event (session_id, kind, occurred_at_ms, details)
+         VALUES (?1, 'session_resume_checkpoint', ?2, ?3)",
+        rusqlite::params![
+            session_id,
+            crate::provider::retry::now_ms(),
+            json!({"checkpoint_id": checkpoint}).to_string(),
+        ],
+    )?;
     Ok(())
 }
 

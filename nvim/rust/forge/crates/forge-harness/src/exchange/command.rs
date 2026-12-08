@@ -553,7 +553,7 @@ impl CommandRequest {
             attachments,
             input_id,
         } = serde_json::from_value(params)?;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() {
             return Err(CommandDecodeError::EmptyInput);
         }
         let input = input_id.unwrap_or_else(|| {
@@ -887,9 +887,6 @@ pub(crate) enum CommandFailure {
     /// Stop superseded the operation, or the prior owner exited before committing its result.
     #[error("the command was interrupted; inspect retained state before retrying")]
     Interrupted,
-    /// Native delivery remains uncertain and cannot be replayed.
-    #[error("the provider may have received this message, so it was not sent again")]
-    DeliveryUncertain,
     /// Retained attachments could not be validated before committing an edit.
     #[error("a retained input attachment is unavailable")]
     AttachmentUnavailable,
@@ -961,7 +958,6 @@ impl CommandFailure {
             Self::Compaction(failure) => failure.code(),
             Self::Input(_) => "input_rejected",
             Self::Interrupted => "command_interrupted",
-            Self::DeliveryUncertain => "input_delivery_uncertain",
             Self::AttachmentUnavailable => "input_attachment_unavailable",
             Self::LegacyInputRejected => "legacy_input_rejected",
             Self::PrerequisiteFailed => "command_prerequisite_failed",

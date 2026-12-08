@@ -188,7 +188,7 @@ impl ClientGeneration {
     ) -> Result<CollectedClient, ProviderError> {
         if !failed.matches(self) {
             return Err(native_failure(
-                forge_provider_api::error::ProviderOperation::InputReconcile,
+                forge_provider_api::error::ProviderOperation::ThreadOpen,
                 forge_provider_api::error::ProviderFailureKind::Rejected,
             ));
         }

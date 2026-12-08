@@ -124,7 +124,7 @@ pub async fn send(
     acknowledgement(trace, reply)
 }
 
-/// Preserve the failing SDK boundary while keeping replay forbidden after an uncertain send.
+/// Preserve the failing SDK boundary after the send reaches the native writer.
 fn acknowledgement(
     trace: &DeliveryTrace,
     reply: github_copilot_sdk::Result<serde_json::Value>,
@@ -154,7 +154,7 @@ fn acknowledgement(
             _ => (ProviderFailureKind::Unknown, None),
         };
         trace.failure(DeliveryStage::Send, kind, code);
-        ProviderError::DeliveryUncertain
+        acknowledgement_failure(trace.operation, kind)
     })?;
     reply
         .get("messageId")
@@ -167,8 +167,20 @@ fn acknowledgement(
                 ProviderFailureKind::Protocol,
                 None,
             );
-            ProviderError::DeliveryUncertain
+            acknowledgement_failure(trace.operation, ProviderFailureKind::Protocol)
         })
+}
+
+fn acknowledgement_failure(
+    operation: ProviderOperation,
+    kind: ProviderFailureKind,
+) -> ProviderError {
+    ProviderError::Failure(
+        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(
+            forge_provider_api::ProviderPhase::Observation,
+            forge_provider_api::FailureDisposition::Uncertain,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -246,7 +258,17 @@ mod tests {
             if case == "success" {
                 assert_eq!(result.unwrap(), "private-native-id");
             } else {
-                assert!(matches!(result, Err(ProviderError::DeliveryUncertain)));
+                let kind = if case == "rpc" {
+                    ProviderFailureKind::Rejected
+                } else {
+                    ProviderFailureKind::Protocol
+                };
+                assert!(matches!(
+                    result,
+                    Err(ProviderError::Failure(failure))
+                        if failure.kind() == kind
+                            && failure.disposition() == forge_provider_api::FailureDisposition::Uncertain
+                ));
             }
         }
         drop(client);

@@ -715,7 +715,12 @@ impl CodexProvider {
                 Some(model.model_id.as_str()) == params.get("model").and_then(Value::as_str)
             })
             .cloned();
-        let token = recovery_token(&session, &request.submission_id, &request.attempt_id)?;
+        let token = delivery_token(
+            &session,
+            &request.submission_id,
+            &request.attempt_id,
+            ProviderOperation::TurnStart,
+        )?;
         if let Err(error) = request.receipt.clone().record_sending(Some(token)).await {
             return Err(record_receipt_failure(request.receipt.clone(), error).await);
         }
@@ -752,8 +757,7 @@ impl CodexProvider {
                         .await?;
                     return Err(ProviderError::PreparationFailed(Box::new(error)));
                 }
-                let primary = combine_primary(ProviderError::DeliveryUncertain, error);
-                return Err(record_receipt_failure(request.receipt.clone(), primary).await);
+                return Err(record_receipt_failure(request.receipt.clone(), error).await);
             }
         };
         request.dispatch.confirm();
@@ -776,26 +780,26 @@ impl CodexProvider {
                         .await?;
                     return Err(ProviderError::PreparationFailed(Box::new(error)));
                 }
-                return Err(record_receipt_failure(
-                    request.receipt.clone(),
-                    combine_primary(ProviderError::DeliveryUncertain, error),
+                return Err(record_receipt_failure(request.receipt.clone(), error).await);
+            }
+        };
+        let accepted_token = match delivery_token(
+            &session,
+            &request.submission_id,
+            &request.attempt_id,
+            ProviderOperation::TurnStart,
+        ) {
+            Ok(token) => token,
+            Err(error) => {
+                return Err(fence_unobserved_acceptance(
+                    &session,
+                    &request,
+                    Some(turn_id.as_str()),
+                    error,
                 )
                 .await);
             }
         };
-        let accepted_token =
-            match recovery_token(&session, &request.submission_id, &request.attempt_id) {
-                Ok(token) => token,
-                Err(error) => {
-                    return Err(fence_unobserved_acceptance(
-                        &session,
-                        &request,
-                        Some(turn_id.as_str()),
-                        error,
-                    )
-                    .await);
-                }
-            };
         if let Err(error) = request
             .receipt
             .clone()
@@ -1462,13 +1466,14 @@ impl CodexProvider {
             })
             .transpose()?;
         if let (Some(receipt), Some(submission_id)) = (&receipt, &submission_id) {
-            let token = recovery_token(
+            let token = delivery_token(
                 &session,
                 submission_id,
                 covered_input
                     .as_ref()
-                    .expect("journaled steering retained its checked attempt")
+                    .expect("tracked steering retained its checked attempt")
                     .attempt_id(),
+                ProviderOperation::TurnSteer,
             )?;
             if let Err(error) = receipt.clone().record_sending(Some(token)).await {
                 return Err(record_receipt_failure(receipt.clone(), error).await);
@@ -1497,7 +1502,7 @@ impl CodexProvider {
                 submission_id,
                 covered_input
                     .as_ref()
-                    .expect("journaled steering retained its checked attempt")
+                    .expect("tracked steering retained its checked attempt")
                     .attempt_id()
             ));
         }
@@ -1515,11 +1520,10 @@ impl CodexProvider {
                 }
                 return Err(ProviderError::PreparationFailed(Box::new(error)));
             }
-            let primary = combine_primary(ProviderError::DeliveryUncertain, error);
             let primary = if let Some(receipt) = receipt {
-                record_receipt_failure(receipt, primary).await
+                record_receipt_failure(receipt, error).await
             } else {
-                primary
+                error
             };
             return Err(fence_unobserved_acceptance(
                 &session,
@@ -1530,13 +1534,14 @@ impl CodexProvider {
             .await);
         }
         if let (Some(receipt), Some(submission_id)) = (receipt, submission_id) {
-            let accepted_token = match recovery_token(
+            let accepted_token = match delivery_token(
                 &session,
                 &submission_id,
                 covered_input
                     .as_ref()
-                    .expect("journaled steering retained its checked attempt")
+                    .expect("tracked steering retained its checked attempt")
                     .attempt_id(),
+                ProviderOperation::TurnSteer,
             ) {
                 Ok(token) => token,
                 Err(error) => {
@@ -1560,88 +1565,11 @@ impl CodexProvider {
                 .await);
             }
             let input = covered_input
-                .expect("journaled steering retained its checked receipt identity before dispatch");
+                .expect("tracked steering retained its checked receipt identity before dispatch");
             submissions.lock().await.push(input);
-            Ok(SteeringAcceptance::Journaled { submission_id })
+            Ok(SteeringAcceptance::Tracked { submission_id })
         } else {
             Ok(SteeringAcceptance::Context)
-        }
-    }
-
-    async fn reconcile_input(
-        &self,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let submission_id = &request.submission_id;
-        let Some(evidence) = parse_recovery_token(request.token.as_ref()) else {
-            return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-        };
-        if evidence.submission_id != submission_id.as_str()
-            || evidence.attempt_id != request.attempt_id.as_str()
-            || request
-                .provider_session_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() != evidence.thread_id)
-        {
-            return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-        }
-        let connection = match self.runtime.connect().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                return Err(connection_failure(ProviderOperation::InputReconcile, error));
-            }
-        };
-        let rpc = Arc::new(NativeRpc::new(connection));
-        self.discovery.lock().await.push(rpc.clone());
-        let operation_result: Result<forge_provider_api::SubmissionEvidence, ProviderError> =
-            async {
-                initialize_connection(&rpc, &self.command, ProviderOperation::InputReconcile)
-                    .await?;
-                let mut cursor = None::<String>;
-                let mut seen_cursors = std::collections::HashSet::new();
-                loop {
-                    let page = rpc.request("thread/items/list", json!({
-                    "threadId":evidence.thread_id,"cursor":cursor,"sortDirection":"asc","limit":100
-                }), ProviderOperation::InputReconcile).await?;
-                    let rows = page.get("data").and_then(Value::as_array).ok_or_else(|| {
-                        failure(
-                            ProviderOperation::InputReconcile,
-                            ProviderFailureKind::Protocol,
-                        )
-                    })?;
-                    let accepted = history_page_evidence(
-                        rows,
-                        &evidence.thread_id,
-                        submission_id,
-                        &request.attempt_id,
-                    )?;
-                    if matches!(
-                        accepted,
-                        forge_provider_api::SubmissionEvidence::Accepted { .. }
-                    ) {
-                        return Ok(accepted);
-                    }
-                    let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
-                        return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-                    };
-                    if !seen_cursors.insert(next.to_owned()) {
-                        return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-                    }
-                    cursor = Some(next.to_owned());
-                }
-            }
-            .await;
-        let cleanup = rpc.close().await;
-        if cleanup.is_ok() {
-            self.discovery
-                .lock()
-                .await
-                .retain(|owned| !Arc::ptr_eq(owned, &rpc));
-        }
-        match (operation_result, cleanup) {
-            (Ok(evidence), Ok(())) => Ok(evidence),
-            (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
-            (Err(primary), Err(secondary)) => Err(combine_primary(primary, secondary)),
         }
     }
 
@@ -2555,7 +2483,6 @@ impl CodexProvider {
                 ),
                 ProviderOperation::Inspect
                 | ProviderOperation::UsageRead
-                | ProviderOperation::InputReconcile
                 | ProviderOperation::ModelList
                 | ProviderOperation::SkillList
                 | ProviderOperation::McpList
@@ -3289,40 +3216,6 @@ impl Provider for CodexProvider {
                             .steer_input(&binding, request)
                             .await
                             .map_err(|error| operation_error(error, ProviderOperation::TurnSteer))
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
-    }
-
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let native = super::operations::NativeContext::new(
-            context.clone(),
-            ProviderOperation::InputReconcile,
-        );
-        let payload = request.clone();
-        let target = CleanupTarget::None;
-        let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .reconcile
-            .observe(
-                context,
-                ProviderOperation::InputReconcile,
-                payload,
-                async move {
-                    super::operations::scope(worker_native, async move {
-                        super::operations::check()?;
-                        provider.reconcile_input(request).await.map_err(|error| {
-                            operation_error(error, ProviderOperation::InputReconcile)
-                        })
                     })
                     .await
                 },
@@ -4681,7 +4574,6 @@ fn configuration_failure(
             match observation {
                 Observation::LifecycleUnavailable => ProviderFailureKind::Runtime,
                 Observation::Overflow | Observation::Disconnected => ProviderFailureKind::Transport,
-                Observation::DeliveryUncertain => ProviderFailureKind::Unknown,
                 Observation::Protocol => ProviderFailureKind::Protocol,
                 Observation::OwnershipConflict => ProviderFailureKind::ResourceConflict,
                 Observation::UnexpectedExecution => ProviderFailureKind::WrongInvocation,
@@ -4711,7 +4603,7 @@ fn configuration_failure(
         ProviderError::Contract(_) => (ProviderFailureKind::Protocol, fallback_phase),
         ProviderError::Unsupported(_) => (ProviderFailureKind::Policy, fallback_phase),
         ProviderError::NotConsumed => (ProviderFailureKind::Rejected, fallback_phase),
-        ProviderError::DeliveryUncertain => (ProviderFailureKind::Unknown, Phase::Dispatch),
+        ProviderError::MutationUnconfirmed => (ProviderFailureKind::Unknown, Phase::Dispatch),
         ProviderError::Cancelled | ProviderError::Interrupted => {
             (ProviderFailureKind::Cancelled, fallback_phase)
         }
@@ -4750,8 +4642,7 @@ async fn invalidate_background_observer(
                 | forge_provider_api::ObservationFailure::Disconnected => {
                     ProviderFailureKind::Transport
                 }
-                forge_provider_api::ObservationFailure::LifecycleUnavailable
-                | forge_provider_api::ObservationFailure::DeliveryUncertain => {
+                forge_provider_api::ObservationFailure::LifecycleUnavailable => {
                     ProviderFailureKind::Runtime
                 }
             },
@@ -6590,39 +6481,7 @@ async fn await_admission(
     }
 }
 
-/// Recognize positive matching native history evidence; absent, partial, or filtered pages stay unknown.
-fn history_page_evidence(
-    rows: &[Value],
-    thread: &str,
-    submission: &forge_provider_api::SubmissionId,
-    attempt: &forge_provider_api::DeliveryAttemptId,
-) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-    let client_id = native_input_id(submission, attempt);
-    for row in rows {
-        let item = row.get("item").unwrap_or(row);
-        if item.get("type").and_then(Value::as_str) == Some("userMessage")
-            && item.get("clientId").and_then(Value::as_str) == Some(client_id.as_str())
-        {
-            let receipt = recovery_token_parts(thread, submission.as_str(), attempt.as_str())?;
-            let provider_session_id = forge_provider_api::ProviderSessionId::try_from(
-                thread.to_owned(),
-            )
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::InputReconcile,
-                    ProviderFailureKind::Protocol,
-                )
-            })?;
-            return Ok(forge_provider_api::SubmissionEvidence::Accepted {
-                receipt: Some(receipt),
-                provider_session_id: Some(provider_session_id),
-            });
-        }
-    }
-    Ok(forge_provider_api::SubmissionEvidence::Unknown)
-}
-
-/// Encode an attempt-specific native message identity without changing the host journal identity.
+/// Encode the exact attempt identity for native message correlation.
 fn native_input_id(
     submission: &forge_provider_api::SubmissionId,
     attempt: &forge_provider_api::DeliveryAttemptId,
@@ -6644,62 +6503,23 @@ pub(super) fn submission_from_client_id(
         .flatten()
 }
 
-/// Create opaque sending evidence scoped to durable history, logical input, and delivery attempt.
-fn recovery_token(
+/// Name the native history and exact input attempt for the live callback.
+fn delivery_token(
     session: &CodexBinding,
     submission: &forge_provider_api::SubmissionId,
     attempt: &forge_provider_api::DeliveryAttemptId,
+    operation: ProviderOperation,
 ) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
     let thread = session.history_id();
-    recovery_token_parts(thread.as_str(), submission.as_str(), attempt.as_str())
-}
-
-/// Encode recovery identity without authorizing any history mutation or resend.
-fn recovery_token_parts(
-    thread: &str,
-    submission: &str,
-    attempt: &str,
-) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
-    forge_provider_api::RecoveryToken::new(
-        serde_json::to_vec(&["codex-input-v2", thread, submission, attempt]).map_err(|_| {
-            failure(
-                ProviderOperation::InputReconcile,
-                ProviderFailureKind::Protocol,
-            )
-        })?,
-    )
-    .map_err(|_| {
-        failure(
-            ProviderOperation::InputReconcile,
-            ProviderFailureKind::Protocol,
-        )
-    })
-}
-
-struct RecoveryEvidence {
-    thread_id: String,
-    submission_id: String,
-    attempt_id: String,
-}
-
-/// Parse only the current opaque evidence format; malformed evidence cannot prove nonacceptance.
-fn parse_recovery_token(
-    token: Option<&forge_provider_api::RecoveryToken>,
-) -> Option<RecoveryEvidence> {
-    let values: [String; 4] = serde_json::from_slice(token?.as_bytes()).ok()?;
-    let [version, thread_id, submission_id, attempt_id] = values;
-    if version != "codex-input-v2"
-        || thread_id.is_empty()
-        || submission_id.is_empty()
-        || attempt_id.is_empty()
-    {
-        return None;
-    }
-    Some(RecoveryEvidence {
-        thread_id,
-        submission_id,
-        attempt_id,
-    })
+    let bytes = serde_json::to_vec(&[
+        "codex-input-v2",
+        thread.as_str(),
+        submission.as_str(),
+        attempt.as_str(),
+    ])
+    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+    forge_provider_api::RecoveryToken::new(bytes)
+        .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
 }
 
 /// Preserve typed nested failure causes while assigning the operation requested by the caller.
@@ -6756,8 +6576,7 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
             | ProviderOperation::TerminalList
             | ProviderOperation::TerminalTerminate
             | ProviderOperation::TurnStart
-            | ProviderOperation::TurnSteer
-            | ProviderOperation::InputReconcile,
+            | ProviderOperation::TurnSteer,
             _,
         ) => (Phase::Observation, Disposition::Uncertain),
     };

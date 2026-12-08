@@ -10,6 +10,7 @@ pub(crate) struct ContinuationTask {
     pub(crate) id: String,
     pub(crate) agent_id: String,
     pub(crate) state: ExchangeState,
+    pub(crate) requires_authorization: bool,
 }
 
 /// Retain the managed exchange identity and its last native turn state.

@@ -384,7 +384,8 @@ impl ExchangeStop {
                 TransitionEvent::Acquired(task.await.unwrap_or(Acquisition::ObservationLost))
             }
             TransitionStage::Collecting { task, .. } => TransitionEvent::Collected(
-                task.await.unwrap_or(Err(ProviderError::DeliveryUncertain)),
+                task.await
+                    .unwrap_or(Err(ProviderError::MutationUnconfirmed)),
             ),
             TransitionStage::Draining { .. } => match foreground {
                 TurnStatus::Running(_) | TurnStatus::Local => std::future::pending().await,
@@ -1080,7 +1081,9 @@ impl RetainedTransition {
         }
         let collected = match &mut self.stage {
             TransitionStage::Collecting { task, .. } => {
-                let result = task.await.unwrap_or(Err(ProviderError::DeliveryUncertain));
+                let result = task
+                    .await
+                    .unwrap_or(Err(ProviderError::MutationUnconfirmed));
                 let TransitionStage::Collecting {
                     target, ownership, ..
                 } = std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -1115,9 +1118,9 @@ impl RetainedTransition {
         };
         match (retained_failure, collected) {
             (false, result) => result,
-            (true, Ok(())) => Err(ProviderError::DeliveryUncertain),
+            (true, Ok(())) => Err(ProviderError::MutationUnconfirmed),
             (true, Err(error)) => Err(ProviderError::Combined {
-                primary: Box::new(ProviderError::DeliveryUncertain),
+                primary: Box::new(ProviderError::MutationUnconfirmed),
                 secondary: vec![error],
             }),
         }
@@ -1460,7 +1463,7 @@ async fn collect_resources(
         *invocation
             .collection
             .lock()
-            .map_err(|_| ProviderError::DeliveryUncertain)? = Some(collection);
+            .map_err(|_| ProviderError::MutationUnconfirmed)? = Some(collection);
         Ok(())
     };
     let checks = async {
@@ -1618,7 +1621,10 @@ mod tests {
                 1,
             )
             .expect("an idle coordinator admits one child");
-        match admission.commit().expect("the child admission commits") {
+        match {
+            let task = admission.task.clone();
+            admission.commit(task).expect("the child admission commits")
+        } {
             AgentCommit::Admitted(work) => work,
             AgentCommit::Existing(_) => panic!("a new request reused an admission"),
         }
@@ -1701,7 +1707,10 @@ mod tests {
             .expect("an idle coordinator admits one child");
         // A launch fence that begins between reservation and commit queues the task instead.
         let quiescence = coordinator.begin_quiescence();
-        let queued = match admission.commit().expect("the child admission commits") {
+        let queued = match {
+            let task = admission.task.clone();
+            admission.commit(task).expect("the child admission commits")
+        } {
             AgentCommit::Admitted(work) => work,
             AgentCommit::Existing(_) => panic!("a new request reused an admission"),
         };

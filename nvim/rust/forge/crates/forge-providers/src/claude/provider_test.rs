@@ -2989,7 +2989,7 @@ async fn unacknowledged_steer_cannot_outlive_its_interrupt() {
                 .turn_steer(
                     unbounded_context(),
                     &binding,
-                    journaled_steering(scope, "more", "steer"),
+                    tracked_steering(scope, "more", "steer"),
                 )
                 .await
         }
@@ -3866,15 +3866,15 @@ fn scripted_peer(script: Vec<ScriptedReply>) -> Arc<PeerLauncher> {
     })
 }
 
-/// Steer under a journaled receipt, the delivery whose consumption Harness waits for.
-fn journaled_steering(
+/// Steer under a tracked receipt, the delivery whose consumption Harness waits for.
+fn tracked_steering(
     scope: forge_provider_api::InvocationScope,
     text: &str,
     id: &str,
 ) -> forge_provider_api::session::SteeringRequest {
     forge_provider_api::session::SteeringRequest {
         dispatch: None,
-        delivery: forge_provider_api::session::SteeringDelivery::Journaled {
+        delivery: forge_provider_api::session::SteeringDelivery::Tracked {
             receipt: receipt(id),
         },
         ..steering_request(scope, text)
@@ -3965,7 +3965,7 @@ async fn folded_steer_reports_consumption_at_its_start() {
         .turn_steer(
             operation_context(),
             &binding,
-            journaled_steering(scope, "more", "steer"),
+            tracked_steering(scope, "more", "steer"),
         )
         .await
         .unwrap();
@@ -4011,7 +4011,7 @@ async fn deferred_steer_reports_consumption_before_the_follow_up_turn() {
         .turn_steer(
             operation_context(),
             &binding,
-            journaled_steering(scope, "more", "steer"),
+            tracked_steering(scope, "more", "steer"),
         )
         .await
         .unwrap();
@@ -4027,10 +4027,10 @@ async fn deferred_steer_reports_consumption_before_the_follow_up_turn() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// Only a journaled steer the CLI starts reports consumption, and only once: the prompt, context
+/// Only a tracked steer the CLI starts reports consumption, and only once: the prompt, context
 /// input, a cancelled steer, and a steer that completes without starting report nothing.
 #[tokio::test]
-async fn only_started_journaled_steers_report_consumption() {
+async fn only_started_tracked_steers_report_consumption() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![
         |uuids| {
@@ -4081,9 +4081,9 @@ async fn only_started_journaled_steers_report_consumption() {
     until_message(&mut opened.events).await;
     for request in [
         steering_request(scope.clone(), "context"),
-        journaled_steering(scope.clone(), "cancelled", "cancelled"),
-        journaled_steering(scope.clone(), "skipped", "skipped"),
-        journaled_steering(scope, "twice", "twice"),
+        tracked_steering(scope.clone(), "cancelled", "cancelled"),
+        tracked_steering(scope.clone(), "skipped", "skipped"),
+        tracked_steering(scope, "twice", "twice"),
     ] {
         provider
             .turn_steer(operation_context(), &binding, request)
@@ -4131,7 +4131,7 @@ async fn stale_steer_start_reports_nothing_to_a_successor() {
         .turn_steer(
             operation_context(),
             &binding,
-            journaled_steering(scope.clone(), "late", "late"),
+            tracked_steering(scope.clone(), "late", "late"),
         )
         .await
         .unwrap();
@@ -4325,7 +4325,7 @@ async fn stop_a_follow_up_steer(directory: &std::path::Path) -> StoppedFollowUp 
         .turn_steer(
             operation_context(),
             &binding,
-            journaled_steering(scope.clone(), "mention anchor", "steer"),
+            tracked_steering(scope.clone(), "mention anchor", "steer"),
         )
         .await
         .unwrap();

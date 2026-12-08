@@ -49,17 +49,18 @@ pub(crate) struct ForegroundClose<'exchange> {
 
 impl ForegroundClose<'_> {
     fn pending(&self, connection: &rusqlite::Connection) -> Result<bool> {
+        use super::event_store::{
+            admission::{read_id, row_id},
+            state_code::StateCode,
+        };
         use crate::exchange::{ExchangeOutcome, ExchangeState};
-        let owner = params![self.exchange.id, self.exchange.session_id];
-        let (state, closed_at): (String, Option<i64>) = connection.query_row(
-            "SELECT state, (SELECT occurred_at_ms FROM session_event
-                    WHERE exchange_id=?1 AND session_id=?2 AND kind='exchange_closed'
-                    ORDER BY event_id DESC LIMIT 1)
-                 FROM exchange WHERE id=?1 AND session_id=?2",
-            owner,
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let state: ExchangeState = serde_json::from_value(state.into())?;
+        let exchange_id = row_id(&self.exchange.id)?;
+        let (StateCode(state), closed_at): (StateCode<ExchangeState>, Option<i64>) = connection
+            .query_row(
+                "SELECT state, closed_at_ms FROM exchange WHERE id = ?1 AND session_id = ?2",
+                params![exchange_id, self.exchange.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
         if ExchangeOutcome::try_from(state).is_ok() {
             ensure!(
                 state == self.exchange.state() && closed_at == self.exchange.completed_at_ms(),
@@ -71,17 +72,14 @@ impl ForegroundClose<'_> {
             state == ExchangeState::Finalizing,
             "task exchange is not ready to close"
         );
-        let retained_turn: Option<String> = connection.query_row(
-            "SELECT request.turn_id FROM session_event AS request
-             WHERE request.exchange_id=?1 AND request.session_id=?2 AND request.kind='turn_requested'
-               AND EXISTS (
-                   SELECT 1 FROM session_event AS timing WHERE timing.turn_id=request.turn_id
-                     AND timing.kind='turn_timing'
-                     AND json_extract(timing.details,'$.native_started_at_ms') IS NOT NULL
-               )
-             ORDER BY request.event_id DESC LIMIT 1",
-            owner, |row| row.get(0),
-        ).optional()?;
+        let retained_turn: Option<String> = connection
+            .query_row(
+                "SELECT id FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+                [exchange_id],
+                |row| read_id(row, 0),
+            )
+            .optional()?;
         let closing_turn = self
             .exchange
             .turn
@@ -188,18 +186,17 @@ impl SqliteStore {
                     SELECT 1 FROM session_event AS opening
                     JOIN exchange AS work ON work.id = opening.exchange_id AND work.session_id = opening.session_id
                     WHERE opening.session_id = ?1 AND json_extract(opening.details, '$.ordinal') = ?2
-                      AND opening.kind = 'exchange_opened' AND work.state = 'complete'
-                      AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                          WHERE retracted.exchange_id = work.id AND retracted.kind = 'exchange_retracted')
+                      AND opening.kind = 'exchange_opened' AND work.state = ?4
+                      AND work.retracted_at_ms IS NULL AND work.history_disposition = 0
                       AND ?3 = (
-                        SELECT count(*) FROM session_event AS requested
-                        WHERE requested.session_id = ?1 AND requested.exchange_id = work.id AND requested.kind = 'turn_requested'
-                          AND EXISTS (SELECT 1 FROM session_event AS timing WHERE timing.turn_id = requested.turn_id
-                                     AND timing.kind = 'turn_timing'
-                                     AND json_extract(timing.details, '$.native_started_at_ms') IS NOT NULL)
+                        SELECT count(*) FROM turn
+                        WHERE turn.exchange_id = work.id AND turn.started_at_ms IS NOT NULL
                       )
                 )",
-                params![session_id, i64::try_from(turn.exchange_ordinal)?, i64::try_from(turn.turn_ordinal)?],
+                params![
+                    session_id, i64::try_from(turn.exchange_ordinal)?, i64::try_from(turn.turn_ordinal)?,
+                    super::event_store::state_code::StateCode(crate::exchange::ExchangeState::Complete)
+                ],
                 |row| row.get(0),
             ).context("read indexed task continuation source boundary");
     }
@@ -468,14 +465,14 @@ impl SqliteStore {
                     event.session_id == session_id,
                     "plan lifecycle belongs to another session"
                 );
-                Self::event_plan_append_lifecycle(&transaction, event)?;
+                Self::event_plan_append_lifecycle(&transaction, &artifacts, event)?;
             }
             if let Some(submission) = &effects.plan_submission {
                 ensure!(
                     submission.lifecycle.session_id == session_id,
                     "plan submission belongs to another session"
                 );
-                Self::event_plan_append_submission(&transaction, submission)?;
+                Self::event_plan_append_submission(&transaction, &artifacts, submission)?;
             }
             for record in &effects.execution {
                 ensure!(
@@ -490,7 +487,7 @@ impl SqliteStore {
                     .iter()
                     .find(|record| record.id == amendment.execution_id)
                     .context("amendment has no execution in this task commit")?;
-                Self::event_plan_append_amendment(&transaction, record, amendment)?;
+                Self::event_plan_append_amendment(&transaction, &artifacts, record, amendment)?;
             }
             for checkpoint in &effects.checkpoint {
                 ensure!(

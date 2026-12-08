@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test]
-async fn idle_stop_returns_queued_drafts_and_keeps_unobserved_copies() -> Result<()> {
+async fn idle_stop_returns_queued_drafts_to_the_live_editor() -> Result<()> {
     stop_returns_queued_drafts(StopDrafts::Idle).await
 }
 
@@ -20,7 +20,7 @@ async fn active_stop_returns_queued_drafts_without_replaying_them() -> Result<()
 }
 
 #[tokio::test]
-async fn active_stop_returns_acknowledged_steer_without_an_echo() -> Result<()> {
+async fn active_stop_retires_acknowledged_steer_without_an_echo() -> Result<()> {
     stop_returns_queued_drafts(StopDrafts::UnreadSteer).await
 }
 
@@ -30,7 +30,7 @@ async fn active_stop_keeps_a_steer_that_echoes_during_interrupt() -> Result<()> 
 }
 
 #[tokio::test]
-async fn active_stop_returns_a_dispatched_steer_without_an_acknowledgment() -> Result<()> {
+async fn active_stop_retires_a_dispatched_steer_without_an_acknowledgment() -> Result<()> {
     stop_returns_queued_drafts(StopDrafts::UnacknowledgedSteer).await
 }
 
@@ -269,6 +269,7 @@ enum StopDrafts {
 async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
     use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider, wait_gate};
 
+    const BOUND: Duration = Duration::from_secs(3);
     let active = scenario != StopDrafts::Idle;
     let steer = matches!(
         scenario,
@@ -350,14 +351,14 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
             let steering = steering.clone();
             let steering_gate = steering_gate.clone();
             async move {
-                let _ = steering.send(());
+                let receipt = request.delivery.receipt().expect("steering receipt");
+                let _ = steering.send(receipt.id().clone());
                 if scenario == StopDrafts::UnacknowledgedSteer {
                     wait_gate(&steering_gate).await?;
                     return Err(crate::provider::ProviderError::Observation(
                         forge_provider_api::ObservationFailure::Protocol,
                     ));
                 }
-                let receipt = request.delivery.receipt().expect("steering receipt");
                 coverage
                     .lock()
                     .unwrap()
@@ -399,13 +400,16 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
             &sink,
         )
         .await?;
-        let exchange = starts
-            .recv()
-            .await
+        let exchange = tokio::time::timeout(BOUND, starts.recv())
+            .await?
             .context("provider did not start the opening prompt")?;
-        while !controller.parent_input.is_active() {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(BOUND, async {
+            while !controller.parent_input.is_active() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the opening did not expose its steering lane")?;
         if steer {
             submit_input(
                 &service,
@@ -417,25 +421,20 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
                 &sink,
             )
             .await?;
-            sends
-                .recv()
-                .await
+            let receipt = tokio::time::timeout(BOUND, sends.recv())
+                .await?
                 .context("provider did not receive the steer")?;
             if scenario != StopDrafts::UnacknowledgedSteer {
-                let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-                loop {
-                    if history
-                        .load_exchange(exchange.as_str())?
-                        .is_some_and(|exchange| {
-                            exchange
-                                .awaiting_inputs()
-                                .any(|input| input.id == "unread-steer")
-                        })
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                let submission = controller.submission_store.submission(receipt.as_str())?;
+                let mut acceptance = submission.acceptance();
+                tokio::time::timeout(BOUND, acceptance.wait_for(|accepted| *accepted))
+                    .await
+                    .context("the native steer was never acknowledged")??;
+                let record = submission.record()?;
+                let (scope, _) = record
+                    .steering_target()
+                    .context("steer has no invocation")?;
+                assert_eq!(scope.exchange_id, exchange);
             }
         }
     }
@@ -464,30 +463,27 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
         &sink
     ));
     if active {
-        assert!(futures_util::poll!(stop.as_mut()).is_pending());
-        interrupts
-            .recv()
-            .await
-            .context("Stop did not interrupt the provider")?;
-        while controller.observer.activity.read().unwrap().phase
-            != crate::exchange::ActivityPhase::Idle
-        {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            futures_util::poll!(stop.as_mut()).is_pending(),
-            "Stop returned drafts before collection settled"
-        );
+        // The committed Stop is acknowledged while the native interrupt remains held.
+        tokio::time::timeout(BOUND, async {
+            tokio::try_join!(stop.as_mut(), async {
+                interrupts
+                    .recv()
+                    .await
+                    .context("Stop did not interrupt the provider")
+            })
+        })
+        .await
+        .context("Stop did not acknowledge while the interrupt was held")??;
         if scenario == StopDrafts::LateEcho {
-            echoes
-                .recv()
-                .await
+            tokio::time::timeout(BOUND, echoes.recv())
+                .await?
                 .context("provider did not publish its late echo")?;
         }
         release_steer.add_permits(1);
         release.add_permits(1);
+    } else {
+        stop.await?;
     }
-    stop.await?;
     let response = loop {
         let frame = frames.recv().await?.context("Stop transport closed")?;
         let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
@@ -495,13 +491,7 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
             break value;
         }
     };
-    let mut expected = vec!["First queued draft", "Second queued draft"];
-    if matches!(
-        scenario,
-        StopDrafts::UnreadSteer | StopDrafts::UnacknowledgedSteer
-    ) {
-        expected.insert(0, "Unread steer");
-    }
+    let expected = ["First queued draft", "Second queued draft"];
     assert_eq!(
         response["result"]["restored_drafts"],
         json!(
@@ -527,14 +517,6 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
             .iter()
             .all(|draft| !matches!(draft.id.as_str(), "first" | "second" | "unread-steer"))
     );
-    if scenario == StopDrafts::UnacknowledgedSteer {
-        assert!(
-            recovered
-                .messages
-                .iter()
-                .all(|draft| !draft.awaits_resend())
-        );
-    }
     if !active {
         assert!(!controller.coordinator.submissions.has_pending()?.1);
     }
@@ -545,19 +527,27 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
     assert_eq!(response["result"]["restored_draft_ids"], json!(identities));
     if scenario == StopDrafts::LateEcho {
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-        let exchanges = history.list_exchange(&session)?;
-        let input = exchanges
-            .last()
-            .and_then(|exchange| exchange.input_node("unread-steer"))
-            .context("echoed steer disappeared from the interrupted exchange")?;
-        assert!(
-            input.consumption.is_consumed(),
-            "late echo was not recorded in the interrupted exchange"
-        );
+        tokio::time::timeout(BOUND, async {
+            loop {
+                let exchanges = history.list_exchange(&session)?;
+                if exchanges
+                    .last()
+                    .and_then(|exchange| exchange.input_node("unread-steer"))
+                    .is_some_and(|input| input.consumption.is_consumed())
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("late echo was not recorded in the interrupted exchange")??;
     }
     // Disconnect without acknowledging the drafts, then end the owner that could update them.
     drop(frames);
-    controller.finish_exchange_owner().await?;
+    tokio::time::timeout(BOUND, controller.finish_exchange_owner())
+        .await
+        .context("the stopped owner did not shut down")??;
     let receipts = crate::provider::submission::SubmissionStore::open(
         &controller.data_root,
         controller.trace.clone(),
@@ -569,14 +559,7 @@ async fn stop_returns_queued_drafts(scenario: StopDrafts) -> Result<()> {
         &Default::default(),
     )?
     .snapshot()?;
-    let texts = reopened
-        .restored_stop_drafts("idle-stop")
-        .map(|draft| draft.text.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(texts, expected);
-    if scenario == StopDrafts::UnacknowledgedSteer {
-        assert!(reopened.messages.iter().all(|draft| !draft.awaits_resend()));
-    }
+    assert!(reopened.messages.is_empty());
     Ok(())
 }
 
@@ -637,24 +620,6 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             .iter()
             .any(|message| message.id == "pending follow-up")
     );
-    {
-        let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
-        let mut admitted = connection.prepare(
-            "SELECT id, state FROM prompt WHERE session_id = ?1
-             AND id IN ('first follow-up', 'pending steer', 'pending follow-up') ORDER BY recall_order",
-        )?;
-        let saved = admitted
-            .query_map([&fixture.session], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            saved,
-            ["first follow-up", "pending steer", "pending follow-up"]
-                .map(|id| (id.to_owned(), "queued".to_owned())),
-            "acknowledged drafts must survive a crash before the owner applies them"
-        );
-    }
     let synced = fixture
         .service
         .document(
@@ -888,7 +853,7 @@ async fn steering_interrupt_keeps_drafts_when_replacement_fails_before_start() -
 }
 
 #[tokio::test]
-async fn active_stop_returns_steers_claimed_by_a_replacement_that_has_not_started() -> Result<()> {
+async fn active_stop_retires_steers_when_the_replacement_crossed_handoff() -> Result<()> {
     steering_interrupt_during_collection(ReplacementStart::Stopped).await
 }
 
@@ -1040,8 +1005,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let (intake_sink, mut intake_frames) = forge_protocol::outbound::channel();
     let file = root.path().join("new-steer.txt");
     std::fs::write(&file, "attachment submitted during the interrupt")?;
-    let attachment =
-        crate::attachment::Attachment::import(&controller.data_root, &file)?.selection(0)?;
+    let attachment = file.clone();
     let attachment = serde_json::to_value(&attachment)?;
     let submit = |id, prompt: &'static str, intent| {
         controller.input_request(
@@ -1159,8 +1123,6 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         assert_eq!(
             response["result"]["restored_drafts"],
             json!([
-                {"text": "before interrupt", "attachments": []},
-                {"text": "during interrupt", "attachments": [attachment]},
                 {"text": "separate exchange", "attachments": []}
             ])
         );
@@ -1278,7 +1240,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     Ok(())
 }
 
-/// A deferred follow-up must admit check requests under its successor invocation's identity.
+/// A deferred follow-up opens its own exchange and owns its check requests.
 #[tokio::test]
 async fn deferred_followup_can_start_checks() -> Result<()> {
     let missing_check = || json!({"check":"missing","operation":"run","select":{"type":"all"}});
@@ -1387,7 +1349,7 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
             .recv()
             .await
             .context("successor check result missing")?;
-        assert_eq!(scope.exchange_id, initial.scope.exchange_id);
+        assert_ne!(scope.exchange_id, initial.scope.exchange_id);
         assert_ne!(scope.turn_id, initial.scope.turn_id);
         let result = result?;
         assert!(

@@ -94,8 +94,7 @@ local function render(state)
   for _, entry in ipairs(input.confirmed) do
     known[entry.id] = true
     local destination
-    if not (host_produced(entry) or input.removing[entry.id]
-      or entry.delivery == "accepted" or entry.resend_unsettled == true) then
+    if not (host_produced(entry) or input.removing[entry.id] or entry.delivery == "accepted") then
       if entry.delivery == "delivering" then
         if entry.route == "steering" then destination = steering
         elseif entry.intent == "queue" then destination = handoff

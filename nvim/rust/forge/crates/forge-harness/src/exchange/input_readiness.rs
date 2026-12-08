@@ -102,7 +102,10 @@ impl TurnOfferGates {
     pub(crate) fn admit(self, message: &InputMessage) -> bool {
         let held_for_checks = self.checks_running
             && !message.is_direct_prompt()
-            && !matches!(message.purpose, InputPurpose::CheckResult { .. });
+            && !matches!(
+                message.purpose,
+                InputPurpose::CheckResult { .. } | InputPurpose::ChildResults { .. }
+            );
         let held_for_answer = message.intent == InputIntent::Queue && self.has_elicitation;
         !(self.has_approval || held_for_checks || held_for_answer)
     }
@@ -138,7 +141,6 @@ pub(crate) fn select_pending_input(
     if matches!(policy, InputQueuePolicy::AllowSteering) {
         return match input.select_steering() {
             SteeringSelection::Ready(index) => ready_input(input.messages.swap_remove(index)),
-            SteeringSelection::Uncertain => Ok(PendingInput::Waiting),
             SteeringSelection::Empty if input.suspended => Ok(PendingInput::Waiting),
             SteeringSelection::Empty
                 if input.messages.iter().any(|message| {
@@ -153,20 +155,13 @@ pub(crate) fn select_pending_input(
             SteeringSelection::Empty => Ok(PendingInput::Empty),
         };
     }
-    if input
-        .messages
-        .iter()
-        .any(|message| message.delivery() == InputDelivery::Unknown)
-    {
-        return Ok(PendingInput::Waiting);
-    }
     let questions_block_work = questions_block_task_work(&input, questions)?;
     let suspended = input.suspended;
     let mut pending: Vec<_> = input
         .messages
         .into_iter()
         .filter(|message| {
-            !message.requires_explicit_stop_recovery()
+            !message.is_stop_return()
                 && !matches!(
                     message.delivery(),
                     InputDelivery::Delivering | InputDelivery::Accepted
@@ -315,13 +310,7 @@ pub(crate) fn task_successor_pending(
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
         return Ok(None);
     };
-    if gates.has_approval
-        || questions_block_task_work(input, questions)?
-        || input
-            .messages
-            .iter()
-            .any(|message| message.delivery() == InputDelivery::Unknown)
-    {
+    if gates.has_approval || questions_block_task_work(input, questions)? {
         return Ok(None);
     }
     if task

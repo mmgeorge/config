@@ -37,20 +37,7 @@ impl ProviderChangeIndex {
                 }
             }
         };
-        if section.is_split() {
-            section
-                .tools()
-                .filter(|(_, tool)| successful_file_change(tool))
-                .flat_map(|(_, tool)| tool.change.files())
-                .chain(
-                    section
-                        .host_file_changes()
-                        .flat_map(|effect| effect.changes.files()),
-                )
-                .for_each(record);
-        } else {
-            reported_changes(section.exchange).for_each(record);
-        }
+        reported_changes(section.exchange).for_each(record);
         forge_diff::patch::PatchStats {
             file_count: paths.len(),
             additions,

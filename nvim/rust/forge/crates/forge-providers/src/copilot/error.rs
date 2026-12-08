@@ -107,7 +107,7 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::NotConsumed
-        | ProviderError::DeliveryUncertain
+        | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)

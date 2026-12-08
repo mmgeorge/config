@@ -6,11 +6,58 @@ use crate::plan::implementation_report::{ImplementationReport, ImplementationRep
 use crate::storage::ImplementationReportHistory;
 use crate::storage::objects::ObjectStore;
 
-use super::super::{artifact, transcript, turn::TurnOwner};
+use super::super::{
+    artifact::record::{ArtifactId, artifact_get, artifact_put},
+    notice::{self, NoticeKind, NoticeOwner, NoticePosition, NoticeWrite},
+    turn::TurnOwner,
+};
 use super::ExchangeOwner;
 
 #[cfg(test)]
 mod tests;
+
+/// Write an implementation report's history notice at its committed source placement.
+pub(in crate::storage::event_store) fn record_notice(
+    connection: &Connection,
+    objects: &ObjectStore,
+    owner: NoticeOwner<'_>,
+    position: NoticePosition,
+    display_at_ms: i64,
+    reference: &ImplementationReportRef,
+    report: &ImplementationReport,
+) -> Result<i64> {
+    let NoticeOwner::Exchange { exchange_id, .. } = owner else {
+        anyhow::bail!("implementation report requires an exchange");
+    };
+    let retained = artifact_put(connection, objects, &serde_json::to_vec(report)?)?;
+    ensure!(
+        retained.content.object_key == reference.object_id,
+        "implementation report changed its captured bytes"
+    );
+    notice::retire_implementation_report(connection, exchange_id, display_at_ms)?;
+    notice::insert(
+        connection,
+        NoticeWrite {
+            owner,
+            position,
+            display_at_ms,
+            heading: &reference.summary(),
+            body: None,
+            kind: NoticeKind::ImplementationReport(retained.id),
+        },
+    )
+}
+
+/// Read the immutable content addressed by a visible implementation report notice.
+pub(in crate::storage::event_store) fn read_saved(
+    connection: &Connection,
+    objects: &ObjectStore,
+    id: ArtifactId,
+) -> Result<ImplementationReport> {
+    let retained = artifact_get(connection, id)?
+        .with_context(|| format!("implementation report has no artifact {id}"))?;
+    Ok(serde_json::from_slice(&retained.read(objects, None)?)?)
+}
 
 /// Commit one report at the source boundary of the invocation that authorized it.
 pub(in crate::storage) fn record(
@@ -72,29 +119,19 @@ pub(in crate::storage) fn record(
         crate::exchange::ExchangeOutcome::try_from(owner.state(connection)?).is_err(),
         "implementation report cannot move into a settled exchange"
     );
-    let retained =
-        artifact::artifact_put(connection, objects, &serde_json::to_vec(report.as_ref())?)?;
-    ensure!(
-        retained.id == reference.object_id,
-        "implementation report changed its captured bytes"
-    );
     let event_id: i64 = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, ?4, 'implementation_report_recorded', ?5, ?6) RETURNING event_id",
         params![session, history.exchange_id, history.turn_id, id, now, details], |row| row.get(0),
     )?;
-    artifact::reference_insert(
+    record_notice(
         connection,
-        artifact::ReferenceScope {
-            owner_kind: "event",
-            owner_id: &event_id.to_string(),
-            role: "implementation_report",
-        },
-        &artifact::ArtifactReference {
-            ordinal: 0,
-            artifact: retained,
-            details: None,
-        },
+        objects,
+        NoticeOwner::invocation(session, history.exchange_id, history.turn_id)?,
+        NoticePosition::at(event_id),
+        now,
+        reference,
+        report,
     )?;
     Ok(())
 }
@@ -122,43 +159,4 @@ pub(super) fn visible(
         ))
     })
     .transpose()
-}
-
-/// Read and verify a displayed report body under the requesting transcript's lineage.
-pub(in crate::storage::event_store) fn body(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session: &str,
-    event_id: i64,
-) -> Result<Option<ImplementationReport>> {
-    let Some(entry) = transcript::entry(connection, session, event_id)?
-        .filter(|entry| entry.introduction.kind == transcript::EventKind::ImplementationReport)
-    else {
-        return Ok(None);
-    };
-    let reference: ImplementationReportRef = serde_json::from_str(
-        entry
-            .introduction
-            .details
-            .as_deref()
-            .context("report has no captured reference")?,
-    )?;
-    let references = artifact::reference_list(
-        connection,
-        artifact::ReferenceScope {
-            owner_kind: "event",
-            owner_id: &event_id.to_string(),
-            role: "implementation_report",
-        },
-    )?;
-    let [retained] = references.as_slice() else {
-        anyhow::bail!("report has no immutable artifact");
-    };
-    ensure!(
-        retained.artifact.id == reference.object_id,
-        "report artifact differs from its captured reference"
-    );
-    Ok(Some(serde_json::from_slice(
-        &retained.artifact.read(objects, None)?,
-    )?))
 }

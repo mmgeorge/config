@@ -548,7 +548,6 @@ fn stop_disposition_covers_every_delivery_without_a_receipt() {
     for (delivery, disposition) in [
         (InputDelivery::Queued, StopDisposition::Held),
         (InputDelivery::Delivering, StopDisposition::KeptInExchange),
-        (InputDelivery::Unknown, StopDisposition::KeptInExchange),
         (InputDelivery::Accepted, StopDisposition::KeptInExchange),
         (InputDelivery::Failed, StopDisposition::AwaitsRetry),
     ] {

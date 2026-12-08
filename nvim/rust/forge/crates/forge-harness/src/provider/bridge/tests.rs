@@ -14,6 +14,40 @@ use std::{
     },
 };
 
+#[tokio::test]
+async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared()
+-> anyhow::Result<()> {
+    use forge_provider_api::input::ImageAttachmentDelivery;
+
+    let directory = tempfile::tempdir()?;
+    let name = "retry.png";
+    let path = directory.path().join(name);
+    let input = ProviderInput::from_user_text("Review this file").with_attachments(vec![
+        crate::attachment::InputAttachment::select(directory.path(), std::path::Path::new(name))?,
+    ]);
+    let failed = prepare_attachments(
+        input.clone(),
+        ImageAttachmentDelivery::Inline,
+        ProviderOperation::TurnStart,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(failed, ProviderError::PreparationFailed(_)));
+    assert!(failed.to_string().contains(path.to_string_lossy().as_ref()));
+
+    let bytes: &[u8] = b"\x89PNG\r\n\x1a\nnew file contents";
+    std::fs::write(&path, bytes)?;
+    let attachments = prepare_attachments(
+        input,
+        ImageAttachmentDelivery::Inline,
+        ProviderOperation::TurnStart,
+    )
+    .await?;
+    assert_eq!(attachments[0].path, path);
+    assert_eq!(attachments[0].image_bytes(), Some(bytes));
+    Ok(())
+}
+
 struct BridgeFixtureProvider {
     sinks: Mutex<HashMap<BindingId, ProviderEventSink>>,
     duplicate_sinks: Mutex<Vec<ProviderEventSink>>,
@@ -595,6 +629,7 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         provider_session_id: None,
         submission: None,
         acknowledged_child_reports: Vec::new(),
+        child_report_delivery_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
@@ -614,26 +649,34 @@ async fn bridge(
     ))
 }
 
-/// Admit exchanges under the same indexed history owner that the bridge uses before dispatch.
-fn seed_turn_start_history(
+/// Admit a fixture request through the indexed history boundary before native dispatch.
+fn admit_turn_start(
     root: &std::path::Path,
-    owner: &ThreadOwner,
-    exchanges: &[&str],
-) -> anyhow::Result<()> {
+    request: &ProviderRequest,
+    provider: &forge_provider_api::ProviderId,
+    label: &str,
+) -> anyhow::Result<forge_provider_api::InvocationScope> {
     use crate::session::SessionStore;
     use crate::storage::{SqliteStore, test};
 
     let mut store = SqliteStore::open(root)?;
+    let owner = request.owner()?;
     let session = owner.session_id().as_str();
-    store.save_session(&test::session(session, &root.to_string_lossy()))?;
-    for id in exchanges {
-        let mut exchange = test::running_exchange(id);
-        exchange.session_id = session.to_owned();
-        exchange.agent_id = owner.agent_id().as_str().to_owned();
-        exchange.ordinal = store.next_exchange_ordinal(session)?;
-        store.save_event_exchange_opening(&exchange)?;
+    if store.load_session(session)?.is_none() {
+        store.save_session(&test::session(session, &root.to_string_lossy()))?;
     }
-    Ok(())
+    let mut exchange = test::running_exchange(label);
+    exchange.session_id = session.to_owned();
+    exchange.agent_id = owner.agent_id().as_str().to_owned();
+    exchange.ordinal = store.next_exchange_ordinal(session)?;
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    store.admit_provider_scope(
+        request,
+        provider.as_str(),
+        exchange.id.into(),
+        None,
+        exchange.created_at_ms,
+    )
 }
 
 /// Preserve both the legacy completion-write failure and the duplicate binding conflict.
@@ -834,12 +877,16 @@ async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
     )?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
-    seed_turn_start_history(root.path(), &owner, &["native-rejection"])?;
     request.submission = Some(store.prepare(
         &request,
         forge_providers::registry::nonselectable_id().unwrap(),
     )?);
-    let scope = forge_provider_api::InvocationScope::new(owner.clone(), "native-rejection");
+    let scope = admit_turn_start(
+        root.path(),
+        &request,
+        &bridge.descriptor.kind,
+        "native-rejection",
+    )?;
     let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
     let cause = match error {
         ProviderError::PreparationFailed(cause) if unconsumed => *cause,
@@ -945,17 +992,6 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
         Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
     let owner = provider_request(root.path()).owner()?;
-    seed_turn_start_history(
-        root.path(),
-        &owner,
-        &[
-            "first",
-            "unchanged",
-            "rejected",
-            "retried",
-            "after-compaction",
-        ],
-    )?;
     let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
         let mut request = provider_request(root.path());
         request.approval_mode = approval;
@@ -963,7 +999,7 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
             &request,
             forge_providers::registry::nonselectable_id().unwrap(),
         )?);
-        let scope = forge_provider_api::InvocationScope::new(owner.clone(), exchange);
+        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor.kind, exchange)?;
         bridge.turn_start(request, scope).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -1011,12 +1047,10 @@ async fn antigravity_primary_prompts_always_carry_standing_context() -> anyhow::
         root.path(),
         Arc::new(crate::trace::TraceStore::open(root.path())?),
     )?;
-    let owner = provider_request(root.path()).owner()?;
-    seed_turn_start_history(root.path(), &owner, &["first", "unchanged"])?;
     for exchange in ["first", "unchanged"] {
         let mut request = provider_request(root.path());
         request.submission = Some(store.prepare(&request, bridge.descriptor.kind.clone())?);
-        let scope = forge_provider_api::InvocationScope::new(request.owner()?, exchange);
+        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor.kind, exchange)?;
         bridge.turn_start(request, scope).await?;
     }
     {

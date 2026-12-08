@@ -9,6 +9,68 @@ use crate::{
 };
 
 #[test]
+fn nested_assignment_restores_under_its_coordinating_fork() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = directory
+        .path()
+        .to_str()
+        .context("fixture workspace is UTF-8")?;
+    let mut store = SqliteStore::open(directory.path())?;
+    store.save_session(&session("source", workspace))?;
+    let root = store.event_session_fork(
+        "source",
+        &session("fork", workspace),
+        crate::session::ForkCreation::Fork,
+        None,
+        || Ok(()),
+        None,
+    )?;
+    let transaction = store.connection.transaction()?;
+    for (id, parent) in [("first", root.id.as_str()), ("nested", "first")] {
+        let mut child = session::SessionRow::from_session(&session(id, workspace), None);
+        child.parent = session::SessionParent::Subagent(parent.into());
+        session::create(&transaction, &child)?;
+        session::record::create_subagent(
+            &transaction,
+            id,
+            &session::record::SubagentSelection {
+                profile: "worker".into(),
+                model_id: "mock".into(),
+                service_tier: crate::provider::ServiceTier::Standard,
+            },
+        )?;
+    }
+    let parent = ExchangeOwner {
+        session_id: "first",
+        exchange_id: "1",
+    };
+    parent.open(&transaction, 1, ExchangeState::Running)?;
+    let Admission::Inserted { child_exchange_id } = (Assignment {
+        parent,
+        child_session_id: "nested",
+        operation_id: "nested-work",
+        source: AgentSource::Model,
+        instruction: "Inspect the changes",
+    })
+    .admit(&transaction, 2)?
+    else {
+        anyhow::bail!("fresh nested assignment was replayed");
+    };
+    transaction.commit()?;
+
+    let tasks = store.list_agent_task(&root.id)?;
+    let [task] = tasks.as_slice() else {
+        anyhow::bail!("expected one nested assignment");
+    };
+    assert_eq!(task.id, child_exchange_id);
+    assert_eq!(task.agent_id, "nested");
+    assert_eq!(task.session_id, root.id);
+    assert_eq!(task.parent_exchange_id, "1");
+    assert!(store.list_agent_task("source")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn managed_admission_replays_under_the_same_independent_session() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let workspace = directory
@@ -19,10 +81,12 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::User)?;
-    let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+    let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
     let task = assignment(&agent, &parent);
-    store.admit_agent_task(&agent, &task, &parent, None)?;
-    store.admit_agent_task(&agent, &task, &parent, None)?;
+    let task = store.admit_agent_task(&agent, &task, &parent, None)?;
+    parent.id.clone_from(&task.parent_exchange_id);
+    let retry = store.admit_agent_task(&agent, &task, &parent, None)?;
+    assert_eq!(retry.id, task.id);
     let mut conflict = task.clone();
     conflict.message.push('!');
     assert!(
@@ -115,10 +179,13 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
 }
 
 #[test]
-fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Result<()> {
-    use forge_buffer::{identity::TargetId, width::WidthProfile};
-
-    use crate::{agent::Delegation, buffer::projection::TranscriptAction};
+fn indexed_managed_assignment_restores_settled_agents_fold() -> Result<()> {
+    use crate::buffer::projection::TranscriptAction;
+    use forge_buffer::{
+        identity::{FoldId, TargetId},
+        width::WidthProfile,
+    };
+    use std::collections::HashSet;
 
     let directory = tempfile::tempdir()?;
     let workspace = directory
@@ -129,51 +196,17 @@ fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Res
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::User)?;
-    let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+    let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
     let task = assignment(&agent, &parent);
-    parent.append_agent_task(&task)?;
-    store.admit_manual_agent_task(&agent, &task, &parent, None)?;
+    let mut task = store.admit_manual_agent_task(&agent, &task, &parent, None)?;
     store.start_agent_inbox_task(&agent, &task.id, &[])?;
 
     let reopened = SqliteStore::open(directory.path())?;
-    let read_parent = |session_id| -> Result<_> {
-        let page = reopened
-            .indexed_transcript_page(session_id, None, 10, &WidthProfile::default())?
-            .context("indexed transcript is unavailable")?;
-        assert_eq!(page.entries.len(), 1);
-        page.entries
-            .into_iter()
-            .next()
-            .context("parent transcript is unavailable")
-    };
-    let reference = Delegation::reference_id(&parent.id, &agent.id, &task.operation_id);
-    let summary = format!("{}:agents", parent.id);
-    let running = read_parent(&root.id)?;
-    let spawn = running
-        .entry
-        .block
-        .iter()
-        .find(|block| block.id.0 == reference)
-        .context("indexed parent lost the committed spawn row")?;
-    assert!(
-        spawn
-            .text
-            .row(0)
-            .is_some_and(|row| row.starts_with("◇ Spawned worker"))
-    );
-    assert!(matches!(
-        running.action.get(&TargetId(reference.clone())),
-        Some(TranscriptAction::Agent { run_id }) if run_id == &agent.id
-    ));
-    assert!(
-        running
-            .entry
-            .block
-            .iter()
-            .all(|block| block.id.0 != summary)
-    );
+    let parent_id = task.parent_exchange_id.clone();
+    let width = WidthProfile::default();
+    let summary = format!("{parent_id}:agents");
     let initial = reopened
-        .indexed_transcript_summary(&root.id, &parent.id, &WidthProfile::default())?
+        .indexed_transcript_summary(&root.id, &parent_id, &width)?
         .context("missing manual admission summary")?;
     assert!(
         initial
@@ -182,15 +215,6 @@ fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Res
             .iter()
             .all(|block| block.id.0 != summary)
     );
-    let cutoff = |kind| -> Result<i64> {
-        Ok(store.connection.query_row(
-            "SELECT event_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND kind = ?3",
-            params![root.id, parent.id, kind],
-            |row| row.get(0),
-        )?)
-    };
-    let before_spawn = cutoff("exchange_opened")?;
-    let after_spawn = cutoff("delegation")?;
 
     let mut child = store
         .load_exchange(&task.id)?
@@ -198,117 +222,43 @@ fn indexed_managed_assignment_restores_spawn_and_settled_agents_summary() -> Res
     record_display_file_paths(&mut store, &child)?;
     child.finish(ExchangeOutcome::Failed, 4_001)?;
     agent.updated_at_ms = 4_001;
-    let task = AgentTask {
-        state: ExchangeState::Failed,
-        completed_at_ms: Some(4_001),
-        ..task
-    };
+    task.state = ExchangeState::Failed;
+    task.completed_at_ms = Some(4_001);
     store.complete_agent_task(&agent, &task, &child)?;
-    let removed = store.connection.execute(
-        "DELETE FROM content_chunk WHERE stream_id IN (
-             SELECT stream_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-               AND kind = 'tool_changes'
-         )",
-        params![agent.id, child.id],
-    )?;
-    assert!(removed >= 3);
-
-    let settled = read_parent(&root.id)?;
-    let blocks = &settled.entry.block;
-    let spawn_index = blocks
-        .iter()
-        .position(|block| block.id.0 == reference)
-        .context("settled transcript lost the spawn row")?;
-    assert_eq!(blocks[spawn_index].text.row(0), spawn.text.row(0));
-    let summary_index = blocks
-        .iter()
-        .position(|block| block.id.0 == summary)
-        .context("indexed parent lost the settled Agents summary")?;
-    assert!(spawn_index < summary_index);
-    assert_eq!(
-        blocks[summary_index].text.row(0),
-        Some("Agents · 0/1 completed · 4s │ 2/3 tools · 0ms"),
-    );
-    let collapsed = reopened
-        .indexed_transcript_summary(&root.id, &parent.id, &WidthProfile::default())?
-        .context("missing settled manual admission summary")?;
-    assert_eq!(
-        collapsed
-            .entry
-            .block
-            .iter()
-            .find(|block| block.id.0 == summary)
-            .and_then(|block| block.text.row(0)),
-        blocks[summary_index].text.row(0),
-    );
     assert!(!reopened.has_exchange_summary(&root.id, &child.id)?);
     assert!(reopened.has_exchange_summary(&agent.id, &child.id)?);
-    let root_transcript = reopened
-        .indexed_transcript_summaries(&root.id, &WidthProfile::default())?
-        .context("missing indexed root transcript")?;
-    assert_eq!(
-        root_transcript
-            .entries
-            .iter()
-            .map(|entry| entry.entry.id.as_str())
-            .collect::<Vec<_>>(),
-        [parent.id.as_str()],
-    );
-    let leaf = format!("{summary}:{reference}");
-    let failure = blocks
+
+    let collapsed = reopened
+        .indexed_transcript_summary(&root.id, &parent_id, &width)?
+        .context("missing settled manual admission summary")?;
+    assert!(collapsed.entry.block.iter().any(|block| {
+        block.id.0 == summary
+            && block
+                .text
+                .row(0)
+                .is_some_and(|heading| heading.contains("Agents · 0/1 completed"))
+    }));
+    let fold = HashSet::from([FoldId(summary.clone())]);
+    let settled = reopened
+        .indexed_transcript_expansion(&root.id, &parent_id, &width, &fold)?
+        .context("missing expanded manual admission")?;
+    let leaf = format!("{summary}:{}", child.id);
+    let failure = settled
+        .entry
+        .block
         .iter()
         .find(|block| block.id.0 == leaf)
         .context("indexed parent lost the failed child summary")?;
+    let label = failure.text.wire_rows().join(" ");
     assert!(
-        failure
-            .text
-            .row(0)
-            .is_some_and(|row| row.contains(" · Failed "))
-    );
-    assert!(
-        failure
-            .text
-            .row(0)
-            .is_some_and(|row| row.contains(" │ 4 files changed"))
+        label.contains("Failed") && label.contains("4 files changed"),
+        "{label}"
     );
     assert!(matches!(
         settled.action.get(&TargetId(leaf)),
-        Some(TranscriptAction::Agent { run_id }) if run_id == &agent.id
+        Some(TranscriptAction::AgentExchange { session_id, exchange_id })
+            if session_id == &agent.id && exchange_id == &child.id
     ));
-    let transaction = store.connection.transaction()?;
-    for (id, boundary) in [("before-spawn", before_spawn), ("after-spawn", after_spawn)] {
-        let fork = session::SessionRow::from_session(
-            &session(id, workspace),
-            Some(session::ForkLineage {
-                parent_id: root.id.clone(),
-                event_id: None,
-                state: None,
-            }),
-        );
-        session::create(&transaction, &fork)?;
-        transaction.execute(
-            "UPDATE session SET fork_event_id = ?2 WHERE id = ?1",
-            params![id, boundary],
-        )?;
-    }
-    transaction.commit()?;
-    let before = read_parent("before-spawn")?;
-    assert!(
-        before
-            .entry
-            .block
-            .iter()
-            .all(|block| block.id.0 != reference)
-    );
-    let after = read_parent("after-spawn")?;
-    assert!(
-        after
-            .entry
-            .block
-            .iter()
-            .any(|block| block.id.0 == reference)
-    );
-    assert!(after.entry.block.iter().all(|block| block.id.0 != summary));
     Ok(())
 }
 
@@ -338,14 +288,13 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
         "fixture/state/v{}/plan-workspaces/root/draft.md",
         crate::storage::state::VERSION
     );
-    let address = crate::turn::test_support::address(child, "file-path-turn");
+    let scope = admit_turn(store, &child.session_id, &child.id, 2)?;
     let transaction = store.connection.transaction()?;
     let turn = TurnOwner {
         session_id: &child.session_id,
         exchange_id: &child.id,
-        turn_id: address.scope.turn_id.as_str(),
+        turn_id: scope.turn_id.as_str(),
     };
-    turn.request(&transaction, 2)?;
     for (id, effect, outcome) in [
         (
             "first",
@@ -410,7 +359,7 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
     transaction.commit()?;
     let host = HostFileChange {
         reservation: None,
-        scope: address.scope,
+        scope,
         call_id: ToolCallId::new("host-edit")?,
         native_item_id: None,
         changes: ProviderChangeSet::from(vec![
@@ -435,10 +384,10 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
     store.save_session(&root)?;
     store.acquire_session_lease(&root.id, "previous")?;
     let agent = managed_agent(&root, AgentSource::Model)?;
-    let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
-    store.save_event_exchange_opening(&parent)?;
+    let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+    store.save_allocated_exchange_opening(&mut parent, None, None)?;
     let task = assignment(&agent, &parent);
-    store.admit_agent_task(&agent, &task, &parent, None)?;
+    let task = store.admit_agent_task(&agent, &task, &parent, None)?;
     store.acquire_session_lease(&agent.id, "previous")?;
     let (message, _) = store.append_agent_message(
         &root.id,
@@ -449,14 +398,12 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
         2,
     )?;
     store.start_agent_inbox_task(&agent, &task.id, std::slice::from_ref(&message.id))?;
+    let scope = admit_turn(&mut store, &agent.id, &task.id, 3)?;
     let turn = TurnOwner {
         session_id: &agent.id,
         exchange_id: &task.id,
-        turn_id: "undispatched",
+        turn_id: scope.turn_id.as_str(),
     };
-    let transaction = store.connection.transaction()?;
-    turn.request(&transaction, 3)?;
-    transaction.commit()?;
     drop(store);
 
     let mut reopened = SqliteStore::open(directory.path())?;
@@ -468,7 +415,7 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
         .context("managed assignment was lost")?;
     assert_eq!(recovered.state, ExchangeState::Interrupted);
     assert_eq!(recovered.completed_at_ms, Some(4));
-    assert!(recovered.parent_reported);
+    assert!(!recovered.parent_reported);
     let child = reopened
         .load_exchange(&task.id)?
         .context("child exchange was lost")?;
@@ -488,7 +435,7 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
     let parent = reopened
         .load_exchange(&parent.id)?
         .context("parent exchange was lost")?;
-    assert_eq!(parent.state(), ExchangeState::Finalizing);
+    assert_eq!(parent.state(), ExchangeState::Running);
     assert!(parent.checkpoint_after.is_none());
     Ok(())
 }
@@ -508,9 +455,9 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
     store.acquire_session_lease(&root.id, "previous")?;
     let agent = managed_agent(&root, AgentSource::Model)?;
     let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
-    store.save_event_exchange_opening(&parent)?;
+    store.save_allocated_exchange_opening(&mut parent, None, None)?;
     let task = assignment(&agent, &parent);
-    store.admit_agent_task(&agent, &task, &parent, None)?;
+    let task = store.admit_agent_task(&agent, &task, &parent, None)?;
     store.start_agent_inbox_task(&agent, &task.id, &[])?;
     parent.cancellation_requested = true;
     parent.finish(ExchangeOutcome::Cancelled, 2)?;
@@ -527,12 +474,12 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
     assert_eq!(close.details.pending_deliveries.len(), 1);
 
     let mut completing = Exchange::agent_admission(&root.id, 2, "Another assignment".into(), 3);
-    store.save_event_exchange_opening(&completing)?;
+    store.save_allocated_exchange_opening(&mut completing, None, None)?;
     let mut other_agent = managed_agent(&root, AgentSource::Model)?;
     let mut failed = assignment(&other_agent, &completing);
     failed.id = "failed-child".into();
     failed.operation_id = "assign-failed-child".into();
-    store.admit_agent_task(&other_agent, &failed, &completing, None)?;
+    let mut failed = store.admit_agent_task(&other_agent, &failed, &completing, None)?;
     store.start_agent_inbox_task(&other_agent, &failed.id, &[])?;
     let mut child = store
         .load_exchange(&failed.id)?
@@ -577,7 +524,12 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
     assert_eq!(delivery[0].opening.operation_id, task.id);
     assert_eq!(delivery[0].opening.source, Source::ChildCancellation);
     assert_eq!(delivery[1].opening.operation_id, failed.id);
-    assert_eq!(delivery[1].opening.source, Source::ChildReport);
+    assert_eq!(
+        delivery[1].opening.source,
+        Source::ChildReport {
+            child_exchange_id: failed.id.as_str().into(),
+        },
+    );
 
     let mut recovered = reopened
         .find_agent_task_operation(&root.id, &task.operation_id)?
@@ -609,8 +561,7 @@ fn stopped_assignment_remains_reportable_once_after_owner_loss() -> Result<()> {
 
 #[test]
 fn accepted_report_authorizes_only_the_original_stopped_assignment() -> Result<()> {
-    use crate::storage::test::seed_event_turn_request;
-    use forge_provider_api::{ExchangeId, InvocationScope};
+    use forge_provider_api::{ExchangeId, InvocationScope, TurnId};
 
     let directory = tempfile::tempdir()?;
     let workspace = directory
@@ -621,37 +572,35 @@ fn accepted_report_authorizes_only_the_original_stopped_assignment() -> Result<(
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&root)?;
     let mut agent = managed_agent(&root, AgentSource::Model)?;
-    let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
-    store.save_event_exchange_opening(&parent)?;
-    let stop = |store: &mut SqliteStore,
-                agent: &mut Agent,
-                mut task: AgentTask,
-                now|
-     -> Result<AgentTask> {
-        store.admit_agent_task(agent, &task, &parent, None)?;
-        store.start_agent_inbox_task(agent, &task.id, &[])?;
-        let mut exchange = store
-            .load_exchange(&task.id)?
-            .context("child assignment missing")?;
-        exchange.finish(ExchangeOutcome::Cancelled, now)?;
-        task.state = ExchangeState::Cancelled;
-        task.completed_at_ms = Some(now);
-        task.cancelled_by = Some(AgentSource::User);
-        agent.continuation = AgentContinuationPolicy::RequiresAuthorization {
-            task_id: ExchangeId::from(task.id.as_str()),
+    let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+    store.save_allocated_exchange_opening(&mut parent, None, None)?;
+    let stop =
+        |store: &mut SqliteStore, agent: &mut Agent, task: AgentTask, now| -> Result<AgentTask> {
+            let mut task = store.admit_agent_task(agent, &task, &parent, None)?;
+            store.start_agent_inbox_task(agent, &task.id, &[])?;
+            let mut exchange = store
+                .load_exchange(&task.id)?
+                .context("child assignment missing")?;
+            exchange.finish(ExchangeOutcome::Cancelled, now)?;
+            task.state = ExchangeState::Cancelled;
+            task.completed_at_ms = Some(now);
+            task.cancelled_by = Some(AgentSource::User);
+            agent.continuation = AgentContinuationPolicy::RequiresAuthorization {
+                task_id: ExchangeId::from(task.id.as_str()),
+            };
+            store.complete_agent_task(agent, &task, &exchange)?;
+            Ok(task)
         };
-        store.complete_agent_task(agent, &task, &exchange)?;
-        Ok(task)
-    };
     let task = assignment(&agent, &parent);
     let stopped = stop(&mut store, &mut agent, task, 2)?;
-    let scope = InvocationScope::new(
-        crate::provider::ThreadOwner::root(&root.id),
-        parent.id.as_str(),
-    );
+    let missing = InvocationScope {
+        thread_id: crate::provider::ThreadOwner::root(&root.id).thread_id(),
+        exchange_id: parent.id.as_str().into(),
+        turn_id: TurnId::new(i64::MAX.to_string())?,
+    };
     let captured = std::slice::from_ref(&stopped);
-    assert!(store.acknowledge_child_reports(&scope, captured).is_err());
-    seed_event_turn_request(&store, &scope, 3)?;
+    assert!(store.acknowledge_child_reports(&missing, captured).is_err());
+    let scope = admit_turn(&mut store, &root.id, &parent.id, 3)?;
 
     let authorized = store.acknowledge_child_reports(&scope, captured)?;
     assert_eq!(authorized.len(), 1);
@@ -682,6 +631,37 @@ fn accepted_report_authorizes_only_the_original_stopped_assignment() -> Result<(
         },
     );
     Ok(())
+}
+
+fn admit_turn(
+    store: &mut SqliteStore,
+    session_id: &str,
+    exchange_id: &str,
+    timestamp: i64,
+) -> Result<forge_provider_api::InvocationScope> {
+    use super::super::super::{admission::allocate_turn, admitted_input::AdmittedTurnInput};
+    let exchange_id = forge_provider_api::ExchangeId::from(exchange_id);
+    let transaction = store.connection.transaction()?;
+    let request = AdmittedTurnInput::new(
+        crate::provider::ProviderInput::from_user_text("fixture"),
+        Vec::new(),
+        Vec::new(),
+    );
+    let turn_id = allocate_turn(
+        &transaction,
+        session_id,
+        &exchange_id,
+        "mock",
+        None,
+        timestamp,
+        &request,
+    )?;
+    transaction.commit()?;
+    Ok(forge_provider_api::InvocationScope {
+        thread_id: crate::provider::ThreadOwner::root(session_id).thread_id(),
+        exchange_id,
+        turn_id,
+    })
 }
 
 fn managed_agent(root: &crate::session::HarnessSession, source: AgentSource) -> Result<Agent> {

@@ -2573,9 +2573,7 @@ mod tests {
         let mut observed = artifact.clone();
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");
-        {
-            store.save_event_exchange_opening(&exchange)?;
-        }
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         exchange.set_awaiting_input(true);
         let error = controller
             .apply_with_plan_document(

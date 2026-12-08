@@ -12,7 +12,8 @@ use crate::{
 use super::{ExchangeOwner, hydrate};
 
 use super::super::{
-    check, exchange_summary,
+    admission::{read_id, row_id},
+    check, delegation, exchange_summary,
     message::{MessageOwner, Opening},
     recovery,
     tool::ToolFinish,
@@ -20,19 +21,6 @@ use super::super::{
 };
 
 impl SqliteStore {
-    /// Locate pending opening inputs without reading settled exchanges or their contents.
-    pub(crate) fn event_pending_openings(&self, session_id: &str) -> Result<Vec<(String, String)>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT work.id, json_extract(opened.details, '$.prompt_id')
-             FROM exchange AS work JOIN session_event AS opened ON opened.exchange_id = work.id
-             WHERE work.session_id = ?1 AND work.state IN ('queued', 'running', 'finalizing')
-               AND opened.kind = 'exchange_opened'
-               AND json_extract(opened.details, '$.prompt_id') IS NOT NULL",
-        )?;
-        let openings = statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(openings.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Freeze the stopped foreground before its owner collects the native interrupt.
     pub(crate) fn save_event_stopped_exchange(&mut self, exchange: &Exchange) -> Result<()> {
         ensure!(
@@ -59,7 +47,28 @@ impl SqliteStore {
         };
         Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, stopped_at)?;
         check::retire_outstanding(&transaction, owner, stopped_at)?;
+        delegation::retire_stopped_assignments(&transaction, owner, stopped_at)?;
         Self::write_event_exchange_close(&transaction, exchange)?;
+        let interrupted = transaction
+            .prepare_cached(
+                "SELECT id FROM turn WHERE exchange_id = ?1 AND state = 4
+               AND started_at_ms IS NOT NULL AND finished_at_ms = ?2
+               AND timeline_snapshot_artifact_id IS NULL ORDER BY id",
+            )?
+            .query_map(params![row_id(owner.exchange_id)?, stopped_at], |row| {
+                read_id(row, 0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for turn_id in interrupted {
+            super::super::capture_terminal_timeline(
+                &transaction,
+                &self.objects,
+                owner.session_id,
+                owner.exchange_id,
+                &turn_id,
+                stopped_at,
+            )?;
+        }
         transaction.commit()?;
         writer.publish_commit();
         self.publish_checkpoint_exchange(exchange)
@@ -94,9 +103,9 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let retracted: bool = transaction.query_row(
-            "SELECT EXISTS (SELECT 1 FROM session_event
-             WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_retracted')",
-            params![session_id, exchange_id],
+            "SELECT retracted_at_ms IS NOT NULL FROM exchange
+             WHERE session_id = ?1 AND id = ?2",
+            params![session_id, row_id(exchange_id)?],
             |row| row.get(0),
         )?;
         if !retracted {
@@ -118,9 +127,14 @@ impl SqliteStore {
                 )?;
                 Self::retire_stopped_check_deliveries(&transaction, &self.data_root, owner, now)?;
                 check::retire_outstanding(&transaction, owner, now)?;
+                delegation::retire_stopped_assignments(&transaction, owner, now)?;
                 Self::write_event_exchange_close(&transaction, &exchange)?;
             }
             owner.append(&transaction, "exchange_retracted", now, None, None)?;
+            transaction.execute(
+                "UPDATE exchange SET retracted_at_ms = ?3 WHERE session_id = ?1 AND id = ?2",
+                params![session_id, row_id(exchange_id)?, now],
+            )?;
             exchange_summary::remove(&transaction, owner)?;
         }
         transaction.commit()?;
@@ -130,7 +144,7 @@ impl SqliteStore {
 }
 
 /// Settle this exchange's unresolved turns and their owned work before recording its next phase.
-pub(super) fn interrupt_unsettled_execution(
+pub(in crate::storage::event_store) fn interrupt_unsettled_execution(
     connection: &Connection,
     exchange: &Exchange,
     interrupted_at: i64,
@@ -286,12 +300,17 @@ fn finish_messages(
 #[cfg(test)]
 mod tests {
     use crate::{
+        attachment::PromptDraft,
+        provider::ProviderInput,
         session::SessionStore,
-        storage::test::{running_exchange, seed_event_turn_request, session},
-        turn::test_support::address,
+        storage::{
+            RecallEligibility, authored_insert,
+            test::{running_exchange, session},
+        },
     };
     use forge_provider_api::{CheckpointId, turn::TurnCompletionReason};
 
+    use super::super::super::{admission::allocate_turn, admitted_input::AdmittedTurnInput};
     use super::super::PendingWork;
     use super::*;
 
@@ -300,18 +319,30 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
-        let kept = running_exchange("kept");
-        store.save_event_exchange_opening(&kept)?;
-        let kept_address = address(&kept, "kept-turn");
+        let mut kept = running_exchange("kept");
+        store.save_allocated_exchange_opening(&mut kept, None, None)?;
+        let mut effective_input = AdmittedTurnInput::new(
+            ProviderInput::from_user_text("work"),
+            Vec::new(),
+            Vec::new(),
+        );
         let kept_boundary = CheckpointId::new("last-native-boundary")?;
         {
             let transaction = store.connection.transaction()?;
+            let turn_id = allocate_turn(
+                &transaction,
+                &kept.session_id,
+                &kept.id.as_str().into(),
+                "mock",
+                None,
+                1,
+                &effective_input,
+            )?;
             let kept_turn = TurnOwner {
                 session_id: &kept.session_id,
                 exchange_id: &kept.id,
-                turn_id: kept_address.scope.turn_id.as_str(),
+                turn_id: turn_id.as_str(),
             };
-            kept_turn.request(&transaction, 1)?;
             kept_turn.finish(
                 &transaction,
                 2,
@@ -341,18 +372,38 @@ mod tests {
         let mut exchange = running_exchange("retracted");
         exchange.ordinal = store.next_exchange_ordinal(&exchange.session_id)?;
         exchange.input_message_id = Some("original".into());
-        store.connection.execute(
-            "INSERT INTO prompt (id, session_id, body_stream_id, intent, state, ordinal)
-             VALUES ('original', 'session', 'prompt:original', 'auto', 'queued', 1)",
-            [],
-        )?;
-        store.save_event_exchange_opening(&exchange)?;
-        let address = address(&exchange, "undispatched");
-        seed_event_turn_request(&store, &address.scope, 2)?;
-        store.connection.execute(
-            "UPDATE prompt SET state = 'removed', ordinal = NULL, exchange_id = ?1 WHERE id = 'original'",
-            [&exchange.id],
-        )?;
+        let prompt_id = {
+            let transaction = store.connection.transaction()?;
+            let prompt_id = authored_insert(
+                &transaction,
+                &exchange.session_id.as_str().into(),
+                root.path(),
+                &PromptDraft {
+                    text: exchange.prompt.clone(),
+                    attachments: Vec::new(),
+                },
+                RecallEligibility::Submitted,
+            )?;
+            transaction.commit()?;
+            prompt_id
+        };
+        store.save_allocated_exchange_opening(&mut exchange, Some(prompt_id), None)?;
+        effective_input.bind_prompt(prompt_id);
+        effective_input.bind_input("original".into());
+        let turn_id = {
+            let transaction = store.connection.transaction()?;
+            let turn_id = allocate_turn(
+                &transaction,
+                &exchange.session_id,
+                &exchange.id.as_str().into(),
+                "mock",
+                None,
+                2,
+                &effective_input,
+            )?;
+            transaction.commit()?;
+            turn_id
+        };
 
         store.delete_exchange(&exchange.id)?;
         store.delete_exchange(&exchange.id)?;
@@ -365,14 +416,12 @@ mod tests {
                 .iter()
                 .map(|exchange| exchange.id.as_str())
                 .collect::<Vec<_>>(),
-            ["kept"]
+            [kept.id.as_str()]
         );
         assert!(store.load_exchange(&exchange.id)?.is_none());
-        let finish = super::super::super::lineage::turn_finish(
-            &store.connection,
-            address.scope.turn_id.as_str(),
-        )?
-        .context("retraction did not settle the requested turn")?;
+        let finish =
+            super::super::super::lineage::turn_finish(&store.connection, turn_id.as_str())?
+                .context("retraction did not settle the requested turn")?;
         assert_eq!(
             (finish.session_id, finish.exchange_id),
             (exchange.session_id.clone(), exchange.id.clone())
@@ -389,12 +438,14 @@ mod tests {
             resumed.provider_checkpoint_id.as_deref(),
             Some(kept_boundary.as_str())
         );
-        let reference: String = store.connection.query_row(
-            "SELECT exchange_id FROM prompt WHERE id = 'original' AND state = 'removed'",
-            [],
-            |row| row.get(0),
+        let (reference, recall_eligible): (i64, bool) = store.connection.query_row(
+            "SELECT prompt.id, prompt.recall_eligible FROM prompt
+             JOIN exchange ON exchange.opening_prompt_id = prompt.id WHERE exchange.id = ?1",
+            [&exchange.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert_eq!(reference, exchange.id);
+        assert_eq!(reference, prompt_id.get());
+        assert!(recall_eligible);
         let events: Vec<String> = store.connection.prepare(
             "SELECT kind FROM session_event WHERE exchange_id = ?1
              AND kind IN ('turn_finished', 'exchange_closed', 'exchange_retracted') ORDER BY event_id",

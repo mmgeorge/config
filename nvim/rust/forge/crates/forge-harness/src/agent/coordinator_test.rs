@@ -43,23 +43,29 @@ pub(super) fn admit(
     operation_id: &str,
     task_name: &str,
 ) -> AgentWork {
-    let (request, spawn) = request(operation_id, task_name);
-    let admission = coordinator
-        .reserve_spawn(
-            &request,
-            &spawn,
-            super::PreparedAgentSpawn::fresh(selection(
-                forge_providers::registry::nonselectable_id()
-                    .expect("registry supplies a nonselectable fixture identity"),
-            )),
-            "parent",
-            1,
-        )
-        .unwrap();
-    match admission.commit().unwrap() {
+    match commit(reserve(coordinator, operation_id, task_name, "parent").unwrap()).unwrap() {
         AgentCommit::Admitted(work) => work,
         AgentCommit::Existing(_) => panic!("new request reused an admission"),
     }
+}
+
+pub(super) fn reserve(
+    coordinator: &AgentCoordinator,
+    operation_id: &str,
+    task_name: &str,
+    parent_exchange_id: &str,
+) -> anyhow::Result<AgentAdmission> {
+    let (request, spawn) = request(operation_id, task_name);
+    coordinator.reserve_spawn(
+        &request,
+        &spawn,
+        super::PreparedAgentSpawn::fresh(selection(
+            forge_providers::registry::nonselectable_id()
+                .expect("registry supplies a nonselectable fixture identity"),
+        )),
+        parent_exchange_id,
+        1,
+    )
 }
 
 /// Queue excess work under the current limit and reconsider it when capacity increases.
@@ -106,7 +112,7 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
     let first = coordinator.hold_launches().unwrap();
     let second = coordinator.hold_launches().unwrap();
     assert!(!coordinator.is_quiescing());
-    let AgentCommit::Admitted(work) = reserved.commit().unwrap() else {
+    let AgentCommit::Admitted(work) = commit(reserved).unwrap() else {
         panic!("first commit cannot replay existing work");
     };
     assert!(!work.launch);
@@ -156,7 +162,7 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
             .reserve_followup(&request, &first.agent.id, "next task", "parent", 2)
             .unwrap();
         assert!(!admission.launch);
-        admission.commit().unwrap();
+        commit(admission).unwrap();
     }
     let overflow = AgentRequest {
         operation_id: "overflow".into(),
@@ -197,7 +203,7 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
         .reserve_followup(&overflow, &first.agent.id, "next task", "parent", 3)
         .unwrap();
     assert!(explicit.launch);
-    let explicit = match explicit.commit().unwrap() {
+    let explicit = match commit(explicit).unwrap() {
         AgentCommit::Admitted(work) => work,
         AgentCommit::Existing(_) => panic!("new follow-up reused an admission"),
     };
@@ -231,20 +237,21 @@ fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
         source: AgentSource::Model,
         operation: AgentOperation::Spawn(spawn.clone()),
     };
-    match coordinator
-        .reserve_spawn(
-            &request,
-            &spawn,
-            super::PreparedAgentSpawn::fresh(selection(
-                forge_providers::registry::nonselectable_id()
-                    .expect("registry supplies a nonselectable fixture identity"),
-            )),
-            "parent",
-            1,
-        )
-        .unwrap()
-        .commit()
-        .unwrap()
+    match commit(
+        coordinator
+            .reserve_spawn(
+                &request,
+                &spawn,
+                super::PreparedAgentSpawn::fresh(selection(
+                    forge_providers::registry::nonselectable_id()
+                        .expect("registry supplies a nonselectable fixture identity"),
+                )),
+                "parent",
+                1,
+            )
+            .unwrap(),
+    )
+    .unwrap()
     {
         AgentCommit::Admitted(work) => work,
         AgentCommit::Existing(_) => panic!("new request reused an admission"),
@@ -331,7 +338,7 @@ fn child_stop_requires_settled_followups() {
         )
         .unwrap();
     assert!(!queued.launch);
-    let queued = match queued.commit().unwrap() {
+    let queued = match commit(queued).unwrap() {
         AgentCommit::Admitted(work) => work,
         AgentCommit::Existing(_) => panic!("new follow-up reused an admission"),
     };
@@ -493,11 +500,10 @@ fn stale_user_interrupt_target_signals_nothing() {
             message: "next task".into(),
         },
     };
-    coordinator
+    let reservation = coordinator
         .reserve_followup(&followup, &work.agent.id, "next task", "parent", 2)
-        .unwrap()
-        .commit()
         .unwrap();
+    commit(reservation).unwrap();
     assert!(!coordinator.signal_user_interrupt(&stale, None));
     assert!(!*cancellation.borrow());
 }
@@ -518,4 +524,9 @@ async fn queued_commands_and_deferred_publication_are_reported() {
     coordinator.defer_agent_publication();
     assert!(coordinator.take_deferred_agent_publication());
     assert!(!coordinator.take_deferred_agent_publication());
+}
+
+fn commit(reservation: AgentAdmission) -> anyhow::Result<AgentCommit> {
+    let task = reservation.task.clone();
+    reservation.commit(task)
 }

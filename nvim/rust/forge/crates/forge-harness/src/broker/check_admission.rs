@@ -657,7 +657,9 @@ mod tests {
             super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
         {
             exchange.phase = crate::exchange::ExchangePhase::Running;
-            broker.store.save_event_exchange_opening(&exchange)?;
+            broker
+                .store
+                .save_allocated_exchange_opening(&mut exchange, None, None)?;
             let baseline = crate::checkpoint::CheckpointRecord {
                 id: "format-verification-baseline".into(),
                 session_id: broker.session.id.clone(),

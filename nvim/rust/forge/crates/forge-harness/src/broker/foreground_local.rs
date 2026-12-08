@@ -10,12 +10,10 @@ impl HarnessBroker {
         self.trace_foreground_request(&request);
         let result = async {
             let attachments = if self.foreground_requires_attachments(&request)? {
-                crate::attachment::resolve_input_in(
-                    &self.data_root,
-                    self.store.attachment_state_version(),
+                crate::attachment::resolve_input(
+                    std::path::Path::new(self.session.workspace.as_str()),
                     &request.params,
-                )
-                .await?
+                )?
             } else {
                 Vec::new()
             };

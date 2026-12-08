@@ -177,6 +177,7 @@ M.empty_diff_rows = {}
 ---@field prompt_recall_writes {count: integer}?
 ---@field agent table
 ---@field selected_agent_run_id string?
+---@field selected_agent_exchange_id string?
 
 --- Constructs an initialized Harness presentation state record for a session.
 ---@return ForgeHarnessPresentationState state Initialized Harness presentation state table.

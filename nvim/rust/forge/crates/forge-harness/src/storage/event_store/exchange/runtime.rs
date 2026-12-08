@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::ExchangeId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
@@ -7,16 +6,14 @@ use crate::{
         Exchange, ExchangeClock, ExchangeCollection, ExchangeOpening, ExchangeOutcome,
         ExchangeState, HistoryDisposition, command::InputId,
     },
-    input::InputRoute,
-    provider::{
-        ThreadOwner,
-        submission::{Submission, SubmissionState},
-    },
     session::HarnessSession,
-    storage::SqliteStore,
+    storage::{PromptId, SqliteStore},
 };
 
-use super::super::{checkpoint, content, delegation, lineage, prompt, question, recovery};
+use super::super::{
+    admission::{self, ExchangeAdmission},
+    checkpoint, content, delegation, lineage, question, recovery,
+};
 use super::{ExchangeOwner, Finalization, Opening, OpeningInput, OpeningText};
 
 /// Retain the exchange clock and collection state known at one observation.
@@ -216,29 +213,12 @@ impl SqliteStore {
         self.save_event_exchange_admission(exchange, None)
     }
 
-    /// Link the canonical prompt to its prepared receipt when committing an opening.
-    pub(crate) fn save_event_exchange_opening_with_receipt(
+    /// Allocate and commit a staged exchange with the saved prompt and authorizing revision.
+    pub(crate) fn save_allocated_exchange_opening(
         &mut self,
-        exchange: &Exchange,
-        submission: &Submission,
-    ) -> Result<()> {
-        self.commit_event_exchange_admission(exchange, None, Some(submission))
-    }
-
-    /// Commit an exchange opening and any review decision that authorized it.
-    pub(in crate::storage) fn save_event_exchange_admission(
-        &mut self,
-        exchange: &Exchange,
+        exchange: &mut Exchange,
+        prompt_id: Option<PromptId>,
         review_decision: Option<&str>,
-    ) -> Result<()> {
-        self.commit_event_exchange_admission(exchange, review_decision, None)
-    }
-
-    fn commit_event_exchange_admission(
-        &mut self,
-        exchange: &Exchange,
-        review_decision: Option<&str>,
-        prepared_input: Option<&Submission>,
     ) -> Result<()> {
         ensure!(
             exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
@@ -247,34 +227,89 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prompt_id = open_admission(&transaction, exchange)?;
-        if let (Some(submission), Some(input)) = (prepared_input, prompt_id.as_deref()) {
-            let record = submission.record()?;
-            let owner = ThreadOwner::root(&exchange.session_id);
-            ensure!(
-                record.request.owner()? == owner
-                    && record.input_message_id.as_deref() == Some(input)
-                    && record.is_user_input()
-                    && matches!(record.delivery, SubmissionState::Prepared),
-                "prompt opening does not own this prepared input receipt"
-            );
-            let id = InputId::new(input)?;
-            let exchange_id = ExchangeId::from(exchange.id.as_str());
-            let prompt = prompt::PromptKey {
-                session_id: owner.session_id(),
-                id: &id,
-            };
-            prompt.transition(
-                &transaction,
-                prompt::Transition::Send {
-                    exchange_id: &exchange_id,
-                    delivery: prompt::Delivery {
-                        route: InputRoute::Turn,
-                        receipt: Some(submission.receipt_id().clone()),
-                    },
-                },
-            )?;
+        let prompt_id = prompt_id.map(|id| id.get().to_string());
+        let text = if let Some(prompt_id) = prompt_id.as_deref() {
+            let stream = format!("prompt:{prompt_id}");
+            let stored =
+                content::read_bytes(&transaction, &stream, 0, exchange.prompt.len().max(1))?;
+            if stored.total == exchange.prompt.len() && stored.content == exchange.prompt.as_bytes()
+            {
+                Some(OpeningText::AuthoredPrompt)
+            } else {
+                Some(OpeningText::Dispatched(&exchange.prompt))
+            }
+        } else {
+            Some(OpeningText::Dispatched(&exchange.prompt))
+        };
+        let input_id = exchange
+            .input_message_id
+            .as_deref()
+            .map(InputId::new)
+            .transpose()?;
+        let opening = opening_facts(exchange, prompt_id)?;
+        let answers = opening_answers(&opening)?;
+        let question_id = answers
+            .first()
+            .map(|(id, _)| question::display::stored_id(&exchange.session_id, id));
+        let exchange_id = admission::allocate_exchange(
+            &transaction,
+            ExchangeAdmission {
+                session_id: &exchange.session_id,
+                opened_at_ms: exchange.created_at_ms,
+                opening: &opening,
+                text,
+                input_id: input_id.as_ref(),
+                question_id: question_id.as_deref(),
+                assigning_exchange_id: None,
+            },
+        )?;
+        let previous_id = std::mem::replace(&mut exchange.id, exchange_id.to_string());
+        let write = (|| {
+            write_opening_dependencies(&transaction, exchange, opening.prompt_id.is_some())?;
+            for (id, message_id) in answers {
+                question::display::bind_answer_opening(
+                    &transaction,
+                    &exchange.session_id,
+                    &id,
+                    message_id,
+                    admission::row_id(exchange_id.as_str())?,
+                )?;
+            }
+            if let Some(decision) = review_decision {
+                Self::event_plan_anchor_revision(&transaction, exchange, decision)?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = write {
+            exchange.id = previous_id;
+            return Err(error);
         }
+        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(false))
+    }
+
+    /// Commit an exchange opening and any review decision that authorized it.
+    pub(in crate::storage) fn save_event_exchange_admission(
+        &mut self,
+        exchange: &Exchange,
+        review_decision: Option<&str>,
+    ) -> Result<()> {
+        self.commit_event_exchange_admission(exchange, review_decision)
+    }
+
+    fn commit_event_exchange_admission(
+        &mut self,
+        exchange: &Exchange,
+        review_decision: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
+            "exchange must belong to its session's own runtime"
+        );
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        open_admission(&transaction, exchange)?;
         if let Some(decision) = review_decision {
             Self::event_plan_anchor_revision(&transaction, exchange, decision)?;
         }
@@ -672,39 +707,33 @@ pub(in crate::storage::event_store) fn open(
     connection: &Connection,
     exchange: &Exchange,
 ) -> Result<()> {
-    open_admission(connection, exchange).map(drop)
+    open_admission(connection, exchange)
 }
 
-fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<Option<String>> {
+fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<()> {
     let owner = ExchangeOwner {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
-    let prompt_id = exchange.input_message_id.as_deref();
-    let stream_id: Option<String> = connection
-        .query_row(
-            "SELECT body_stream_id FROM prompt WHERE session_id = ?1 AND id = ?2
-           AND state NOT IN ('removed', 'recall_only')",
-            params![exchange.session_id, prompt_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let text = if let Some(stream_id) = stream_id.as_deref() {
-        let stored = content::read_bytes(connection, stream_id, 0, exchange.prompt.len().max(1))?;
-        if stored.total == exchange.prompt.len() && stored.content == exchange.prompt.as_bytes() {
-            Some(OpeningText::AuthoredPrompt)
-        } else {
-            Some(OpeningText::Dispatched(&exchange.prompt))
-        }
-    } else if !exchange.prompt.is_empty() {
-        Some(OpeningText::Dispatched(&exchange.prompt))
-    } else {
-        None
-    };
-    let opening = Opening {
+    let opening = opening_facts(exchange, None)?;
+    owner.open_with_prompt(
+        connection,
+        exchange.created_at_ms,
+        &opening,
+        Some(OpeningText::Dispatched(&exchange.prompt)),
+    )?;
+    connection.execute(
+        "UPDATE exchange SET opening_input_id = ?2 WHERE id = ?1",
+        params![admission::row_id(&exchange.id)?, exchange.input_message_id],
+    )?;
+    write_opening_dependencies(connection, exchange, false)
+}
+
+fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Opening> {
+    Ok(Opening {
         ordinal: exchange.ordinal,
         state: exchange.state(),
-        prompt_id: stream_id.and(exchange.input_message_id.clone()),
+        prompt_id,
         approval_mode: exchange.approval_mode,
         access_label: exchange.opening_access_label.clone(),
         input: match &exchange.opening {
@@ -722,12 +751,37 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<Option
             },
             ExchangeOpening::NativeAgent => anyhow::bail!("native child cannot open an exchange"),
         },
+    })
+}
+
+fn opening_answers(opening: &Opening) -> Result<Vec<(crate::question::QuestionId, &str)>> {
+    let OpeningInput::Generated { content } = &opening.input else {
+        return Ok(Vec::new());
     };
-    owner.open_with_prompt(connection, exchange.created_at_ms, &opening, text)?;
+    content
+        .question_replies()
+        .iter()
+        .filter(|response| {
+            matches!(
+                response.reply.response,
+                forge_provider_api::QuestionReplyResponse::Answer { .. }
+            )
+        })
+        .map(|response| {
+            let question =
+                crate::question::QuestionId::try_from(response.reply.question_id.clone())?;
+            Ok((question, response.reply.message_id.as_str()))
+        })
+        .collect()
+}
+
+fn write_opening_dependencies(
+    connection: &Connection,
+    exchange: &Exchange,
+    has_authored_prompt: bool,
+) -> Result<()> {
     SqliteStore::write_event_exchange_clock(connection, exchange, exchange.created_at_ms)?;
-    if opening.prompt_id.is_none()
-        && let Some(input) = prompt_id
-    {
+    if !has_authored_prompt && let Some(input) = exchange.input_message_id.as_deref() {
         connection.execute(
             "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms)
              SELECT ?1, ?2, ?3, 'exchange_generated_input', ?4 WHERE NOT EXISTS (
@@ -735,15 +789,15 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<Option
                  AND kind = 'exchange_generated_input'
              )",
             params![
-                owner.session_id,
-                owner.exchange_id,
+                exchange.session_id,
+                exchange.id,
                 input,
                 exchange.created_at_ms
             ],
         )?;
     }
     super::super::usage::retain_baseline(connection, exchange)?;
-    Ok(opening.prompt_id)
+    Ok(())
 }
 
 fn retained_finish(
@@ -776,7 +830,6 @@ mod tests {
     use crate::{
         session::SessionStore,
         storage::test::{running_exchange, seed_event_turn_request, session},
-        turn::test_support::address,
     };
 
     use super::super::super::turn::{TurnFinish, TurnOwner};
@@ -788,9 +841,9 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut exchange = running_exchange("failed");
-        store.save_event_exchange_opening(&exchange)?;
-        let rejected = address(&exchange, "rejected");
-        let uncertain = address(&exchange, "uncertain");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let rejected = crate::storage::test::indexed_turn_address(&exchange, "1");
+        let uncertain = crate::storage::test::indexed_turn_address(&exchange, "2");
         seed_event_turn_request(&store, &rejected.scope, 2)?;
         let rejected_id = rejected.scope.turn_id.as_str();
         let rejected_owner = TurnOwner {
@@ -848,8 +901,8 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "workspace"))?;
         let mut exchange = running_exchange("failed");
-        store.save_event_exchange_opening(&exchange)?;
-        let address = address(&exchange, "started");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         seed_event_turn_request(&store, &address.scope, 2)?;
         let start = exchange
             .observe_provider_evidence(

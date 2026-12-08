@@ -1,12 +1,10 @@
 //! Retain live commands and commit their core evidence beside domain changes.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
-
-use rusqlite::TransactionBehavior;
 
 use super::command::{
     AdmittedPrompt, Command, CommandFailure, CommandId, CommandOutcome, CommandRequest,
@@ -111,12 +109,6 @@ pub(crate) enum CommandJournalError {
     /// The metadata-only connection owner lost its synchronization invariant.
     #[error("owner core evidence storage is unavailable")]
     CoreUnavailable,
-    /// A submitted draft failed caller validation before admission.
-    #[error(transparent)]
-    InvalidPrompt(CommandFailure),
-    /// The draft could not be made recoverable before acknowledging admission.
-    #[error("admitted prompt could not be saved")]
-    PromptIntake(#[source] anyhow::Error),
 }
 
 type OwnerRecords = Arc<Mutex<CommandRecords>>;
@@ -131,7 +123,6 @@ struct CommandRecords {
     sequence: u64,
     records: HashMap<CommandId, CommandRecord>,
     pending_prompts: BTreeMap<u64, CommandId>,
-    staged_prompt_commands: HashSet<CommandId>,
 }
 
 impl CommandRecords {
@@ -147,7 +138,6 @@ impl CommandRecords {
                 }
                 CommandState::Finished { .. } => {
                     self.pending_prompts.remove(&record.sequence);
-                    self.staged_prompt_commands.remove(&id);
                 }
                 CommandState::Active { .. } => {}
             }
@@ -199,14 +189,6 @@ impl CommandJournal {
         self.records
             .as_deref()
             .ok_or(CommandJournalError::NotActive)
-    }
-
-    /// Borrow the history writer's connection for one journal operation.
-    fn history(&self) -> Result<crate::storage::writer::ConnectionLease, CommandJournalError> {
-        Ok(self
-            .writer
-            .connection()
-            .map_err(crate::storage::database::DatabaseError::Initialization)?)
     }
 
     /// Open core evidence access without keeping a command epoch alive.
@@ -287,26 +269,14 @@ impl CommandJournal {
         &mut self,
         request: &CommandRequest,
     ) -> Result<CommandAdmissionReceipt, CommandJournalError> {
-        let stage = matches!(&request.command,
-            Command::Input(InputCommand::Submit(input))
-                if matches!(input.target, InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. }));
-        // Take the write transaction before the command lock, as queue completion does.
-        let mut connection = if stage { Some(self.history()?) } else { None };
-        let transaction = connection
-            .as_mut()
-            .map(|connection| connection.transaction_with_behavior(TransactionBehavior::Immediate))
-            .transpose()?;
-
         let mut records = self
             .records()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = records.records.get(&request.id) {
             if serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)? {
-                transaction.map(rusqlite::Transaction::commit).transpose()?;
                 return Err(CommandJournalError::IdentityConflict);
             }
-            transaction.map(rusqlite::Transaction::commit).transpose()?;
             return Ok(CommandAdmissionReceipt {
                 sequence: previous.sequence,
                 completed: matches!(previous.state, CommandState::Finished { .. }),
@@ -321,40 +291,6 @@ impl CommandJournal {
             completed: false,
         };
         let state = CommandState::Queued { revision: 1 };
-        let mut staged = false;
-        if stage {
-            let operation = request.input_operation(&Default::default())?;
-            let crate::input::InputAction::Submit { message } = operation.action else {
-                unreachable!("only submitted prompts are staged");
-            };
-            if message.text.trim().is_empty() && message.config.is_none() {
-                return Err(CommandJournalError::InvalidPrompt(
-                    crate::input::InputRejection::MissingContent.into(),
-                ));
-            }
-            staged = crate::storage::SqliteStore::stage_event_prompt(
-                transaction
-                    .as_deref()
-                    .expect("prompt intake owns its write transaction"),
-                &self.key.0,
-                &self.key.1,
-                &message,
-            )
-            .map_err(|error| {
-                match error.downcast::<crate::input::InputRejection>() {
-                    Ok(rejection) => CommandJournalError::InvalidPrompt(rejection.into()),
-                    Err(error) => match error.downcast::<CommandFailure>() {
-                        Ok(rejection) => CommandJournalError::InvalidPrompt(rejection),
-                        Err(error) => CommandJournalError::PromptIntake(error),
-                    },
-                }
-            })?;
-        }
-
-        transaction.map(rusqlite::Transaction::commit).transpose()?;
-        if staged {
-            records.staged_prompt_commands.insert(request.id.clone());
-        }
         records.sequence = sequence;
         records.retain(CommandRecord {
             request: request.clone(),
@@ -473,25 +409,6 @@ fn owner_key(root: &Path, session: &str) -> Result<OwnerKey, CommandJournalError
 fn live_records(root: &Path, session: &str) -> Result<Option<OwnerRecords>, CommandJournalError> {
     let key = owner_key(root, session)?;
     Ok(owner_records(&key))
-}
-
-/// Identify a persisted intake row that this exact live command still needs to apply.
-pub(crate) fn prompt_intake_is_pending(
-    root: &Path,
-    session: &str,
-    operation: &str,
-    input: &str,
-) -> Result<bool, CommandJournalError> {
-    let Some(owner) = live_records(root, session)? else {
-        return Ok(false);
-    };
-    let operation = CommandId::new(operation).map_err(|_| CommandJournalError::IdentityConflict)?;
-    let records = owner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(records.staged_prompt_commands.contains(&operation)
-        && matches!(&records.records[&operation].request.command,
-            Command::Input(InputCommand::Submit(prompt)) if prompt.id.as_str() == input))
 }
 
 fn owner_records(key: &OwnerKey) -> Option<OwnerRecords> {
@@ -832,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_input_and_steering_receive_durable_receipts_before_execution()
+    async fn queued_input_and_steering_are_acknowledged_without_recovering_live_drafts()
     -> anyhow::Result<()> {
         use super::super::command::ExecuteCommandError;
         use super::super::owner::ExchangeOwner;
@@ -846,7 +763,7 @@ mod tests {
         let mut queued = operation();
         let file = root.path().join("note.txt");
         std::fs::write(&file, "retained attachment")?;
-        let attachment = crate::attachment::Attachment::import(root.path(), &file)?.selection(0)?;
+        let attachment = file.clone();
         let InputAction::Submit { message } = &mut queued.action else {
             unreachable!("fixture submits a queued input");
         };
@@ -892,23 +809,7 @@ mod tests {
             drop(journal);
             drop(input_queue_before);
             let reopened = input_queue(root.path())?.snapshot()?;
-            assert!(reopened.suspended);
-            assert_eq!(reopened.messages.len(), 2);
-            let queued = reopened
-                .messages
-                .iter()
-                .find(|message| message.id == "input")
-                .unwrap();
-            assert_eq!(queued.text, "retained input");
-            assert_eq!(queued.intent, InputIntent::Queue);
-            assert_eq!(queued.attachments, [serde_json::to_value(&attachment)?]);
-            let steer = reopened
-                .messages
-                .iter()
-                .find(|message| message.id == "steer")
-                .unwrap();
-            assert_eq!(steer.text, "new detail");
-            assert_eq!(steer.intent, InputIntent::Auto);
+            assert!(reopened.messages.is_empty());
         }
         Ok(())
     }
@@ -940,7 +841,7 @@ mod tests {
 
         let database = crate::storage::test::raw_connection(root.path())?;
         database.execute_batch({
-            "CREATE TRIGGER refuse_input_commit BEFORE UPDATE ON prompt WHEN NEW.id = 'input'
+            "CREATE TRIGGER refuse_input_commit BEFORE INSERT ON prompt
              BEGIN SELECT RAISE(ABORT, 'fixture input commit refused'); END;"
         })?;
         let error = input
@@ -953,22 +854,20 @@ mod tests {
         ));
         assert!(input.snapshot()?.messages.is_empty());
         let recovered = input_queue(root.path())?.snapshot()?;
-        {
-            assert!(recovered.suspended);
-            assert_eq!(recovered.messages[0].id, "input");
-        }
+        assert!(recovered.messages.is_empty());
         database.execute_batch("DROP TRIGGER refuse_input_commit")?;
-        input.apply(operation)?;
+        let update = input.apply(operation)?;
+        let submitted = update.upsert.first().unwrap();
         let record = journal.lookup(&request.id)?.unwrap();
         let completed = record.completion().unwrap().unwrap();
         assert!(matches!(
             completed.outcome,
             CommandOutcome::Input {
                 change: InputChange::Submitted {
-                    input: InputRevision { revision: 1, .. }
+                    input: InputRevision { revision, .. }
                 },
                 ..
-            }
+            } if revision == submitted.revision
         ));
         assert_eq!(completed.revision, 3);
         let replay = journal.admit(&request)?;

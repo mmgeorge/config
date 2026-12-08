@@ -5,14 +5,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::session::ProviderForkPoint;
 
 use super::{
+    admission,
     lineage::{self, ForkSelection, TurnFinish},
     session::{self, ForkLineage, ForkState, SessionRow},
+    timeline_manifest,
 };
 
-/// Select the head turn or the last settled turn of an explicitly retained exchange.
+/// Select the head turn or an exact historical turn within its exchange.
 pub(super) enum Boundary<'target> {
     Latest,
-    Exchange(&'target str),
+    Turn {
+        exchange_id: &'target str,
+        turn_id: &'target str,
+        stops_at_compaction: bool,
+    },
 }
 
 /// An adapter-resolved checkpoint in the selected source conversation.
@@ -37,6 +43,7 @@ pub(super) fn inherited_candidate(
     connection: &Connection,
     source_id: &str,
     exchange_id: &str,
+    turn_id: &str,
     configured_provider: &str,
 ) -> Result<Option<InheritedForkCandidate>> {
     let Some(source) = session::get(connection, source_id)? else {
@@ -47,7 +54,8 @@ pub(super) fn inherited_candidate(
     {
         return Ok(None);
     }
-    let Some(finish) = lineage::settled_turn_at(connection, source_id, exchange_id)? else {
+    let Some(finish) = lineage::settled_turn_at(connection, source_id, exchange_id, turn_id)?
+    else {
         return Ok(None);
     };
     if finish.session_id == source_id || is_inherited_head(connection, &source, &finish)? {
@@ -56,7 +64,7 @@ pub(super) fn inherited_candidate(
     let Some(provider_session_id) = source.provider_thread_id else {
         return Ok(None);
     };
-    let Some(checkpoint) = finish.details.and_then(|details| details.checkpoint_id) else {
+    let Some(checkpoint) = finish.native_checkpoint(connection)? else {
         return Ok(None);
     };
     Ok(Some(InheritedForkCandidate {
@@ -73,6 +81,7 @@ pub(super) fn inherited_candidate(
 /// Roll back the transaction if any part fails.
 pub(super) fn admit(
     transaction: &Connection,
+    objects: &crate::storage::objects::ObjectStore,
     source_id: &str,
     mut child: SessionRow,
     boundary: Boundary<'_>,
@@ -98,9 +107,27 @@ pub(super) fn admit(
 
     let selected = match boundary {
         Boundary::Latest => lineage::latest_fork_selection(transaction, source_id)?,
-        Boundary::Exchange(exchange_id) => {
-            let finish = lineage::settled_turn_at(transaction, source_id, exchange_id)?
-                .with_context(|| format!("exchange {exchange_id} has no settled turn"))?;
+        Boundary::Turn {
+            exchange_id,
+            turn_id,
+            stops_at_compaction,
+        } => {
+            let finish = lineage::settled_turn_at(transaction, source_id, exchange_id, turn_id)?
+                .with_context(|| format!("turn {turn_id} is not settled in the visible history of exchange {exchange_id}"))?;
+            if stops_at_compaction {
+                let compacted: bool = transaction.query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM compaction WHERE session_id = ?1 AND state IN (1, 3)
+                        AND COALESCE(started_at_ms, completed_at_ms, display_at_ms) >= ?2
+                    )",
+                    params![source_id, finish.occurred_at_ms],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !compacted,
+                    "The provider cannot fork before its context was compacted"
+                );
+            }
             ForkSelection::Settled(finish)
         }
     };
@@ -122,6 +149,15 @@ pub(super) fn admit(
             )
         }
         ForkSelection::Settled(finish) => {
+            ensure!(
+                timeline_manifest::at_turn(
+                    transaction,
+                    objects,
+                    admission::row_id(&finish.turn_id)?
+                )?
+                .is_some(),
+                "selected turn has no saved timeline snapshot"
+            );
             let point = native_point(transaction, &source, &finish, inherited)?;
             (Some(finish.event_id), Some(ForkState::Preparing { point }))
         }
@@ -137,12 +173,44 @@ pub(super) fn admit(
     Ok(child)
 }
 
+impl crate::storage::SqliteStore {
+    /// Check the native checkpoint belonging to the exact selected provider turn.
+    pub(crate) fn fork_checkpoint_available(
+        &self,
+        exchange_id: &str,
+        turn_id: &str,
+    ) -> Result<bool> {
+        let Some(finish) = lineage::turn_finish(&self.connection, turn_id)? else {
+            return Ok(false);
+        };
+        Ok(finish.exchange_id == exchange_id
+            && finish.native_checkpoint(&self.connection)?.is_some())
+    }
+
+    /// Check whether the settled turn has a sealed timeline available for a fork.
+    pub(crate) fn fork_manifest_available(&self, exchange_id: &str, turn_id: &str) -> Result<bool> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                 SELECT 1 FROM turn WHERE id = ?1 AND exchange_id = ?2
+                   AND state IN (2, 3, 4) AND timeline_snapshot_artifact_id IS NOT NULL
+             )",
+            )?
+            .query_row(
+                params![admission::row_id(turn_id)?, admission::row_id(exchange_id)?],
+                |row| row.get(0),
+            )?)
+    }
+}
+
 /// Advance an admitted child after its selected turn settles.
 ///
 /// A second call after publication returns the published state. A later turn in the
 /// source never participates in this lookup. Provider execution happens after commit.
 pub(super) fn advance_waiting(
     transaction: &Connection,
+    objects: &crate::storage::objects::ObjectStore,
     child_id: &str,
     now_ms: i64,
 ) -> Result<SessionRow> {
@@ -175,14 +243,14 @@ pub(super) fn advance_waiting(
         )
         .optional()?
         .flatten();
-    let failure = if finish
-        .details
-        .as_ref()
-        .is_none_or(|details| details.checkpoint_id.is_none())
-    {
+    let failure = if finish.native_checkpoint(transaction)?.is_none() {
         Some("selected turn settled without a usable native checkpoint")
     } else if source_thread.is_none() {
         Some("fork source has no available native conversation")
+    } else if timeline_manifest::at_turn(transaction, objects, admission::row_id(turn_id)?)?
+        .is_none()
+    {
+        Some("selected turn has no saved timeline snapshot")
     } else {
         None
     };
@@ -209,9 +277,7 @@ fn native_point(
         .context("fork source has no native conversation")?;
     let checkpoint_id = if finish.session_id == source.id {
         let checkpoint = finish
-            .details
-            .as_ref()
-            .and_then(|details| details.checkpoint_id.as_ref())
+            .native_checkpoint(transaction)?
             .context("selected turn has no usable native checkpoint")?;
         Some(checkpoint.as_str().to_owned())
     } else if is_inherited_head(transaction, source, finish)? {
@@ -250,32 +316,124 @@ mod tests {
 
     use super::super::turn::{TurnFinish, TurnOwner};
     use super::*;
-    use crate::storage::test::session as fixture_session;
+    use crate::storage::{objects::ObjectStore, test::session as fixture_session};
 
     #[test]
-    fn admission_pins_the_latest_running_turn_and_resumes_from_its_finish() -> Result<()> {
+    fn historical_fork_keeps_the_selected_turn_after_a_later_turn_settles() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let objects = ObjectStore::open(root.path())?;
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         let mut source = fixture_session("source", "/workspace");
         source.provider_session_id = Some("native-source".to_owned());
         session::create(&transaction, &SessionRow::from_session(&source, None))?;
         transaction.execute_batch(
-            "INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'source', 'running');
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
+             VALUES (1, 'source', 1, 1, 0, 1);
              INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-             VALUES ('source', 'exchange', 'exchange_opened', 1);",
+             VALUES ('source', 1, 'exchange_opened', 1);",
+        )?;
+        let selected = TurnOwner {
+            session_id: "source",
+            exchange_id: "1",
+            turn_id: "1",
+        };
+        let later = TurnOwner {
+            turn_id: "2",
+            ..selected
+        };
+        let mut finish = TurnFinish {
+            outcome: TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
+            checkpoint_id: Some(CheckpointId::new("selected-checkpoint")?),
+            observed_duration_ms: None,
+            reported_duration_ms: None,
+            cause: None,
+        };
+        selected.request(&transaction, 2)?;
+        let selected_event_id = selected.finish(&transaction, 3, &finish)?;
+        later.request(&transaction, 4)?;
+        finish.checkpoint_id = Some(CheckpointId::new("later-checkpoint")?);
+        later.finish(&transaction, 5, &finish)?;
+
+        let child = || {
+            let mut row = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
+            row.parent = session::SessionParent::Fork("source".to_owned());
+            row
+        };
+        let target = || Boundary::Turn {
+            exchange_id: "1",
+            turn_id: "1",
+            stops_at_compaction: false,
+        };
+        let error = admit(&transaction, &objects, "source", child(), target(), None)
+            .err()
+            .context("a native checkpoint alone must not create a child")?;
+        assert!(error.to_string().contains("no saved timeline snapshot"));
+        assert!(session::get(&transaction, "child")?.is_none());
+        seal_fixture_turn(&transaction, &objects, 1)?;
+        transaction.execute(
+            "INSERT INTO compaction (
+                session_id, provider_thread_id, provider_operation_id, display_at_ms, state,
+                manual, turn_restarted, source_event_id, source_relative_position,
+                introduction_event_id
+             ) VALUES ('source', 'native-source', 'compact', 6, 1, 1, 0, 1, 1, 1)",
+            [],
+        )?;
+        let error = admit(
+            &transaction,
+            &objects,
+            "source",
+            child(),
+            Boundary::Turn {
+                exchange_id: "1",
+                turn_id: "1",
+                stops_at_compaction: true,
+            },
+            None,
+        )
+        .err()
+        .context("a replaced native boundary must not create a child")?;
+        assert!(error.to_string().contains("context was compacted"));
+        assert!(session::get(&transaction, "child")?.is_none());
+
+        let row = admit(&transaction, &objects, "source", child(), target(), None)?;
+        let fork = row.fork.context("child should pin the selected finish")?;
+        assert_eq!(fork.event_id, Some(selected_event_id));
+        assert!(matches!(fork.state, Some(ForkState::Preparing { point })
+            if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
+        Ok(())
+    }
+
+    #[test]
+    fn admission_pins_the_latest_running_turn_and_resumes_from_its_finish() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let objects = ObjectStore::open(root.path())?;
+        let mut connection = Connection::open_in_memory()?;
+        super::super::schema::initialize_current(&mut connection)?;
+        let transaction = connection.transaction()?;
+        let mut source = fixture_session("source", "/workspace");
+        source.provider_session_id = Some("native-source".to_owned());
+        session::create(&transaction, &SessionRow::from_session(&source, None))?;
+        transaction.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
+             VALUES (1, 'source', 1, 1, 0, 1);
+             INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
+             VALUES ('source', 1, 'exchange_opened', 1);",
         )?;
         let previous = TurnOwner {
             session_id: "source",
-            exchange_id: "exchange",
-            turn_id: "previous",
+            exchange_id: "1",
+            turn_id: "1",
         };
         let selected = TurnOwner {
-            turn_id: "selected",
+            turn_id: "2",
             ..previous
         };
         let later = TurnOwner {
-            turn_id: "later",
+            turn_id: "3",
             ..previous
         };
         let mut finish = TurnFinish {
@@ -291,11 +449,19 @@ mod tests {
         previous.finish(&transaction, 3, &finish)?;
         selected.request(&transaction, 4)?;
         let before = transaction.total_changes();
-        let child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
-        let child = admit(&transaction, "source", child, Boundary::Latest, None)?;
-        assert_eq!(transaction.total_changes() - before, 1);
+        let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
+        child.parent = session::SessionParent::Fork("source".to_owned());
+        let child = admit(
+            &transaction,
+            &objects,
+            "source",
+            child,
+            Boundary::Latest,
+            None,
+        )?;
+        assert_eq!(transaction.total_changes() - before, 2);
         let expected = ForkState::WaitingForTurn {
-            turn_id: "selected".to_owned(),
+            turn_id: "2".to_owned(),
         };
         assert_eq!(
             child.fork.and_then(|fork| fork.state),
@@ -304,18 +470,37 @@ mod tests {
         transaction.commit()?;
 
         let transaction = connection.transaction()?;
-        let waiting = advance_waiting(&transaction, "child", 5)?;
+        let waiting = advance_waiting(&transaction, &objects, "child", 5)?;
         assert_eq!(waiting.fork.and_then(|fork| fork.state), Some(expected));
-        finish.checkpoint_id = Some(CheckpointId::new("selected-checkpoint")?);
+        finish.outcome = TurnOutcome::Interrupted;
+        finish.checkpoint_id = None;
         let event_id = selected.finish(&transaction, 6, &finish)?;
+        seal_fixture_turn(&transaction, &objects, 2)?;
+        let boundary =
+            lineage::turn_finish(&transaction, "2")?.context("selected turn is missing")?;
+        assert_eq!(boundary.native_checkpoint(&transaction)?, None);
         later.request(&transaction, 7)?;
+        finish.outcome = TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        };
         finish.checkpoint_id = Some(CheckpointId::new("later-checkpoint")?);
         later.finish(&transaction, 8, &finish)?;
+        let result = forge_provider_api::TurnResult::new(
+            TurnOutcome::Interrupted,
+            6,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some(CheckpointId::new("selected-checkpoint")?),
+        )?;
+        let receipt =
+            serde_json::from_value(serde_json::json!({ "result": result, "collected_at_ms": 8 }))?;
+        selected.retain_collection(&transaction, &receipt)?;
         session::mark_deleted(&transaction, "source", 8)?;
         transaction.commit()?;
 
         let transaction = connection.transaction()?;
-        let child = advance_waiting(&transaction, "child", 9)?;
+        let child = advance_waiting(&transaction, &objects, "child", 9)?;
         let fork = child.fork.context("child lost its fork boundary")?;
         assert_eq!(fork.event_id, Some(event_id));
         assert_eq!(
@@ -332,6 +517,21 @@ mod tests {
             event_id
         );
         transaction.commit()?;
+        Ok(())
+    }
+    fn seal_fixture_turn(
+        transaction: &rusqlite::Transaction<'_>,
+        objects: &ObjectStore,
+        turn_id: i64,
+    ) -> Result<()> {
+        timeline_manifest::seal(
+            transaction,
+            objects,
+            turn_id,
+            &timeline_manifest::TimelineManifest {
+                entries: Vec::new(),
+            },
+        )?;
         Ok(())
     }
 }

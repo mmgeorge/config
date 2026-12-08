@@ -173,8 +173,6 @@ pub enum ObservationFailure {
     Overflow,
     /// The native stream ended outside intentional session teardown.
     Disconnected,
-    /// Native dispatch may have occurred without an acknowledgment.
-    DeliveryUncertain,
     /// Required native data violated the adapter's protocol.
     Protocol,
     /// Foreground work conflicts with another admitted exchange on the same owner.
@@ -227,7 +225,6 @@ impl fmt::Display for ObservationFailure {
             }
             Self::Overflow => formatter.write_str("provider observation queue overflowed"),
             Self::Disconnected => formatter.write_str("provider observation disconnected"),
-            Self::DeliveryUncertain => formatter.write_str("provider delivery is uncertain"),
             Self::Protocol => formatter.write_str("provider observation violated its protocol"),
             Self::OwnershipConflict => {
                 formatter.write_str("provider execution conflicts with the admitted owner")

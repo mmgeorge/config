@@ -165,7 +165,6 @@ impl MockOperation {
                         | ProviderOperation::SkillList
                         | ProviderOperation::McpList
                         | ProviderOperation::TerminalList
-                        | ProviderOperation::InputReconcile
                 ) {
                     FailureDisposition::Unchanged
                 } else {
@@ -188,7 +187,8 @@ impl MockOperation {
 }
 
 type SettlementResult = Result<CompletedTurn, ProviderError>;
-type SharedReceipts = Arc<Mutex<HashMap<(SubmissionId, DeliveryAttemptId), AcceptedInput>>>;
+type AcceptedInputOwners =
+    Arc<Mutex<HashMap<(SubmissionId, DeliveryAttemptId), ProviderSessionId>>>;
 
 /// Admit steering only while the exact response still accepts input.
 enum MockInputPhase {
@@ -218,7 +218,7 @@ pub(crate) struct MockProvider {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     admission: Arc<Mutex<()>>,
     closed_bindings: Arc<Mutex<HashMap<BindingId, Result<(), ProviderError>>>>,
-    receipts: SharedReceipts,
+    receipts: AcceptedInputOwners,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     control: Arc<MockControl>,
     operations: Arc<MockOperations>,
@@ -367,7 +367,7 @@ impl MockProvider {
                         }),
                     };
                 }
-                TestPromptTerminal::DeliveryUncertain => {
+                TestPromptTerminal::AcknowledgementDisconnected => {
                     let token = RecoveryToken::new(
                         format!(
                             "mock-sending\n{}\n{}\n{}",
@@ -386,12 +386,19 @@ impl MockProvider {
                         failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
                     })?;
                     request.receipt.clone().record_sending(Some(token)).await?;
+                    if let Err(error) = operation.dispatch(ProviderOperation::TurnStart) {
+                        return Err(reject_before_dispatch(&request.receipt, error).await);
+                    }
+                    request.dispatch.confirm();
+                    let error = ProviderError::Observation(
+                        forge_provider_api::ObservationFailure::Disconnected,
+                    );
                     request
                         .receipt
                         .clone()
-                        .record_failure(ProviderError::DeliveryUncertain)
+                        .record_failure(error.clone())
                         .await?;
-                    return Err(ProviderError::DeliveryUncertain);
+                    return Err(error);
                 }
                 TestPromptTerminal::Completed
                 | TestPromptTerminal::Cancelled
@@ -471,9 +478,11 @@ impl MockProvider {
         });
         pending.registered();
         drop(_admission);
-        let accepted = acceptance
-            .await
-            .unwrap_or_else(|_| Err(ProviderError::DeliveryUncertain));
+        let accepted = acceptance.await.unwrap_or_else(|_| {
+            Err(ProviderError::Observation(
+                forge_provider_api::ObservationFailure::Disconnected,
+            ))
+        });
         for_start.started().await?;
         accepted
     }
@@ -851,44 +860,6 @@ impl Provider for MockProvider {
                                     .interrupt_exact(&cleanup_binding, &cleanup_scope)
                                     .await
                             }
-                        }
-                    })
-                },
-            )
-            .await
-    }
-
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        let payload = request.clone();
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-
-        self.operations
-            .input_reconcile
-            .observe(
-                context,
-                ProviderOperation::InputReconcile,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native
-                        .input_reconcile_native(native_operation, request)
-                        .await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, dispatched) =
-                        operation.interrupt(reason, ProviderOperation::InputReconcile);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
                         }
                     })
                 },
@@ -1638,9 +1609,11 @@ impl MockProvider {
             None
         };
         if session.isolated {
-            session.receipts.lock().await.retain(|_, evidence| {
-                Some(&evidence.provider_session_id) != session.binding.provider_session_id.as_ref()
-            });
+            session
+                .receipts
+                .lock()
+                .await
+                .retain(|_, owner| Some(&*owner) != session.binding.provider_session_id.as_ref());
         }
         let result = match settlement_failure {
             Some(ProviderError::Failure(failure)) => Err(ProviderError::Failure(
@@ -1979,80 +1952,17 @@ impl MockProvider {
                 .into_bytes(),
             )
             .map_err(|_| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?;
-            session.receipts.lock().await.insert(
-                (receipt.id().clone(), attempt),
-                AcceptedInput {
-                    provider_session_id: history,
-                    receipt: token.clone(),
-                },
-            );
+            session
+                .receipts
+                .lock()
+                .await
+                .insert((receipt.id().clone(), attempt), history);
             receipt.record_accepted(Some(token)).await?;
         }
         Ok(match submission_id {
-            Some(submission_id) => session::SteeringAcceptance::Journaled { submission_id },
+            Some(submission_id) => session::SteeringAcceptance::Tracked { submission_id },
             None => session::SteeringAcceptance::Context,
         })
-    }
-
-    async fn input_reconcile_native(
-        &self,
-        operation: MockOperation,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        operation.dispatch(ProviderOperation::InputReconcile)?;
-        let Some(token) = request.token else {
-            return Ok(SubmissionEvidence::Unknown);
-        };
-        let Ok(encoded) = std::str::from_utf8(token.as_bytes()) else {
-            return Ok(SubmissionEvidence::Unknown);
-        };
-        let fields = encoded.split('\n').collect::<Vec<_>>();
-        if fields.len() != 4
-            || fields[0] != "mock-sending"
-            || fields[1] != request.submission_id.as_str()
-            || fields[2] != request.attempt_id.as_str()
-            || request
-                .provider_session_id
-                .as_ref()
-                .is_some_and(|history| history.as_str() != fields[3])
-        {
-            return Ok(SubmissionEvidence::Unknown);
-        }
-        if let Some(evidence) = self
-            .receipts
-            .lock()
-            .await
-            .get(&(request.submission_id.clone(), request.attempt_id.clone()))
-            .cloned()
-            && evidence.provider_session_id.as_str() == fields[3]
-        {
-            return Ok(SubmissionEvidence::Accepted {
-                receipt: Some(evidence.receipt),
-                provider_session_id: Some(evidence.provider_session_id),
-            });
-        }
-        for receipt in request.accepted_receipts {
-            let Ok(encoded) = std::str::from_utf8(receipt.as_bytes()) else {
-                continue;
-            };
-            let accepted = encoded.split('\n').collect::<Vec<_>>();
-            if accepted.len() != 4
-                || accepted[0] != "mock-accepted"
-                || accepted[1] != fields[1]
-                || accepted[2] != fields[2]
-                || accepted[3] != fields[3]
-            {
-                continue;
-            }
-            let Ok(history) = ProviderSessionId::try_from(accepted[3].to_owned()) else {
-                continue;
-            };
-            return Ok(SubmissionEvidence::Accepted {
-                receipt: Some(receipt),
-                provider_session_id: Some(history),
-            });
-        }
-        Ok(SubmissionEvidence::Unknown)
     }
 
     /// Truncate the owner's retained checkpoints after the requested one.
@@ -2367,7 +2277,6 @@ struct MockOperations {
     cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
     turn_start: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
     turn_steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
-    input_reconcile: Store<InputReconcileRequest, SubmissionEvidence>,
     input_retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
     thread_rewind: Store<(BindingId, forge_provider_api::ThreadRewindRequest), ()>,
     shutdown: Store<(), ()>,
@@ -2391,7 +2300,6 @@ impl MockOperations {
             cancel: Store::registered(identities.clone()),
             turn_start: Store::registered(identities.clone()),
             turn_steer: Store::registered(identities.clone()),
-            input_reconcile: Store::registered(identities.clone()),
             input_retract: Store::registered(identities.clone()),
             thread_rewind: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
@@ -2431,9 +2339,6 @@ impl MockOperations {
         if let Err(error) = self.turn_steer.join_all_except(excluded).await {
             failures.push(error);
         }
-        if let Err(error) = self.input_reconcile.join_all_except(excluded).await {
-            failures.push(error);
-        }
         if let Err(error) = self.input_retract.join_all_except(excluded).await {
             failures.push(error);
         }
@@ -2466,16 +2371,10 @@ impl MockOperations {
     }
 }
 
-#[derive(Clone)]
-struct AcceptedInput {
-    provider_session_id: ProviderSessionId,
-    receipt: RecoveryToken,
-}
-
 struct MockSession {
     binding: SessionBinding,
     owner: ThreadId,
-    receipts: SharedReceipts,
+    receipts: AcceptedInputOwners,
     sink: ProviderEventSink,
     _resource_lease: Option<Arc<dyn session::ResourceLease>>,
     selection: Mutex<session::ResourceSelection>,
@@ -3161,7 +3060,7 @@ async fn run_prompt_inner(
         return Err(error);
     }
     // The response begins here, so this is where the mock consumes queued steering. Each
-    // journaled input reports its consumption as a native user item carrying its submission,
+    // tracked input reports its consumption as a native user item carrying its submission,
     // the same evidence real providers publish, before any output that could use it.
     for input in &steering {
         let Some(submission) = input.submission.clone() else {
@@ -3565,7 +3464,8 @@ async fn run_prompt_inner(
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
         },
         TestPromptTerminal::ObservationLost(_) => TurnOutcome::Interrupted,
-        TestPromptTerminal::RejectedBeforeDispatch(_) | TestPromptTerminal::DeliveryUncertain => {
+        TestPromptTerminal::RejectedBeforeDispatch(_)
+        | TestPromptTerminal::AcknowledgementDisconnected => {
             unreachable!("pre-dispatch terminals are handled before task creation")
         }
     };
@@ -3617,10 +3517,7 @@ async fn accept_prompt(
     if let Some(history) = &session.binding.provider_session_id {
         session.receipts.lock().await.insert(
             (request.submission_id.clone(), request.attempt_id.clone()),
-            AcceptedInput {
-                provider_session_id: history.clone(),
-                receipt: receipt.clone(),
-            },
+            history.clone(),
         );
     }
     request
@@ -4305,8 +4202,7 @@ async fn retain_terminal(
             covered.first().map(|input| input.submission_id().clone());
     }
     let checkpoint = covered.last().map(|input| {
-        CheckpointId::new(input.submission_id().as_str())
-            .expect("covered journal input is nonempty")
+        CheckpointId::new(input.submission_id().as_str()).expect("covered input is nonempty")
     });
     *session.history_boundary.lock().await = checkpoint.clone();
     if let Some(checkpoint) = &checkpoint {

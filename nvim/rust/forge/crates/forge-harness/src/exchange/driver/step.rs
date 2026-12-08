@@ -680,7 +680,6 @@ impl ExchangeDriver {
         let mut broker = broker.lock().await;
         let mut stops_work = false;
         let mut quiescence = None;
-        let mut stopped_steers = Vec::new();
         // A Stop sends the provider's own interrupt and keeps the provider, in every state of
         // the turn: a command running or finished, a background terminal, a send the provider
         // has not answered, an unanswered steer, and an opening provider. What the interrupt
@@ -792,6 +791,7 @@ impl ExchangeDriver {
                     ));
                 }
             }
+            let mut stopped_steers = Vec::new();
             let mut restored_input = None;
             if restore && self.execution_state == ExecutionState::Ready {
                 if let Some((input_id, submission)) = state
@@ -888,6 +888,13 @@ impl ExchangeDriver {
                     Vec::new(),
                 )
             };
+            if restore
+                && let Some(update) = services
+                    .input
+                    .return_stopped_steers(id.as_str(), &stopped_steers)?
+            {
+                input.push(update);
+            }
             if let CancellationOutcome::Cancelled { exchange }
             | CancellationOutcome::Retracted { exchange } = &outcome
             {
@@ -980,11 +987,6 @@ impl ExchangeDriver {
                     children,
                     quiescence,
                     publications: services.publications.clone(),
-                    drafts: (restore && result.is_ok()).then(|| {
-                        services
-                            .input
-                            .collect_stop_drafts(id.as_str(), stopped_steers)
-                    }),
                 },
                 services.permissions.clone(),
                 session_id.clone(),
@@ -1356,7 +1358,7 @@ impl ExchangeDriver {
                     }
                     ForegroundInput::Signal(signal, _) => match *signal {
                         ForegroundSignal::LiveHost(request) => {
-                            request.reject(crate::provider::ProviderError::DeliveryUncertain);
+                            request.reject(crate::provider::ProviderError::MutationUnconfirmed);
                         }
                         signal => runtime.uncommitted_signals.push(signal),
                     },

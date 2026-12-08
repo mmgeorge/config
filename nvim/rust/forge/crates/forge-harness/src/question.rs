@@ -41,6 +41,15 @@ impl QuestionId {
         &self.0
     }
 
+    /// Get the group and ordinal encoded by a question creation operation.
+    pub(crate) fn operation_group(&self) -> Option<(&str, usize)> {
+        let (group, ordinal) = self.0.rsplit_once(':')?;
+        if group.len() == 64 && group.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Some((group, ordinal.parse().ok()?));
+        }
+        None
+    }
+
     /// Derive a question identity from its host-owned operation and position.
     fn for_operation(operation_id: &str, index: usize) -> Self {
         Self(format!(
@@ -208,15 +217,6 @@ impl QuestionSnapshot {
                 })
                 .collect(),
         }
-    }
-
-    /// Keep unfinished required tool questions attached to their originating exchange.
-    pub(crate) fn required_pending_in_exchange(&self, exchange_id: &str) -> bool {
-        self.questions.iter().any(|question| {
-            question.exchange_id == exchange_id
-                && question.requirement == QuestionRequirement::Required
-                && question.pending()
-        })
     }
 
     /// Preserve the turn's required-input stop even after a fast answer resolves the gate.
@@ -387,6 +387,42 @@ impl QuestionController {
     pub(crate) fn exchange_questions(&self, exchange_id: &str) -> Result<Vec<QuestionRecord>> {
         let connection = self.writer.connection()?;
         journal::exchange_questions(&connection, &self.session_id, exchange_id)
+    }
+
+    /// Keep an exchange open while a required decision or its detached answer needs a turn.
+    pub(crate) fn has_required_exchange_work(
+        &self,
+        exchange_id: &str,
+        delivered: &[forge_provider_api::QuestionReply],
+    ) -> Result<bool> {
+        let connection = self.writer.connection()?;
+        let transaction = connection.unchecked_transaction()?;
+        let questions = journal::exchange_questions(&transaction, &self.session_id, exchange_id)?;
+        let required = questions
+            .iter()
+            .filter(|question| question.requirement == QuestionRequirement::Required);
+        if required.clone().any(QuestionRecord::pending) {
+            return Ok(true);
+        }
+        let mut detached = required
+            .filter(|question| question.delivery == QuestionDelivery::ToolResult)
+            .peekable();
+        if detached.peek().is_none() {
+            return Ok(false);
+        }
+        let (_, state) = journal::continuation_state(&transaction, &self.session_id)?;
+        Ok(!state.cancelled_exchanges.contains(exchange_id)
+            && detached.any(|question| {
+                state.outbox.iter().any(|message| {
+                    message.kind == QuestionMessageKind::Answer
+                        && std::iter::once(&message.reply)
+                            .chain(&message.additional_replies)
+                            .any(|reply| {
+                                reply.question_id == question.id.as_str()
+                                    && !delivered.contains(reply)
+                            })
+                })
+            }))
     }
 
     /// Get committed replies that have not yet been acknowledged by the provider.
@@ -2032,7 +2068,8 @@ fn content(draft: QuestionDraft, revision: u64) -> Result<QuestionContent> {
     })
 }
 
-fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
+/// Format the exact authored answer for delivery and historical display.
+pub(crate) fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
     match answer {
         QuestionAnswer::Selected {
             option_id,
@@ -2057,25 +2094,6 @@ fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<Str
             Ok(text.clone())
         }
     }
-}
-
-/// Retire a replaced task's questions in the same transaction as its lifecycle transition.
-pub(crate) fn retire_task(
-    transaction: &rusqlite::Transaction<'_>,
-    session_id: &str,
-    task_id: &str,
-) -> Result<()> {
-    let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_question_state')", [], |row| row.get(0))?;
-    if !exists {
-        return Ok(());
-    }
-    let mut state = journal::load_state(transaction, session_id)?;
-    if state.snapshot.revision == 0 {
-        return Ok(());
-    }
-    retire_owned_questions(&mut state, task_id);
-    advance_revision(&mut state)?;
-    journal::save(transaction, session_id, &state)
 }
 
 /// Retire question gates and queued replies in the event transaction replacing their task.
@@ -2453,7 +2471,7 @@ mod tests {
         use crate::timeline::{TimelineEntry, stream::TimelineStream};
         use forge_provider_api::{InspectableArguments, ItemStart, ToolDescriptor};
 
-        let mut exchange = crate::storage::test::running_exchange("question-source");
+        let mut exchange = crate::storage::test::running_exchange("1");
         let root = question_fixture(&[exchange.id.as_str()])?;
         let controller = QuestionController::open(root.path(), &exchange.session_id)?;
         let question = controller
@@ -2559,11 +2577,11 @@ mod tests {
     /// Keep partial answers inside a waiting call and fall back to messages after cancellation.
     #[tokio::test]
     async fn waiting_tools_collect_answers_and_release_cancelled_destinations() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let mut pending = Box::pin(controller.ask_wait(
             "wait",
-            "exchange",
+            "1",
             None,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2596,7 +2614,7 @@ mod tests {
         assert!(controller.ready_chat_continuations()?.is_empty());
         let mut cancelled = Box::pin(controller.ask_wait(
             "cancelled",
-            "exchange",
+            "1",
             None,
             vec![draft(QuestionRequirement::Required)],
         ));
@@ -2619,11 +2637,11 @@ mod tests {
     /// A partial answer given to a live wait survives the owner closing before the wait ends.
     #[test]
     fn closing_owner_moves_partial_wait_answers_to_the_outbox() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
         let wait = controller.prepare_tool_wait(
             "closing",
-            "exchange",
+            "1",
             None,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2663,11 +2681,11 @@ mod tests {
     /// A batch resolves every answer in one revision and leaves one durable delivery.
     #[test]
     fn batch_answers_commit_once_and_replay_without_duplicate_delivery() -> Result<()> {
-        let root = question_fixture(&["exchange", "different-exchange"])?;
+        let root = question_fixture(&["1", "2"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "create-batch",
-            "exchange",
+            "1",
             QuestionOrigin::Chat,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2707,7 +2725,7 @@ mod tests {
         assert_eq!(controller.outbox()?.len(), 1);
         controller.ask(
             "create-later",
-            "different-exchange",
+            "2",
             QuestionOrigin::Chat,
             vec![draft(QuestionRequirement::Optional)],
         )?;
@@ -2736,17 +2754,17 @@ mod tests {
     /// Read a live exchange without decoding any other exchange or replay records.
     #[test]
     fn current_question_rows_are_addressed_by_exchange() -> Result<()> {
-        let root = question_fixture(&["unrelated", "live"])?;
+        let root = question_fixture(&["1", "2"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         controller.ask(
             "first",
-            "unrelated",
+            "1",
             QuestionOrigin::Chat,
             vec![draft(QuestionRequirement::Optional)],
         )?;
         let targeted = controller.ask(
             "second",
-            "live",
+            "2",
             QuestionOrigin::Chat,
             vec![
                 draft(QuestionRequirement::Optional),
@@ -2756,12 +2774,12 @@ mod tests {
         let connection = crate::storage::test::raw_connection(root.path())?;
         let corrupt_other_exchange = {
             "UPDATE session_event SET details='{}'
-             WHERE session_id=?1 AND exchange_id='unrelated' AND kind='question_opened'"
+             WHERE session_id=?1 AND exchange_id=1 AND kind='question_opened'"
         };
         assert_eq!(connection.execute(corrupt_other_exchange, ["session"])?, 1);
-        let rows = controller.exchange_questions("live")?;
+        let rows = controller.exchange_questions("2")?;
         assert!(rows.iter().map(|question| &question.id).eq(&targeted));
-        assert!(controller.exchange_questions("absent")?.is_empty());
+        assert!(controller.exchange_questions("9")?.is_empty());
         assert!(controller.snapshot().is_err());
         Ok(())
     }
@@ -2769,11 +2787,11 @@ mod tests {
     /// A live waiting tool receives the complete commit without duplicate message delivery.
     #[tokio::test]
     async fn batch_answers_release_wait_without_message_delivery() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let mut waiting = Box::pin(controller.ask_wait(
             "wait-batch",
-            "exchange",
+            "1",
             None,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2799,11 +2817,11 @@ mod tests {
     /// A stale final entry must not commit the valid first answer or its outbox record.
     #[test]
     fn batch_rejection_preserves_all_questions_and_outbox() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "create-batch",
-            "exchange",
+            "1",
             QuestionOrigin::Chat,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2870,11 +2888,11 @@ mod tests {
 
     #[test]
     fn prompt_questions_include_only_open_decisions_at_current_revisions() -> Result<()> {
-        let root = question_fixture(&["request"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "reminder",
-            "request",
+            "1",
             QuestionOrigin::Chat,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2906,11 +2924,11 @@ mod tests {
 
     #[test]
     fn chat_continuation_waits_for_required_answers_and_is_admitted_once() -> Result<()> {
-        let root = question_fixture(&["original-request"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "mixed",
-            "original-request",
+            "1",
             QuestionOrigin::Chat,
             vec![
                 draft(QuestionRequirement::Required),
@@ -2932,14 +2950,11 @@ mod tests {
             "answer must enter the delivery journal first"
         );
         controller.admitted("required-answer")?;
-        assert_eq!(
-            controller.ready_chat_continuations()?,
-            vec!["original-request"]
-        );
-        controller.chat_continuation_admitted("original-request")?;
+        assert_eq!(controller.ready_chat_continuations()?, vec!["1"]);
+        controller.chat_continuation_admitted("1")?;
         let restored = QuestionController::open(root.path(), "session")?;
         assert!(restored.ready_chat_continuations()?.is_empty());
-        restored.chat_continuation_completed("original-request")?;
+        restored.chat_continuation_completed("1")?;
         restored.cancel_chat(None)?;
         assert!(
             restored.snapshot()?.questions[1].pending(),
@@ -2964,12 +2979,12 @@ mod tests {
 
     #[test]
     fn input_snapshot_retains_answered_revision_choice_and_reply_identity() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let id = controller
             .ask(
                 "ask",
-                "exchange",
+                "1",
                 QuestionOrigin::Chat,
                 vec![draft(QuestionRequirement::Optional)],
             )?
@@ -3038,7 +3053,7 @@ mod tests {
         assert_eq!(response.reply.message_id, "correction");
         let mut exchanges = vec![serde_json::from_value::<crate::exchange::Exchange>(
             serde_json::json!({
-                "id":"exchange", "session_id":"session", "agent_id":"primary", "ordinal":1,
+                "id":"1", "session_id":"session", "agent_id":"primary", "ordinal":1,
                 "prompt":"question source", "state":"running", "created_at_ms":0,
                 "attributed_matches_checkpoint":false, "node_list":[],
                 "opening":{"kind":"user", "content":correction}
@@ -3065,12 +3080,12 @@ mod tests {
 
     #[test]
     fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomically() -> Result<()> {
-        let root = question_fixture(&["exchange"])?;
+        let root = question_fixture(&["1"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let id = controller
             .ask(
                 "ask",
-                "exchange",
+                "1",
                 QuestionOrigin::Chat,
                 vec![draft(QuestionRequirement::Optional)],
             )?

@@ -8,25 +8,17 @@ local attachment = require("forge.views.harness.attachment")
 function M.prepend_restored(buffer, drafts)
   if not buffer or not vim.api.nvim_buf_is_valid(buffer) or #drafts == 0 then return false end
   local current = attachment.capture(buffer)
-  local selection, text, offset = {}, {}, 0
-  local function append_attachments(draft)
-    for _, file in ipairs(draft.attachments or {}) do
-      local moved = vim.deepcopy(file)
-      moved.start, moved["end"] = moved.start + offset, moved["end"] + offset
-      selection[#selection + 1] = moved
-    end
-  end
+  local selection, text = {}, {}
 
   for _, draft in ipairs(drafts) do
-    append_attachments(draft)
+    vim.list_extend(selection, draft.attachments or {})
     text[#text + 1] = draft.text
-    offset = offset + #draft.text + 2
   end
   local lines = vim.split(table.concat(text, "\n\n"), "\n", { plain = true })
   if current.text == "" and #current.attachments == 0 then
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
   else
-    append_attachments(current)
+    vim.list_extend(selection, current.attachments)
     lines[#lines + 1] = ""
     vim.api.nvim_buf_set_lines(buffer, 0, 0, false, lines)
   end

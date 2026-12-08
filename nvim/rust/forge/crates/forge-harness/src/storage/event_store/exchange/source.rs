@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{exchange::ExchangeNode, turn::TurnItem};
 
+use super::super::admission::read_optional_id;
 use super::ExchangeOwner;
 
 struct Tail {
@@ -162,6 +163,6 @@ fn tail(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<Option<Tail
         relative = super::super::transcript::DISPLAY_RELATIVE_POSITION,
     ))?.query_row(
         params![owner.session_id, owner.exchange_id],
-        |row| Ok(Tail { kind: row.get(0)?, item_id: row.get(1)?, turn_id: row.get(2)?, details: row.get(3)? }),
+        |row| Ok(Tail { kind: row.get(0)?, item_id: row.get(1)?, turn_id: read_optional_id(row, 2)?, details: row.get(3)? }),
     ).optional()?)
 }

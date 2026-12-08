@@ -228,7 +228,10 @@ fn normalize(
         submission,
         target,
     } = serde_json::from_value(params)?;
-    ensure!(!text.trim().is_empty(), "prompt requires nonempty text");
+    ensure!(
+        !text.trim().is_empty() || !attachments.is_empty(),
+        "prompt requires text or an attachment"
+    );
     crate::protocol::validate_root_control(target.as_ref())?;
     let intent = match (queued, intent) {
         (true, Some(InputIntent::Auto)) => {

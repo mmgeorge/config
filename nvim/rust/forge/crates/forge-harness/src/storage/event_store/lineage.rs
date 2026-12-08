@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::turn;
+use super::{admission, turn};
 
 /// Provider boundary selected from the newest visible exchange.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +66,34 @@ pub(super) struct TurnFinish {
     pub(super) details: Option<turn::TurnFinish>,
 }
 
+impl TurnFinish {
+    /// Resolve the native checkpoint without moving the committed display boundary.
+    pub(super) fn native_checkpoint(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<forge_provider_api::CheckpointId>> {
+        let Some(details) = &self.details else {
+            return Ok(None);
+        };
+        if let Some(checkpoint) = &details.checkpoint_id {
+            return Ok(Some(checkpoint.clone()));
+        }
+        let owner = turn::TurnOwner {
+            session_id: &self.session_id,
+            exchange_id: &self.exchange_id,
+            turn_id: &self.turn_id,
+        };
+        let Some(receipt) = owner.collection(connection)? else {
+            return Ok(None);
+        };
+        ensure!(
+            receipt.result().outcome() == details.outcome,
+            "collected turn changed its finish outcome"
+        );
+        Ok(receipt.result().checkpoint_id().cloned())
+    }
+}
+
 /// Resolve visible ranges from the source to its ancestors in the caller's SQLite snapshot.
 ///
 /// An unpinned edge contributes no inherited history. Tombstoned ancestors may contribute
@@ -74,27 +102,27 @@ pub(super) fn visible_ranges(connection: &Connection, source: &str) -> Result<Ve
     let mut seen = HashSet::new();
     let mut ancestry = Vec::new();
     let mut session_id = source.to_owned();
-    let mut session =
-        connection.prepare_cached("SELECT parent_id, fork_event_id FROM session WHERE id = ?1")?;
-
     // Read the full chain so an unpinned edge cannot conceal malformed ancestry.
     loop {
         ensure!(
             seen.insert(session_id.clone()),
             "fork lineage cycle at session {session_id}"
         );
-        let (parent_id, cutoff): (Option<String>, Option<i64>) = session
-            .query_row([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .with_context(|| format!("read fork lineage for session {session_id}"))?;
+        let edge = super::session::record::history_edge(connection, &session_id)?;
+        let cutoff = edge
+            .as_ref()
+            .and_then(|edge| edge.source_turn_id)
+            .map(|turn_id| {
+                turn_finish(connection, &turn_id.to_string())?
+                    .map(|finish| finish.event_id)
+                    .context("fork source turn has no retained finish")
+            })
+            .transpose()?;
         ancestry.push((session_id, cutoff));
-        let Some(parent_id) = parent_id else {
-            ensure!(
-                cutoff.is_none(),
-                "fork cutoff on a session without a parent"
-            );
+        let Some(edge) = edge else {
             break;
         };
-        session_id = parent_id;
+        session_id = edge.source_session_id;
     }
 
     // Validate each edge against the parent's own view before clipping the source's view.
@@ -166,7 +194,7 @@ pub(super) fn newest_exchange_opening(
                     event_id,
                     ExchangeOpening {
                         event_id,
-                        exchange_id: row.get(1)?,
+                        exchange_id: admission::read_id(row, 1)?,
                     },
                 ))
             })
@@ -180,6 +208,7 @@ pub(super) fn newest_requested_turn(
     ranges: &[VisibleRange],
     exchange_id: &str,
 ) -> Result<Option<TurnRequest>> {
+    let exchange_row_id = admission::row_id(exchange_id)?;
     let mut statement = connection.prepare_cached(
         "SELECT event_id, turn_id FROM session_event
          WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'turn_requested' AND event_id <= ?3
@@ -188,8 +217,8 @@ pub(super) fn newest_requested_turn(
     latest_in_ranges(ranges, |range| {
         let request: Option<(i64, String)> = statement
             .query_row(
-                params![exchange_id, range.session_id, range.through_event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                params![exchange_row_id, range.session_id, range.through_event_id],
+                |row| Ok((row.get(0)?, admission::read_id(row, 1)?)),
             )
             .optional()?;
         Ok(request.map(|(event_id, turn_id)| {
@@ -210,12 +239,13 @@ pub(super) fn newest_requested_turn(
 ///
 /// Callers reading inherited history apply the visibility cutoff in their snapshot.
 pub(super) fn turn_finish(connection: &Connection, turn_id: &str) -> Result<Option<TurnFinish>> {
+    let turn_row_id = admission::row_id(turn_id)?;
     let mut statement = connection.prepare_cached(
         "SELECT session_id, exchange_id, turn_id, event_id, details, occurred_at_ms FROM session_event
          WHERE turn_id = ?1 AND kind = 'turn_finished'
               AND kind IN ('turn_requested', 'turn_resolved', 'turn_finished')",
     )?;
-    Ok(statement.query_row([turn_id], read_finish).optional()?)
+    Ok(statement.query_row([turn_row_id], read_finish).optional()?)
 }
 
 /// Select the newest request in the newest visible exchange within one caller-owned snapshot.
@@ -251,7 +281,7 @@ pub(super) fn latest_fork_selection(
     Ok(ForkSelection::Pending(request))
 }
 
-/// Select the latest visible finish in an explicitly selected exchange.
+/// Select the exact visible finish in an explicitly selected exchange.
 ///
 /// An invisible exchange is an error. A visible exchange with no visible finish yields `None`.
 /// Use the same SQLite snapshot to resolve visibility and consume the selected finish.
@@ -259,7 +289,10 @@ pub(super) fn settled_turn_at(
     connection: &Connection,
     source: &str,
     exchange_id: &str,
+    turn_id: &str,
 ) -> Result<Option<TurnFinish>> {
+    let exchange_row_id = admission::row_id(exchange_id)?;
+    let turn_row_id = admission::row_id(turn_id)?;
     let (session_id, through_event_id) = visible_exchange(connection, source, exchange_id)?
         .with_context(|| format!("exchange {exchange_id} is outside session {source}'s history"))?;
     let owner = super::exchange::ExchangeOwner {
@@ -274,11 +307,12 @@ pub(super) fn settled_turn_at(
     let mut statement = connection.prepare_cached(
         "SELECT session_id, exchange_id, turn_id, event_id, details, occurred_at_ms FROM session_event
          WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'turn_finished' AND event_id <= ?3
+           AND turn_id = ?4
          ORDER BY event_id DESC LIMIT 1",
     )?;
     Ok(statement
         .query_row(
-            params![exchange_id, session_id, through_event_id],
+            params![exchange_row_id, session_id, through_event_id, turn_row_id],
             read_finish,
         )
         .optional()?)
@@ -290,6 +324,7 @@ pub(super) fn visible_exchange(
     session: &str,
     exchange_id: &str,
 ) -> Result<Option<(String, i64)>> {
+    let exchange_row_id = admission::row_id(exchange_id)?;
     let opening: Option<(String, i64)> = connection
         .prepare_cached(
             "SELECT session_id, event_id FROM session_event
@@ -301,7 +336,7 @@ pub(super) fn visible_exchange(
                  )
              ORDER BY event_id LIMIT 1",
         )?
-        .query_row([exchange_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([exchange_row_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     let Some((session_id, event_id)) = opening else {
         return Ok(None);
@@ -324,12 +359,13 @@ pub(super) fn exchange_retracted(
     exchange_id: &str,
     cutoff: i64,
 ) -> Result<bool> {
+    let exchange_row_id = admission::row_id(exchange_id)?;
     Ok(connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM session_event
          WHERE exchange_id = ?1 AND kind = 'exchange_retracted' AND event_id <= ?2)",
         )?
-        .query_row(params![exchange_id, cutoff], |row| row.get(0))?)
+        .query_row(params![exchange_row_id, cutoff], |row| row.get(0))?)
 }
 
 fn latest_in_ranges<T>(
@@ -363,8 +399,8 @@ fn read_finish(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnFinish> {
         })?;
     Ok(TurnFinish {
         session_id: row.get(0)?,
-        exchange_id: row.get(1)?,
-        turn_id: row.get(2)?,
+        exchange_id: admission::read_id(row, 1)?,
+        turn_id: admission::read_id(row, 2)?,
         event_id: row.get(3)?,
         occurred_at_ms: row.get(5)?,
         details,

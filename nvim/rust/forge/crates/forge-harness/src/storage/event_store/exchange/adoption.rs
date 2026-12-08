@@ -1,24 +1,16 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{ExchangeId, SubmissionId};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
-    exchange::{
-        Exchange, ExchangeInput, ExchangeNode, HistoryDisposition,
-        command::{InputId, QueuedModelSettings},
-    },
-    input::{InputDelivery, InputMessage, SteeringTransfer},
-    provider::{SessionId, ThreadOwner, submission::SubmissionState},
+    exchange::{Exchange, ExchangeNode, HistoryDisposition},
+    input::SteeringTransfer,
+    provider::SessionId,
     storage::SqliteStore,
 };
 
-use super::super::{
-    content,
-    prompt::{self, PromptKey, State, Transition},
-    steering,
-};
+use super::super::{authored_prompt, steering};
 use super::{ExchangeOwner, hydrate};
 
 impl SqliteStore {
@@ -57,7 +49,6 @@ impl SqliteStore {
             exchange_id: &exchange.id,
         };
         let session = SessionId::from(owner.session_id);
-        let exchange_id = ExchangeId::from(owner.exchange_id);
         let mut selected: BTreeMap<_, _> = transfer
             .removed
             .iter()
@@ -76,38 +67,45 @@ impl SqliteStore {
             let message = selected
                 .remove(prompt.id.as_str())
                 .context("staged steering has no selected queue row")?;
-            let id = InputId::new(&message.id)?;
-            let key = PromptKey {
-                session_id: &session,
-                id: &id,
-            };
-            let authored_stream = verify_prompt(&transaction, root, &key, message, prompt)?;
-            let discarded = message
-                .submission_id()
-                .map(SubmissionId::try_from)
-                .transpose()?;
-            if let Some(receipt) = &discarded {
-                let record = Self::event_prompt_receipt(root, receipt)?;
-                ensure!(
-                    record.request.owner()? == ThreadOwner::root(owner.session_id)
-                        && record.input_message_id.as_deref() == Some(id.as_str())
-                        && record.steering_target().is_none_or(|(scope, _)| {
-                            exchange
-                                .turn
-                                .last()
-                                .is_some_and(|turn| &turn.provider().scope == scope)
-                        })
-                        && matches!(record.delivery, SubmissionState::Cancelled),
-                    "steering transfer has no retired attempt for this prompt"
-                );
-            }
-            key.transition(
-                &transaction,
-                Transition::Adopt {
-                    exchange_id: &exchange_id,
-                    discarded: discarded.as_ref(),
-                },
+            let authored_id = message
+                .prompt_id()
+                .context("selected steer has no authored prompt")?;
+            let authored = authored_prompt::load(&transaction, &session, authored_id)?
+                .context("selected steer has no prompt in its owning session")?;
+            let workspace: String = transaction.query_row(
+                "SELECT workspace_path FROM session WHERE id = ?1",
+                [owner.session_id],
+                |row| row.get(0),
             )?;
+            let selection = message
+                .attachments
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<serde_json::Result<_>>()?;
+            let attachments =
+                crate::attachment::resolve_selections(Path::new(&workspace), selection)?;
+            ensure!(
+                message.is_pending_steering()
+                    && prompt.submission_id.is_none()
+                    && prompt.text == message.text
+                    && prompt.adopted_attachments.as_deref() == Some(attachments.as_slice()),
+                "steering queue changed before transfer"
+            );
+            let display_id = if authored.text == prompt.text {
+                authored_id
+            } else {
+                authored_prompt::insert(
+                    &transaction,
+                    &session,
+                    Path::new(&workspace),
+                    &crate::attachment::PromptDraft {
+                        text: prompt.text.clone(),
+                        attachments: attachments.into_iter().map(Into::into).collect(),
+                    },
+                    authored_prompt::RecallEligibility::DisplayCopy,
+                )?
+            };
             let latest = exchange
                 .turn
                 .last()
@@ -118,7 +116,8 @@ impl SqliteStore {
                 latest,
                 prompt,
                 transfer.operation_id,
-                authored_stream.as_deref(),
+                authored_id,
+                display_id,
             )?;
         }
 
@@ -126,27 +125,8 @@ impl SqliteStore {
             let prompt = exchange
                 .input_node(id)
                 .context("selected steering has no exchange row")?;
-            let id = InputId::new(id)?;
-            let saved = PromptKey {
-                session_id: &session,
-                id: &id,
-            }
-            .get(&transaction)?
-            .context("selected steering has no retained queue identity")?;
-            let exact_phase = match &prompt.submission_id {
-                Some(receipt) => {
-                    saved.state == State::Accepted
-                        && saved
-                            .delivery()
-                            .and_then(|delivery| delivery.receipt.as_ref())
-                            == Some(receipt)
-                        && message.submission_id() == Some(receipt.as_str())
-                }
-                None => saved.state == State::Removed && prompt.adopted_attachments.is_some(),
-            };
             ensure!(
-                exact_phase
-                    && saved.exchange_id.as_ref() == Some(&exchange_id)
+                message.submission_id() == prompt.submission_id.as_ref().map(|id| id.as_str())
                     && prompt.text == message.text
                     && steering::original_row(&transaction, owner, prompt, true)?,
                 "selected steering has no matching durable exchange row"
@@ -201,37 +181,4 @@ fn matches_parked(
         && !unresolved
         && retained.source_node_count() == source_start
         && tail(&retained) == tail(exchange))
-}
-
-fn verify_prompt(
-    connection: &Connection,
-    root: &Path,
-    key: &PromptKey<'_>,
-    message: &InputMessage,
-    adoption: &ExchangeInput,
-) -> Result<Option<String>> {
-    let prompt = key
-        .get(connection)?
-        .context("selected steer has no durable prompt")?;
-    let draft = prompt.delivery_draft(connection)?;
-    let submission = prompt
-        .submission()
-        .context("selected steer has no submission")?;
-    ensure!(
-        message.is_pending_steering()
-            && adoption.submission_id.is_none()
-            && adoption.text == message.text
-            && draft.text == message.text
-            && prompt.intent.as_ref() == Some(&message.intent)
-            && submission.config.as_ref().map(QueuedModelSettings::encode) == message.config
-            && submission.turn.as_deref() == message.turn()
-            && (prompt.state != State::Sending || message.delivery() == InputDelivery::Delivering),
-        "steering queue changed before transfer"
-    );
-    let attachments = prompt::adoption_attachments(connection, Some(root), draft.attachments)?;
-    ensure!(
-        adoption.adopted_attachments.as_deref() == Some(attachments.as_slice()),
-        "steering attachment changed before transfer"
-    );
-    Ok(prompt.authored_delivery_stream().map(str::to_owned))
 }

@@ -163,7 +163,7 @@ const OBSERVATION_LOSS_POLL: std::time::Duration = std::time::Duration::from_mil
 async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_delivery()
 -> Result<()> {
     use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
-    use crate::provider::submission::SubmissionState;
+    use crate::provider::submission::SendAttemptState;
     use crate::session::state_machine::SessionPhase;
     use forge_buffer::identity::{DocumentId, ViewId};
     use forge_buffer::width::WidthProfile;
@@ -259,7 +259,7 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     let submission = controller.submission_store.submission(&submission_id)?;
     assert!(matches!(
         submission.record()?.delivery,
-        SubmissionState::Accepted { .. }
+        SendAttemptState::Accepted { .. }
     ));
     let before_loss = delivered.lock().unwrap().len();
 
@@ -316,7 +316,7 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     assert!(
         matches!(
             submission.record()?.delivery,
-            SubmissionState::Accepted { .. }
+            SendAttemptState::Accepted { .. }
         ),
         "lifecycle loss must not make accepted input replayable"
     );

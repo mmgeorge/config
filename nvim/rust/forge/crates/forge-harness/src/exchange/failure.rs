@@ -5,9 +5,9 @@ use super::{command::ContextCompactionFailure, transition::TransitionFailure};
 /// Preserve typed collection/dispatch uncertainty separately from a legacy broker commit cause.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OperationFailure {
-    /// Native receipt evidence could not be reconciled under its admitted generation.
-    #[error("input receipt reconciliation failed")]
-    InputReconciliation(#[source] crate::provider::ProviderError),
+    /// The live send lost its observation or admission authority.
+    #[error("input send observation failed")]
+    InputObservation(#[source] crate::provider::ProviderError),
     #[error("context compaction failed: {failure}")]
     Compaction {
         failure: ContextCompactionFailure,
@@ -48,10 +48,10 @@ pub(super) enum StoppedCommand {
 pub(super) struct OwnerStorageUnavailable;
 
 /// Report whether a failure says the provider may hold an effect the host did not commit.
-fn delivery_uncertain(error: &anyhow::Error) -> bool {
+fn mutation_unconfirmed(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<crate::provider::ProviderError>(),
-        Some(crate::provider::ProviderError::DeliveryUncertain)
+        Some(crate::provider::ProviderError::MutationUnconfirmed)
     )
 }
 
@@ -93,13 +93,11 @@ impl OperationFailure {
     pub(super) fn into_stopped_command(self) -> StoppedCommand {
         use super::command::CommandFailure;
         match self {
-            // Contention rolled the write back, so the journal records a failure the user can
-            // retry instead of fencing the whole queue as if its state were unknown. A busy
-            // write that left delivery uncertain already committed part of its outcome, so it
-            // stays uncommitted below.
+            // Contentious writes roll back and can be retried. If a provider mutation may
+            // have taken effect, the command stays uncommitted so its caller can settle it.
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
                 if crate::storage::database::storage_busy(&error)
-                    && !delivery_uncertain(&error) =>
+                    && !mutation_unconfirmed(&error) =>
             {
                 StoppedCommand::Failed(CommandFailure::StorageBusy)
             }
@@ -117,7 +115,7 @@ impl OperationFailure {
             Self::JobDeadline | Self::Transition(TransitionFailure::Overdue) => {
                 StoppedCommand::Failed(CommandFailure::StopTimedOut)
             }
-            Self::InputReconciliation(_)
+            Self::InputObservation(_)
             | Self::Compaction { .. }
             | Self::DispatchLost
             | Self::JobObservationLost(_)
@@ -143,7 +141,7 @@ impl OperationFailure {
     /// Get a stable host classification without inspecting provider or diagnostic text.
     pub(super) fn code(&self) -> &'static str {
         match self {
-            Self::InputReconciliation(_) => "input_reconciliation_failed",
+            Self::InputObservation(_) => "input_send_observation_failed",
             Self::Compaction { failure, .. } => failure.code(),
             Self::Transition(TransitionFailure::Rejected(failure)) => failure.code(),
             Self::Transition(TransitionFailure::Overdue) => "execution_collection_timeout",
@@ -175,15 +173,12 @@ impl OperationFailure {
     /// Render a bounded user-facing reason from normalized failure classes at publication.
     pub(super) fn diagnostic(&self) -> String {
         let reason = match self {
-            Self::InputReconciliation(error) => {
+            Self::InputObservation(error) => {
                 let diagnostic = crate::provider::lifecycle_error::diagnostic(
                     forge_provider_api::ProviderOperation::TurnStart,
                     error,
                 );
-                format!(
-                    "Input receipt reconciliation failed ({:?})",
-                    diagnostic.kind()
-                )
+                format!("Input send observation failed ({:?})", diagnostic.kind())
             }
             Self::Validation(source) => {
                 if let Some(reason) =
@@ -282,7 +277,7 @@ mod tests {
     /// A busy write after the host half committed leaves the outcome uncommitted for recovery.
     #[test]
     fn contention_with_uncertain_delivery_stays_uncommitted() {
-        let error = busy().context(crate::provider::ProviderError::DeliveryUncertain);
+        let error = busy().context(crate::provider::ProviderError::MutationUnconfirmed);
         assert!(matches!(
             OperationFailure::Domain(error).into_stopped_command(),
             StoppedCommand::Uncommitted

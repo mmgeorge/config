@@ -39,32 +39,30 @@ Opening a fold loads its addressed content under the existing block identity. It
 children are complete and ordered, and nested folds load on their own expansion. Resizing
 reflows the visible projection while keeping its open folds and cursor anchor.
 
-Indexed transcript expansion seeks confirmed native steering by its provider-reported source
-slot. An accepted fallback dispatched as a new turn prompt can precede its first native item
-at the same source position. The before-item ordering and the introduction identity
-distinguish those rows. When the steer opens a follow-up, its own section boundary restores
-the same prompt and activity identities used live.
+Indexed transcript expansion places confirmed native steering within its owning exchange
+using the provider-reported source slot. A steer dispatched as a continuation turn's
+prompt can precede the first native item at the same slot. The relative position and
+introduction event order distinguish those rows. The saved projection keeps the selected
+response's live block identity so the editor can retain its viewport when the exchange settles.
 
-An indexed response with check dependencies uses the response marker only when each complete
-result was delivered before it in the same section. A result that follows earlier text leaves
-that text in activity. The collapsed summary resolves this from check run identities and
-delivery positions before the result bodies are loaded.
+An answer with check dependencies is eligible to be the exchange's selected response
+when delivery of each required result precedes it. Earlier text stays in activity.
+The saved summary addresses the selected response by its source position and text range,
+so opening the summary does not load the result bodies.
 
-For a tool lifecycle update in an existing conversation section, the transcript
-finds the tool's source node between the indexed follow-up boundaries. When
-the retained group and its fold still belong to that section, it updates the
-tool row, the group heading, and the section heading. The section's tool tally
-and occupied intervals change with the call. A change that adds outcome rows or
-moves a fold uses entry projection.
+For a tool lifecycle update, the transcript finds the tool's source node in its
+owning exchange. When the call stays in its retained group, the transcript updates
+the tool row, the group heading, and the exchange heading. A change that adds
+outcome rows or moves a fold uses entry projection.
 
-An adjacent call at the active section's source tail can extend its existing
+An adjacent call at the active exchange's source tail can extend its existing
 Tools group. The transcript inserts the call after the preceding tool's fold,
-updates the group and section headings, and extends the enclosing folds that
+updates the group and exchange headings, and extends the enclosing folds that
 end at that position.
 
-A vacant response slot can accept the active section's first visible answer.
+A vacant response slot can accept the first visible answer in an exchange's opening turn.
 The host records the slot during projection and checks the source tail,
-section identity, and owning turn before appending the response block.
+exchange identity, and owning turn before appending the response block.
 Question and result dependencies, a prior answer, or a fold that changes when
 an answer appears require entry projection.
 

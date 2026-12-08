@@ -25,6 +25,7 @@ impl super::SqliteStore {
             // The native terminal transaction already owns checkpoint and clock evidence.
             super::event_store::record_host_file_change(
                 &transaction,
+                &self.objects,
                 exchange,
                 edit,
                 crate::provider::retry::now_ms(),
@@ -41,7 +42,8 @@ mod tests {
     use crate::session::SessionStore;
     use anyhow::Context;
     use forge_provider_api::{
-        InspectableArguments, ItemId, ItemStart, ToolDescriptor, control::ToolCallId,
+        InspectableArguments, ItemId, ItemStart, ProviderChangeKind, ProviderFileChange,
+        ToolDescriptor, TurnId, control::ToolCallId,
     };
 
     #[test]
@@ -50,15 +52,23 @@ mod tests {
         let mut store = super::super::SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
 
-        let mut exchange = super::super::test::running_exchange("file-effects");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let mut address = crate::turn::test_support::address(&exchange, "turn");
+        address.scope.turn_id = TurnId::new("1")?;
+        address.turn_id = address.scope.turn_id()?;
         let effect = |call_id| -> Result<HostFileChange> {
             Ok(HostFileChange {
                 reservation: None,
                 scope: address.scope.clone(),
                 call_id: ToolCallId::new(call_id)?,
                 native_item_id: None,
-                changes: Default::default(),
+                changes: vec![ProviderFileChange {
+                    path: "callback.txt".into(),
+                    kind: ProviderChangeKind::Update,
+                    move_path: None,
+                    diff: "@@ -1 +1 @@\n-before\n+after\n".into(),
+                }]
+                .into(),
             })
         };
         let first = effect("first")?;
@@ -158,6 +168,13 @@ mod tests {
             .context("retained correlated effects")?;
         assert_eq!(retained.host_file_changes, [correlated, last]);
         assert_eq!(retained.source_node_count(), exchange.source_node_count());
+        let notices: (i64, i64) = reopened.connection().query_row(
+            "SELECT count(*), count(DISTINCT artifact_id) FROM notice
+             WHERE exchange_id = 1 AND kind = 16 AND retired_at_ms IS NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(notices, (2, 2));
         Ok(())
     }
 }

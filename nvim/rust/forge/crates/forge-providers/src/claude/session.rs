@@ -167,7 +167,7 @@ enum OutputCount {
     Final,
 }
 
-/// A journaled steering input written to the CLI whose consumption is not yet reported.
+/// A tracked steering input written to the CLI whose consumption is not yet reported.
 ///
 /// The CLI reports `command_lifecycle started` for the input's frame `uuid` when it adds the
 /// input to the next model request, both when the input folds into the running CLI turn after a
@@ -204,9 +204,9 @@ pub(crate) struct ClaudeSessionState {
     host_tools: std::sync::Mutex<Vec<control::ControlToolDefinition>>,
     decoder: Mutex<TurnDecoder>,
     commands: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<CommandState>>>,
-    /// Journaled steering by frame `uuid`, held until the CLI starts, cancels, or loses it.
+    /// Tracked steering by frame `uuid`, held until the CLI starts, cancels, or loses it.
     steering: std::sync::Mutex<HashMap<String, RecordedSteering>>,
-    /// Journaled steering the CLI started, in start order, held until the model's next output.
+    /// Tracked steering the CLI started, in start order, held until the model's next output.
     started_steering: std::sync::Mutex<Vec<RecordedSteering>>,
     turn_end: std::sync::Mutex<Option<oneshot::Sender<Result<TurnEnd, ProviderError>>>>,
     output: Mutex<completion::ProviderCompletion>,
@@ -458,7 +458,7 @@ impl ClaudeSessionState {
         }
     }
 
-    /// Retain a journaled steering input before its frame is written, so the CLI's `started`
+    /// Retain a tracked steering input before its frame is written, so the CLI's `started`
     /// report for `uuid` can publish its consumption under the steering invocation.
     pub(crate) fn record_steering(
         &self,

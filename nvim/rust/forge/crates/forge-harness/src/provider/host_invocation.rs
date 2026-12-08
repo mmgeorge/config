@@ -110,7 +110,7 @@ impl Drop for RunningHostCall {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*state, HostCallState::Running) {
-            *state = HostCallState::Complete(Err(ProviderError::DeliveryUncertain));
+            *state = HostCallState::Complete(Err(ProviderError::MutationUnconfirmed));
         }
         self.0.changed.notify_waiters();
     }

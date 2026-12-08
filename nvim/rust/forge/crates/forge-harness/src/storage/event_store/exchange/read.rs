@@ -13,7 +13,10 @@ use crate::{
 };
 
 use super::super::{
+    activity::{self, write as display_write},
+    admission::{read_id, row_id},
     lineage,
+    transcript::SourcePosition,
     turn::{TurnOwner, addressed_owner, presentation_id},
 };
 use super::{ExchangeOwner, runtime, source};
@@ -56,7 +59,7 @@ impl SqliteStore {
         for range in ranges {
             let cutoff = range.through_event_id;
             let rows = openings.query_map(params![range.session_id, cutoff], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((read_id(row, 0)?, row.get::<_, i64>(1)?))
             })?;
             for opening in rows {
                 let (exchange_id, exchange_ordinal) = opening?;
@@ -249,11 +252,42 @@ fn append(
         ExchangeNode::SkillRead { read, .. } => ("skill_read", crate::codec::to_string(read)?),
         _ => anyhow::bail!("read append contains another source kind"),
     };
-    connection.execute(
+    let event_id = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING event_id",
         params![turn.session_id, turn.exchange_id, turn.turn_id, node.id(), kind, now_ms, details],
+        |row| row.get(0),
     )?;
+    let owner = display_write::TurnOwner {
+        exchange_id: row_id(turn.exchange_id)?,
+        turn_id: row_id(turn.turn_id)?,
+    };
+    let introduction = display_write::Introduction {
+        position: SourcePosition::at(event_id),
+        display_at_ms: now_ms,
+    };
+    match node {
+        ExchangeNode::InstructionRead { read, .. } => {
+            display_write::instruction(connection, owner, introduction, &read.path)?;
+        }
+        ExchangeNode::SkillRead { read, .. } => {
+            let tool_call_id = activity::tool(connection, owner.turn_id, &read.tool_id)?
+                .context("skill read has no associated tool in its turn")?
+                .id;
+            display_write::skill(
+                connection,
+                owner,
+                introduction,
+                &activity::SkillRead {
+                    tool_call_id,
+                    resource_id: read.resource_id.clone(),
+                    name: read.name.clone(),
+                    path: read.path.clone(),
+                },
+            )?;
+        }
+        _ => unreachable!("read kind was checked before writing its event"),
+    }
     Ok(())
 }
 
@@ -273,7 +307,7 @@ pub(in crate::storage::event_store) fn visible_rows(
         |row| {
             Ok(SourceRow {
                 position: row.get(0)?,
-                local_turn_id: row.get(1)?,
+                local_turn_id: read_id(row, 1)?,
                 item_id: row.get(2)?,
                 kind: row.get(3)?,
                 details: row.get(4)?,
@@ -326,7 +360,9 @@ impl SourceRow {
 
 #[cfg(test)]
 mod tests {
-    use forge_provider_api::{TurnId, turn::TurnOutcome};
+    use forge_provider_api::{
+        InspectableArguments, ItemId, ToolDescriptor, TurnId, turn::TurnOutcome,
+    };
 
     use crate::{
         exchange::{ExchangeOutcome, HistoryDisposition},
@@ -334,7 +370,10 @@ mod tests {
         storage::test::{event_history, session},
     };
 
-    use super::super::super::turn::{TurnFinish, TurnTiming};
+    use super::super::super::{
+        tool::{ToolOpening, ToolOwner},
+        turn::{TurnFinish, TurnTiming},
+    };
     use super::super::{Opening, OpeningInput, OpeningText};
     use super::*;
 
@@ -346,42 +385,63 @@ mod tests {
         store.save_session(&session("fork", "/workspace"))?;
         let transaction = store.connection.transaction()?;
         let path = "/workspace/shared.md";
-        let earlier = open_turn(&transaction, "earlier", "local-earlier", 1)?;
+        let earlier = open_turn(&transaction, "1", "earlier", 1)?;
         instruction(&transaction, earlier, path, "earlier")?;
-        let selected = open_turn(&transaction, "selected", "local-selected", 2)?;
+        let selected = open_turn(&transaction, "2", "selected", 2)?;
         instruction(&transaction, selected, path, "at cutoff")?;
+        let tool_item = ItemId::new("skill-tool")?;
+        ToolOwner {
+            turn: selected,
+            item_id: "2:turn:1:tool:skill-tool",
+        }
+        .open(
+            &transaction,
+            4,
+            &ToolOpening {
+                native_item_id: tool_item.clone(),
+                kind: crate::turn::ToolKind::ToolCall,
+                descriptor: ToolDescriptor {
+                    name: "read".into(),
+                    title: "Read the shared skill".into(),
+                    arguments: InspectableArguments::new(serde_json::Value::Null),
+                    semantics: Default::default(),
+                },
+                runtime: None,
+            },
+        )?;
         append(
             &transaction,
             selected,
             &ExchangeNode::skill_read(
-                "selected:turn:1",
+                "2:turn:1",
                 SkillRead {
                     resource_id: "shared".into(),
                     name: "Shared skill".into(),
                     path: path.into(),
-                    tool_id: "skill-tool".into(),
+                    tool_id: tool_item.as_str().into(),
                 },
             ),
             4,
         )?;
-        let cutoff = selected.finish(
-            &transaction,
-            5,
-            &TurnFinish {
-                outcome: TurnOutcome::Interrupted,
-                checkpoint_id: None,
-                observed_duration_ms: None,
-                reported_duration_ms: None,
-                cause: None,
-            },
+        let finish = TurnFinish {
+            outcome: TurnOutcome::Interrupted,
+            checkpoint_id: None,
+            observed_duration_ms: None,
+            reported_duration_ms: None,
+            cause: None,
+        };
+        selected.finish(&transaction, 5, &finish)?;
+        transaction.execute(
+            "UPDATE session SET parent_id = 'source', session_type = 5 WHERE id = 'fork'",
+            [],
         )?;
         transaction.execute(
-            "UPDATE session SET parent_id = 'source', fork_event_id = ?1 WHERE id = 'fork'",
-            [cutoff],
+            "INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 2)",
+            [],
         )?;
-        let later = open_turn(&transaction, "later", "local-later", 3)?;
+        let later = open_turn(&transaction, "3", "later", 3)?;
         instruction(&transaction, later, path, "after cutoff")?;
-        let rolled_back = open_turn(&transaction, "rolled-back", "local-rolled-back", 4)?;
+        let rolled_back = open_turn(&transaction, "4", "rolled-back", 4)?;
         instruction(
             &transaction,
             rolled_back,
@@ -390,8 +450,9 @@ mod tests {
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "rolled-back",
+            exchange_id: "4",
         };
+        rolled_back.finish(&transaction, 5, &finish)?;
         owner.close(
             &transaction,
             5,
@@ -400,7 +461,7 @@ mod tests {
             Default::default(),
         )?;
         owner.record_rollback(&transaction, 6, HistoryDisposition::RolledBack)?;
-        let retracted = open_turn(&transaction, "retracted", "local-retracted", 5)?;
+        let retracted = open_turn(&transaction, "5", "retracted", 5)?;
         instruction(
             &transaction,
             retracted,
@@ -409,7 +470,7 @@ mod tests {
         )?;
         transaction.execute(
             "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-             VALUES ('source', 'retracted', 'exchange_retracted', 5)",
+             VALUES ('source', 5, 'exchange_retracted', 5)",
             [],
         )?;
         transaction.commit()?;
@@ -462,10 +523,10 @@ mod tests {
         let turn = TurnOwner {
             session_id: owner.session_id,
             exchange_id,
-            turn_id: local_turn_id,
+            turn_id: exchange_id,
         };
         turn.request(connection, 2)?;
-        turn.resolve(connection, 3, &TurnId::new(exchange_id)?)?;
+        turn.resolve(connection, 3, &TurnId::new(local_turn_id)?)?;
         turn.observe_timing(
             connection,
             3,

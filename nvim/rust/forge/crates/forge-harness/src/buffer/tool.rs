@@ -31,6 +31,7 @@ pub struct ToolOutputView {
     call_id: super::identity::DisplayId,
     file: Option<(PathBuf, u64, u64)>,
     check_log: bool,
+    stored_check_log: Option<StoredCheckLog>,
     structured_rows: usize,
     database: Option<StoredOutput>,
     saved: crate::turn::ToolOutputText,
@@ -48,6 +49,15 @@ pub struct ToolOutputView {
     /// The row marker state when Harness knows more than the provider reported, as when the
     /// tool deadline stopped a call the provider calls interrupted.
     heading_state: Option<crate::turn::ToolState>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StoredCheckLog {
+    root: PathBuf,
+    run_id: String,
+    ordinal: usize,
+    structured: bool,
+    format: crate::checks::adapter::OutputFormat,
 }
 
 /// Locates retained output without keeping its bytes in the timeline.
@@ -71,6 +81,7 @@ enum StoredAddress {
         session_id: String,
         opening_event_id: i64,
     },
+    Pinned,
 }
 
 /// Owns the writable parsed text and row index for one output reader.
@@ -196,6 +207,22 @@ impl ToolOutputView {
         )
     }
 
+    /// Open a saved tool view over the exact display range selected by the timeline.
+    pub(crate) fn pinned(root: &Path, tool_call_id: i64, range: Option<(&str, u64)>) -> Self {
+        let call_id = super::identity::DisplayId::indexed(tool_call_id);
+        let Some((stream_id, byte_end)) = range else {
+            return Self::new(call_id, "");
+        };
+        let mut output = Self::stored_address(call_id, root, StoredAddress::Pinned);
+        let stored = output
+            .database
+            .as_mut()
+            .expect("pinned output has a storage address");
+        stored.indexed_stream_id = Some(stream_id.to_owned());
+        stored.total = Some(byte_end);
+        output
+    }
+
     fn stored_address(
         call_id: super::identity::DisplayId,
         root: &Path,
@@ -229,10 +256,15 @@ impl ToolOutputView {
 
     pub(super) fn release_indexed_prefix(&mut self) {
         if let Some(source) = &mut self.database
-            && matches!(source.address, StoredAddress::Indexed { .. })
+            && matches!(
+                source.address,
+                StoredAddress::Indexed { .. } | StoredAddress::Pinned
+            )
         {
-            source.indexed_stream_id = None;
-            source.total = None;
+            if matches!(source.address, StoredAddress::Indexed { .. }) {
+                source.indexed_stream_id = None;
+                source.total = None;
+            }
             source.loaded = 0;
             self.saved = Default::default();
             self.parsed = OnceLock::new();
@@ -256,15 +288,49 @@ impl ToolOutputView {
         source
     }
 
+    /// Keep a saved check log address until the user expands or opens the log.
+    pub(super) fn saved_check_log(
+        call_id: super::identity::DisplayId,
+        root: &Path,
+        run_id: &str,
+        ordinal: usize,
+        structured: bool,
+        original: &Path,
+    ) -> Self {
+        let mut output = Self::new(call_id, "");
+        output.check_log = true;
+        output.stored_check_log = Some(StoredCheckLog {
+            root: root.to_owned(),
+            run_id: run_id.to_owned(),
+            ordinal,
+            structured,
+            format: crate::checks::adapter::OutputFormat::for_path(original),
+        });
+        output
+    }
+
     /// Identify check logs that use a fixed preview instead of paging.
     pub(super) fn is_check_log(&self) -> bool {
         self.check_log
     }
 
     /// Get the retained file to open for a check log.
-    pub(super) fn check_log_path(&self) -> Option<PathBuf> {
-        let (path, _, _) = self.file.as_ref().filter(|_| self.check_log)?;
-        Some(path.clone())
+    pub(super) fn check_log_path(&self) -> Result<Option<PathBuf>> {
+        if let Some((path, _, _)) = self.file.as_ref().filter(|_| self.check_log) {
+            return Ok(Some(path.clone()));
+        }
+        Ok(self.resolve_saved_check_log()?.map(|(path, _)| path))
+    }
+
+    fn resolve_saved_check_log(&self) -> Result<Option<(PathBuf, u64)>> {
+        let Some(log) = self.stored_check_log.as_ref() else {
+            return Ok(None);
+        };
+        crate::storage::HistoryReader::current(&log.root)?.saved_check_log(
+            &log.run_id,
+            log.ordinal,
+            log.structured,
+        )
     }
 
     /// Get the number of preview rows eligible for JSON highlighting.
@@ -334,6 +400,23 @@ impl ToolOutputView {
                         (page.bytes, page.total)
                     }
                 }
+                StoredAddress::Pinned => {
+                    let total = source.total.context("pinned output has no extent")?;
+                    let wanted = wanted.min(total.saturating_sub(source.loaded));
+                    if wanted == 0 {
+                        return Ok(());
+                    }
+                    let stream_id = source
+                        .indexed_stream_id
+                        .as_deref()
+                        .context("pinned output has no stream")?;
+                    crate::storage::SqliteStore::indexed_tool_stream(
+                        &source.root,
+                        stream_id,
+                        source.loaded,
+                        wanted,
+                    )?
+                }
             };
             let total = source.total.unwrap_or(total);
             let bytes = &bytes[..bytes
@@ -384,6 +467,11 @@ impl ToolOutputView {
 
     /// Load the first display lines from the same file that activation opens.
     fn load_check_log(&mut self) -> Result<()> {
+        if self.file.is_none() {
+            self.file = self
+                .resolve_saved_check_log()?
+                .map(|(path, total)| (path, total, 0));
+        }
         let Some((path, total, loaded)) = &self.file else {
             return Ok(());
         };
@@ -407,7 +495,10 @@ impl ToolOutputView {
         let (raw, complete) = read(
             File::open(path).with_context(|| format!("open check output {}", path.display()))?,
         )?;
-        let format = crate::checks::adapter::OutputFormat::for_path(path);
+        let format = self.stored_check_log.as_ref().map_or_else(
+            || crate::checks::adapter::OutputFormat::for_path(path),
+            |log| log.format,
+        );
         let (preview, structured) = Self::structured_preview(format, &raw, complete);
         self.structured_rows = if structured {
             preview.lines().count().min(CHECK_LOG_LINES)
@@ -496,7 +587,9 @@ impl ToolOutputView {
 
     /// Keeps the parser and saved bytes while adopting newly projected heading ownership.
     pub(super) fn retain(&mut self, replacement: &Self) -> bool {
-        if self.check_log != replacement.check_log {
+        if self.check_log != replacement.check_log
+            || self.stored_check_log != replacement.stored_check_log
+        {
             return false;
         }
         if let (Some(source), Some(next)) = (&self.database, &replacement.database) {
@@ -513,8 +606,9 @@ impl ToolOutputView {
                 return false;
             }
             *total = *next_total;
-        } else if self.saved != replacement.saved
-            || self.file.is_some() != replacement.file.is_some()
+        } else if self.stored_check_log.is_none()
+            && (self.saved != replacement.saved
+                || self.file.is_some() != replacement.file.is_some())
         {
             return false;
         }
@@ -585,6 +679,7 @@ impl ToolOutputView {
             call_id,
             file: None,
             check_log: false,
+            stored_check_log: None,
             structured_rows: 0,
             database: None,
             saved,

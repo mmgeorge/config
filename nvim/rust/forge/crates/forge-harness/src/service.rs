@@ -40,7 +40,6 @@ mod compaction;
 
 /// Own the read-only context inspection for an open Harness session.
 mod context;
-mod usage_breakdown;
 mod fork_boundary;
 mod generation;
 mod inherited_model_settings;
@@ -70,6 +69,7 @@ mod settings_defaults;
 mod shared;
 mod stop_session;
 mod task_state;
+mod usage_breakdown;
 
 #[derive(Clone, Copy)]
 enum CheckOperation {
@@ -744,8 +744,8 @@ impl HarnessService {
         request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        self.dispatch_admitted(session_id, request, sink, None, None)
-            .await
+        // Callers can combine requests without putting each admitted future in their frame.
+        Box::pin(self.dispatch_admitted(session_id, request, sink, None, None)).await
     }
 
     /// Publish completion only after the admitted execution and composer capture are released.
@@ -963,42 +963,6 @@ impl HarnessService {
             return Ok(());
         }
         let session_id = session_id.context("an explicit session_id is required")?;
-        if method == RuntimeMethod::SessionAttachmentImport {
-            registry.resolve(&session_id).await?;
-            let root = PathBuf::from(&registry.initialize.data_root);
-            let path = PathBuf::from(
-                request
-                    .params
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .context("attachment path is required")?,
-            );
-            ensure!(path.is_absolute(), "attachment path must be absolute");
-            let number = request
-                .params
-                .get("number")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            let input_bytes = path.as_os_str().len() + root.as_os_str().len();
-            let result = self
-                .repositories
-                .reads
-                .submit_wait(input_bytes, move |cancellation| {
-                    cancellation.check()?;
-                    let objects = crate::storage::writer::HistoryWriter::lease_for(&root)?
-                        .objects
-                        .clone();
-                    let attachment = crate::attachment::Attachment::import_in(&objects, &path)?;
-                    cancellation.check()?;
-                    Ok(serde_json::to_value(attachment.selection(number)?)?)
-                })
-                .await?
-                .finish()
-                .await?;
-            sink.send_response(Response::success(request.id, result)?)
-                .await?;
-            return Ok(());
-        }
         let edit_trace = if matches!(
             method,
             RuntimeMethod::SessionPlanEntityRename
@@ -2401,7 +2365,7 @@ impl SessionControllerRegistry {
             .load_session(session_id)?
             .context("source session not found")?;
         anyhow::ensure!(
-            session.background.is_none(),
+            !session.background,
             "source session is a Background conversation"
         );
         let workspace = match self.runtime.workspace_kind() {
@@ -2451,7 +2415,7 @@ impl SessionControllerRegistry {
             .trace
             .record(session_id, "service.session.reopen", json!({}));
         // Every phase of the stop is bounded inside it, so it cannot hold the reopen lock forever.
-        let stopped = controller.stop_failed_owner().await;
+        let stopped = Box::pin(controller.stop_failed_owner()).await;
         // A stopping controller refuses every request whether or not it stopped cleanly, so it is
         // evicted either way, as a failed deletion evicts its controller.
         {
@@ -3037,7 +3001,7 @@ async fn route_request(
         return Ok(());
     }
     if method == RuntimeMethod::SessionResume {
-        return resume_session(registry, request, message_sink).await;
+        return Box::pin(resume_session(registry, request, message_sink)).await;
     }
     if method == RuntimeMethod::SessionStop {
         return Box::pin(stop_session::respond(
@@ -3100,9 +3064,11 @@ async fn route_request(
         drop(admission.take());
         let root = controller.data_root.clone();
         let report = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>(crate::storage::HistoryReader::current(&root)?
-                .session_token_spend(&session_id)?
-                .report())
+            Ok::<_, anyhow::Error>(
+                crate::storage::HistoryReader::current(&root)?
+                    .session_token_spend(&session_id)?
+                    .report(),
+            )
         })
         .await??;
         message_sink
@@ -3323,6 +3289,7 @@ async fn route_request(
                     provider_session_id: None,
                     submission: None,
                     acknowledged_child_reports: Vec::new(),
+                    child_report_delivery_ids: Vec::new(),
                     recovered_input: Default::default(),
                     control_context: None,
                     child_agent: None,
@@ -3600,15 +3567,16 @@ async fn start_session_fork(
     };
     let descriptor = provider.descriptor();
     let data_root = std::path::Path::new(&registry.initialize.data_root);
+    let selected_turn = HarnessBroker::selected_fork_turn(&params)?;
     let inherited = if descriptor.capability.native_fork
         && let Some(controller) = &source
-        && let Some(exchange) = params.get("retained_exchange_id").and_then(Value::as_str)
-        && !exchange.is_empty()
+        && let Some((exchange, turn)) = selected_turn
     {
         let candidate = crate::storage::HistoryReader::current(data_root)?
             .event_inherited_fork_candidate(
                 source_session_id,
                 exchange,
+                turn,
                 descriptor.kind.as_str(),
             )?;
         if let Some(candidate) = candidate {
@@ -3921,11 +3889,10 @@ async fn delete_stopping_session(
         require_idle_deletion(controller)?;
         controller.broker.lock().await.release_lease()?;
     }
-    // Deletion runs the plan and input owners inside its transaction, and the input owner
-    // takes the writer's lease, so this store keeps a connection of its own.
+    // Deletion runs plan cleanup inside the history transaction.
     #[expect(
         clippy::disallowed_methods,
-        reason = "deletion runs owners that take the writer's lease inside its transaction"
+        reason = "deletion closes the session and cleans up its plan within one transaction"
     )]
     let mut store = SqliteStore::open(std::path::Path::new(&registry.initialize.data_root))?;
     let session = crate::broker::SessionNotFound::require(store.load_session(target)?, target)?;
@@ -3933,13 +3900,7 @@ async fn delete_stopping_session(
         std::path::Path::new(&registry.initialize.data_root),
         &session.workspace,
     )?;
-    store.delete_session_with(target, || {
-        plans.delete_session(target)?;
-        crate::input::SessionInputQueue::delete_persisted(
-            std::path::Path::new(&registry.initialize.data_root),
-            target,
-        )
-    })?;
+    store.delete_session_with(target, || plans.delete_session(target))?;
     if let Some(controller) = selected {
         controller.coordinator.execution.close();
         controller.coordinator.control.close();

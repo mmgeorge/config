@@ -774,7 +774,7 @@ impl AcpConnection {
         }
     }
 
-    /// Get the original native terminal fact for one exact journaled delivery attempt.
+    /// Get the original native terminal fact for one exact tracked delivery attempt.
     pub(super) fn prompt_end(
         &self,
         input: &forge_provider_api::CoveredInput,

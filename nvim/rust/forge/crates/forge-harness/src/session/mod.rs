@@ -75,6 +75,14 @@ pub enum SessionPurpose {
     PlanReviewAnswer,
 }
 
+/// Distinguish the creation intent of a history-inheriting session.
+#[derive(Clone, Copy)]
+pub(crate) enum ForkCreation {
+    Fork,
+    Aside,
+    PlanViewThread,
+}
+
 /// Names the session an aside was forked from.
 ///
 /// An aside is a full session the user opens with `/btw` to ask about a session that keeps
@@ -83,7 +91,7 @@ pub enum SessionPurpose {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AsideOrigin {
     pub session_id: String,
-    /// The origin's display name when the aside was opened.
+    /// The origin's current display name.
     #[serde(default)]
     pub session_name: String,
 }
@@ -99,7 +107,7 @@ pub struct HarnessSession {
     pub purpose: SessionPurpose,
     /// Distinguishes tool-free Background conversations from interactive sessions.
     #[serde(default)]
-    pub background: Option<crate::background::BackgroundIdentity>,
+    pub background: bool,
     /// Skip future Git workspace checkpoint captures for this conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_checkpoints_disabled: bool,
@@ -227,7 +235,7 @@ pub fn catalog_model_label(
 impl HarnessSession {
     /// Check whether this session can capture Git workspace checkpoints.
     pub(crate) fn git_checkpoints_enabled(&self) -> bool {
-        self.background.is_none()
+        !self.background
             && self.purpose != SessionPurpose::PlanReviewAnswer
             && !self.git_checkpoints_disabled
     }

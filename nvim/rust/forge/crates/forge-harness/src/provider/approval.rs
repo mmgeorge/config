@@ -2803,6 +2803,7 @@ mod test {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,

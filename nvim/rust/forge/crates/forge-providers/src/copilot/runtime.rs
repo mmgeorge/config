@@ -318,7 +318,7 @@ impl CopilotRuntime {
             }
             Some(RuntimeClient::Ready { .. }) | Some(RuntimeClient::Unvalidated(_)) | None => {
                 Err(provider_failure(
-                    forge_provider_api::error::ProviderOperation::InputReconcile,
+                    forge_provider_api::error::ProviderOperation::ThreadOpen,
                     forge_provider_api::error::ProviderFailureKind::Rejected,
                 ))
             }

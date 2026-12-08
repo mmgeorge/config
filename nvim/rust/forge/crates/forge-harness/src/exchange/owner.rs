@@ -71,9 +71,6 @@ impl CommandIntake {
             Err(CommandJournalError::IdentityConflict) => {
                 return Err(ExecuteCommandError::IdentityConflict);
             }
-            Err(CommandJournalError::InvalidPrompt(rejection)) => {
-                return Err(ExecuteCommandError::Failed(rejection));
-            }
             Err(error) => {
                 *journal = None;
                 permit.send(OwnerEvent::CommandStorageFailed(error.to_string()));

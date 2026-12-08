@@ -145,7 +145,7 @@ pub(crate) enum DeliveryState {
     Pending,
     Accepted,
     NotConsumed,
-    Uncertain,
+    Failed,
 }
 /// Identify the outstanding settlement barrier.
 #[derive(Clone, Debug)]
@@ -153,7 +153,7 @@ pub(crate) enum ExecutionReadiness {
     Waiting,
     Complete,
     ObservationLost(ObservationFailure),
-    DeliveryUncertain,
+    InputFailed,
 }
 /// Retain original ownership and exact attempted-input coverage.
 pub(crate) struct ExecutionState {
@@ -286,7 +286,7 @@ impl ExecutionState {
                         .submissions
                         .iter()
                         .any(|(id, input)| match input.delivery {
-                            DeliveryState::Pending | DeliveryState::Uncertain => true,
+                            DeliveryState::Pending | DeliveryState::Failed => true,
                             DeliveryState::Accepted => {
                                 !matches!(state.turn, NativeTurnState::NotStarted)
                                     && !state.covered.contains(id)
@@ -323,8 +323,7 @@ impl ExecutionState {
         {
             if input.delivery != DeliveryState::Pending
                 && input.delivery != delivery
-                && !(input.delivery == DeliveryState::Uncertain
-                    && delivery == DeliveryState::Accepted)
+                && !(input.delivery == DeliveryState::Failed && delivery == DeliveryState::Accepted)
             {
                 return Err(LifecycleError::DeliveryConflict(id.clone()));
             }
@@ -508,16 +507,16 @@ impl ExecutionState {
         if state
             .submissions
             .values()
-            .any(|input| input.delivery == DeliveryState::Uncertain)
+            .any(|input| input.delivery == DeliveryState::Failed)
         {
-            return Ok(ExecutionReadiness::DeliveryUncertain);
+            return Ok(ExecutionReadiness::InputFailed);
         }
         if matches!(state.turn, NativeTurnState::Running)
             || state
                 .submissions
                 .iter()
                 .any(|(id, input)| match input.delivery {
-                    DeliveryState::Pending | DeliveryState::Uncertain => true,
+                    DeliveryState::Pending | DeliveryState::Failed => true,
                     DeliveryState::Accepted => {
                         !matches!(state.turn, NativeTurnState::NotStarted)
                             && !state.covered.contains(id)

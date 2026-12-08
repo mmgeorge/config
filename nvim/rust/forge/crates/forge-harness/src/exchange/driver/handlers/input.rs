@@ -258,7 +258,9 @@ impl ExchangeDriver {
                             std::panic::AssertUnwindSafe(work.retained.collect(&recovery))
                                 .catch_unwind()
                                 .await
-                                .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+                                .unwrap_or(Err(
+                                    crate::provider::ProviderError::MutationUnconfirmed,
+                                ));
                         CollectedInput {
                             work,
                             phase: InputCleanupPhase::Native(outcome),

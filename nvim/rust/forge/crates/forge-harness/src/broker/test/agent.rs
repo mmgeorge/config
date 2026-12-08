@@ -13,8 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
-type TestReceiptWaiters = Arc<std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<()>)>>>;
-
 struct RoutingProvider {
     kind: crate::provider::ProviderId,
     turn: std::sync::atomic::AtomicUsize,
@@ -42,10 +40,10 @@ fn admitted_request_fixture(
             message: "request fixture".into(),
         },
     };
-    match coordinator
-        .reserve_followup(&operation, &agent.id, "request fixture", "parent", 1)?
-        .commit()?
-    {
+    let reservation =
+        coordinator.reserve_followup(&operation, &agent.id, "request fixture", "parent", 1)?;
+    let task = reservation.task.clone();
+    match reservation.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) => Ok(work),
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture unexpectedly reused work"),
     }
@@ -420,6 +418,9 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Admission".into(), 100);
+    broker
+        .store
+        .save_allocated_exchange_opening(&mut parent, None, None)?;
     let selection = crate::agent::AgentSelection {
         builtin: None,
         forked: false,
@@ -454,14 +455,14 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             &parent.id,
             100,
         )?;
-        parent.append_agent_task(&admitted.task)?;
-        broker.store.admit_agent_task(
+        let task = broker.store.admit_agent_task(
             &admitted.agent,
             &admitted.task,
             &parent,
             admitted.continuation_authorization(),
         )?;
-        let admitted = match admitted.commit()? {
+        parent.append_agent_task(&task)?;
+        let admitted = match admitted.commit(task)? {
             crate::agent::AgentCommit::Admitted(work)
             | crate::agent::AgentCommit::Existing(work) => work,
         };
@@ -617,14 +618,14 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         &parent.id,
         101,
     )?;
-    parent.append_agent_task(&next.task)?;
-    broker.store.admit_agent_task(
+    let task = broker.store.admit_agent_task(
         &next.agent,
         &next.task,
         &parent,
         next.continuation_authorization(),
     )?;
-    let next = match next.commit()? {
+    parent.append_agent_task(&task)?;
+    let next = match next.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) | crate::agent::AgentCommit::Existing(work) => {
             work
         }
@@ -910,7 +911,7 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
     broker.provider.shutdown().await?;
     drop(broker);
     let mut recovered = HarnessBroker::initialize(InitializeRequest {
-        background: None,
+        background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
         data_root: data.path().to_string_lossy().into_owned(),
@@ -948,9 +949,6 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
 #[derive(Default)]
 struct ResultReceivingProvider {
     turn: Arc<std::sync::atomic::AtomicUsize>,
-    incoming: Arc<tokio::sync::Notify>,
-    receipt: TestReceiptWaiters,
-    message: Arc<std::sync::Mutex<Vec<String>>>,
     input: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -962,26 +960,20 @@ impl ResultReceivingProvider {
             capability: crate::provider::test_support::fixture_capability(),
         };
         let turn = self.turn.clone();
-        let incoming = self.incoming.clone();
-        let receipt = self.receipt.clone();
-        let message = self.message.clone();
         let input = self.input.clone();
         let provider = crate::provider::test_support::EventFixtureProvider::new(
             descriptor,
             move |request, sink, start, _cancelled| {
                 let turn = turn.clone();
-                let incoming = incoming.clone();
-                let receipt = receipt.clone();
-                let message = message.clone();
                 let input = input.clone();
                 async move {
                     start.observed(0).await?;
 
-                    turn.fetch_add(1, Ordering::AcqRel);
+                    let first = turn.fetch_add(1, Ordering::AcqRel) == 0;
                     let text = crate::provider::test_support::input_text(&request.input);
                     input.lock().unwrap().push(text.clone());
                     // Attached child results render before the user's words, so match anywhere.
-                    if !text.contains("EXPLICIT_NEXT_TURN") {
+                    if first && !text.contains("EXPLICIT_NEXT_TURN") {
                         for task in ["first", "second"] {
                             crate::provider::test_support::call_tool(
                                 &request,
@@ -991,17 +983,6 @@ impl ResultReceivingProvider {
                                 }),
                             )
                             .await?;
-                        }
-                        loop {
-                            let notified = incoming.notified();
-                            for (report, accepted) in receipt.lock().unwrap().drain(..) {
-                                message.lock().unwrap().push(report);
-                                let _ = accepted.send(());
-                            }
-                            if message.lock().unwrap().len() == 2 {
-                                break;
-                            }
-                            notified.await;
                         }
                     }
                     let scope = request.scope.clone();
@@ -1049,24 +1030,12 @@ impl ResultReceivingProvider {
                 }
             },
         );
-        let incoming = self.incoming.clone();
-        let receipt = self.receipt.clone();
-        provider.with_steering(move |request| {
-            let incoming = incoming.clone();
-            let receipt = receipt.clone();
-            async move {
-                let text = crate::provider::test_support::input_text(&request.input);
-                let (accepted, wait) = tokio::sync::oneshot::channel();
-                receipt.lock().unwrap().push((text, accepted));
-                incoming.notify_one();
-                wait.await
-                    .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
-            }
-        })
+        provider
+            .with_steering(|_| async { panic!("child results must wait for a continuation turn") })
     }
 }
 #[tokio::test]
-async fn child_results_reach_active_parent_once_without_wait() -> Result<()> {
+async fn child_results_reach_their_parent_exchange_once_on_continuation() -> Result<()> {
     {
         let repository = repository();
         let data = tempfile::tempdir()?;
@@ -1081,13 +1050,11 @@ async fn child_results_reach_active_parent_once_without_wait() -> Result<()> {
                 Some(ExchangeAdmission::chat("Research".into())),
             )
             .await?;
-        assert_eq!(
-            provider.turn.load(Ordering::Acquire),
-            1,
-            "accepted delivery started a duplicate parent turn"
-        );
-        let message = provider.message.lock().unwrap();
-        assert_eq!(message.len(), 2);
+        let turn_count = provider.turn.load(Ordering::Acquire);
+        let input = provider.input.lock().unwrap();
+        let (opening, continuation) = input.split_first().context("no root turn started")?;
+        assert!(!opening.contains("CHILD_REPORT_"));
+        assert!((2..=3).contains(&turn_count));
         for (task, result) in broker
             .store
             .list_agent_task(&broker.session.id)?
@@ -1096,21 +1063,21 @@ async fn child_results_reach_active_parent_once_without_wait() -> Result<()> {
         {
             assert!(task.parent_reported);
             assert_eq!(
-                message
+                continuation
                     .iter()
                     .filter(|message| message.contains(&task.id))
                     .count(),
                 1
             );
             assert!(
-                message
+                continuation
                     .iter()
                     .any(|message| message.contains(&format!("CHILD_REPORT_{result}")))
             );
         }
         // Each report is a typed `final_answer` `<agent_message>` carrying only the child's identity, status, and
         // outcome, never Harness bookkeeping such as `parent_reported`.
-        for message in message.iter() {
+        for message in continuation {
             assert!(
                 message.contains("<agent_message type=\"final_answer\" from=\"/root/")
                     && message.contains(" task=\"")
@@ -1122,6 +1089,7 @@ async fn child_results_reach_active_parent_once_without_wait() -> Result<()> {
         let exchanges = broker.store.list_exchange(&broker.session.id)?;
         assert_eq!(exchanges.len(), 1);
         assert_eq!(exchanges[0].state(), ExchangeState::Complete);
+        assert_eq!(exchanges[0].turn.len(), turn_count);
         assert!(
             !exchanges[0]
                 .turn
@@ -1219,15 +1187,15 @@ async fn idle_child_result_is_retained_until_one_explicit_parent_turn() -> Resul
 
 /// Retain the model's parent exchange before admitting any of its children.
 fn open_model_parent(broker: &mut HarnessBroker, prompt: &str, now_ms: i64) -> Result<Exchange> {
-    let parent = Exchange::agent_admission(
+    let mut parent = Exchange::agent_admission(
         &broker.session.id,
         broker.store.next_exchange_ordinal(&broker.session.id)?,
         prompt.into(),
         now_ms,
     );
-    {
-        broker.store.save_event_exchange_opening(&parent)?;
-    }
+    broker
+        .store
+        .save_allocated_exchange_opening(&mut parent, None, None)?;
     Ok(parent)
 }
 
@@ -1268,14 +1236,14 @@ pub(super) fn admit_model_task(
             .reserve_followup(&request, target, message, &parent.id, 100)?,
         _ => anyhow::bail!("fixture admits only spawns and follow-ups"),
     };
-    parent.append_agent_task(&admission.task)?;
-    broker.store.admit_agent_task(
+    let task = broker.store.admit_agent_task(
         &admission.agent,
         &admission.task,
         parent,
         admission.continuation_authorization(),
     )?;
-    let work = match admission.commit()? {
+    parent.append_agent_task(&task)?;
+    let work = match admission.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
     };
@@ -2038,7 +2006,11 @@ async fn root_failure_settles_unfinished_children_before_finalizing() -> Result<
         .context("the root provider failure must surface")?;
     let tasks = broker.store.list_agent_task(&broker.session.id)?;
     assert_eq!(tasks.len(), 1, "root failure: {failure:#}");
-    assert!(tasks[0].completed_at_ms.is_some(), "{:?}", tasks[0]);
+    assert!(
+        tasks[0].completed_at_ms.is_some(),
+        "{:?}: {failure:#}",
+        tasks[0]
+    );
     let root = broker
         .store
         .load_exchange(&tasks[0].parent_exchange_id)?
@@ -2231,7 +2203,7 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         .interrupt_detached_execution(&broker.session.id)?;
     for task in broker.store.list_agent_task(&broker.session.id)? {
         assert_eq!(task.state, ExchangeState::Interrupted, "{task:?}");
-        assert!(task.completed_at_ms.is_some() && task.parent_reported);
+        assert!(task.completed_at_ms.is_some() && !task.parent_reported);
         assert!(
             broker
                 .store
@@ -2254,20 +2226,47 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         );
     }
     assert_eq!(broker.store.list_agent_task(&broker.session.id)?.len(), 2);
-    let mut event = Vec::new();
-    let mut prior = broker
-        .begin_prior_finalization()?
-        .context("the recovered parent remains finalizing")?;
-    assert!(matches!(
-        broker.advance_prior_finalization(&mut prior, &mut event)?,
-        super::super::prior_finalization::PriorFinalizationAction::Ready
-    ));
-    let settled = broker
+    let recovered_parent = broker
         .store
         .load_exchange(&parent.id)?
         .context("parent retained")?;
-    assert!(settled.is_finished());
-    assert_eq!(settled.finalization_error, None);
+    assert!(recovered_parent.is_parked());
+    assert_eq!(recovered_parent.finalization_error, None);
+    broker
+        .store
+        .require_settled_descendants(&recovered_parent)?;
+    let ready = broker
+        .store
+        .ready_child_reports(&broker.session.id, &parent.id)?;
+    assert_eq!(
+        ready.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        [running.task.id.as_str(), queued.task.id.as_str()]
+    );
+    broker.agent_coordinator = crate::agent::AgentCoordinator::new(broker.session.id.clone());
+    broker.agent_coordinator.set_enabled(true);
+    broker.agent_coordinator.restore(
+        broker.store.list_agent_run(&broker.session.id)?,
+        broker.store.list_agent_task(&broker.session.id)?,
+    )?;
+    let input = broker
+        .pending_child_result_input(&parent.id)?
+        .context("recovered child reports did not offer a continuation")?;
+    let reports = input
+        .turn()
+        .context("child continuation lost its typed input")?
+        .child_results();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.task_id.as_str())
+            .collect::<Vec<_>>(),
+        [running.task.id.as_str(), queued.task.id.as_str()]
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.status == "interrupted" && report.error.is_some())
+    );
 
     // A delegation whose child exchange is missing fails with that child's identity.
     let mut orphaned = open_model_parent(&mut broker, "Orphaned parent", 200)?;
@@ -2281,6 +2280,11 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
             text: "Inspect elsewhere".into(),
         }),
     )?;
+    let missing_owner = broker
+        .store
+        .load_exchange(&missing.task.id)?
+        .context("the child must exist before simulating a damaged record")?
+        .agent_id;
     {
         // Simulate a damaged database with a delegation whose required child row is missing.
         let database = crate::storage::test::raw_connection(data.path())?;
@@ -2300,7 +2304,11 @@ async fn recovery_settles_children_before_parent_checkpoint() -> Result<()> {
         .context("the guard names the missing child")?;
     assert_eq!(
         (unsettled.agent_id.as_str(), unsettled.exchange_id.as_str()),
-        (missing.agent.id.as_str(), missing.task.id.as_str())
+        (missing_owner.as_str(), missing.task.id.as_str())
+    );
+    assert_eq!(
+        unsettled.parent_exchange_id.as_deref(),
+        Some(orphaned.id.as_str())
     );
     assert_eq!(format!("{:?}", unsettled.obligation), "Missing");
     Ok(())
@@ -2427,14 +2435,14 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     )?;
     // A launch fence that begins between reservation and commit queues the admitted task.
     let quiescence = broker.agent_coordinator.begin_quiescence();
-    parent.append_agent_task(&admission.task)?;
-    broker.store.admit_agent_task(
+    let task = broker.store.admit_agent_task(
         &admission.agent,
         &admission.task,
         &parent,
         admission.continuation_authorization(),
     )?;
-    let queued = match admission.commit()? {
+    parent.append_agent_task(&task)?;
+    let queued = match admission.commit(task)? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
     };
@@ -2541,6 +2549,7 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
 #[tokio::test]
 async fn running_children_move_from_status_to_the_agents_summary() -> Result<()> {
     use crate::timeline::TimelineEntry;
+    use forge_buffer::width::WidthProfile;
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
@@ -2560,25 +2569,22 @@ async fn running_children_move_from_status_to_the_agents_summary() -> Result<()>
             })
             .unwrap_or_default()
     };
-    let transcript = |timeline: &[TimelineEntry]| -> Result<Vec<String>> {
-        let mut rows = Vec::new();
-        for entry in timeline {
-            rows.extend(crate::buffer::projection::tests::project_rows(entry)?);
-        }
-        Ok(rows)
+    let parent_id = work.task.parent_exchange_id.as_str();
+    let agents_heading = |broker: &HarnessBroker| -> Result<Option<String>> {
+        let entry = broker
+            .store
+            .indexed_transcript_summary(&broker.session.id, parent_id, &WidthProfile::default())?
+            .context("the manual admission has no saved parent entry")?;
+        Ok(entry
+            .entry
+            .block
+            .into_iter()
+            .find(|block| block.id.0 == format!("{parent_id}:agents"))
+            .map(|block| block.text.wire_rows().join(" ")))
     };
     let timeline = broker.snapshot()?.timeline;
     assert_eq!(status_agents(&timeline), std::slice::from_ref(&label));
-    let rows = transcript(&timeline)?;
-    assert!(
-        rows.iter()
-            .any(|row| row.starts_with(&format!("◇ Spawned {label} · "))),
-        "{rows:#?}"
-    );
-    assert!(
-        !rows.iter().any(|row| row.starts_with("Agents · ")),
-        "a running child has no summary yet: {rows:#?}"
-    );
+    assert!(agents_heading(&broker)?.is_none());
 
     let owner = crate::provider::ThreadOwner::new(
         broker.session.id.clone().into(),
@@ -2598,17 +2604,9 @@ async fn running_children_move_from_status_to_the_agents_summary() -> Result<()>
         .await?;
     let timeline = broker.snapshot()?.timeline;
     assert!(status_agents(&timeline).is_empty());
-    let rows = transcript(&timeline)?;
-    assert!(
-        rows.iter()
-            .any(|row| row.starts_with("Agents · 0/1 completed")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter()
-            .any(|row| row.starts_with(&format!("✗ {label}")) && row.contains(" · Failed ")),
-        "{rows:#?}"
-    );
+    let heading =
+        agents_heading(&broker)?.context("the settled child has no saved Agents heading")?;
+    assert!(heading.contains("Agents · 0/1 completed"), "{heading}");
     Ok(())
 }
 
@@ -2793,7 +2791,7 @@ async fn run_parent_with_user_cancelled_child(
                             operation,
                         })
                         .await
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)?;
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)?;
                     reservation.lock().unwrap().take();
                 }
                 let scope = request.scope.clone();
@@ -2864,12 +2862,16 @@ async fn user_cancelled_child_leaves_sibling_result_to_continue_the_parent() -> 
     )
     .await?;
     let input = input.lock().unwrap().clone();
-    assert_eq!(
-        input.len(),
-        2,
+    assert!(
+        input.len() > 1,
         "the parent did not continue by itself: {input:#?}"
     );
-    let continuation = &input[1];
+    let continuation = input[1..].join("\n");
+    assert_eq!(
+        continuation.matches("SURVIVING_CHILD_TASK").count(),
+        1,
+        "{continuation}"
+    );
     assert!(
         continuation.contains("SURVIVING_CHILD_TASK"),
         "the sibling's result is missing: {continuation}"

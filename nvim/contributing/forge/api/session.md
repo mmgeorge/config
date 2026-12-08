@@ -116,24 +116,6 @@ Resolve a pending approval.
 
 Requires `approval_id` and `answer_list` (array of [ApprovalAnswer](runtime-schemas.md#approvalanswer), each with `item_id` and `choice_id`). Answers select choices from that pending approval's [ApprovalRequestView](runtime-schemas.md#approvalrequestview). Returns `{ "resolved": true, "approval": ... }` with the resolved view. The permission coordinator validates item/choice ownership, records permitted grants, removes the pending request, and resumes its waiting operation. Missing, expired, wrong-owner, or invalid choices fail. This can authorize the operation represented by the approval, so callers must not substitute choices from another request. Resolution is not proof that the subsequent operation completed.
 
-## `session.attachment.import`
-
-Import an attachment into the session's managed attachment storage.
-
-- **Context:** Explicit existing session.
-- **Input:** Source path and the attachment number used by the caller.
-- **Result and effects:** Returns imported attachment information.
-- **Boundary:** I/O failure does not mean the attachment was submitted to the provider.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
-
-### Contract
-
-Requires `path` (an absolute local path string). Optional `number` is an unsigned integer defaulting to 1 and determines the initial display label. The source must be a regular file with a UTF-8 filename. Returns [AttachmentSelection](runtime-schemas.md#attachmentselection): retained metadata `id`, editable `label`, original `name`, detected `media_type`, and UTF-8 byte offsets `start`/`end` for inserting the label.
-
-Import copies the complete file into the content-addressed object store and persists attachment metadata before returning. It does not submit the attachment, invoke a provider, or change the source file. Source changes during capture, I/O failures, invalid paths, and metadata publication failures are explicit. Later composer edits must preserve the selection identity and update its byte span. It emits no request progress.
-
 ## `session.check.complete`
 
 Complete the automatic-check continuation boundary.
@@ -427,13 +409,8 @@ List exchanges available for review.
 - **Result and effects:** Returns the exchange-review inventory. Each row includes
   active exchange time as `elapsed_ms`. When it has a readable, completed checkpoint
   comparison, it includes `edits` with `file_count`, `additions`, and `deletions`.
-  A follow-up read inside the preceding exchange's provider turn has its own row
-  and `execution_exchange_id`, the stored record used for latest-history
-  validation in rollback requests. Its `rollback_unavailable` explains that
-  the provider did not record a checkpoint at the internal boundary.
-  `fork_unavailable`, when present, explains why the row cannot be used as an
-  inclusive native fork boundary. Only the last row of a split execution
-  exchange can use that execution's checkpoint.
+  Each row uses the durable exchange ID. Each provider turn has its own
+  durable ID and fork readiness under that exchange.
 - **Boundary:** Listing does not roll back or resume an exchange.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/broker/mod.rs`](../../../rust/forge/crates/forge-harness/src/broker/mod.rs).
 
@@ -523,16 +500,15 @@ Create a new session from an explicitly selected source session.
 
 Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. With `aside: true`, the child's snapshot includes `session.aside`, its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The host durably creates the child with its origin and fork state before the provider-native fork finishes. A `session_created` event identifies the child. Later provider-fork events resolve its readiness gate. Child provider work waits for that gate and can fail independently of the initial response. The child starts with an empty task slot and uses the source provider.
 
-With indexed history (v107), a tip fork from a running source pins the selected turn and returns before it finishes. The child response has `fork_performance.provider_pending: true` and `session.provider_fork_state` with `state: "waiting_for_turn"`, `source_session_id`, and `turn_id`. The source keeps running. When that exact turn finishes with a usable native checkpoint, the host pins its cutoff and prepares the provider conversation. The child transcript and preview begin with a derived “Forked from …” row, followed by child-local history. The ancestor cutoff remains available to provider lineage and explicit history inspection. An aside follows the same rule and its question waits for native fork readiness. If the selected turn finishes without a usable checkpoint, the child reports `boundary_unavailable`. A source with no turn to inherit can start a child on a fresh provider conversation with `provider_pending: false`.
+A tip fork from a running source pins the selected turn and returns before it finishes. The child response has `fork_performance.provider_pending: true` and `session.provider_fork_state` with `state: "waiting_for_turn"`, `source_session_id`, and `turn_id`. The source keeps running. The host prepares the provider conversation once the exact turn has a sealed timeline manifest and a usable native checkpoint. The child transcript and preview use the manifest for inherited rows. An aside follows the same readiness rule and its question waits for the provider. If the selected turn cannot supply a native checkpoint, the child reports `boundary_unavailable`. A source with no turn to inherit can start a child on a fresh provider conversation with `provider_pending: false`.
 
 A fork is refused before it creates a session when the source has running child agents. The next provider-bound request retries a failed native fork.
 
-Pass optional `retained_exchange_id` from `session.exchange.list` to fork through
-that exchange instead. The host checks that it is still a current, finished
-exchange with a usable checkpoint. An unknown ID, an inherited row, or an internal
-boundary in a split exchange fails before creating a child. The first provider
-attempt and any retry use the same checkpoint. The source conversation and
-workspace stay intact.
+Pass both `exchange_id` and `turn_id` from `session.exchange.list` for an exact
+historical boundary. Both IDs are decimal strings. The host checks that the
+turn belongs to the selected exchange in the source's visible history and that
+the provider can fork at that point. The first provider attempt and any retry
+use the same checkpoint.
 
 ## `session.goal.clear`
 
@@ -674,11 +650,11 @@ For a submitted message, the submitting connection receives `input_received` aft
 The editor uses this event to refresh the host's status document. The document
 combines admitted submits and applied input using the same message identity.
 
-Returns [InputUpdate](runtime-schemas.md#inputupdate). Inspect its optional `error` even when the transport succeeded. Validation failures can be recorded as unsuccessful updates without changing messages. Successful admission publishes `input_changed` before the final response and wakes the input worker afterward. The worker may later publish delivering, accepted, failed, or unknown delivery state. Admission acknowledgement is not provider acceptance.
+Returns [InputUpdate](runtime-schemas.md#inputupdate). Inspect its optional `error` even when the transport succeeded. Successful admission publishes `input_changed` before the final response and wakes the input worker afterward. The worker may later publish delivering, accepted, or failed with the observed error. The provider acknowledges acceptance separately.
 
-Reusing an operation ID with identical data returns its receipt and current snapshot. Different data with that ID fails. An uncertain submission is reconciled before retry. Confirmed acceptance removes it without resending, and confirmed non-delivery is reported before another explicit retry. Queue ownership ends when the session runtime is replaced. Retain the user draft and original operation/submission identities across a lost response.
+Within one live owner, reusing an operation ID with identical data returns its result and current snapshot. Different data with that ID fails. An explicit retry creates a fresh send attempt and reuses the authored prompt ID. A new owner starts with an empty user queue. Authored text and ordered file paths remain available through prompt recall.
 
-With indexed history, repeating an ordinary `submit` with the original message ID and submission fields acknowledges the saved prompt even after the queue owner changes. The acknowledgement includes the current queue snapshot and preserves the prompt's delivery state. Reusing the message ID with another session or different submission fields is rejected. Repeating `remove` for a prompt whose removal already committed in this session also succeeds and returns the current queue snapshot.
+Submit attachments as an ordered array of source path strings. Paths relative to the owning workspace resolve at admission. The provider reads the current file at handoff. A missing or unreadable source leaves the draft available for correction in the live queue.
 
 ## `session.input.get`
 
@@ -710,7 +686,7 @@ Read the outcome of an identified input operation.
 
 ### Contract
 
-Requires `id` (string), the original input operation identity. Returns [InputUpdate](runtime-schemas.md#inputupdate) or JSON null when the current queue owner has no such operation. A found update includes a current snapshot so recovery can converge after a lost callback. This read emits no progress and must not be treated as permission to resend an unknown provider submission.
+Requires `id` (string), the original input operation identity. Returns [InputUpdate](runtime-schemas.md#inputupdate) or JSON null when the current queue owner has no such operation. A found update includes the current snapshot so an editor can reconnect to the same owner after losing a response.
 
 ## `session.input.timeout.configure`
 
@@ -1054,7 +1030,7 @@ Record a prompt-history entry.
 
 ### Contract
 
-Accepts [PromptDraft](runtime-schemas.md#promptdraft): text plus its attachment metadata. Returns the saved prompt-history array after recording server time. This writes local reusable draft history, not a session input submission, provider turn, or steering message. It emits no progress and does not require waiting for unrelated provider completion before its callback establishes persistence.
+Accepts [PromptDraft](runtime-schemas.md#promptdraft) with literal text and ordered attachment paths. Returns the saved prompt-history array. This writes reusable local draft history without invoking the provider.
 
 ## `session.prompt.submit`
 

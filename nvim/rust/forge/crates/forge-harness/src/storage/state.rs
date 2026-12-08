@@ -7,7 +7,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
-pub const VERSION: u32 = 107;
+pub const VERSION: u32 = 108;
+
+/// Name of the history database inside this executable's state directory.
+pub(super) const HISTORY_DATABASE_NAME: &str = "state.sqlite3";
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -198,7 +201,7 @@ pub(super) fn version_directory(root: &Path, version: u32) -> PathBuf {
 
 /// Locate this executable's history database.
 pub fn database(root: &Path) -> PathBuf {
-    directory(root).join("harness.sqlite3")
+    directory(root).join(HISTORY_DATABASE_NAME)
 }
 
 /// Report each retained directory independently after attempting every eligible version.

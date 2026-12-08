@@ -950,9 +950,7 @@ impl BrokerObserver {
             RuntimeMethod::SessionPlanDeclarationGet => self.read_plan_declaration(params)?.0,
             RuntimeMethod::SessionPlanList => self.list_replanning_choices()?.0,
             RuntimeMethod::SessionPlanGet => self.plan(params)?,
-            RuntimeMethod::SessionExchangeList => {
-                serde_json::to_value(self.list_exchange_review()?)?
-            }
+            RuntimeMethod::SessionExchangeList => self.list_exchange_review(&params)?,
             RuntimeMethod::SessionExchangeAnswerGet => self.exchange_answer(&params)?,
             RuntimeMethod::SessionStatusQuestionList => self.status_question_list(params)?,
             RuntimeMethod::SessionStatusQuestionSave => self.status_question_save(params)?,
@@ -1112,10 +1110,13 @@ impl BrokerObserver {
         }))
     }
 
-    /// List the session's exchanges with the reason, if any, that rolling back to each is refused.
-    pub(super) fn list_exchange_review(
-        &self,
-    ) -> Result<Vec<crate::exchange::rollback::ExchangeRollbackReview>> {
+    /// List exchange boundaries for Undo or settled turn boundaries for Fork.
+    pub(super) fn list_exchange_review(&self, params: &Value) -> Result<Value> {
+        let fork_picker = match params.get("picker") {
+            None => false,
+            Some(picker) if picker == "fork" => true,
+            Some(_) => anyhow::bail!("unrecognized session.exchange.list picker"),
+        };
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
         let session = store
             .load_session(&self.session_id)?
@@ -1133,12 +1134,50 @@ impl BrokerObserver {
             native_history: session.provider_session_id.is_some(),
             newest_session_compaction_ms: store.newest_session_compaction(&session.id)?,
         };
-        Ok(crate::exchange::rollback::ExchangeRollbackReview::list(
-            SystemClock.now_ms(),
-            interaction_list,
-            &store.list_plan(&session.id)?,
-            &provider,
-        ))
+        if fork_picker {
+            let mut choices = Vec::new();
+            for exchange in &interaction_list {
+                if exchange.disposition() != crate::exchange::HistoryDisposition::Current {
+                    continue;
+                }
+                for (index, turn) in exchange.turn.iter().enumerate() {
+                    if turn.completed_at_ms().is_none() {
+                        continue;
+                    }
+                    let turn_id = turn.provider().scope.turn_id.as_str();
+                    let mut unavailable = provider.fork_turn_unavailable(
+                        &interaction_list,
+                        exchange,
+                        turn,
+                        store.fork_checkpoint_available(&exchange.id, turn_id)?,
+                    );
+                    if unavailable.is_none()
+                        && !store.fork_manifest_available(&exchange.id, turn_id)?
+                    {
+                        unavailable = Some("The selected turn has no saved timeline snapshot");
+                    }
+                    choices.push(crate::exchange::rollback::ForkTurnReview {
+                        id: &exchange.id,
+                        ordinal: exchange.ordinal,
+                        turn_id,
+                        turn_ordinal: index + 1,
+                        opening: &exchange.opening,
+                        prompt: &exchange.prompt,
+                        elapsed_ms: turn.duration_ms(),
+                        fork_unavailable: unavailable,
+                    });
+                }
+            }
+            return Ok(serde_json::to_value(choices)?);
+        }
+        Ok(serde_json::to_value(
+            crate::exchange::rollback::ExchangeRollbackReview::list(
+                SystemClock.now_ms(),
+                interaction_list,
+                &store.list_plan(&session.id)?,
+                &provider,
+            ),
+        )?)
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.
@@ -1386,11 +1425,13 @@ mod tests {
         let data = tempfile::tempdir()?;
         let mut broker =
             crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-        let (exchange, _, _, _) =
+        let (mut exchange, _, _, _) =
             broker.stage_interaction_for_turn("Working prompt", "Fixture", true, 100, None)?;
 
         {
-            broker.store.save_event_exchange_opening(&exchange)?;
+            broker
+                .store
+                .save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         let notice = SessionEventRecord {
             id: "prior-task-progress".to_owned(),

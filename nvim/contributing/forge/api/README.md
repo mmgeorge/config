@@ -87,7 +87,6 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.agent.model.list` | [session](session.md#sessionagentmodellist) | Required explicit session ID |
 | `session.agent.start` | [session](session.md#sessionagentstart) | Required explicit session ID |
 | `session.approval.resolve` | [session](session.md#sessionapprovalresolve) | Required explicit session ID |
-| `session.attachment.import` | [session](session.md#sessionattachmentimport) | Required explicit session ID |
 | `session.check.complete` | [session](session.md#sessioncheckcomplete) | Required explicit session ID |
 | `session.check.editing.set` | [session](session.md#sessioncheckeditingset) | Required explicit session ID |
 | `session.check.list` | [session](session.md#sessionchecklist) | Required explicit session ID |

@@ -152,7 +152,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
 
 #[derive(Clone, Eq, PartialEq)]
 enum SteeringDeliveryIdentity {
-    Journaled {
+    Tracked {
         submission_id: SubmissionId,
         receipt: AuthorityIdentity<dyn submission::InputReceipt>,
     },
@@ -181,7 +181,7 @@ impl From<&SteeringRequest> for SteeringRequestIdentity {
             attachments,
         } = request;
         let delivery = match delivery {
-            SteeringDelivery::Journaled { receipt } => SteeringDeliveryIdentity::Journaled {
+            SteeringDelivery::Tracked { receipt } => SteeringDeliveryIdentity::Tracked {
                 submission_id: receipt.id().clone(),
                 receipt: AuthorityIdentity::new(receipt),
             },

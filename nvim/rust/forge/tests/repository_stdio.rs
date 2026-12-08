@@ -235,21 +235,22 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     );
     let mut snapshot: BufferSnapshot =
         serde_json::from_value(document["result"]["transcript"].clone()).unwrap();
-    for (index, kind) in [NodeKind::Exchange, NodeKind::Thought, NodeKind::ToolGroup]
-        .into_iter()
-        .enumerate()
+    for (index, (kind, heading)) in [
+        (NodeKind::Exchange, "Thought"),
+        (NodeKind::ToolGroup, "Tools"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let node = snapshot
             .block
             .iter()
             .find_map(|block| {
-                block
-                    .metadata
-                    .node
-                    .as_ref()
-                    .filter(|node| node.kind == kind)
+                block.metadata.node.as_ref().filter(|node| {
+                    node.kind == kind && block.text.rows().any(|row| row.contains(heading))
+                })
             })
-            .unwrap_or_else(|| panic!("missing {kind:?} heading"));
+            .unwrap_or_else(|| panic!("missing {heading} heading"));
         let request = 4 + 2 * index as u64;
         let expanded = host.request_for(session, request, "session.document", json!({
             "operation":"node", "document":"large-thought", "view":"thought-view", "sequence":index + 1,
@@ -280,7 +281,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     };
     let expected = (1..=65).collect::<Vec<_>>();
     assert_eq!(call_order(&snapshot), expected);
-    for (request, sequence, expand) in [(10, 4, false), (12, 5, true)] {
+    for (request, sequence, expand) in [(8, 3, false), (10, 4, true)] {
         let tools = snapshot
             .block
             .iter()
@@ -314,7 +315,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             if expand { expected.as_slice() } else { &[] }
         );
     }
-    let legacy_sync = host.request_for(session, 14, "session.document", json!({
+    let legacy_sync = host.request_for(session, 12, "session.document", json!({
         "operation":"history_older", "document":"large-thought", "revision":snapshot.revision
     })).await;
     assert_eq!(

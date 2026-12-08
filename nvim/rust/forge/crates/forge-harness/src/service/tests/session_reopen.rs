@@ -422,10 +422,9 @@ async fn reopening_a_failed_session_requires_a_new_transcript_document() -> Resu
     fixture.finish(scenario).await
 }
 
-/// Reopening keeps the transcript and the input the failed owner left queued, and the queue
-/// delivers once the user resumes it.
+/// Reopening keeps the transcript and starts a fresh live queue.
 #[tokio::test(start_paused = true)]
-async fn reopening_a_failed_session_keeps_its_transcript_and_queue() -> Result<()> {
+async fn reopening_a_failed_session_keeps_its_transcript_and_drops_pending_drafts() -> Result<()> {
     let fixture = FailingSession::start(
         json!([{"kind":"barrier","id":"failing-turn"}]),
         FAILED_TURN.clone(),
@@ -471,11 +470,7 @@ async fn reopening_a_failed_session_keeps_its_transcript_and_queue() -> Result<(
             .list_exchange(&fixture.session)?
             .len();
         let reopened = fixture.resume(4).await?;
-        assert_eq!(
-            queue(&reopened)?,
-            failed_queue,
-            "the reopen changed the input queue"
-        );
+        assert!(queue(&reopened)?.is_empty());
         assert_eq!(
             SqliteStore::read_only(&reopened.data_root)?
                 .list_exchange(&fixture.session)?
@@ -484,63 +479,54 @@ async fn reopening_a_failed_session_keeps_its_transcript_and_queue() -> Result<(
             "the reopen changed the transcript"
         );
         reopened.attach_input(&fixture.sink).await?;
-        // A queue loaded from storage starts paused, as after a host restart, so the reopened
-        // session waits for the user to resume it instead of sending it unasked.
-        assert!(
-            reopened.coordinator.submissions.snapshot()?.suspended,
-            "the reopened session sent its saved queue unasked"
-        );
-        let control_revision = reopened
-            .coordinator
-            .submissions
-            .snapshot()?
-            .control_revision;
+        submit_input(
+            &fixture.service,
+            &reopened,
+            &fixture.session,
+            5,
+            "explicit-after-reopen",
+            "A new submission after recovery",
+            &fixture.sink,
+        )
+        .await?;
         fixture
-            .service
-            .dispatch(
-                Some(fixture.session.clone()),
-                Request {
-                    id: 5,
-                    method: "session.input.apply".into(),
-                    params: json!({"id":"resume-queue","control_revision":control_revision,
-                        "action":{"kind":"resume"}}),
-                },
-                &fixture.sink,
-            )
+            .exchange_finished(&reopened, "explicit-after-reopen")
             .await?;
-        let resumed = fixture.output.response(5).await?;
-        anyhow::ensure!(resumed.get("error").is_none(), "{resumed}");
-        fixture
-            .exchange_finished(&reopened, "queued-follow-up")
-            .await
+        let history =
+            SqliteStore::read_only(&reopened.data_root)?.list_exchange(&fixture.session)?;
+        assert!(history.iter().all(|exchange| {
+            !matches!(
+                exchange.input_message_id.as_deref(),
+                Some("queued-follow-up" | "auto-follow-up")
+            )
+        }));
+        Ok(())
     }
     .await;
     fixture.finish(scenario).await
 }
 
-/// Reopening keeps an input whose delivery the failed owner could not confirm, which still
-/// waits for the user to reconcile it.
+/// Reopen a failed owner after the provider loses the acknowledgement.
 #[tokio::test(start_paused = true)]
-async fn reopening_a_failed_session_keeps_unconfirmed_input() -> Result<()> {
-    let fixture = FailingSession::start(json!([]), json!("delivery_uncertain")).await?;
+async fn reopening_a_failed_session_starts_with_an_empty_live_queue() -> Result<()> {
+    let fixture = FailingSession::start(json!([]), json!("acknowledgement_disconnected")).await?;
     let scenario = async {
         fixture.submit(2, "unconfirmed-input", "auto").await?;
         fixture.unavailable().await?;
         let failed_queue = queue(&fixture.controller)?;
         assert_eq!(
             failed_queue,
-            [("unconfirmed-input".to_owned(), InputDelivery::Unknown)],
-            "the failed owner did not keep the unconfirmed input"
+            [("unconfirmed-input".to_owned(), InputDelivery::Failed)],
+            "the live failed owner lost the editable draft"
         );
         let reopened = fixture.resume(3).await?;
         assert!(
             !Arc::ptr_eq(&fixture.controller, &reopened),
             "session.resume kept the failed owner"
         );
-        assert_eq!(
-            queue(&reopened)?,
-            failed_queue,
-            "the reopen dropped the unconfirmed input"
+        assert!(
+            queue(&reopened)?.is_empty(),
+            "the replacement owner inherited the old live queue"
         );
         Ok(())
     }

@@ -17,14 +17,14 @@ use crate::{
 };
 
 use super::{artifact, reclaim_indexed_objects};
+use artifact::record::{artifact_get, artifact_put};
 
 #[test]
-fn keeps_manifest_dependencies_and_exact_composer_attachments() -> Result<()> {
+fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
     let source = root.path().join("attachment.txt");
     fs::write(&source, b"file selected but not submitted")?;
-    let attached = crate::attachment::Attachment::import_in(&store.objects, &source)?;
     let file = store.objects.put(b"indirect checkpoint file")?;
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
     let manifest_id = artifact::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
@@ -41,11 +41,9 @@ fn keeps_manifest_dependencies_and_exact_composer_attachments() -> Result<()> {
 
     let store = SqliteStore::open(root.path())?;
     assert_eq!(store.objects.get(&file)?, b"indirect checkpoint file");
-    assert!(store.objects.get(&manifest_id).is_ok());
-    assert_eq!(
-        store.objects.get(attached.object_id())?,
-        b"file selected but not submitted"
-    );
+    let retained = artifact_get(&store.connection, manifest_id)?.unwrap();
+    assert!(retained.read(&store.objects, None).is_ok());
+    assert_eq!(fs::read(&source)?, b"file selected but not submitted");
     assert_eq!(legacy.get(&older_bytes)?, b"unrelated older version");
     assert!(extra.is_file());
     assert!(!orphan.try_exists()?);
@@ -69,13 +67,66 @@ fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
 }
 
 #[test]
+fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result<()> {
+    use crate::storage::event_store::notice::{
+        self, NoticeKind, NoticeOwner, NoticePosition, NoticeWrite,
+    };
+
+    let root = tempfile::tempdir()?;
+    let bytes = b"body retained by two sessions";
+    let mut store = SqliteStore::open(root.path())?;
+    let transaction = store.connection.transaction()?;
+    for (session, event_id) in [("first", 1), ("second", 2)] {
+        transaction.execute(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                                 deleted, created_at_ms, updated_at_ms)
+             VALUES (?1, '.', ?1, 0, 'mock', '{}', 0, 1, 1)",
+            [session],
+        )?;
+        let artifact = artifact_put(&transaction, &store.objects, bytes)?;
+        notice::insert(
+            &transaction,
+            NoticeWrite {
+                owner: NoticeOwner::Session(session),
+                position: NoticePosition::at(event_id),
+                display_at_ms: event_id,
+                heading: "Host file changes",
+                body: None,
+                kind: NoticeKind::HostFileChange(artifact.id),
+            },
+        )?;
+    }
+    transaction.commit()?;
+    let path = store.objects.path(&crate::plan::digest(bytes))?;
+    store.mark_event_session_deleted("first", 3)?;
+    store.sweep_event_session_deletions([("first".into(), || Ok(()))])?;
+    let remaining: i64 =
+        store
+            .connection
+            .query_row("SELECT count(*) FROM artifact", [], |row| row.get(0))?;
+    assert_eq!(remaining, 1);
+    drop(store);
+    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(0));
+    assert_eq!(fs::read(&path)?, bytes);
+
+    let mut store = SqliteStore::open(root.path())?;
+    store.mark_event_session_deleted("second", 4)?;
+    store.sweep_event_session_deletions([("second".into(), || Ok(()))])?;
+    drop(store);
+    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));
+    assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
     let file = store.objects.put(b"indirect checkpoint file")?;
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
     let manifest_id = artifact::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
-    let path = store.objects.path(&manifest_id)?;
+    let retained = artifact_get(&store.connection, manifest_id)?.unwrap();
+    let path = store.objects.path(&retained.content.object_key)?;
     let original = fs::read(&path)?;
     fs::write(&path, b"corrupt manifest")?;
     let orphan = store
@@ -96,16 +147,17 @@ fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
 #[test]
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = SqliteStore::open(root.path())?;
+    let mut store = SqliteStore::open(root.path())?;
     let first = store
         .objects
         .path(&store.objects.put(b"first unreachable blob")?)?;
     let second = store
         .objects
         .path(&store.objects.put(b"second unreachable blob")?)?;
-    let retained =
-        artifact::artifact_put(&store.connection, &store.objects, b"registered artifact")?;
-    let retained_path = store.objects.path(&retained.object_key)?;
+    let transaction = store.connection.transaction()?;
+    let retained = artifact_put(&transaction, &store.objects, b"registered artifact")?;
+    transaction.commit()?;
+    let retained_path = store.objects.path(&retained.content.object_key)?;
     drop(store);
 
     let error = reclaim(root.path(), &mut || {
@@ -261,7 +313,8 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&crate::storage::test::session("session", "workspace"))?;
     store.connection.execute(
-        "INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'session', 'running')",
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
+         VALUES (1, 'session', 1, 1, 0, 1)",
         [],
     )?;
     let cancellation = store.objects.put(b"cancelled check input")?;
@@ -275,7 +328,7 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
         "indexed-run",
         TimelineOwner::Exchange {
             session_id: "session".into(),
-            exchange_id: "exchange".into(),
+            exchange_id: "1".into(),
             node_count: 0,
         },
         &cancellation,

@@ -1,5 +1,5 @@
 {
-  "version": 69,
+  "version": 70,
   "node": {
     "kind": [
       "exchange",
@@ -886,12 +886,6 @@
       "readiness": "runtime",
       "admission": "control",
       "recovery": "session_command"
-    },
-    "session.attachment.import": {
-      "session_context": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "none"
     },
     "session.check.complete": {
       "session_context": "required",

@@ -7,7 +7,7 @@ use crate::checks::adapter::{
 use crate::checks::{CheckCategory, CheckRun, CheckState, CommandCheck};
 
 /// Keep the command and case results needed by a collapsed Checks heading.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct CheckRunFacts {
     pub(crate) started_at_ms: i64,
     duration_ms: u64,
@@ -20,7 +20,7 @@ pub(crate) struct CheckRunFacts {
     selected_skip: bool,
 }
 
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 struct CheckCounts {
     count: usize,
     definitions: BTreeMap<String, CheckState>,
@@ -86,22 +86,49 @@ impl CheckRunFacts {
 
     /// Format the same heading as a live Checks group from its saved runs in source order.
     pub(crate) fn group(runs: &[Self]) -> Option<(String, bool)> {
+        let facts = Self::settled(runs)?;
+        let heading = SettledCheckHeading {
+            state: facts.state,
+            diagnostic: facts.diagnostic.as_deref(),
+            duration_ms: Some(facts.duration_ms),
+            run_count: facts.run_count,
+            definitions: facts.definitions,
+            cases: facts.cases,
+        };
+        Some((heading.label(), facts.has_details))
+    }
+
+    /// Aggregate width-independent heading facts in admission order for storage.
+    pub(crate) fn settled(runs: &[Self]) -> Option<CheckGroupFacts> {
         let latest = runs.last()?;
-        let mut commands = CheckCounts::default();
+        let mut aggregate = CheckCounts::default();
         for run in runs {
-            commands.merge(&run.commands);
+            aggregate.merge(&run.commands);
         }
-        let duration = runs
+        let duration_ms = runs
             .iter()
             .map(|run| run.duration_ms)
             .fold(0, u64::saturating_add);
-        let details = commands.count != 0 || latest.selected_skip;
-        let heading = format!(
-            "Checks · {} · {}",
-            duration_label(duration),
-            latest.summary(&commands),
-        );
-        Some((heading, details))
+        let diagnostic = if aggregate.definitions.is_empty() {
+            latest
+                .unresolved
+                .as_ref()
+                .or(latest.skipped.as_ref())
+                .or(latest.finding.as_ref())
+        } else {
+            latest.unresolved.as_ref()
+        }
+        .cloned();
+        let (definitions, cases) = aggregate.totals();
+        Some(CheckGroupFacts {
+            state: latest.state,
+            diagnostic,
+            has_details: aggregate.count != 0 || latest.selected_skip,
+            duration_ms,
+            run_count: aggregate.count as u64,
+            definitions,
+            cases,
+        })
     }
 
     fn summary(&self, commands: &CheckCounts) -> String {
@@ -127,6 +154,73 @@ impl CheckRunFacts {
     }
 }
 
+/// Store the measurements and disposition of a completed Checks group.
+pub(crate) struct CheckGroupFacts {
+    pub(crate) state: CheckState,
+    pub(crate) diagnostic: Option<String>,
+    pub(crate) has_details: bool,
+    pub(crate) duration_ms: u64,
+    pub(crate) run_count: u64,
+    pub(crate) definitions: (u64, u64),
+    pub(crate) cases: (u64, u64),
+}
+
+/// Measurements needed to render a settled Checks heading.
+pub(crate) struct SettledCheckHeading<'summary> {
+    /// Latest visible check state.
+    pub(crate) state: CheckState,
+    /// Explanation saved with the latest state.
+    pub(crate) diagnostic: Option<&'summary str>,
+    /// Total duration across the displayed runs when measured.
+    pub(crate) duration_ms: Option<u64>,
+    /// Number of command runs displayed.
+    pub(crate) run_count: u64,
+    /// Latest passing definition count followed by total definitions.
+    pub(crate) definitions: (u64, u64),
+    /// Latest passing case count followed by total cases.
+    pub(crate) cases: (u64, u64),
+}
+
+impl SettledCheckHeading<'_> {
+    /// Format the heading from stored counts with the live Checks labels.
+    pub(crate) fn label(&self) -> String {
+        let mut sections = vec!["Checks".into()];
+        sections.extend(self.duration_ms.map(duration_label));
+        let state = match self.state {
+            CheckState::Failed => Some("failed"),
+            CheckState::Blocked if self.definitions.1 == 0 => Some("blocked"),
+            CheckState::Pending
+            | CheckState::Running
+            | CheckState::Passed
+            | CheckState::Blocked
+            | CheckState::Interrupted
+            | CheckState::Skipped
+            | CheckState::ConfigurationError
+            | CheckState::ExecutionError
+            | CheckState::Stale
+            | CheckState::Stopped => None,
+        };
+        if let Some(state) = state.filter(|_| self.definitions.1 == 0 || self.diagnostic.is_some())
+        {
+            sections.push(self.diagnostic.map_or_else(
+                || state.to_owned(),
+                |diagnostic| format!("{state} · {diagnostic}"),
+            ));
+        }
+        if self.definitions.1 > 0 {
+            sections.push(check_count_label(
+                self.run_count,
+                self.definitions,
+                self.cases,
+                SummaryLabels::Latest,
+            ));
+        } else if state.is_none() {
+            sections.push(NO_AUTOMATIC_CHECKS.into());
+        }
+        sections.join(" · ")
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LeafResult<'run> {
     Command,
@@ -137,6 +231,8 @@ enum LeafResult<'run> {
 #[derive(Clone)]
 struct CheckLeaf<'run> {
     check: &'run CommandCheck,
+    run_id: &'run str,
+    command_ordinal: usize,
     result: LeafResult<'run>,
     group: String,
     scope: String,
@@ -211,7 +307,7 @@ fn check_scope(check: &CommandCheck) -> (String, Option<String>) {
 /// Keeps independent execution identities even when the same check and source repeat.
 fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
     let mut result = Vec::new();
-    for check in &run.commands {
+    for (command_ordinal, check) in run.commands.iter().enumerate() {
         if check
             .context
             .as_ref()
@@ -230,6 +326,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             for case in &tests.cases {
                 result.push(CheckLeaf {
                     check,
+                    run_id: &run.id,
+                    command_ordinal,
                     result: LeafResult::Case(case),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -243,6 +341,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             for id in &tests.not_found {
                 result.push(CheckLeaf {
                     check,
+                    run_id: &run.id,
+                    command_ordinal,
                     result: LeafResult::NotFound(id),
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -252,6 +352,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             if tests.cases.is_empty() && tests.not_found.is_empty() {
                 result.push(CheckLeaf {
                     check,
+                    run_id: &run.id,
+                    command_ordinal,
                     result: LeafResult::Command,
                     group: format!("{}:checks", run.id),
                     scope: check_scope(check).0,
@@ -262,6 +364,8 @@ fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
             let (scope, name) = check_scope(check);
             result.push(CheckLeaf {
                 check,
+                run_id: &run.id,
+                command_ordinal,
                 result: LeafResult::Command,
                 group: format!("{}:checks", run.id),
                 scope,
@@ -369,32 +473,51 @@ impl CheckCounts {
         if self.definitions.is_empty() {
             return None;
         }
+        let (definitions, cases) = self.totals();
+        Some(check_count_label(
+            self.count as u64,
+            definitions,
+            cases,
+            labels,
+        ))
+    }
+
+    fn totals(&self) -> ((u64, u64), (u64, u64)) {
         let passed = self
             .definitions
             .values()
             .filter(|state| **state == CheckState::Passed)
             .count();
-        let qualifier = match labels {
-            SummaryLabels::Compact => "passed",
-            SummaryLabels::Latest => "checks passed",
-        };
-        let mut summary = format!("{passed}/{} {qualifier}", self.definitions.len());
         let case_count: usize = self.cases.values().map(BTreeMap::len).sum();
-        if case_count != 0 {
-            let passed = self
-                .cases
-                .values()
-                .flat_map(BTreeMap::values)
-                .filter(|passed| **passed)
-                .count();
-            summary.push_str(&format!(" · {passed}/{case_count} cases passed"));
-        }
-        let runs = self.count;
-        Some(format!(
-            "{runs} {} · {summary}",
-            if runs == 1 { "run" } else { "runs" }
-        ))
+        let cases_passed = self
+            .cases
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter(|passed| **passed)
+            .count();
+        (
+            (passed as u64, self.definitions.len() as u64),
+            (cases_passed as u64, case_count as u64),
+        )
     }
+}
+
+fn check_count_label(
+    runs: u64,
+    (passed, definitions): (u64, u64),
+    (cases_passed, cases): (u64, u64),
+    labels: SummaryLabels,
+) -> String {
+    let qualifier = match labels {
+        SummaryLabels::Compact => "passed",
+        SummaryLabels::Latest => "checks passed",
+    };
+    let noun = if runs == 1 { "run" } else { "runs" };
+    let mut summary = format!("{runs} {noun} · {passed}/{definitions} {qualifier}");
+    if cases > 0 {
+        summary.push_str(&format!(" · {cases_passed}/{cases} cases passed"));
+    }
+    summary
 }
 
 impl TimelineRenderer<'_> {
@@ -706,6 +829,8 @@ impl TimelineRenderer<'_> {
                 .map_or(&check.command, |context| &context.name);
             let log = CheckLeaf {
                 check,
+                run_id: attempts[0].run_id,
+                command_ordinal: attempts[0].command_ordinal,
                 result: LeafResult::Command,
                 group: attempts[0].group.clone(),
                 scope: attempts[0].scope.clone(),
@@ -1191,7 +1316,18 @@ impl TimelineRenderer<'_> {
                 .structured_log
                 .clone()
                 .unwrap_or_else(|| (check.output.clone(), check.output_bytes));
-            ToolOutputView::check_log(call_id, path, bytes)
+            if let Some(root) = self.retained_check_root {
+                ToolOutputView::saved_check_log(
+                    call_id,
+                    root,
+                    leaf.run_id,
+                    leaf.command_ordinal,
+                    check.structured_log.is_some(),
+                    &path,
+                )
+            } else {
+                ToolOutputView::check_log(call_id, path, bytes)
+            }
         };
         output.heading(&heading, crate::turn::ToolInstant::wall(self.now_ms));
         output.group = leaf.group.clone();
@@ -1839,7 +1975,7 @@ mod tests {
         };
         let legacy = render(&entry, &HashMap::new())?;
         let (legacy_id, legacy_log) = legacy.tool.iter().next().context("missing legacy log")?;
-        assert_eq!(legacy_log.check_log_path().as_deref(), Some(log.as_path()));
+        assert_eq!(legacy_log.check_log_path()?.as_deref(), Some(log.as_path()));
         let legacy_expanded = render(
             &entry,
             &HashMap::from([(format!("{legacy_id}:tool"), true)]),
@@ -1874,7 +2010,7 @@ mod tests {
         let collapsed = render(&entry, &HashMap::new())?;
         assert_eq!(collapsed.tool.len(), 1);
         assert_eq!(
-            collapsed.tool.values().next().unwrap().check_log_path(),
+            collapsed.tool.values().next().unwrap().check_log_path()?,
             Some(preview_path)
         );
         let mut expansion = HashMap::new();

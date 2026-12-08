@@ -6,12 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     broker::{Clock, SystemClock},
-    exchange::{
-        Exchange, ExchangeOutcome, ExchangeResumePredecessor, ExchangeState, HistoryDisposition,
-    },
+    exchange::{Exchange, ExchangeResumePredecessor, ExchangeState, HistoryDisposition},
     provider::{
         ThreadOwner,
-        submission::{SubmissionRecord, SubmissionState},
+        submission::{SendAttemptState, SubmissionRecord},
     },
     question::{QuestionRecord, QuestionResolution},
     session::ApprovalMode,
@@ -30,11 +28,6 @@ pub(super) struct Resume {
     decision: Option<DecisionIdentity>,
 }
 
-/// Carry the exact retained decision that can continue an already completed exchange.
-pub(crate) enum TerminalExchangeDecision<'decision> {
-    RequiredAnswer(&'decision QuestionRecord),
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum DecisionIdentity {
@@ -42,19 +35,6 @@ enum DecisionIdentity {
         question_id: String,
         message_id: String,
     },
-    // Keep decisions previously stored on reopened review exchanges readable.
-    PlanReview {
-        execution_id: String,
-        entry_id: String,
-        revision: u32,
-    },
-}
-
-#[derive(Serialize)]
-struct Continued<'decision> {
-    previous_close_event_id: i64,
-    decision: &'decision DecisionIdentity,
-    submission_id: &'decision str,
 }
 
 impl SqliteStore {
@@ -81,21 +61,21 @@ impl SqliteStore {
     }
 
     /// Recheck the addressed decision and retain the resumed cycle before it can dispatch.
-    pub(crate) fn save_terminal_exchange_resume(
+    pub(crate) fn save_required_answer_resume(
         &mut self,
         exchange: &Exchange,
         previous: &ExchangeResumePredecessor<'_>,
-        decision: TerminalExchangeDecision<'_>,
+        answer: &QuestionRecord,
         submission: &SubmissionRecord,
     ) -> Result<()> {
-        self.save_indexed_resume(exchange, previous, Some((decision, submission)), None)
+        self.save_indexed_resume(exchange, previous, Some((answer, submission)), None)
     }
 
     fn save_indexed_resume(
         &mut self,
         exchange: &Exchange,
         previous: &ExchangeResumePredecessor<'_>,
-        terminal: Option<(TerminalExchangeDecision<'_>, &SubmissionRecord)>,
+        answer: Option<(&QuestionRecord, &SubmissionRecord)>,
         question: Option<&crate::plan::PlanElicitation>,
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
@@ -109,52 +89,22 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let predecessor = owner.state(&transaction)?;
         ensure!(
-            predecessor == ExchangeState::Running
-                || terminal.is_some() && predecessor == ExchangeState::Complete,
+            predecessor == ExchangeState::Running,
             "resume lost its durable exchange predecessor"
         );
-        verify_predecessor(
-            &transaction,
-            owner,
-            exchange,
-            previous,
-            predecessor,
-            question,
-        )?;
-        let decision_identity = if let Some((decision, submission)) = terminal {
+        verify_predecessor(&transaction, owner, exchange, previous, question)?;
+        let decision_identity = if let Some((answer, submission)) = answer {
             ensure!(
                 previous.submission.as_str() == submission.id
-                    && submission.delivery == SubmissionState::Prepared,
+                    && submission.delivery == SendAttemptState::Prepared,
                 "continuation receipt changed"
             );
-            let decision = verify_terminal_decision(&transaction, owner, &decision, submission)?;
-            if predecessor == ExchangeState::Complete {
-                let previous_close = super::latest_local_close(&transaction, owner.session_id)?
-                    .filter(|closed| {
-                        closed.exchange_id == owner.exchange_id
-                            && closed.details.outcome == ExchangeOutcome::Complete
-                    })
-                    .context("continuation lost the latest completed exchange")?;
-                let replayed: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_event
-                       WHERE session_id=?1 AND exchange_id=?2 AND kind='exchange_resumed'
-                         AND json_extract(details,'$.decision')=?3)",
-                    params![
-                        owner.session_id,
-                        owner.exchange_id,
-                        serde_json::to_string(&decision)?
-                    ],
-                    |row| row.get(0),
-                )?;
-                ensure!(!replayed, "this decision already continued the exchange");
-                let continued = Continued {
-                    previous_close_event_id: previous_close.event_id,
-                    decision: &decision,
-                    submission_id: &submission.id,
-                };
-                owner.continue_completed(&transaction, now, &serde_json::to_string(&continued)?)?;
-            }
-            Some(decision)
+            Some(verify_required_answer(
+                &transaction,
+                owner,
+                answer,
+                submission,
+            )?)
         } else {
             None
         };
@@ -166,11 +116,11 @@ impl SqliteStore {
         };
         let details = serde_json::to_string(&saved)?;
         transaction.execute(
-            "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
-             VALUES (?1, ?2, ?3, 'exchange_resumed', ?4, ?5)",
-            params![owner.session_id, owner.exchange_id, previous.submission.as_str(), now, details],
+            "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms, details)
+             VALUES (?1, ?2, 'exchange_resumed', ?3, ?4)",
+            params![owner.session_id, owner.exchange_id, now, details],
         )?;
-        for (id, expected) in &previous.steering {
+        for (id, _) in &previous.steering {
             let prompt = exchange
                 .input_node(id)
                 .context("restart lost its input owner")?;
@@ -179,14 +129,7 @@ impl SqliteStore {
                     && !prompt.consumption.is_consumed(),
                 "restart lost its in-memory steer binding"
             );
-            steering::bind_restart(
-                &transaction,
-                owner,
-                prompt,
-                expected.as_ref(),
-                previous.submission,
-                now,
-            )?;
+            steering::require_unconsumed(&transaction, owner, prompt)?;
         }
         Self::write_event_task_exchange(&transaction, owner.session_id, exchange, now)?;
         Self::write_event_exchange_clock(&transaction, exchange, now)?;
@@ -199,10 +142,10 @@ impl SqliteStore {
     }
 }
 
-fn verify_terminal_decision(
+fn verify_required_answer(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
-    decision: &TerminalExchangeDecision<'_>,
+    answer: &QuestionRecord,
     submission: &SubmissionRecord,
 ) -> Result<DecisionIdentity> {
     let latest: String = connection.query_row(
@@ -212,7 +155,7 @@ fn verify_terminal_decision(
                WHERE retired.exchange_id=opened.exchange_id AND retired.kind='exchange_retracted')
          ORDER BY event_id DESC LIMIT 1",
         [owner.session_id],
-        |row| row.get(0),
+        |row| super::super::admission::read_id(row, 0),
     )?;
     let native_thread: Option<String> = connection.query_row(
         "SELECT provider_thread_id FROM session WHERE id=?1 AND deleted=0",
@@ -240,24 +183,20 @@ fn verify_terminal_decision(
     )?;
     ensure!(!unsettled, "continuation has an unsettled preceding turn");
 
-    match decision {
-        TerminalExchangeDecision::RequiredAnswer(question) => {
-            SqliteStore::verify_required_answer_continuation(
-                connection,
-                owner.session_id,
-                owner.exchange_id,
-                question,
-                submission,
-            )?;
-            let QuestionResolution::Answered { message_id, .. } = &question.resolution else {
-                anyhow::bail!("required answer is unresolved");
-            };
-            Ok(DecisionIdentity::RequiredAnswer {
-                question_id: question.id.as_str().to_owned(),
-                message_id: message_id.clone(),
-            })
-        }
-    }
+    SqliteStore::verify_required_answer_continuation(
+        connection,
+        owner.session_id,
+        owner.exchange_id,
+        answer,
+        submission,
+    )?;
+    let QuestionResolution::Answered { message_id, .. } = &answer.resolution else {
+        anyhow::bail!("required answer is unresolved");
+    };
+    Ok(DecisionIdentity::RequiredAnswer {
+        question_id: answer.id.as_str().to_owned(),
+        message_id: message_id.clone(),
+    })
 }
 
 /// Seek the control observation without rehydrating provider messages.
@@ -278,42 +217,11 @@ pub(super) fn latest(
     Ok(details.as_deref().map(serde_json::from_str).transpose()?)
 }
 
-/// Bind a replacement receipt to the invocation which is about to reach the provider.
-pub(in crate::storage::event_store) fn bind_dispatch(
-    connection: &Connection,
-    turn: TurnOwner<'_>,
-    record: &SubmissionRecord,
-    now: i64,
-) -> Result<()> {
-    let attempt = serde_json::to_string(&record.attempt_id)?;
-    let changed = connection.execute(
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-         SELECT session_id, exchange_id, ?3, item_id, 'exchange_resume_dispatched', ?5, ?6
-         FROM session_event
-         WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_resumed' AND item_id = ?4
-         ORDER BY event_id DESC LIMIT 1",
-        params![turn.session_id, turn.exchange_id, turn.turn_id, record.id, now, attempt],
-    )?;
-    ensure!(
-        changed == 1
-            || record
-                .request
-                .input
-                .turn()
-                .restarted_steering_ids()
-                .next()
-                .is_none(),
-        "dispatch has no saved restart for carried steering"
-    );
-    Ok(())
-}
-
 fn verify_predecessor(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
     exchange: &Exchange,
     previous: &ExchangeResumePredecessor<'_>,
-    state: ExchangeState,
     question: Option<&crate::plan::PlanElicitation>,
 ) -> Result<()> {
     let retained = runtime::clock_observation(connection, owner, i64::MAX)?
@@ -324,25 +232,17 @@ fn verify_predecessor(
     let control = match latest(connection, owner, i64::MAX)? {
         Some(control) => control,
         None => {
-            let opening: String = connection.query_row(
-                "SELECT details FROM session_event
-                 WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_opened'",
+            let (opening, input_id): (String, Option<String>) = connection.query_row(
+                "SELECT opened.details, work.opening_input_id FROM exchange AS work
+                 JOIN session_event AS opened ON opened.event_id = work.opening_source_event_id
+                 WHERE work.session_id = ?1 AND work.id = ?2",
                 params![owner.session_id, owner.exchange_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let opening: Opening = serde_json::from_str(&opening)?;
-            let generated: Option<String> = connection
-                .query_row(
-                    "SELECT item_id FROM session_event
-                 WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'exchange_generated_input'
-                 ORDER BY event_id LIMIT 1",
-                    params![owner.session_id, owner.exchange_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
             Resume {
                 approval_mode: opening.approval_mode,
-                input_id: opening.prompt_id.or(generated),
+                input_id,
                 decision: None,
             }
         }
@@ -353,7 +253,7 @@ fn verify_predecessor(
             && retained.collection == previous.collection
             && retained.occupancy.user_wait_resume == previous.user_wait_resume
             && retained.cancellation_requested == exchange.cancellation_requested
-            && (state == ExchangeState::Complete || waiting == previous.awaiting_input)
+            && waiting == previous.awaiting_input
             && control.approval_mode == previous.approval
             && control.input_id == previous.input_id
             && question::interaction::active_through(

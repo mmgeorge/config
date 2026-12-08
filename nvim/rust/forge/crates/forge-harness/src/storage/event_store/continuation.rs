@@ -12,7 +12,13 @@ use crate::{
     turn::TurnState,
 };
 
-use super::{exchange::read_state, turn::TurnOwner};
+use super::{
+    admission::read_id,
+    delegation::{ReportState, report_state},
+    exchange::{ExchangeOwner, read_state},
+    session,
+    turn::TurnOwner,
+};
 
 impl SqliteStore {
     /// Read the assigning exchange state within the root's managed session tree.
@@ -21,17 +27,20 @@ impl SqliteStore {
         root_session: &str,
         exchange_id: &str,
     ) -> Result<Option<ExchangeState>> {
-        Ok(self
+        let parent = self
             .connection
             .query_row(
-                "SELECT parent.state FROM exchange AS parent
-             JOIN session AS owner ON owner.id = parent.session_id
-             WHERE parent.id = ?2 AND
-                (owner.id = ?1 OR json_extract(owner.purpose, '$.root_session_id') = ?1)",
-                params![root_session, exchange_id],
-                |row| read_state(row, 0),
+                "SELECT session_id, state FROM exchange WHERE id = ?1",
+                [exchange_id],
+                |row| Ok((row.get::<_, String>(0)?, read_state(row, 1)?)),
             )
-            .optional()?)
+            .optional()?;
+        if let Some((owner, state)) = parent
+            && session::record::subagent_root(&self.connection, &owner)? == root_session
+        {
+            return Ok(Some(state));
+        }
+        Ok(None)
     }
 
     /// Find the assignments whose original parent has yet to consume their reports.
@@ -40,27 +49,61 @@ impl SqliteStore {
         root_session: &str,
         exchange_id: &str,
     ) -> Result<Vec<ContinuationTask>> {
+        let Some(owner) = self
+            .connection
+            .query_row(
+                "SELECT session_id FROM exchange WHERE id = ?1",
+                [exchange_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        if session::record::subagent_root(&self.connection, &owner)? != root_session {
+            return Ok(Vec::new());
+        }
+        let parent = ExchangeOwner {
+            session_id: &owner,
+            exchange_id,
+        };
         let mut statement = self.connection.prepare_cached(
-            "SELECT child.id, child.session_id, child.state
-             FROM delegation AS assignment
-             JOIN exchange AS parent ON parent.id = assignment.parent_exchange_id
-             JOIN session AS owner ON owner.id = parent.session_id
-             JOIN exchange AS child ON child.id = assignment.child_exchange_id
-             JOIN session_event AS opened ON opened.session_id = child.session_id
-                AND opened.exchange_id = child.id AND opened.kind = 'exchange_opened'
-             WHERE assignment.parent_exchange_id = ?2 AND assignment.report_state = 'pending'
-               AND (owner.id = ?1 OR json_extract(owner.purpose, '$.root_session_id') = ?1)
-             ORDER BY opened.event_id",
+            "SELECT child.id, child.session_id, child.state,
+                    EXISTS (
+                        SELECT 1 FROM session_event AS result
+                        WHERE result.session_id = child.session_id AND result.exchange_id = child.id
+                          AND result.kind = 'assignment_finished'
+                          AND json_extract(result.details, '$.continuation.state') = 'requires_authorization'
+                    )
+             FROM exchange AS child
+             JOIN session_event AS admitted ON admitted.session_id = ?1
+                 AND admitted.exchange_id = child.assigning_exchange_id
+                 AND admitted.item_id = CAST(child.id AS TEXT)
+                 AND admitted.kind = 'delegation'
+             WHERE child.assigning_exchange_id = ?2
+               AND json_extract(admitted.details, '$.source') = 'model'
+             ORDER BY child.opened_at_ms, child.id",
         )?;
-        Ok(statement
-            .query_map(params![root_session, exchange_id], |row| {
-                Ok(ContinuationTask {
-                    id: row.get(0)?,
+        let mut rows = statement.query(params![owner, exchange_id])?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = read_id(row, 0)?;
+            if report_state(
+                &self.connection,
+                parent,
+                &id,
+                crate::agent::AgentSource::Model,
+            )? == ReportState::Pending
+            {
+                tasks.push(ContinuationTask {
+                    id,
                     agent_id: row.get(1)?,
                     state: read_state(row, 2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+                    requires_authorization: row.get(3)?,
+                });
+            }
+        }
+        Ok(tasks)
     }
 
     /// Read the last started turn state from the assignment's child session.
@@ -69,32 +112,29 @@ impl SqliteStore {
         root_session: &str,
         task: &ContinuationTask,
     ) -> Result<Option<ContinuationExchange>> {
-        let owner: Option<(String, Option<String>)> = self
+        let owner: Option<String> = self
             .connection
             .query_row(
-                "SELECT child.session_id, json_extract(owner.purpose, '$.root_session_id')
-             FROM exchange AS child JOIN session AS owner ON owner.id = child.session_id
-             WHERE child.id = ?1",
+                "SELECT session_id FROM exchange WHERE id = ?1",
                 [&task.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?;
-        let Some((child_session, root)) = owner else {
+        let Some(child_session) = owner else {
             return Ok(None);
         };
         ensure!(
-            child_session == task.agent_id && root.as_deref() == Some(root_session),
+            child_session == task.agent_id
+                && session::record::subagent_root(&self.connection, &child_session)?
+                    == root_session,
             "managed continuation crossed its original exchange owner"
         );
         let mut statement = self.connection.prepare_cached(
-            "SELECT turn_id FROM session_event
-             WHERE exchange_id = ?1 AND session_id = ?2 AND kind = 'turn_requested'
-             ORDER BY event_id",
+            "SELECT id FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL
+             ORDER BY requested_at_ms, id",
         )?;
         let mut last_turn = None;
-        for turn in statement.query_map(params![task.id, child_session], |row| {
-            row.get::<_, String>(0)
-        })? {
+        for turn in statement.query_map([&task.id], |row| read_id(row, 0))? {
             let turn = turn?;
             let owner = TurnOwner {
                 session_id: &child_session,

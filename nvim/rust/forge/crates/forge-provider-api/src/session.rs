@@ -487,7 +487,7 @@ impl std::fmt::Debug for McpTransport {
     }
 }
 
-/// Own one journaled delivery attempt and its immutable invocation authority.
+/// Own one tracked delivery attempt and its immutable invocation authority.
 /// The host issues scope, submission, and attempt IDs. The adapter validates them together
 /// with the dispatch reporter and receipt before sending. Each callback uses the authority of
 /// the invocation that admits it. Release strong
@@ -513,7 +513,7 @@ pub struct PromptRequest {
     pub tool_endpoint: Option<HostToolEndpoint>,
     /// Keep invocation-specific transport resources alive until callbacks are collected.
     pub resource_lease: Option<std::sync::Arc<dyn ResourceLease>>,
-    /// Identify the durable input journal entry.
+    /// Identify the logical input for native correlation.
     pub submission_id: SubmissionId,
     /// Identify this immutable delivery attempt independently of logical input.
     pub attempt_id: crate::DeliveryAttemptId,
@@ -530,7 +530,7 @@ pub struct PromptRequest {
     pub context: crate::forge::TurnContext,
     /// Carry files admitted and resolved by the host input owner.
     pub attachments: Arc<[crate::input::FileAttachment]>,
-    /// Commit native delivery transitions through the host-owned journal.
+    /// Report native delivery transitions to the live input owner.
     pub receipt: std::sync::Arc<dyn crate::submission::InputReceipt>,
     /// Authorize callbacks against this invocation's immutable scope.
     pub permissions: std::sync::Arc<dyn crate::permissions::ProviderPermissions>,
@@ -543,7 +543,7 @@ pub struct PromptRequest {
 }
 
 impl PromptRequest {
-    /// Get every original journal attempt accepted by this grouped native input.
+    /// Get every original attempt covered by this grouped native input.
     pub fn input_coverage(&self) -> Vec<crate::CoveredInput> {
         self.recovered_inputs
             .iter()
@@ -626,20 +626,20 @@ pub struct SessionBinding {
 }
 
 /// Own steering input targeted at one exact active host invocation.
-/// Journaled delivery has a fixed receipt/attempt identity; contextual notifications remain
-/// unjournaled. Neither form authorizes fallback to a later invocation or a new prompt.
+/// Tracked delivery binds one attempt to the target invocation. Contextual notifications carry
+/// the invocation alone. The host decides whether to admit a new prompt after a rejected steer.
 #[derive(Clone)]
 pub struct SteeringRequest {
     /// Identify the original execution owner and invocation.
     pub scope: InvocationScope,
-    /// Distinguish durable user input from a host-generated contextual notification.
+    /// Identify tracked input or a host-generated contextual notification.
     pub delivery: SteeringDelivery,
-    /// Report local transport handoff for a tracked journaled steer when supported.
+    /// Report local transport handoff for a tracked steer.
     pub dispatch: Option<crate::submission::DispatchReporter>,
     /// Carry the steered input: the user's words, or a typed Harness input such as a question
     /// response, rendered with [`crate::forge::input_block`] and no standing context.
     pub input: crate::forge::TurnInput,
-    /// Preserve files admitted with this independently journaled input.
+    /// Preserve files admitted with this independently tracked input.
     pub attachments: Arc<[crate::input::FileAttachment]>,
 }
 
@@ -651,7 +651,7 @@ impl SteeringRequest {
 }
 
 impl PartialEq for SteeringRequest {
-    /// Compare the exact invocation, journal authority, and independently delivered input.
+    /// Compare the exact invocation, attempt authority, and independently delivered input.
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
             && self.delivery == other.delivery
@@ -662,12 +662,12 @@ impl PartialEq for SteeringRequest {
 }
 impl Eq for SteeringRequest {}
 
-/// Preserve input accountability without inventing journal identities for host notifications.
+/// Preserve the attempt identity for independently tracked steering.
 #[derive(Clone)]
 pub enum SteeringDelivery {
-    /// Deliver independently journaled user input under its immutable attempt receipt.
-    Journaled {
-        /// Host journal authority bound to one immutable submission and delivery attempt.
+    /// Deliver independently tracked user input under its immutable attempt receipt.
+    Tracked {
+        /// Host callback bound to one immutable submission and delivery attempt.
         receipt: std::sync::Arc<dyn crate::submission::InputReceipt>,
     },
     /// Deliver a host contextual notification without fabricating a submission identity.
@@ -675,16 +675,14 @@ pub enum SteeringDelivery {
 }
 
 impl PartialEq for SteeringDelivery {
-    /// Compare journal authority identity while preserving explicitly unjournaled notifications.
+    /// Compare the live callback identity for tracked steering.
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Journaled { receipt: left }, Self::Journaled { receipt: right }) => {
+            (Self::Tracked { receipt: left }, Self::Tracked { receipt: right }) => {
                 std::sync::Arc::ptr_eq(left, right)
             }
             (Self::Context, Self::Context) => true,
-            (Self::Journaled { .. }, Self::Context) | (Self::Context, Self::Journaled { .. }) => {
-                false
-            }
+            (Self::Tracked { .. }, Self::Context) | (Self::Context, Self::Tracked { .. }) => false,
         }
     }
 }
@@ -693,20 +691,20 @@ impl Eq for SteeringDelivery {}
 /// Confirm the exact class of input incorporated by a steering operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SteeringAcceptance {
-    /// Positive native acceptance of the independently journaled input.
-    Journaled {
+    /// Positive native acceptance of the independently tracked input.
+    Tracked {
         /// Host-issued logical input accepted by the targeted invocation.
         submission_id: SubmissionId,
     },
-    /// Positive native delivery of an explicitly unjournaled contextual notification.
+    /// Positive native delivery of an explicitly untracked contextual notification.
     Context,
 }
 
 impl SteeringDelivery {
-    /// Get journal authority only for independently accountable user input.
+    /// Get the live attempt callback for independently tracked input.
     pub fn receipt(&self) -> Option<&std::sync::Arc<dyn crate::submission::InputReceipt>> {
         match self {
-            Self::Journaled { receipt } => Some(receipt),
+            Self::Tracked { receipt } => Some(receipt),
             Self::Context => None,
         }
     }
@@ -717,12 +715,12 @@ impl SteeringDelivery {
     }
 }
 
-/// Prove acceptance of the request's exact journaled attempt without native message identifiers.
+/// Prove acceptance of the request's exact tracked attempt without native message identifiers.
 /// The retained operation context and request bind this logical ID to its attempt. This value
 /// does not prove terminal execution or foreground collection; those arrive through observations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InputAcceptance {
-    /// Identify the host journal entry accepted by the provider.
+    /// Identify the logical input accepted by the provider.
     pub submission_id: SubmissionId,
 }
 
@@ -828,22 +826,6 @@ impl std::fmt::Display for RecoveryTokenError {
 }
 
 impl std::error::Error for RecoveryTokenError {}
-
-/// Report whether a particular submission is proven present in recovered history.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SubmissionEvidence {
-    /// Positive native evidence establishes acceptance of the queried delivery attempt.
-    Accepted {
-        /// Adapter-issued accepted-input evidence available for durable recovery.
-        receipt: Option<RecoveryToken>,
-        /// Durable history positively correlated with that acceptance, when resolved.
-        provider_session_id: Option<ProviderSessionId>,
-    },
-    /// The adapter found positive, protocol-supported evidence of non-consumption.
-    NotAccepted,
-    /// Available evidence cannot prove acceptance or rejection and forbids replay.
-    Unknown,
-}
 
 /// Compare optional immutable resource ownership without interpreting an external lease.
 fn same_lease(

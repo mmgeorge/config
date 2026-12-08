@@ -295,10 +295,9 @@ impl HarnessInspectionScope {
                             }
                         }
                         if search.iter().any(|field|field=="tool_outputs") {
-                            let execution_id = section.exchange.execution_exchange_id();
                             section.visit_tools_in_history_order(|turn, tool| {
                                 let mut tail=String::new();
-                                reader.output(&session.id,execution_id,turn.id(),&tool.id,|text| {
+                                reader.output(&session.id,&section_id,turn.id(),&tool.id,|text| {
                                     self.check(name)?;
                                     let combined=format!("{tail}{text}");
                                     if let Some(excerpt)=excerpt(&combined,query) {
@@ -440,7 +439,7 @@ impl HarnessInspectionScope {
                             "normalized_changes" => page.push(json!({"field":"normalized_changes","value":tool.change}))?,
                             "output" => {
                                 let mut offset=0usize;
-                                reader.output(&session.id,exchange.execution_exchange_id(),turn.id(),&tool.id,|text| {
+                                reader.output(&session.id,&exchange.id,turn.id(),&tool.id,|text| {
                                     self.check(name)?;
                                     page.push(json!({"field":"output","offset":offset,"text":text}))?;
                                     offset+=text.chars().count(); Ok(())
@@ -608,11 +607,11 @@ fn conversation<'source>(
     section: &'source ConversationSection<'source>,
 ) -> (impl Iterator<Item = ConversationMessage<'source>>, bool) {
     let exchange = section.exchange;
-    let opening = match (&exchange.opening, section.is_first()) {
-        (ExchangeOpening::TaskStarted { start }, true) => ConversationMessage::Harness {
+    let opening = match &exchange.opening {
+        ExchangeOpening::TaskStarted { start } => ConversationMessage::Harness {
             text: Cow::Owned(start.heading()),
         },
-        (ExchangeOpening::TaskContinuation { reason }, true) => ConversationMessage::Harness {
+        ExchangeOpening::TaskContinuation { reason } => ConversationMessage::Harness {
             text: Cow::Borrowed(reason.as_str()),
         },
         _ => ConversationMessage::User {

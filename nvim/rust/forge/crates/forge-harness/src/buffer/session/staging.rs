@@ -511,7 +511,6 @@ impl PendingInputRows {
             );
             if (!question_reply && !matches!(message.purpose, InputPurpose::User))
                 || message.delivery() == InputDelivery::Accepted
-                || message.resend_unsettled()
             {
                 continue;
             }
@@ -605,16 +604,9 @@ impl PresentedInput {
     fn from_message(message: &InputMessage, question_reply: bool) -> Self {
         let error = message.error();
         let text = if let Some(error) = error {
-            let label = if message.delivery() == InputDelivery::Unknown {
-                "delivery unknown"
-            } else {
-                "failed"
-            };
-            format!("[{label}] {} — {error}", message.text)
+            format!("[failed] {} — {error}", message.text)
         } else if message.reservation().is_some() {
             format!("[editing] {}", message.text)
-        } else if message.awaits_resend() {
-            format!("[delivery unknown · queued for resend] {}", message.text)
         } else {
             message.text.clone()
         };

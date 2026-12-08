@@ -157,7 +157,7 @@ pub(crate) struct ObservedUserMessage {
 pub(crate) enum ObservedUserSource {
     Absent,
     Retained,
-    Append { follow_up_at_ms: Option<i64> },
+    Append,
 }
 
 impl SqliteStore {

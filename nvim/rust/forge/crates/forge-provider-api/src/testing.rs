@@ -194,7 +194,7 @@ pub enum TestPromptTerminal {
     Failed(ProviderFailureKind),
     ObservationLost(crate::lifecycle::ObservationFailure),
     RejectedBeforeDispatch(ProviderFailureKind),
-    DeliveryUncertain,
+    AcknowledgementDisconnected,
 }
 
 /// Queue normalized events and a terminal outcome for one future prompt.

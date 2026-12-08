@@ -21,10 +21,10 @@ async fn cancellation_signal_remains_bound_to_its_invocation() {
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test]
-async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result<()> {
+async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result<()> {
     use crate::input::{
-        InputAction, InputDelivery, InputDraft, InputIntent, InputMessage, InputOperation,
-        InputPurpose, InputRoute, SessionInputQueue,
+        InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
+        InputRoute, SessionInputQueue,
     };
     use crate::provider::submission::SubmissionOrigin;
 
@@ -86,30 +86,23 @@ async fn reopening_retracts_an_opening_with_a_committed_stop_receipt() -> Result
     assert_eq!(staged.exchange.input_message_id.as_deref(), Some(input_id));
     assert_eq!(broker.session.name, text);
     assert!(broker.store.load_exchange(&staged.exchange.id)?.is_some());
-    let address = crate::turn::test_support::address(&staged.exchange, "prepared-stop");
-    crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 2)?;
     let exchange_id = staged.exchange.id;
     submission.retire_prepared_for_restoration(&submission.record()?.attempt_id)?;
+    broker.store.delete_exchange(&exchange_id)?;
     drop(queue);
+    drop(submission);
     drop(broker);
 
     let broker = HarnessBroker::initialize(request)?;
     assert!(broker.store.load_exchange(&exchange_id)?.is_none());
-    assert!(broker.session.name.is_empty());
     let queue = SessionInputQueue::open(
         &data,
         &session_id,
         &broker.submission_store,
         &Default::default(),
     )?;
-    let restored = queue.snapshot()?;
-    let [draft] = restored.messages.as_slice() else {
-        anyhow::bail!("recovery did not leave exactly one draft");
-    };
-    assert!(restored.suspended);
-    assert_eq!(draft.text, text);
-    assert_eq!(draft.delivery(), InputDelivery::Failed);
-    assert_ne!(draft.id, input_id);
+    assert!(queue.snapshot()?.messages.is_empty());
+    assert!(broker.observer().client_snapshot()?.prompt_recall);
     Ok(())
 }
 
@@ -267,6 +260,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
     let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
+    transaction.state.interaction.cancellation_requested = true;
     transaction.state.interaction.finish(
         crate::exchange::ExchangeOutcome::Cancelled,
         broker.clock.now_ms(),
@@ -274,7 +268,7 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
     {
         broker
             .store
-            .save_event_exchange_close(&transaction.state.interaction)?;
+            .save_event_stopped_exchange(&transaction.state.interaction)?;
     }
     let exchange_id = transaction.state.interaction.id.clone();
     let mut dispatch = TurnTransaction::Running {

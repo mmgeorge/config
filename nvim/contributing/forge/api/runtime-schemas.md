@@ -484,7 +484,6 @@ pub enum InputDelivery {
     Queued,
     Delivering,
     Accepted,
-    Unknown,
     Failed,
 }
 ```
@@ -657,27 +656,13 @@ Source: [attachment.rs](../../../rust/forge/crates/forge-harness/src/attachment.
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-/// Complete editable input with attachment ownership separate from literal text.
+/// The authored composer text and independently selected file paths.
 pub struct PromptDraft {
-    /// Literal text, including visible attachment labels.
+    /// Literal text typed in the composer.
     pub text: String,
-    /// Explicit file selections and their editor spans.
+    /// File paths in the order they were selected.
     #[serde(default)]
     pub attachments: Vec<AttachmentSelection>,
-}
-```
-
-## Attachment
-
-Source: [attachment.rs](../../../rust/forge/crates/forge-harness/src/attachment.rs).
-
-```rust
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-/// Identifies a retained file independently of its source path and display label.
-pub(crate) struct Attachment {
-    object_id: String,
-    name: String,
-    media_type: String,
 }
 ```
 
@@ -686,22 +671,8 @@ pub(crate) struct Attachment {
 Source: [attachment.rs](../../../rust/forge/crates/forge-harness/src/attachment.rs).
 
 ```rust
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-/// A composer-owned attachment and its editable label span in UTF-8 bytes.
-pub struct AttachmentSelection {
-    /// Retained-file metadata identity.
-    pub id: String,
-    /// Visible reference, independent of the retained filename.
-    pub label: String,
-    /// Original filename from the import response.
-    pub name: String,
-    /// Detected content type from the import response.
-    pub media_type: String,
-    /// Inclusive byte offset of the label in the composer text.
-    pub start: usize,
-    /// Exclusive byte offset of the label in the composer text.
-    pub end: usize,
-}
+/// The ordered file path selected in the editor.
+pub type AttachmentSelection = PathBuf;
 ```
 
 ## ProviderLaunch

@@ -62,15 +62,13 @@ mod tests {
         agent.selection = Some(test::managed_child_selection(&root, &agent.definition)?);
         agent.continuation = AgentContinuationPolicy::Ready;
         let mut parent = Exchange::agent_admission("session", 1, "review".into(), 1);
-        {
-            store.save_event_exchange_opening(&parent)?;
-        }
+        store.save_allocated_exchange_opening(&mut parent, None, None)?;
 
         let stop = |store: &mut SqliteStore,
                     parent: &mut Exchange,
                     agent: &mut Agent,
-                    completed: &AgentTask|
-         -> Result<()> {
+                    mut completed: AgentTask|
+         -> Result<AgentTask> {
             let queued = AgentTask {
                 state: ExchangeState::Queued,
                 completed_at_ms: None,
@@ -78,8 +76,9 @@ mod tests {
                 error: None,
                 ..completed.clone()
             };
+            let queued = store.admit_agent_task(agent, &queued, parent, None)?;
             parent.append_agent_task(&queued)?;
-            store.admit_agent_task(agent, &queued, parent, None)?;
+            completed.id.clone_from(&queued.id);
             store.start_agent_inbox_task(agent, &queued.id, &[])?;
             let mut child = store.load_exchange(&queued.id)?.context("child admitted")?;
             let completed_at_ms = completed
@@ -89,21 +88,13 @@ mod tests {
             agent.continuation = AgentContinuationPolicy::RequiresAuthorization {
                 task_id: ExchangeId::from(completed.id.as_str()),
             };
-            store.complete_agent_task(agent, completed, &child)
+            store.complete_agent_task(agent, &completed, &child)?;
+            Ok(completed)
         };
         task.source = AgentSource::Model;
         task.parent_exchange_id = parent.id.clone();
-        stop(&mut store, &mut parent, &mut agent, &task)?;
-        let scope = crate::provider::InvocationScope {
-            thread_id: forge_provider_api::ThreadId::from(crate::provider::ThreadOwner::root(
-                "session",
-            )),
-            exchange_id: ExchangeId::from(parent.id.as_str()),
-            turn_id: forge_provider_api::TurnId::new("accepted-parent-input").unwrap(),
-        };
-        {
-            test::seed_event_turn_request(&store, &scope, 4)?;
-        }
+        let task = stop(&mut store, &mut parent, &mut agent, task)?;
+        let scope = test::allocate_fixture_turn(&store, &parent, 4)?.scope;
         let mut stale = task.clone();
         stale.state = ExchangeState::Complete;
         assert!(
@@ -148,7 +139,7 @@ mod tests {
         newer.last_activity_at_ms = Some(6);
         newer.completed_at_ms = Some(7);
         let mut updated = acknowledged[0].0.clone();
-        stop(&mut store, &mut parent, &mut updated, &newer)?;
+        stop(&mut store, &mut parent, &mut updated, newer)?;
         assert!(store.acknowledge_child_reports(&scope, &[task]).is_err());
         let retained = store
             .list_agent_run("session")?

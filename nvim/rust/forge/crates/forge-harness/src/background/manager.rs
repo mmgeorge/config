@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tokio::task::JoinSet;
 use tracing::{Instrument, instrument::WithSubscriber};
 
-use super::{BackgroundContext, BackgroundIdentity};
+use super::BackgroundContext;
 use crate::{
     broker::{BrokerRuntime, HarnessBroker, InitializeRequest},
     service::TextGenerationConfig,
@@ -276,21 +276,10 @@ impl BackgroundManager {
                 return;
             }
         };
-        let identity = BackgroundIdentity {
-            branch: request.context.branch.clone(),
-            head: request.context.head.clone(),
-            reason: broker
-                .snapshot()
-                .expect("prepared Background snapshot")
-                .session
-                .background
-                .expect("Background identity")
-                .reason,
-        };
         let cancellation = broker.turn_cancellation();
         let input = request.purpose.background_input(&request.input);
         let result = {
-            let generation = broker.generate_background(input, identity, model, policy, sink);
+            let generation = broker.generate_background(input, model, policy, sink);
             tokio::pin!(generation);
             tokio::select! {
                 biased;
@@ -484,6 +473,10 @@ impl BackgroundManager {
             )
             .await;
         }
+        drop(broker);
+        if !succeeded || !reusable {
+            self.prune_closed_presentation(&session_id).await;
+        }
     }
 
     async fn prepare(
@@ -547,58 +540,34 @@ impl BackgroundManager {
             .get(key)
             .map(|retained| retained.session_id.clone());
         let previous = store
-            .list_session(Some(&request.context.workspace))?
+            .background_catalog(&request.context.workspace)?
             .into_iter()
             .find(|session| retained_session.as_deref() == Some(session.id.as_str()));
-        let reason = match &previous {
-            None => "First Background request",
+        let session_id = match previous {
             Some(previous)
-                if previous.provider != request.config.provider.kind.as_str()
-                    || previous.model != request.config.model =>
+                if previous.provider == request.config.provider.kind.as_str()
+                    && previous.model == request.config.model =>
             {
-                "Background provider or model changed"
+                Some(previous.id)
             }
-            Some(previous)
-                if previous.background.as_ref().unwrap().branch != request.context.branch =>
-            {
-                "Git branch changed"
+            previous => {
+                let reason = if previous.is_some() {
+                    "Background provider or model changed"
+                } else {
+                    "No retained Background conversation"
+                };
+                tracing::debug!(target: "forge::provider", event_name = "background.conversation.opening", reason);
+                None
             }
-            Some(previous)
-                if request.context.branch.is_none()
-                    && previous.background.as_ref().unwrap().head != request.context.head =>
-            {
-                "Detached HEAD changed"
-            }
-            Some(previous)
-                if !request
-                    .context
-                    .follows(
-                        &self.repositories,
-                        previous.background.as_ref().unwrap().head.as_deref(),
-                    )
-                    .await? =>
-            {
-                "Git history diverged"
-            }
-            Some(_) => "",
         };
-        let session_id = if reason.is_empty() {
-            previous.as_ref().map(|session| session.id.clone())
-        } else {
-            None
-        };
-        let identity = BackgroundIdentity {
-            branch: request.context.branch.clone(),
-            head: request.context.head.clone(),
-            reason: reason.into(),
-        };
+        let new_session_name = session_id.is_none().then_some("Background");
         // Explicit generation settings are validated before the broker commits them.
         let initialize: InitializeRequest = serde_json::from_value(json!({
             "data_root":request.config.data_root, "workspace":request.context.workspace,
             "client_id":format!("background-{}", uuid::Uuid::new_v4()), "provider":request.config.provider,
             "model":"default", "effort":"default",
-            "session_id":session_id, "background":identity,
-            "new_session_name":if reason.is_empty() { None } else { Some("Background") }
+            "session_id":session_id, "background":true,
+            "new_session_name":new_session_name,
         }))?;
         let cached = {
             let cache = self.retained.lock().await;
@@ -613,9 +582,17 @@ impl BackgroundManager {
             }
         };
         if let Some(retained) = cached {
-            let mut broker = HarnessBroker::initialize_with_runtime(
+            let presentation = self
+                .presentation
+                .lock()
+                .await
+                .get(&retained.retained.session_id)
+                .cloned()
+                .context("retained Background presentation is unavailable")?;
+            let mut broker = HarnessBroker::initialize_background(
                 initialize,
                 retained.retained.runtime.clone(),
+                presentation,
             )?;
             tracing::Span::current().record("session_id", retained.retained.session_id.as_str());
             let recovery = async {
@@ -715,6 +692,7 @@ impl BackgroundManager {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .retain(|pending| !Arc::ptr_eq(pending, &previous));
+                    self.prune_closed_presentation(&previous.session_id).await;
                 }
                 Err(error) => {
                     cleanup_failure.get_or_insert(error);
@@ -730,29 +708,45 @@ impl BackgroundManager {
             Arc::clone(&self.repositories),
             Arc::clone(&self.diff),
         )?;
-        let mut broker = HarnessBroker::initialize_with_runtime(initialize, Arc::clone(&runtime))?;
-        let session_id = broker.snapshot()?.session.id;
+        // Publish the presentation with the new session before a viewer can open it.
+        let (mut broker, session_id, ownership) = {
+            let mut presentations = self.presentation.lock().await;
+            let broker = HarnessBroker::initialize_with_runtime(initialize, Arc::clone(&runtime))?;
+            let session_id = broker.snapshot()?.session.id;
+            let directory = crate::storage::state::directory(&request.config.data_root)
+                .join("background-owner");
+            fs::create_dir_all(&directory)?;
+            let ownership = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(directory.join(format!(
+                    "{}.lock",
+                    crate::plan::digest(session_id.as_bytes())
+                )))?;
+            ownership
+                .try_lock()
+                .context("Background session already has a live owner")?;
+            presentations.insert(session_id.clone(), broker.presentation());
+            (broker, session_id, Arc::new(ownership))
+        };
         tracing::Span::current().record("session_id", session_id.as_str());
-        let directory =
-            crate::storage::state::directory(&request.config.data_root).join("background-owner");
-        fs::create_dir_all(&directory)?;
-        let ownership = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(directory.join(format!(
-                "{}.lock",
-                crate::plan::digest(session_id.as_bytes())
-            )))?;
-        ownership
-            .try_lock()
-            .context("Background session already has a live owner")?;
-        let ownership = Arc::new(ownership);
         let registry = broker.execution_registry();
         let owner = crate::provider::ThreadOwner::root(&session_id);
-        registry.owner(owner.clone()).await?;
-        let observer = registry.observer(owner)?;
+        let observation = async {
+            registry.owner(owner.clone()).await?;
+            Ok::<_, anyhow::Error>(registry.observer(owner)?)
+        }
+        .await;
+        let observer = match observation {
+            Ok(observer) => observer,
+            Err(error) => {
+                drop(broker);
+                self.prune_closed_presentation(&session_id).await;
+                return Err(error);
+            }
+        };
         let retained = Arc::new(RetainedBackground {
             runtime,
             ownership,
@@ -778,13 +772,29 @@ impl BackgroundManager {
             Err(error) => {
                 drop(lease);
                 self.retained.lock().await.remove(key);
-                match self.retire(retained).await {
+                let session_id = retained.session_id.clone();
+                let cleanup = self.retire(retained).await;
+                drop(broker);
+                self.prune_closed_presentation(&session_id).await;
+                match cleanup {
                     Ok(()) => Err(error),
                     Err(cleanup) => Err(error.context(format!(
                         "Background preparation cleanup failed: {cleanup:#}"
                     ))),
                 }
             }
+        }
+    }
+
+    async fn prune_closed_presentation(&self, session_id: &str) {
+        let mut presentations = self.presentation.lock().await;
+        if presentations.get(session_id).is_some_and(|presentation| {
+            Arc::strong_count(presentation) == 1
+                && presentation
+                    .lock()
+                    .is_ok_and(|presentation| !presentation.is_open())
+        }) {
+            presentations.remove(session_id);
         }
     }
 
@@ -870,33 +880,37 @@ impl BackgroundManager {
             reason = "a Background query owns a store for its whole asynchronous preparation, and a writer lease cannot cross an await"
         )]
         let store = SqliteStore::open(&query.data_root)?;
-        let context = BackgroundContext::read(&self.repositories, &query.workspace).await?;
-        let sessions = store
-            .list_session(Some(&context.workspace))?
-            .into_iter()
-            .filter(|session| session.background.is_some())
-            .collect::<Vec<_>>();
-        let selected = if let Some(id) = &query.session_id {
-            sessions.iter().find(|session| &session.id == id)
-        } else {
-            sessions.iter().find(|session| {
-                session
-                    .background
-                    .as_ref()
-                    .is_some_and(|identity| identity.branch == context.branch)
-            })
+        let repository = self
+            .repositories
+            .open(PathBuf::from(query.workspace))
+            .await?
+            .context("Background history requires a Git worktree")?;
+        let workspace = repository
+            .identity
+            .worktree_root
+            .as_deref()
+            .context("Background history requires a Git worktree")?
+            .to_string_lossy();
+        let sessions = store.background_catalog(&workspace)?;
+        let selected = match &query.session_id {
+            Some(id) => Some(
+                sessions
+                    .iter()
+                    .find(|session| &session.id == id)
+                    .context("Background session not found")?,
+            ),
+            None => sessions.first(),
         };
-        ensure!(
-            query.session_id.is_none() || selected.is_some(),
-            "Background session not found"
-        );
         let Some(selected) = selected.cloned() else {
             return Ok(json!({"sessions":sessions,"session":null}));
         };
         let mut settings = crate::settings::SettingsStore::open(&query.data_root)?;
         let mut snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
         if let Some(policy) = query.auto_compaction {
-            policy.validate(selected.context_usage.as_ref())?;
+            let observed = store
+                .load_session(&selected.id)?
+                .context("Background session not found")?;
+            policy.validate(observed.context_usage.as_ref())?;
             let mut layer = settings.layer_settings(
                 crate::settings::SettingScope::Session,
                 &selected.workspace,
@@ -914,45 +928,24 @@ impl BackgroundManager {
             )?;
             snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
         }
-        let plan_file = crate::plan::PlanFileStore::new(&query.data_root, &selected.workspace)?;
-        let session_events = store.list_session_event(&selected.id)?;
-        let events = crate::codec::to_value(&session_events)?;
-        let entries =
-            crate::timeline::TimelineProjector::build(crate::timeline::TimelineProjection {
-                interaction_list: store.list_exchange(&selected.id)?,
-                plan_list: &[],
-                lifecycle_list: vec![],
-                execution_list: vec![],
-                deviation_list: vec![],
-                audit_list: vec![],
-                resolution_list: vec![],
-                agent_run_list: vec![],
-                agent_exchange_list: vec![],
-                session_event_list: session_events,
-                plan_file: &plan_file,
-            })?;
-
-        let presentation = {
-            let mut presentations = self.presentation.lock().await;
-            presentations
-                .entry(selected.id.clone())
-                .or_insert_with(|| {
-                    Arc::new(std::sync::Mutex::new(
-                        crate::buffer::session::SessionPresentation::new(selected.id.clone()),
-                    ))
-                })
-                .clone()
-        };
-        presentation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
-            .reconcile(entries)?;
         let result = if let Some(request) = query.presentation {
+            use crate::buffer::session::PresentationRequest;
             let request = serde_json::from_value(request)?;
+            let presentation = {
+                let mut presentations = self.presentation.lock().await;
+                presentations
+                    .entry(selected.id.clone())
+                    .or_insert_with(|| {
+                        Arc::new(std::sync::Mutex::new(
+                            crate::buffer::session::SessionPresentation::new(selected.id.clone()),
+                        ))
+                    })
+                    .clone()
+            };
             if let Some(result) = crate::buffer::session::diff_view::update(
                 presentation.clone(),
                 &request,
-                query.data_root,
+                query.data_root.clone(),
                 self.diff.clone(),
                 self.syntax.clone(),
                 self.repositories.clone(),
@@ -960,9 +953,7 @@ impl BackgroundManager {
             .await?
             {
                 Some(result)
-            } else if let crate::buffer::session::PresentationRequest::Highlight { document } =
-                request
-            {
+            } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
@@ -982,20 +973,39 @@ impl BackgroundManager {
                 }
                 Some(json!({}))
             } else {
-                Some(
-                    presentation
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
-                        .dispatch(request)?,
-                )
+                let mut presentation = presentation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?;
+                Some(match request {
+                    PresentationRequest::Open {
+                        document,
+                        view,
+                        width,
+                    } => {
+                        presentation.set_show_token_usage(
+                            snapshot.desired.show_token_usage.unwrap_or(true),
+                        )?;
+                        let reader = crate::storage::HistoryReader::current(&query.data_root)?;
+                        serde_json::to_value(
+                            presentation.open_with_history(&reader, document, view, width)?,
+                        )?
+                    }
+                    PresentationRequest::Sync { document, revision } => {
+                        presentation.set_show_token_usage(
+                            snapshot.desired.show_token_usage.unwrap_or(true),
+                        )?;
+                        let reader = crate::storage::HistoryReader::current(&query.data_root)?;
+                        serde_json::to_value(
+                            presentation.sync_with_history(&reader, &document, revision)?,
+                        )?
+                    }
+                    request => presentation.dispatch(request)?,
+                })
             }
         } else {
             None
         };
-        let mut response =
-            json!({"sessions":sessions,"session":selected,"settings":snapshot,"result":result});
-        response["events"] = events;
-        Ok(response)
+        Ok(json!({"sessions":sessions,"session":selected,"settings":snapshot,"result":result}))
     }
 }
 
@@ -1086,7 +1096,7 @@ mod tests {
         let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
         let first = BackgroundManager::new(repositories.clone(), diff.clone(), syntax.clone());
         let second = BackgroundManager::new(repositories.clone(), diff, syntax);
-        let request = BackgroundRequest {
+        let mut request = BackgroundRequest {
             cancellation: super::super::CancellationToken::new(),
             purpose: crate::provider::TextGeneration::CommitMessage,
             config: serde_json::from_value(json!({
@@ -1111,6 +1121,15 @@ mod tests {
         drop(broker);
         drop(lease);
 
+        forge_git::test_support::set_head_branch(&workspace, "other");
+        fs::write(workspace.join("example.txt"), "one")?;
+        forge_git::test_support::stage_and_commit(&workspace, &["example.txt"], "Example");
+        let next_context =
+            BackgroundContext::read(&repositories, &workspace.to_string_lossy()).await?;
+        assert_ne!(request.context.branch, next_context.branch);
+        assert_ne!(request.context.head, next_context.head);
+        request.context = next_context;
+
         let (mut broker, lease, _) = first.prepare(&request, &key, trace.clone()).await?;
         assert_eq!(lease.retained.session_id, session_id);
         broker.release_lease()?;
@@ -1129,15 +1148,127 @@ mod tests {
         drop(broker);
         drop(lease);
         second.shutdown().await?;
+
+        let mut store = SqliteStore::open(&request.config.data_root)?;
+        store.lock_session(&second_id, "background-test")?;
+        let mut newest = store
+            .load_session(&second_id)?
+            .expect("second Background session");
+        newest.updated_at_ms = store
+            .load_session(&session_id)?
+            .expect("first Background session")
+            .updated_at_ms
+            .max(newest.updated_at_ms)
+            + 1;
+        store.save_session(&newest)?;
+        drop(store);
+        forge_git::test_support::set_head_branch(&workspace, "viewer");
+        let query =
+            json!({"data_root":request.config.data_root,"workspace":request.context.workspace});
+        let response = first.timeline(query.clone()).await?;
+        assert_eq!(response["session"]["id"], second_id);
+        let mut selected = query;
+        selected["session_id"] = json!(session_id);
+        let response = first.timeline(selected).await?;
+        assert_eq!(response["session"]["id"], session_id);
+
+        forge_git::test_support::set_head_branch(&workspace, "other");
         let third = BackgroundManager::new(
             repositories.clone(),
             DiffEngine::new(CacheLimits::default(), 1),
             forge_diff::syntax::SyntaxEngine::new(first.diff.analysis_pool()),
         );
         let trace = Arc::new(crate::trace::TraceStore::open(&request.config.data_root)?);
-        let (mut broker, lease, _) = third.prepare(&request, &key, trace).await?;
+        let (mut broker, lease, model) = third.prepare(&request, &key, trace).await?;
         assert_ne!(lease.retained.session_id, session_id);
         assert_ne!(lease.retained.session_id, second_id);
+        let third_id = &lease.retained.session_id;
+        let query = json!({
+            "data_root":request.config.data_root,"workspace":request.context.workspace,
+            "session_id":third_id
+        });
+        let mut opened = query.clone();
+        opened["presentation"] = json!({
+            "operation":"open","document":"background-test","view":"background-test",
+            "width":forge_buffer::width::WidthProfile::default()
+        });
+        let opened = third.timeline(opened).await?;
+        let revision = &opened["result"]["transcript"]["revision"];
+        assert!(revision.is_number());
+
+        use crate::provider::mock_response::MockResponseCommand;
+        let control = broker
+            .provider_handle()
+            .mock_response_control()
+            .context("mock provider response control")?;
+        let held = control
+            .dispatch(
+                third_id,
+                MockResponseCommand::Hold {
+                    mode: None,
+                    any_session: false,
+                },
+            )
+            .await?;
+        let hold_id = held["id"].as_str().context("held turn id")?.to_owned();
+        let mut synchronized = query.clone();
+        synchronized["presentation"] = json!({
+            "operation":"sync","document":"background-test","revision":revision
+        });
+        let (sink, events) = crate::broker::publication::channel();
+        let forward = tokio::spawn(forward_progress(events, None, third_id.clone()));
+        let observe_running = async {
+            control
+                .dispatch(
+                    third_id,
+                    MockResponseCommand::Wait {
+                        id: hold_id.clone(),
+                    },
+                )
+                .await?;
+            let observed = third.timeline(synchronized.clone()).await;
+            control
+                .dispatch(third_id, MockResponseCommand::Release { id: hold_id })
+                .await?;
+            observed
+        };
+        let (result, running) = tokio::join!(
+            broker.generate_background(
+                request.purpose.background_input(&request.input),
+                model,
+                request.config.auto_compaction.clone(),
+                sink,
+            ),
+            observe_running,
+        );
+        forward.await??;
+        result?;
+        // The opening fold shows three rows. The supplied evidence follows its instructions.
+        let opening = "Current Background task: commit_message";
+        let running = running?;
+        assert!(running["result"].to_string().contains(opening));
+        let synchronized = third.timeline(synchronized).await?;
+        assert!(
+            !synchronized["result"]["patch"]
+                .as_array()
+                .context("patch list")?
+                .is_empty()
+                || !synchronized["result"]["snapshot"].is_null()
+        );
+        assert!(synchronized.get("events").is_none());
+
+        let mut reopened = query;
+        reopened["presentation"] = json!({
+            "operation":"open","document":"reopened-background-test","view":"reopened-background-test",
+            "width":forge_buffer::width::WidthProfile::default()
+        });
+        let reopened = second.timeline(reopened).await?;
+        assert!(
+            reopened["result"]["transcript"]["block"]
+                .to_string()
+                .contains(opening)
+        );
+        assert!(reopened.get("events").is_none());
         broker.release_lease()?;
         drop(broker);
         drop(lease);

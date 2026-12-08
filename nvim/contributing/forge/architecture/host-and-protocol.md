@@ -104,6 +104,17 @@ The host projects the named session's saved timeline on a read worker and return
 
 `forge/protocol_contract.json` defines the event vocabulary, routing policy, required payload fields, and node enum spellings. Rust embeds it at compile time, and Lua loads it at runtime. Serialization rejects undeclared events and missing fields. Lua validates frames through the same contract, and unknown variants, conflicting identities, or invalid counters stop the connection. Any contract change requires a wire-version change. Provider events remain an internal typed boundary: the host resolves them to durable session/timeline records before translating them into this editor protocol. Host permission and retry events never become adapter publication authority. Wire version 46 removes the cancellation progress field from session snapshots.
 
+`session.exchange.list` with `picker = "fork"` returns settled turn options with
+their exchange IDs, turn IDs, and any boundary refusal. Historical `session.fork`
+requests send both `exchange_id` and `turn_id`. A fork at the current head omits
+both fields.
+
+A saved Agents row activates an `agent_exchange` action with `session_id` and
+`exchange_id`. The editor forwards them as the child `run_id` and exact
+`exchange_id` in the transcript's `select_agent` operation. Exchange IDs travel
+as decimal strings so the editor preserves the full integer identity. The
+ordinary `agent` action selects the run by its ID.
+
 Wire version 64 adds `session.plan.freshness`. It reads the working review named by `plan_id`
 and `digest` and returns the stale `paths`. The `plan_stale` acceptance error carries the same
 path list in its error data.

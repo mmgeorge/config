@@ -26,7 +26,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         input_message_id: None,
         provider_retry: None,
         agent_id: crate::session::HarnessSession::primary_agent_id(session),
-        id: "question-source".into(),
+        id: "1".into(),
         session_id: session.into(),
         ordinal: 1,
         prompt: "Clarify the workspace".into(),
@@ -55,7 +55,6 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         comment: Vec::new(),
         checklist: None,
         closed_input_consumption: Vec::new(),
-        follow_up_anchors: Default::default(),
         question: crate::exchange::ExchangeQuestion::None,
         clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
     };
@@ -215,6 +214,8 @@ async fn explicit_question_continue_dispatches_without_entering_the_user_queue()
 
 #[tokio::test]
 async fn targeted_clarification_starts_discussion_without_entering_the_user_queue() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+
     let (_root, controller, exchange_id) = fixture().await?;
     let session = controller.observer.session_id();
     save_question_set(
@@ -222,15 +223,26 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
         &exchange_id,
         false,
     )?;
+    let script = controller
+        .provider_handle()
+        .mock_response_control()
+        .context("missing mock controls")?;
+    let held = script
+        .dispatch(
+            session,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let hold_id = held["id"]
+        .as_str()
+        .context("missing clarification hold")?
+        .to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let (rejected, mut rejection) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            let message: Value = serde_json::from_slice(frame.bytes())?;
-            if message["event"] == "provider_event" && message["payload"]["kind"] == "error" {
-                let _ = rejected.send(message["payload"]["text"].clone());
-            }
-        }
+        while output.recv().await?.is_some() {}
         Ok::<(), anyhow::Error>(())
     });
     controller.attach_input(&sink).await?;
@@ -257,24 +269,18 @@ async fn targeted_clarification_starts_discussion_without_entering_the_user_queu
             .questions
             .has_clarification_operation("clarify-operation")?
     );
-    use crate::provider::submission::SubmissionState;
-    loop {
-        if let Some(record) = controller
-            .submission_store
-            .latest_input_record(session, "clarify-input")?
-        {
-            match record.delivery {
-                SubmissionState::Accepted { .. } => break,
-                SubmissionState::Cancelled | SubmissionState::Discarded => {
-                    let error = rejection.try_recv().ok();
-                    anyhow::bail!("clarification did not reach the provider: {error:?}");
-                }
-                SubmissionState::Prepared | SubmissionState::Sending { .. } => {}
-            }
-        }
-        tokio::task::yield_now().await;
-    }
+    script
+        .dispatch(
+            session,
+            MockResponseCommand::Wait {
+                id: hold_id.clone(),
+            },
+        )
+        .await?;
     assert!(!controller.coordinator.submissions.owns("clarify-input")?);
+    script
+        .dispatch(session, MockResponseCommand::Release { id: hold_id })
+        .await?;
     controller.input_stopping.store(true, Ordering::Release);
     controller.coordinator.submissions.changed.notify_one();
     controller.finish_exchange_owner().await?;

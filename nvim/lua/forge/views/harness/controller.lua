@@ -312,7 +312,7 @@ end
 ---@return boolean
 local function attachments_ready(buffer)
   if not attachment.pending(buffer) then return true end
-  notifications.warn("Wait for the attachment import to finish", "ForgeHarness")
+  notifications.warn("Wait for the attachment selection to finish", "ForgeHarness")
   return false
 end
 
@@ -541,7 +541,7 @@ end
 ---@return boolean
 function M.retries(entry)
   if entry.local_only then return entry.draft_state ~= "pending" end
-  return entry.delivery == "failed" or entry.delivery == "unknown"
+  return entry.delivery == "failed"
 end
 
 ---Get the hint for the queued follow-up heading while nothing sends the queue's messages.
@@ -659,7 +659,16 @@ local function render()
   }, function(opened, failure)
     if not owns_presentation() then return end
     if failure then notifications.error(failure, "ForgeHarness") return end
-    if state.selected_agent_run_id then opened.select_agent(state.selected_agent_run_id) end
+    if state.selected_agent_run_id then
+      local run_id, exchange_id = state.selected_agent_run_id, state.selected_agent_exchange_id
+      opened.select_agent(run_id, function(selection_failure)
+        if selection_failure and owns_presentation() and state.selected_agent_run_id == run_id
+          and state.selected_agent_exchange_id == exchange_id then
+          state.selected_agent_run_id, state.selected_agent_exchange_id = nil, nil
+          M.with_state(state, M.render)
+        end
+      end, nil, exchange_id)
+    end
     opened.sync()
   end)
   M.refresh_winbar()
@@ -1599,7 +1608,8 @@ end
 
 ---@class ForgeHarnessForkOptions
 ---@field aside_prompt string? Opens the fork as an aside of the current session and sends this question to it.
----@field retained_exchange_id? string Exchange whose settled turn supplies the fork cutoff.
+---@field exchange_id? string Exchange owning the selected historical turn.
+---@field turn_id? string Settled turn supplying the fork cutoff.
 ---@field restore_draft? fun(): boolean Returns the submitted `/fork` or `/btw` command to the
 ---  composer when the fork is refused, from `composer_draft.take`.
 
@@ -1636,7 +1646,10 @@ function M.fork_session(name, options)
   local params = { session_id = active_session.id }
   if name and name ~= "" then params.name = name end
   if aside_prompt then params.aside = true end
-  if options then params.retained_exchange_id = options.retained_exchange_id end
+  if options then
+    params.exchange_id = options.exchange_id
+    params.turn_id = options.turn_id
+  end
   local fork_started = perf.now()
   client.request({ session_id = active_session.id, method = "session.fork", params = params }, function(result, request_error)
     if request_error then
@@ -1676,7 +1689,9 @@ function M.open_timeline_entry()
   if not state.presentation then return end
   state.presentation.activate(function(action, captured)
     if state.presentation.open_output(action, captured) then return end
-    if action.kind == "question" then
+    if action.kind == "historical_questions" then
+      require("forge.views.harness.questions").open_saved(picker_host(state), action.questions)
+    elseif action.kind == "question" then
       for _, question in ipairs((state.questions or {}).questions or {}) do
         if question.id == action.question_set_id then
           state.question_show_history = question.resolution.kind ~= "pending"
@@ -1693,6 +1708,7 @@ function M.open_timeline_entry()
       end
     elseif action.kind == "session" then session_navigation.open_parent(action.session_id)
     elseif action.kind == "agent" then M.select_agent(action.run_id, "follow")
+    elseif action.kind == "agent_exchange" then M.select_agent_exchange(action.session_id, action.exchange_id)
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "declaration" then
@@ -1809,7 +1825,6 @@ end
 ---@field elapsed_ms? integer
 ---@field edits? { file_count: integer, additions: integer, deletions: integer }
 ---@field rollback_unavailable? string Why the host cannot roll back starting with this interaction.
----@field execution_exchange_id? string Stored record shared by a follow-up and its predecessor.
 ---@field task_command? string The `/goal` or `/plan` command a rollback of this task start returns.
 
 ---Put `text` in the composer and focus it for an immediate follow-up.
@@ -2041,7 +2056,7 @@ local function open_exchange_picker(state, title, option_list, selected_index, e
   })
 end
 
----Open an exchange picker that forks immediately after the selected exchange.
+---Open a picker that forks at the exact selected provider turn.
 ---@param restore_draft? fun(): boolean
 function M.open_fork_at_picker(restore_draft)
   local state = harness_state()
@@ -2059,7 +2074,7 @@ function M.open_fork_at_picker(restore_draft)
     return harness_state() == state and state.session and state.session.id == session_id
       and client.host_get_generation() == generation
   end
-  client.request({ session_id = session_id, method = "session.exchange.list", params = {} }, function(exchanges, err)
+  client.request({ session_id = session_id, method = "session.exchange.list", params = { picker = "fork" } }, function(rows, err)
     if not is_current() then return end
     if err then
       if restore_draft then restore_draft() end
@@ -2067,11 +2082,11 @@ function M.open_fork_at_picker(restore_draft)
       return
     end
     local exchange_picker = require("forge.views.harness.exchange_picker")
-    local rows = exchange_picker.current(exchanges)
     local options, selected = {}, nil
-    exchange_picker.append(options, rows, function(exchange)
+    exchange_picker.append(options, rows or {}, function(exchange)
       return {
-        value = { id = exchange.id },
+        value = { id = exchange.id, turn_id = exchange.turn_id },
+        suffix = " · Turn " .. exchange.turn_ordinal,
         unavailable = exchange.fork_unavailable,
         disabled_reason = exchange.fork_unavailable,
       }
@@ -2079,10 +2094,10 @@ function M.open_fork_at_picker(restore_draft)
     for index = #options, 1, -1 do
       if not options[index].disabled_reason then selected = index break end
     end
-    open_exchange_picker(state, "Fork at", options, selected or #options, "This session has no exchanges available to fork.",
+    open_exchange_picker(state, "Fork at", options, selected or #options, "This session has no settled turns available to fork.",
       function(destination)
         if not is_current() then return end
-        M.fork_session(nil, { retained_exchange_id = destination.id, restore_draft = restore_draft })
+        M.fork_session(nil, { exchange_id = destination.id, turn_id = destination.turn_id, restore_draft = restore_draft })
       end)
   end)
 end
@@ -2158,7 +2173,7 @@ local function open_exchange_undo_picker(recovery, refused)
             report_undo_failure(removed.rollback_unavailable)
           else
             local latest = interaction_list[#interaction_list]
-            confirm_rollback(removed, latest.execution_exchange_id or latest.id, destination.retained_ordinal)
+            confirm_rollback(removed, latest.id, destination.retained_ordinal)
           end
         end
       end
@@ -2210,37 +2225,51 @@ function M.open_undo_picker(refused)
   end)
 end
 
----Switch the transcript and composer target to one child-agent timeline or Main.
----@param selector string
----@param navigation? HarnessTimelineNavigation
-function M.select_agent(selector, navigation)
-  local state = harness_state()
-  local previous_run_id = state.selected_agent_run_id
-  local target_run_id
-  if selector:lower() ~= "main" then
-    local run, resolve_error = require("forge.views.harness.agent_catalog").resolve(state, selector)
-    if not run then
-      notifications.warn(resolve_error or ("No child agent matches " .. selector), "Harness agent")
-      return
-    end
-    target_run_id = run.id
-  end
+local function select_agent_timeline(state, target_run_id, navigation, exchange_id)
+  local previous_run_id, previous_exchange_id = state.selected_agent_run_id, state.selected_agent_exchange_id
   state.selected_agent_run_id = target_run_id
+  state.selected_agent_exchange_id = exchange_id
   -- Composer input goes to the selected timeline, so a selection the presentation failed to show
   -- reverts: otherwise Ctrl-S would address a child under a transcript still showing Main. The
   -- presentation reports that failure through this callback, as a failure string or as `false`
   -- followed by one, or by returning a failure string.
   local function selection_settled(outcome, detail)
     local failure = type(outcome) == "string" and outcome or (outcome == false and (detail or true)) or nil
-    if not failure or state.selected_agent_run_id ~= target_run_id then return end
+    if not failure or state.selected_agent_run_id ~= target_run_id
+      or state.selected_agent_exchange_id ~= exchange_id then return end
     state.selected_agent_run_id = previous_run_id
+    state.selected_agent_exchange_id = previous_exchange_id
     M.with_state(state, M.render)
   end
   if state.presentation then
-    local immediate = state.presentation.select_agent(target_run_id, selection_settled, navigation)
+    local immediate = state.presentation.select_agent(target_run_id, selection_settled, navigation, exchange_id)
     if type(immediate) == "string" then selection_settled(immediate) end
   end
   M.render()
+end
+
+---Switch the transcript and composer target to one child-agent timeline or Main.
+---@param selector string
+---@param navigation? HarnessTimelineNavigation
+function M.select_agent(selector, navigation)
+  local state = harness_state()
+  local run_id
+  if selector:lower() ~= "main" then
+    local run, resolve_error = require("forge.views.harness.agent_catalog").resolve(state, selector)
+    if not run then
+      notifications.warn(resolve_error or ("No child agent matches " .. selector), "Harness agent")
+      return
+    end
+    run_id = run.id
+  end
+  select_agent_timeline(state, run_id, navigation)
+end
+
+---Follow a saved child assignment to the exact exchange it records.
+---@param session_id string
+---@param exchange_id string
+function M.select_agent_exchange(session_id, exchange_id)
+  select_agent_timeline(harness_state(), session_id, "follow", exchange_id)
 end
 
 --- Admit a fresh child using a global profile and explicit task text.
@@ -2404,7 +2433,8 @@ local function finish_queue_edit(state, text, unqueue)
   local source = require("forge.views.harness.completion.command_source")
   for index, entry in ipairs(state.queue) do
     local draft = edit.drafts[entry]
-    if draft and draft ~= "" and not (unqueue and entry == edit.entry) then
+    local selected = edit.attachments[entry] or entry.attachments or {}
+    if draft and (draft ~= "" or #selected > 0) and not (unqueue and entry == edit.entry) then
       local next_config, prompt, failure = model_command(draft)
       if not source.accepts_prompt(draft) or not source.queues_execution(draft) then
         failure = "Use a prompt, or clear the text to delete this queued message"
@@ -2537,12 +2567,28 @@ function M.submit()
   require("forge.text").invalidate(state.composer_buf)
   if not attachments_ready(state.composer_buf) then return end
   state.execution_notice = nil
+  if text == "/detach" then
+    local composer = state.composer_buf
+    local paths = attachment.capture(composer).attachments
+    set_composer_text(composer, "", paths)
+    local options = {}
+    for index, path in ipairs(paths) do
+      options[#options + 1] = { label = attachment.filename(path), detail = path, value = index }
+    end
+    open_choice_picker(state, "Remove attachment", nil, options, function(index)
+      if state.composer_buf ~= composer or not vim.api.nvim_buf_is_valid(composer)
+        or not vim.deep_equal(paths, attachment.capture(composer).attachments) then return end
+      table.remove(paths, index)
+      attachment.restore(composer, paths)
+    end, { empty_text = "No attached files" })
+    return
+  end
   if state.queue_edit then finish_queue_edit(state, text) return end
   if text == "/task refresh" then
     synchronize_state()
     return
   end
-  if text == "" then return end
+  if text == "" and #attachment.capture(state.composer_buf).attachments == 0 then return end
   if text == "/capabilities" then
     set_composer_text(state.composer_buf, "")
     require("forge.views.harness.capability_picker").open(picker_host(state), state.session.id)
@@ -2936,7 +2982,7 @@ function M.steer_submit()
   if not admit_execution(state) then return end
   if not attachments_ready(state.composer_buf) then return end
   if state.queue_edit then M.submit() return end
-  if text == "" then return end
+  if text == "" and #attachment.capture(state.composer_buf).attachments == 0 then return end
   if state.selected_agent_run_id then
     prompt_history.record(text)
     M.agent_action("message", state.selected_agent_run_id, text)
@@ -2957,7 +3003,8 @@ function M.queue_submit()
   if not attachments_ready(state.composer_buf) then return end
   state.execution_notice = nil
   if state.queue_edit then finish_queue_edit(state, text, true) return end
-  if text == "" then return end
+  local attachments = attachment.capture(state.composer_buf).attachments
+  if text == "" and #attachments == 0 then return end
   local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
   if not accepted then notifications.warn(assert(admission_failure), "ForgeHarness") return end
   if not require("forge.views.harness.completion.command_source").queues_execution(text) then
@@ -2968,12 +3015,10 @@ function M.queue_submit()
   local captured_config, prompt, failure = model_command(text)
   if failure then report_configuration_error(failure) return end
   if not state.prompt_recall then prompt_history.record(text) end
-  local attachments = attachment.capture(state.composer_buf).attachments
   local authored = state.prompt_recall and prompt and prompt ~= text and { text = text, attachments = attachments } or nil
-  local submitted = authored and prompt_submission.attachments_after_prefix(attachments, #text - #prompt) or attachments
   local restore = require("forge.views.harness.composer_draft").take(state.composer_buf,
     vim.api.nvim_buf_get_lines(state.composer_buf, 0, -1, false), attachments, function() return not state.queue_edit end)
-  input_state.submit(state, prompt or text, submitted, "queue", captured_config, nil, restore, nil, authored)
+  input_state.submit(state, prompt or text, attachments, "queue", captured_config, nil, restore, nil, authored)
   M.refresh_winbar()
 end
 
@@ -3531,26 +3576,19 @@ function M.activate_snapshot(result, options)
   if not options or options.present_questions ~= false then M.present_held_prompts() end
 end
 
----Let a user retire a message whose delivery the host cannot confirm.
+---Let a user discard an editor draft whose original command outcome was lost.
 local function recover_unknown_input(state, entry)
   local owner, id, revision = state.input, entry.id, entry.revision
-  local choices = {}
-  if not entry.local_only then
-    choices[#choices + 1] = { label = "Reconcile delivery",
-      detail = "Retry only when delivery evidence confirms the provider did not receive the message", value = "reconcile" }
-  end
-  choices[#choices + 1] = { label = "Discard queue entry", detail = "Release the queue without sending this text again", value = "discard" }
-  open_choice_picker(state, "Unconfirmed input", entry.error, choices, function(choice)
+  local choices = { { label = "Discard local draft", value = "discard" } }
+  open_choice_picker(state, "Unconfirmed submission", entry.error, choices, function(choice)
     if not choice then return end
     local current = owner and owner.entry_by_id[id]
     if state.input ~= owner or not current or current.revision ~= revision
-      or (current.draft_state ~= "unknown" and current.delivery ~= "unknown") then
-      notifications.warn("Input delivery changed. Check the current queue.", "Harness message")
+      or not current.local_only or current.draft_state ~= "unknown" then
+      notifications.warn("The original submission changed. Check the current queue.", "Harness message")
       return
     end
-    if choice == "reconcile" then input_state.retry(state, current)
-    elseif current.local_only then input_state.discard_rejected(state, id)
-    else input_state.perform(state, { kind = "remove", id = id, revision = revision }) end
+    input_state.discard_rejected(state, id)
   end, { empty_text = "No recovery choices" })
 end
 
@@ -3624,7 +3662,7 @@ function M.command_set()
     end
     for _, entry in ipairs(state.queue or {}) do
       if M.retries(entry) then
-        if entry.draft_state == "unknown" or entry.delivery == "unknown" then recover_unknown_input(state, entry)
+        if entry.local_only and entry.draft_state == "unknown" then recover_unknown_input(state, entry)
         else input_state.retry(state, entry) end
         return
       end
@@ -3758,11 +3796,14 @@ function M.attach()
     if active ~= state then session.activate_harness(active) end
   end)
   local composer_buffer = state.composer_buf
-  attachment.attach(composer_buffer, state.session and state.session.id)
+  attachment.attach(composer_buffer, function()
+    if state.composer_win then layout.resize_composer(composer_buffer, state.composer_win) end
+  end)
   attachment.decorate(state.transcript_buf)
   local edit = state.queue_edit
   if edit and edit.buffer ~= composer_buffer then
-    set_composer_text(composer_buffer, edit.drafts[edit.entry] or edit.entry.text)
+    set_composer_text(composer_buffer, edit.drafts[edit.entry] or edit.entry.text,
+      edit.attachments[edit.entry] or edit.entry.attachments)
     edit.buffer = composer_buffer
   end
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufLeave", "BufWipeout" }, {

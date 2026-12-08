@@ -248,30 +248,35 @@ impl RuntimeFixture {
             directory.to_owned(),
         ));
         let (cancel, cancellation) = watch::channel(false);
-        let admitted =
-            crate::agent::coordinator_test::admit(&coordinator, &format!("{name}-operation"), name);
-        let assignment_owner = admitted.owner().clone();
-        let owner_history = {
+        let (admitted, owner_history) = {
             let mut history = SqliteStore::open(directory)?;
-            let root_id = assignment_owner.session_id().as_str();
+            let root_id = "session";
             if history.load_session(root_id)?.is_none() {
                 let workspace = directory.to_str().context("fixture workspace is UTF-8")?;
                 let mut root = crate::storage::test::session(root_id, workspace);
                 root.provider = provider.descriptor().kind.as_str().to_owned();
                 history.save_session(&root)?;
             }
-            let parent = crate::storage::test::running_exchange(&admitted.task.parent_exchange_id);
-            history.admit_agent_task(&admitted.agent, &admitted.task, &parent, None)?;
-            history.acquire_session_lease(&admitted.agent.id, "fixture")?;
-            history.start_agent_inbox_task(&admitted.agent, &admitted.task.id, &[])?;
-            Some(history)
+            let mut parent = crate::exchange::Exchange::agent_admission(root_id, 1, name.into(), 1);
+            history.save_allocated_exchange_opening(&mut parent, None, None)?;
+            let reservation = crate::agent::coordinator_test::reserve(
+                &coordinator,
+                &format!("{name}-operation"),
+                name,
+                &parent.id,
+            )?;
+            let task =
+                history.admit_agent_task(&reservation.agent, &reservation.task, &parent, None)?;
+            history.acquire_session_lease(&reservation.agent.id, "fixture")?;
+            history.start_agent_inbox_task(&reservation.agent, &task.id, &[])?;
+            let crate::agent::AgentCommit::Admitted(admitted) = reservation.commit(task)? else {
+                anyhow::bail!("new fixture reused an assignment");
+            };
+            (admitted, Some(history))
         };
+        let assignment_owner = admitted.owner().clone();
         // Dispatch with the child's primary owner while retaining the assignment address.
-        let native_owner = if owner_history.is_some() {
-            ThreadOwner::root(admitted.agent.id.as_str())
-        } else {
-            assignment_owner.clone()
-        };
+        let native_owner = ThreadOwner::root(admitted.agent.id.as_str());
         let native_session_id = native_owner.session_id().to_string();
         let task = forge_provider_api::forge::AgentTask {
             builtin_prompt: None,
@@ -310,6 +315,7 @@ impl RuntimeFixture {
                 provider_session_id: None,
                 submission: None,
                 acknowledged_child_reports: Vec::new(),
+                child_report_delivery_ids: Vec::new(),
                 recovered_input: Default::default(),
                 control_context: context,
                 child_agent: None,

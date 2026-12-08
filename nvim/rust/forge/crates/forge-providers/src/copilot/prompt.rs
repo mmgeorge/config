@@ -31,7 +31,7 @@ pub struct TurnOptions {
     pub instructions: String,
     pub attachments: MessageInput,
     pub receipt: Option<Arc<dyn InputReceipt>>,
-    /// Confirm the exact journaled input transport handoff independently of acceptance.
+    /// Confirm the exact tracked input transport handoff independently of acceptance.
     pub dispatch: Option<forge_provider_api::submission::DispatchReporter>,
     pub submission_id: Option<forge_provider_api::SubmissionId>,
     pub accepted: Option<tokio::sync::oneshot::Sender<std::result::Result<(), ProviderError>>>,
@@ -259,7 +259,7 @@ pub async fn run(
                                 super::error::trace_failure_kind(&error),
                                 None,
                             );
-                            ProviderError::DeliveryUncertain
+                            error
                         })?;
                 }
                 Ok(receipt)
@@ -270,45 +270,12 @@ pub async fn run(
         owned_session.release_mcp_loading().await;
     }
     if let Err(error) = sending {
-        let acceptance_error =
-            if super::operation::current().is_some_and(|operation| !operation.dispatched()) {
-                error
-                    .downcast_ref::<ProviderError>()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
-                    })
-            } else {
-                error
-                    .downcast_ref::<ProviderError>()
-                    .and_then(|error| match error {
-                        ProviderError::NotConsumed => Some(ProviderError::NotConsumed),
-                        ProviderError::Failure(failure)
-                            if failure.phase() == forge_provider_api::ProviderPhase::Admission
-                                && failure.disposition()
-                                    == forge_provider_api::FailureDisposition::Unchanged =>
-                        {
-                            Some(error.clone())
-                        }
-                        ProviderError::Contract(_)
-                        | ProviderError::Failure(_)
-                        | ProviderError::Combined { .. }
-                        | ProviderError::Cleanup(_)
-                        | ProviderError::Unsupported(_)
-                        | ProviderError::Observation(_)
-                        | ProviderError::RuntimeVersion(_)
-                        | ProviderError::RuntimeLaunch { .. }
-                        | ProviderError::PreparationFailed(_)
-                        | ProviderError::PreparationCleanup { .. }
-                        | ProviderError::DeliveryUncertain
-                        | ProviderError::Cancelled
-                        | ProviderError::Interrupted
-                        | ProviderError::Retryable(_)
-                        | ProviderError::Delivery(_)
-                        | ProviderError::Explained { .. } => None,
-                    })
-                    .unwrap_or(ProviderError::DeliveryUncertain)
-            };
+        let acceptance_error = error
+            .downcast_ref::<ProviderError>()
+            .cloned()
+            .unwrap_or_else(|| {
+                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            });
         let acceptance_error =
             if super::operation::current().is_some_and(|operation| operation.dispatched()) {
                 super::error::after_input_dispatch(acceptance_error, ProviderOperation::TurnStart)
@@ -585,17 +552,6 @@ pub(super) fn accepted_recovery_token(
         owner,
         session_id,
         message_id,
-    })
-}
-
-pub(super) fn decode_recovery_token(
-    token: &forge_provider_api::RecoveryToken,
-) -> Result<NativeRecoveryEvidence, ProviderError> {
-    serde_json::from_slice(token.as_bytes()).map_err(|_| {
-        native_failure(
-            ProviderOperation::InputReconcile,
-            ProviderFailureKind::Protocol,
-        )
     })
 }
 

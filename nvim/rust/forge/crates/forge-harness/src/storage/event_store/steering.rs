@@ -1,33 +1,41 @@
-use std::{borrow::Cow, path::Path};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::{InvocationScope, SubmissionId};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::exchange::{
     AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeNode, InputConsumption, InputIntent,
     command::InputId,
 };
 use crate::provider::{
-    ScopeOwner, SessionId,
-    submission::{SubmissionRecord, SubmissionState},
+    ScopeOwner,
+    submission::{SendAttemptState, SubmissionRecord, SubmissionStore},
 };
 use crate::storage::SqliteStore;
 
 use super::{
-    content,
+    activity::{Steer, write as display_write},
+    admission::row_id,
+    admitted_input, content,
     exchange::ExchangeOwner,
-    prompt::{self, PromptKey, State},
+    transcript::SourcePosition,
     turn::TurnOwner,
 };
 use crate::provider::session_execution::AcceptedInputDelivery;
 
-/// Address a provider-confirmed user steer under its durable turn and submission receipt.
-pub(super) struct ConfirmedSteering<'receipt> {
-    pub(super) turn: TurnOwner<'receipt>,
-    pub(super) prompt_id: &'receipt InputId,
-    pub(super) receipt: &'receipt SubmissionId,
+/// Address a provider observation under its exact retained turn and admission.
+#[derive(Clone, Copy)]
+pub(super) struct InputObservation<'input> {
+    pub(super) turn: TurnOwner<'input>,
+    pub(super) input_id: &'input str,
+    pub(super) steer_admission_event_id: Option<i64>,
+}
+
+/// Address a provider-confirmed user steer under its owning admission.
+pub(super) struct ConfirmedSteering<'input> {
+    pub(super) input: InputObservation<'input>,
     pub(super) dispatch: Option<DispatchSource>,
 }
 
@@ -40,7 +48,6 @@ pub(super) struct Details<'prompt> {
 pub(in crate::storage) struct DispatchSource {
     source_event_id: Option<i64>,
     before_source_event: bool,
-    follow_up_at_ms: Option<i64>,
 }
 
 #[derive(PartialEq, serde::Deserialize, Serialize)]
@@ -51,8 +58,6 @@ pub(super) struct Confirmation<'prompt> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) before_source_event: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) follow_up_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) delivery: Option<AcceptedInputDelivery>,
 }
 
@@ -62,7 +67,6 @@ pub(in crate::storage) fn dispatch_source(
     exchange: &Exchange,
     scope: &InvocationScope,
     edit: AcceptedInputSourceEdit<'_>,
-    follow_up_at_ms: Option<i64>,
 ) -> Result<DispatchSource> {
     use crate::turn::TurnItem;
 
@@ -97,14 +101,12 @@ pub(in crate::storage) fn dispatch_source(
     Ok(DispatchSource {
         source_event_id,
         before_source_event,
-        follow_up_at_ms,
     })
 }
 
 #[derive(serde::Deserialize, Serialize)]
 struct NativeSourceSlot<'item> {
     source_item_id: &'item str,
-    follow_up_at_ms: Option<i64>,
 }
 
 /// Keep a native steering source slot before the acknowledgement makes it readable.
@@ -112,10 +114,9 @@ pub(in crate::storage) fn retain_steering_source_slot(
     connection: &Connection,
     session_id: &str,
     scope: &InvocationScope,
-    receipt: &SubmissionId,
+    record: &SubmissionRecord,
     source_item_id: &str,
     occurred_at_ms: i64,
-    follow_up_at_ms: Option<i64>,
 ) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -126,21 +127,31 @@ pub(in crate::storage) fn retain_steering_source_slot(
         exchange_id: scope.exchange_id.as_str(),
         turn_id: scope.turn_id.as_str(),
     };
-    let details = serde_json::to_string(&NativeSourceSlot {
-        source_item_id,
-        follow_up_at_ms,
-    })?;
-    if let Some((_, previous)) = retained_source_slot(connection, turn, receipt)? {
+    let input = InputObservation {
+        turn,
+        input_id: record
+            .input_message_id
+            .as_deref()
+            .context("steering echo has no logical input")?,
+        steer_admission_event_id: Some(
+            record
+                .steering_admission_event_id()
+                .context("steering echo has no retained admission")?,
+        ),
+    };
+    let key = input.key();
+    let details = serde_json::to_string(&NativeSourceSlot { source_item_id })?;
+    if let Some((_, previous)) = retained_source_slot(connection, turn, &key)? {
         ensure!(
             previous == details,
-            "steering receipt changed its original source slot"
+            "steering observation changed its original source slot"
         );
         return Ok(());
     }
     connection.execute(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, ?4, 'steering_source_slot', ?5, ?6)",
-        params![turn.session_id, turn.exchange_id, turn.turn_id, receipt.as_str(), occurred_at_ms, details],
+        params![turn.session_id, turn.exchange_id, turn.turn_id, key, occurred_at_ms, details],
     )?;
     Ok(())
 }
@@ -148,66 +159,54 @@ pub(in crate::storage) fn retain_steering_source_slot(
 fn retained_source_slot(
     connection: &Connection,
     turn: TurnOwner<'_>,
-    receipt: &SubmissionId,
+    key: &str,
 ) -> Result<Option<(i64, String)>> {
     Ok(connection.query_row(
         "SELECT event_id, details FROM session_event WHERE item_id = ?1 AND kind = 'steering_source_slot'
          AND session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4",
-        params![receipt.as_str(), turn.session_id, turn.exchange_id, turn.turn_id],
+        params![key, turn.session_id, turn.exchange_id, turn.turn_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?)
 }
 
-/// Apply only the decision owned by this native echo under the current history cutoff.
-pub(super) fn restore_native_source_slot(
-    connection: &Connection,
-    exchange: &mut Exchange,
-    scope: &InvocationScope,
-    receipt: &SubmissionId,
-    item_id: &str,
-    cutoff: i64,
-) -> Result<()> {
-    let turn = TurnOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
-        turn_id: scope.turn_id.as_str(),
-    };
-    if let Some((event_id, details)) = retained_source_slot(connection, turn, receipt)?
-        && event_id <= cutoff
-    {
-        let source: NativeSourceSlot<'_> = serde_json::from_str(&details)?;
-        if source.source_item_id == item_id {
-            exchange.restore_steering_source_marker(scope, receipt, source.follow_up_at_ms)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct Adoption<'prompt> {
-    prompt_id: &'prompt str,
+/// Record the effective paths of a steer transferred into its exchange.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Adoption<'prompt> {
+    pub(super) prompt_id: &'prompt str,
+    pub(super) authored_prompt_id: i64,
     operation_id: &'prompt str,
+    pub(super) attachments: Vec<crate::attachment::InputAttachment>,
 }
 
 /// A provider receipt observed under its original host turn, independent of consumption.
-pub(super) struct AcceptedPrompt<'receipt> {
-    pub(super) turn: TurnOwner<'receipt>,
-    pub(super) prompt_id: &'receipt InputId,
-    pub(super) receipt: &'receipt SubmissionId,
+pub(super) struct AcceptedPrompt<'input> {
+    pub(super) input: InputObservation<'input>,
     pub(super) delivery: AcceptedInputDelivery,
-    pub(super) authored_stream: &'receipt str,
+}
+
+impl InputObservation<'_> {
+    pub(super) fn key(self) -> String {
+        match self.steer_admission_event_id {
+            Some(admission_event_id) => format!("steer-admission:{admission_event_id}"),
+            None => format!("turn-input:{}:{}", self.turn.turn_id, self.input_id),
+        }
+    }
+
+    fn display_prompt(self, connection: &Connection) -> Result<Option<i64>> {
+        self.steer_admission_event_id
+            .map(|event_id| {
+                admitted_input::steer_prompt(connection, self.turn, self.input_id, event_id)
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
 }
 
 #[derive(Serialize)]
 struct AcceptanceDetails<'prompt> {
     prompt_id: &'prompt str,
     delivery: AcceptedInputDelivery,
-}
-
-/// Observe the persisted replacement or consumption of a carried steer.
-pub(super) enum Restart {
-    Bound(SubmissionId),
-    Consumed,
+    display_prompt_id: Option<i64>,
 }
 
 /// Introduce the original queued prompt without asserting provider delivery or consumption.
@@ -217,29 +216,47 @@ pub(super) fn retain_adoption(
     turn_id: Option<&str>,
     prompt: &ExchangeInput,
     operation_id: &str,
-    authored_stream: Option<&str>,
+    authored_id: crate::storage::PromptId,
+    display_id: crate::storage::PromptId,
 ) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
         "steering adoption requires a write transaction"
     );
-    let item = original_key(prompt)?;
-    let stream = authored_stream.unwrap_or(item.as_ref());
+    let item = format!("steering-adopted:{}", prompt.id);
+    let stream = format!("prompt:{}", display_id.get());
     ensure!(
         !original_row(connection, owner, prompt, true)?,
         "steer is already adopted"
     );
     let details = serde_json::to_string(&Adoption {
         prompt_id: &prompt.id,
+        authored_prompt_id: authored_id.get(),
         operation_id,
+        attachments: prompt
+            .adopted_attachments
+            .clone()
+            .context("adopted steer has no effective paths")?,
     })?;
-    connection.execute(
+    let source_event_id: i64 = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-         VALUES (?1, ?2, ?3, ?4, 'steering_adopted', ?5, ?6, ?7)",
-        params![owner.session_id, owner.exchange_id, turn_id, item.as_ref(), prompt.created_at_ms, details, stream],
+         VALUES (?1, ?2, ?3, ?4, 'steering_adopted', ?5, ?6, ?7) RETURNING event_id",
+        params![owner.session_id, owner.exchange_id, turn_id, item, prompt.created_at_ms, details, stream],
+        |row| row.get(0),
     )?;
-    if authored_stream.is_none() && !prompt.text.is_empty() {
-        content::append(connection, stream, 0, &prompt.text)?;
+    if let Some(turn_id) = turn_id {
+        connection.execute(
+            "INSERT INTO steer (exchange_id, turn_id, prompt_id, display_at_ms, unconfirmed,
+                                source_event_id, source_relative_position, introduction_event_id)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, 1, ?5)",
+            params![
+                owner.exchange_id,
+                turn_id,
+                display_id.get(),
+                prompt.created_at_ms,
+                source_event_id
+            ],
+        )?;
     }
     Ok(())
 }
@@ -247,10 +264,8 @@ pub(super) fn retain_adoption(
 /// Restore the immutable attachment selection and later replacement evidence for an adopted steer.
 pub(super) fn restore_adoption(
     connection: &Connection,
-    root: Option<&Path>,
     exchange: &mut Exchange,
-    prompt_id: &str,
-    item: &str,
+    adoption: Adoption<'_>,
     text: String,
     occurred_at_ms: i64,
     cutoff: i64,
@@ -259,27 +274,12 @@ pub(super) fn restore_adoption(
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
-    let session = SessionId::from(owner.session_id);
-    let id = InputId::new(prompt_id)?;
-    let prior = PromptKey {
-        session_id: &session,
-        id: &id,
-    }
-    .get(connection)?
-    .context("adopted steering lost its prompt")?;
-    ensure!(
-        prior.state == State::Removed
-            && prior
-                .exchange_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() == owner.exchange_id),
-        "adopted steering lost its original exchange"
-    );
-    let attachments =
-        prompt::adoption_attachments(connection, root, prior.delivery_attachments(connection)?)?;
-    let restart = restart(connection, owner, item, cutoff)?;
+    let prompt_id = adoption.prompt_id;
+    let attachments = adoption.attachments;
+    let consumed = restart_consumed(connection, owner, prompt_id, cutoff)?;
     exchange.append_content_node(ExchangeNode::ExchangeInput {
         prompt: ExchangeInput {
+            steering_observation_event_id: None,
             id: prompt_id.to_owned(),
             intent: InputIntent::user_text(text.clone()),
             text,
@@ -289,15 +289,10 @@ pub(super) fn restore_adoption(
             submission_id: None,
             restarted_submission: None,
             consumption: InputConsumption::Unconfirmed,
-            follow_up_at_ms: None,
         },
     });
-    match restart {
-        Some(Restart::Bound(replacement)) => {
-            exchange.bind_restarted_steering(prompt_id, replacement)?
-        }
-        Some(Restart::Consumed) => exchange.restore_restarted_steering_consumed(prompt_id)?,
-        None => {}
+    if consumed {
+        exchange.restore_restarted_steering_consumed(prompt_id)?;
     }
     Ok(())
 }
@@ -309,24 +304,29 @@ pub(super) fn original_row(
     prompt: &ExchangeInput,
     allow_confirmed: bool,
 ) -> Result<bool> {
-    let original = original_key(prompt)?;
-    let expected_kind = if prompt.submission_id.is_some() {
-        "steering_unconfirmed"
-    } else {
+    let adopted = prompt.adopted_attachments.is_some();
+    let expected_kind = if adopted {
         "steering_adopted"
+    } else {
+        "steering_unconfirmed"
     };
     let row: Option<(String, String)> = connection
         .query_row(
             "SELECT kind, stream_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-         AND item_id = ?3 AND (kind = ?4 OR kind = 'steering_confirmed')
+         AND (kind = ?3 OR kind = 'steering_confirmed' AND NOT ?4)
          AND kind IN ('steering_adopted', 'steering_confirmed', 'steering_unconfirmed')
-         AND json_extract(details, '$.prompt_id') = ?5 ORDER BY event_id DESC LIMIT 1",
+         AND json_extract(details, '$.prompt_id') = ?5
+         AND (?6 IS NULL OR item_id = (
+             SELECT item_id FROM session_event WHERE event_id = ?6
+         ))
+         ORDER BY event_id DESC LIMIT 1",
             params![
                 owner.session_id,
                 owner.exchange_id,
-                original.as_ref(),
                 expected_kind,
-                prompt.id
+                adopted,
+                prompt.id,
+                prompt.steering_observation_event_id
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -334,83 +334,37 @@ pub(super) fn original_row(
     let Some((kind, stream)) = row else {
         return Ok(false);
     };
-    Ok(
-        (kind == expected_kind || allow_confirmed && prompt.submission_id.is_some())
-            && matches_text(connection, &stream, &prompt.text)?,
-    )
+    Ok((kind == expected_kind || allow_confirmed && !adopted)
+        && matches_text(connection, &stream, &prompt.text)?)
 }
 
-fn original_key(prompt: &ExchangeInput) -> Result<Cow<'_, str>> {
-    if let Some(receipt) = &prompt.submission_id {
-        return Ok(Cow::Borrowed(receipt.as_str()));
-    }
-    ensure!(
-        prompt.adopted_attachments.is_some(),
-        "carried steer has no original row"
-    );
-    Ok(Cow::Owned(format!("steering-adopted:{}", prompt.id)))
-}
-
-/// Retain the replacement receipt without moving the original steering introduction.
-pub(super) fn bind_restart(
+/// Verify that the original steer can still be carried into a replacement.
+pub(super) fn require_unconsumed(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
     prompt: &ExchangeInput,
-    previous: Option<&SubmissionId>,
-    replacement: &SubmissionId,
-    now: i64,
 ) -> Result<()> {
-    let original = original_key(prompt)?;
-    let retained = restart(connection, owner, &original, i64::MAX)?;
-    let bound = match &retained {
-        Some(Restart::Bound(submission)) => Some(submission),
-        Some(Restart::Consumed) => anyhow::bail!("carried steer already consumed by a replacement"),
-        None => None,
-    };
     ensure!(
-        bound == previous,
-        "restart lost its durable steer binding predecessor"
-    );
-    ensure!(
-        original_row(connection, owner, prompt, false)?,
+        !restart_consumed(connection, owner, &prompt.id, i64::MAX)?
+            && original_row(connection, owner, prompt, false)?,
         "carried steer has no unconsumed original row"
     );
-    connection.execute(
-        "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, ?3, 'steering_restart_bound', ?4, ?5)",
-        params![owner.session_id, owner.exchange_id, original.as_ref(), now, serde_json::to_string(replacement)?],
-    )?;
     Ok(())
 }
 
-/// Seek the original row's restart state through an inclusive history boundary.
-pub(super) fn restart(
+/// Check whether a replacement consumed this logical input through the supplied history boundary.
+pub(super) fn restart_consumed(
     connection: &Connection,
     owner: ExchangeOwner<'_>,
-    original: &str,
+    input_id: &str,
     cutoff: i64,
-) -> Result<Option<Restart>> {
-    let consumed: bool = connection.query_row(
+) -> Result<bool> {
+    Ok(connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
          AND item_id = ?3 AND kind = 'steering_restart_consumed' AND event_id <= ?4)",
-        params![owner.session_id, owner.exchange_id, original, cutoff],
+        params![owner.session_id, owner.exchange_id, input_id, cutoff],
         |row| row.get(0),
-    )?;
-    if consumed {
-        return Ok(Some(Restart::Consumed));
-    }
-    let binding: Option<String> = connection
-        .query_row(
-            "SELECT details FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-         AND item_id = ?3 AND kind = 'steering_restart_bound' AND event_id <= ?4
-         ORDER BY event_id DESC LIMIT 1",
-            params![owner.session_id, owner.exchange_id, original, cutoff],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(binding
-        .map(|binding| serde_json::from_str(&binding).map(Restart::Bound))
-        .transpose()?)
+    )?)
 }
 
 impl SqliteStore {
@@ -427,58 +381,83 @@ impl SqliteStore {
             !connection.is_autocommit(),
             "restart consumption requires a write transaction"
         );
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
         let invocation_owner = scope.owner();
         ensure!(
-            scope.exchange_id.as_str() == owner.exchange_id
+            scope.exchange_id.as_str() == exchange.id
                 && invocation_owner == record.request.owner()?
-                && invocation_owner.session_id().as_str() == owner.session_id
+                && invocation_owner.session_id().as_str() == exchange.session_id
                 && matches!(
                     record.delivery,
-                    SubmissionState::Sending { .. } | SubmissionState::Accepted { .. }
+                    SendAttemptState::Sending { .. } | SendAttemptState::Accepted { .. }
                 ),
             "restart echo crossed its invocation owner"
         );
         let replacement = SubmissionId::try_from(record.id.as_str())?;
-        let dispatched: bool = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-               AND turn_id = ?3 AND item_id = ?4 AND kind = 'exchange_resume_dispatched' AND details = ?5)",
-            params![owner.session_id, owner.exchange_id, scope.turn_id.as_str(), replacement.as_str(),
-                serde_json::to_string(&record.attempt_id)?],
-            |row| row.get(0),
-        )?;
-        ensure!(dispatched, "restart receipt has no exact durable dispatch");
-        for id in input_ids {
-            let prompt = exchange
-                .input_node(id)
-                .context("restart echo lost its original input")?;
-            let original = original_key(prompt)?;
-            let matches_live = (prompt.restarted_submission.as_ref() == Some(&replacement)
-                && !prompt.consumption.is_consumed())
-                || (prompt.restarted_submission.is_none() && prompt.consumption.is_consumed());
-            ensure!(
-                record
-                    .request
-                    .input
-                    .turn()
-                    .restarted_steering_ids()
-                    .any(|carried| carried == id)
-                    && matches_live
-                    && matches!(restart(connection, owner, &original, i64::MAX)?,
-                        Some(Restart::Bound(bound)) if bound == replacement),
-                "restart echo does not match the retained carried steer"
-            );
-            connection.execute(
-                "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'steering_restart_consumed', ?5)",
-                params![owner.session_id, owner.exchange_id, scope.turn_id.as_str(), original.as_ref(), now],
-            )?;
-        }
-        Ok(())
+        let request = admitted_input::read(
+            connection,
+            &exchange.session_id,
+            &exchange.id,
+            scope.turn_id.as_str(),
+        )?
+        .context("replacement has no admitted input")?;
+        consume_carried(
+            connection,
+            exchange,
+            scope,
+            &request,
+            &replacement,
+            input_ids,
+            now,
+        )
     }
+}
+
+fn consume_carried(
+    connection: &Connection,
+    exchange: &Exchange,
+    scope: &InvocationScope,
+    request: &admitted_input::AdmittedTurnInput,
+    replacement: &SubmissionId,
+    input_ids: &[String],
+    now: i64,
+) -> Result<()> {
+    let owner = ExchangeOwner {
+        session_id: &exchange.session_id,
+        exchange_id: &exchange.id,
+    };
+    for id in input_ids {
+        ensure!(
+            request.carried_steering().any(|carried| carried == id),
+            "replacement did not admit this carried steer"
+        );
+        let prompt = exchange
+            .input_node(id)
+            .context("restart echo lost its original input")?;
+        if restart_consumed(connection, owner, id, i64::MAX)? {
+            continue;
+        }
+        ensure!(
+            (prompt.restarted_submission.as_ref() == Some(replacement)
+                && !prompt.consumption.is_consumed())
+                || (prompt.restarted_submission.is_none() && prompt.consumption.is_consumed()),
+            "restart echo does not match the live carried steer"
+        );
+        connection.execute(
+            "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'steering_restart_consumed', ?5)",
+            params![owner.session_id, row_id(owner.exchange_id)?, row_id(scope.turn_id.as_str())?, id, now],
+        )?;
+        connection.execute(
+            "UPDATE steer SET unconfirmed = 0 WHERE exchange_id = ?1
+             AND introduction_event_id IN (
+                SELECT event_id FROM session_event WHERE session_id = ?2 AND exchange_id = ?1
+                 AND kind IN ('steering_unconfirmed', 'steering_adopted')
+                 AND json_extract(details, '$.prompt_id') = ?3
+             )",
+            params![row_id(owner.exchange_id)?, owner.session_id, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Confirm carried or newly dispatched steers bound to this invocation.
@@ -489,33 +468,35 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
     scope: &InvocationScope,
     now: i64,
 ) -> Result<(Option<SubmissionId>, Option<crate::exchange::PreparedInput>)> {
-    let receipt: Option<String> = connection
-        .query_row(
-            "SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-         AND turn_id = ?3 AND kind = 'exchange_resume_dispatched'",
-            params![exchange.session_id, exchange.id, scope.turn_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(receipt) = receipt else {
+    let request = admitted_input::read(
+        connection,
+        &exchange.session_id,
+        &exchange.id,
+        scope.turn_id.as_str(),
+    )?;
+    let Some(request) = request else {
         return Ok((None, None));
     };
-    let receipt = SubmissionId::try_from(receipt.as_str())?;
-    let record = SqliteStore::event_prompt_receipt(root, &receipt)?;
-    let input_ids = record
-        .request
-        .input
-        .turn()
-        .restarted_steering_ids()
+    let input_ids = request
+        .carried_steering()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let carried = if input_ids.is_empty() {
-        None
-    } else {
-        SqliteStore::consume_event_restarted_steering(
-            connection, exchange, scope, &record, &input_ids, now,
+    let carried = input_ids
+        .first()
+        .and_then(|id| exchange.input_node(id))
+        .and_then(|prompt| prompt.restarted_submission.clone());
+    if let Some(receipt) = carried.as_ref() {
+        consume_carried(
+            connection, exchange, scope, &request, receipt, &input_ids, now,
         )?;
-        Some(receipt.clone())
+    }
+    let Some(input_id) = request.input_id() else {
+        return Ok((carried, None));
+    };
+    let trace = Arc::new(crate::trace::TraceStore::open(root)?);
+    let store = SubmissionStore::open(root, trace)?;
+    let Some(record) = store.latest_input_record(&exchange.session_id, input_id)? else {
+        return Ok((carried, None));
     };
     let dispatched = if record.steering_target() == Some((scope, AcceptedInputDelivery::TurnPrompt))
         && record.is_user_input()
@@ -524,21 +505,13 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
         let prepared = exchange.prepare_recovered_dispatch(
             scope,
             id.clone(),
-            receipt,
+            SubmissionId::try_from(record.id.as_str())?,
             record.request.input.text(),
             now,
         )?;
         let placement = exchange
             .accepted_input_source_edit(&prepared)
-            .map(|edit| {
-                dispatch_source(
-                    connection,
-                    exchange,
-                    scope,
-                    edit,
-                    prepared.prompt(exchange).follow_up_at_ms,
-                )
-            })
+            .map(|edit| dispatch_source(connection, exchange, scope, edit))
             .transpose()?;
         SqliteStore::retain_event_prompt_acceptance_at(
             connection,
@@ -558,55 +531,41 @@ pub(in crate::storage) fn confirm_resumed_steering_at_start(
 
 impl AcceptedPrompt<'_> {
     /// Record acceptance without adding a visible user row before the provider consumes a steer.
-    pub(super) fn retain(&self, connection: &Connection, now_ms: i64, text: &str) -> Result<()> {
+    pub(super) fn retain(&self, connection: &Connection, now_ms: i64) -> Result<()> {
         ensure!(
             !connection.is_autocommit(),
             "prompt acceptance requires a write transaction"
         );
+        let turn = self.input.turn;
+        let key = self.input.key();
+        let display_prompt_id = self.input.display_prompt(connection)?;
         let details = serde_json::to_string(&AcceptanceDetails {
-            prompt_id: self.prompt_id.as_str(),
+            prompt_id: self.input.input_id,
             delivery: self.delivery,
+            display_prompt_id,
         })?;
         let previous: Option<(bool, Option<String>)> = connection.query_row(
             "SELECT session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4 AND details = ?5, stream_id
              FROM session_event WHERE item_id = ?1 AND kind = 'prompt_accepted'",
-            params![self.receipt.as_str(), self.turn.session_id, self.turn.exchange_id, self.turn.turn_id, details],
+            params![key, turn.session_id, turn.exchange_id, turn.turn_id, details],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        if let Some((matches, stream)) = previous {
+        if let Some((matches, _)) = previous {
             ensure!(
                 matches,
-                "prompt acceptance conflicts with the original receipt"
+                "prompt acceptance conflicts with its original admission"
             );
-            if let Some(stream) = stream {
-                ensure!(
-                    matches_text(connection, &stream, text)?,
-                    "accepted steering text changed"
-                );
-            }
             return Ok(());
         }
-        let stream = if self.delivery == AcceptedInputDelivery::Steering {
-            if matches_text(connection, self.authored_stream, text)? {
-                Some(self.authored_stream.to_owned())
-            } else {
-                let stream = format!("steering:{}", self.receipt.as_str());
-                if !text.is_empty() {
-                    content::append(connection, &stream, 0, text)?;
-                }
-                Some(stream)
-            }
-        } else {
-            None
-        };
+        let stream = display_prompt_id.map(|id| format!("prompt:{id}"));
         let changed = connection.execute(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-             SELECT requested.session_id, requested.exchange_id, requested.turn_id, ?4, 'prompt_accepted', ?5, ?6, ?8
-             FROM session_event AS requested JOIN prompt ON prompt.session_id = requested.session_id
+             SELECT requested.session_id, requested.exchange_id, requested.turn_id, ?4, 'prompt_accepted', ?5, ?6, ?7
+             FROM session_event AS requested
              WHERE requested.session_id = ?1 AND requested.exchange_id = ?2 AND requested.turn_id = ?3
-             AND requested.kind = 'turn_requested' AND prompt.id = ?7 AND prompt.intent IS NOT NULL",
-            params![self.turn.session_id, self.turn.exchange_id, self.turn.turn_id, self.receipt.as_str(),
-                now_ms, details, self.prompt_id.as_str(), stream],
+             AND requested.kind = 'turn_requested'",
+            params![turn.session_id, turn.exchange_id, turn.turn_id, key,
+                now_ms, details, stream],
         )?;
         ensure!(
             changed == 1,
@@ -634,7 +593,7 @@ pub(super) fn retain_unconfirmed(
         !connection.is_autocommit(),
         "steering settlement requires a write transaction"
     );
-    connection.execute(
+    let mut statement = connection.prepare_cached(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
          SELECT accepted.session_id, accepted.exchange_id, accepted.turn_id, accepted.item_id,
                 'steering_unconfirmed', ?4, accepted.details, accepted.stream_id
@@ -646,24 +605,45 @@ pub(super) fn retain_unconfirmed(
                  AND shown.item_id = accepted.item_id
                  AND shown.kind IN ('steering_confirmed', 'steering_unconfirmed')
            )
-         ORDER BY accepted.event_id",
-        params![turn.session_id, turn.exchange_id, turn.turn_id, now_ms],
+         ORDER BY accepted.event_id
+         RETURNING event_id, json_extract(details, '$.display_prompt_id')",
     )?;
+    let retained = statement
+        .query_map(
+            params![turn.session_id, turn.exchange_id, turn.turn_id, now_ms],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (event_id, prompt_id) in retained {
+        display_write::steer(
+            connection,
+            display_turn(turn)?,
+            display_write::Introduction {
+                position: SourcePosition::at(event_id),
+                display_at_ms: now_ms,
+            },
+            &Steer {
+                prompt_id,
+                unconfirmed: true,
+            },
+        )?;
+    }
     Ok(())
 }
 
-/// Check whether the exact prompt receipt was already retained by the original exchange.
-pub(super) fn accepted(
-    connection: &Connection,
-    session: &str,
-    exchange: &str,
-    prompt: &str,
-    receipt: &SubmissionId,
-) -> Result<bool> {
+fn display_turn(turn: TurnOwner<'_>) -> Result<display_write::TurnOwner> {
+    Ok(display_write::TurnOwner {
+        exchange_id: row_id(turn.exchange_id)?,
+        turn_id: row_id(turn.turn_id)?,
+    })
+}
+
+/// Check whether the original turn already retained an acceptance for the admitted input.
+pub(super) fn accepted(connection: &Connection, input: InputObservation<'_>) -> Result<bool> {
     let existing = connection.query_row(
-        "SELECT session_id = ?2 AND exchange_id = ?3 AND json_extract(details, '$.prompt_id') = ?4
+        "SELECT session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4 AND json_extract(details, '$.prompt_id') = ?5
          FROM session_event WHERE item_id = ?1 AND kind = 'prompt_accepted'",
-        params![receipt.as_str(), session, exchange, prompt],
+        params![input.key(), input.turn.session_id, input.turn.exchange_id, input.turn.turn_id, input.input_id],
         |row| row.get::<_, bool>(0),
     ).optional()?;
     ensure!(
@@ -673,72 +653,11 @@ pub(super) fn accepted(
     Ok(existing == Some(true))
 }
 
-/// Read the acceptance and consumption state under the exact original invocation.
-pub(super) fn consumption(
-    connection: &Connection,
-    session: &str,
-    scope: &InvocationScope,
-    prompt: &InputId,
-    receipt: &SubmissionId,
-) -> Result<Option<InputConsumption>> {
-    let delivery: Option<String> = connection.query_row(
-        "SELECT json_quote(json_extract(details, '$.delivery'))
-         FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
-         AND item_id = ?4 AND kind = 'prompt_accepted' AND json_extract(details, '$.prompt_id') = ?5",
-        params![session, scope.exchange_id.as_str(), scope.turn_id.as_str(), receipt.as_str(), prompt.as_str()],
-        |row| row.get(0),
-    ).optional()?;
-    let Some(delivery) = delivery else {
-        return Ok(None);
-    };
-    let delivery: AcceptedInputDelivery = serde_json::from_str(&delivery)?;
-    let state = if delivery == AcceptedInputDelivery::TurnPrompt {
-        InputConsumption::Consumed
-    } else {
-        let confirmed = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1
-             AND exchange_id = ?2 AND turn_id = ?3 AND item_id = ?4 AND kind = 'steering_confirmed')",
-            params![session, scope.exchange_id.as_str(), scope.turn_id.as_str(), receipt.as_str()],
-            |row| row.get::<_, bool>(0),
-        )?;
-        let finished = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1
-             AND exchange_id = ?2 AND turn_id = ?3 AND kind = 'turn_finished')",
-            params![session, scope.exchange_id.as_str(), scope.turn_id.as_str()],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if confirmed
-            || matches!(
-                restart(
-                    connection,
-                    ExchangeOwner {
-                        session_id: session,
-                        exchange_id: scope.exchange_id.as_str()
-                    },
-                    receipt.as_str(),
-                    i64::MAX,
-                )?,
-                Some(Restart::Consumed)
-            )
-        {
-            InputConsumption::Consumed
-        } else if finished {
-            InputConsumption::Unconfirmed
-        } else {
-            InputConsumption::AwaitingConsumption {
-                invocation: scope.clone(),
-            }
-        }
-    };
-    Ok(Some(state))
-}
-
 impl ConfirmedSteering<'_> {
     /// Retain a confirmed steering boundary and its exact visible text.
     ///
-    /// The caller validates acceptance with the provider journal and commits the associated queue
-    /// transition in this transaction. An exact retry reuses the boundary. Separate receipts for
-    /// the same prompt retain each accepted delivery.
+    /// The caller validates the live provider observation. An exact replay reuses the boundary,
+    /// and separately admitted occurrences retain their own positions.
     pub(super) fn retain(
         self,
         connection: &Connection,
@@ -749,81 +668,116 @@ impl ConfirmedSteering<'_> {
             !connection.is_autocommit(),
             "confirmed steering requires a write transaction"
         );
+        let turn = self.input.turn;
+        let key = self.input.key();
         let slot = self
             .dispatch
-            .or(retained_source_slot(connection, self.turn, self.receipt)?
-                .map(|(source_event_id, details)| -> Result<_> {
-                    let source: NativeSourceSlot<'_> = serde_json::from_str(&details)?;
-                    Ok(DispatchSource {
+            .or(
+                retained_source_slot(connection, turn, &key)?.map(|(source_event_id, _)| {
+                    DispatchSource {
                         source_event_id: Some(source_event_id),
                         before_source_event: false,
-                        follow_up_at_ms: source.follow_up_at_ms,
-                    })
-                })
-                .transpose()?);
+                    }
+                }),
+            );
         let confirmation = Confirmation {
-            prompt_id: self.prompt_id.as_str(),
+            prompt_id: self.input.input_id,
             source_event_id: slot.and_then(|slot| slot.source_event_id),
             before_source_event: slot.is_some_and(|slot| slot.before_source_event),
-            follow_up_at_ms: slot.and_then(|slot| slot.follow_up_at_ms),
             delivery: self.dispatch.map(|_| AcceptedInputDelivery::TurnPrompt),
         };
         let details = serde_json::to_string(&confirmation)?;
-        let receipt = self.receipt.as_str();
-        let accepted_stream: Option<String> = connection.query_row(
-            "SELECT stream_id FROM session_event WHERE item_id = ?1 AND kind = 'prompt_accepted'
-             AND session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4
-             AND json_extract(details, '$.prompt_id') = ?5",
-            params![receipt, self.turn.session_id, self.turn.exchange_id, self.turn.turn_id, self.prompt_id.as_str()],
-            |row| row.get::<_, Option<String>>(0),
-        ).optional()?.flatten();
-        let stream_id = accepted_stream
-            .clone()
-            .unwrap_or_else(|| format!("steering:{receipt}"));
-        let previous: Option<(i64, bool, String)> = connection
+        let previous: Option<(i64, bool, String, Option<String>)> = connection
             .query_row(
-                "SELECT event_id, session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4, details
+                "SELECT event_id, session_id = ?2 AND exchange_id = ?3 AND turn_id = ?4, details, stream_id
              FROM session_event WHERE item_id = ?1 AND kind = 'steering_confirmed'",
                 params![
-                    receipt,
-                    self.turn.session_id,
-                    self.turn.exchange_id,
-                    self.turn.turn_id
+                    key,
+                    turn.session_id,
+                    turn.exchange_id,
+                    turn.turn_id
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((event_id, same_owner, previous)) = previous {
-            let mut previous: Confirmation<'_> = serde_json::from_str(&previous)?;
-            // A repeated dispatch can observe the same gap at a later clock value. The first
-            // confirmation still owns its original follow-up timestamp.
-            if previous.delivery == Some(AcceptedInputDelivery::TurnPrompt)
-                && previous.follow_up_at_ms.is_some()
-                && confirmation.follow_up_at_ms.is_some()
-            {
-                previous.follow_up_at_ms = confirmation.follow_up_at_ms;
-            }
+        if let Some((event_id, same_owner, previous, stream_id)) = previous {
+            let previous: Confirmation<'_> = serde_json::from_str(&previous)?;
             ensure!(
-                same_owner
-                    && previous == confirmation
-                    && matches_text(connection, &stream_id, text)?,
-                "steering receipt {receipt} conflicts with its original occurrence"
+                same_owner && previous == confirmation,
+                "steering observation for {key} conflicts with its original occurrence"
             );
+            if let Some(stream_id) = &stream_id {
+                ensure!(
+                    matches_text(connection, stream_id, text)?,
+                    "confirmed steer text differs from its admitted prompt"
+                );
+            }
             return Ok(event_id);
         }
+        let display_prompt_id = if self.dispatch.is_some() {
+            admitted_input::successor_steer_prompt(connection, turn, self.input.input_id)?
+        } else {
+            self.input.display_prompt(connection)?
+        };
+        let stream_id = display_prompt_id.map(|id| format!("prompt:{id}"));
+        if let Some(stream_id) = &stream_id {
+            ensure!(
+                matches_text(connection, stream_id, text)?,
+                "confirmed steer text differs from its admitted prompt"
+            );
+        }
         let event_id = connection.query_row(
-            "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-             SELECT requested.session_id, requested.exchange_id, requested.turn_id, ?4, 'steering_confirmed', ?5, ?6, ?7
-             FROM session_event AS requested JOIN prompt ON prompt.session_id = requested.session_id
+            "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms,
+                                       details, stream_id, source_event_id, source_relative_position)
+             SELECT requested.session_id, requested.exchange_id, requested.turn_id, ?4, 'steering_confirmed', ?5,
+                    ?6, ?7, ?8, ?9
+             FROM session_event AS requested
              WHERE requested.session_id = ?1 AND requested.exchange_id = ?2 AND requested.turn_id = ?3
-                   AND requested.kind = 'turn_requested' AND prompt.id = ?8 AND prompt.intent IS NOT NULL
+                   AND requested.kind = 'turn_requested'
              RETURNING event_id",
-            params![self.turn.session_id, self.turn.exchange_id, self.turn.turn_id,
-                receipt, occurred_at_ms, details, stream_id, self.prompt_id.as_str()],
+            params![turn.session_id, turn.exchange_id, turn.turn_id,
+                key, occurred_at_ms, details, stream_id, confirmation.source_event_id,
+                if confirmation.before_source_event { 0 } else { 1 }],
             |row| row.get(0),
-        ).optional()?.context("steering receipt has no admitted prompt or turn")?;
-        if accepted_stream.is_none() && !text.is_empty() {
-            content::append(connection, &stream_id, 0, text)?;
+        ).optional()?.context("steering observation has no admitted turn")?;
+        if let Some(prompt_id) = display_prompt_id {
+            let position = SourcePosition::from_display_parts(
+                confirmation.source_event_id.unwrap_or(event_id),
+                if confirmation.before_source_event {
+                    0
+                } else {
+                    1
+                },
+                event_id,
+            )?;
+            let introduction = display_write::Introduction {
+                position,
+                display_at_ms: occurred_at_ms,
+            };
+            let owner = display_turn(turn)?;
+            let unconfirmed: Option<i64> = connection
+                .query_row(
+                    "SELECT steer.id FROM steer JOIN session_event AS placement
+                   ON placement.event_id = steer.introduction_event_id
+                 WHERE steer.exchange_id = ?1 AND steer.turn_id = ?2 AND placement.item_id = ?3
+                   AND placement.kind = 'steering_unconfirmed'",
+                    params![owner.exchange_id, owner.turn_id, key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(steer_id) = unconfirmed {
+                display_write::confirm_steer(connection, owner, steer_id, introduction)?;
+            } else {
+                display_write::steer(
+                    connection,
+                    owner,
+                    introduction,
+                    &Steer {
+                        prompt_id,
+                        unconfirmed: false,
+                    },
+                )?;
+            }
         }
         Ok(event_id)
     }

@@ -414,13 +414,15 @@ mod tests {
     use forge_harness::session::SessionStore;
     use serde_json::json;
 
-    /// Repeated commit requests complete without creating persistent sessions.
+    /// Commit and PR requests complete in isolated sessions and verify their Git evidence.
     #[tokio::test]
     async fn commit_generation_is_isolated() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = directory.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
         forge_git::test_support::init_repository(&workspace);
+        std::fs::write(workspace.join("change.txt"), "before")?;
+        let head = forge_git::test_support::stage_and_commit(&workspace, &["change.txt"], "Before");
         std::fs::write(workspace.join("change.txt"), "new content")?;
         let data = directory.path().join("data");
         let repositories = Arc::new(RepositoryStore::default());
@@ -441,6 +443,39 @@ mod tests {
             assert!(response.message.is_some());
             assert!(response.session_id.is_none());
         }
+        let params = json!({
+            "operation":"pull_request","workspace":workspace,"comparison":"pull_request",
+            "head":head.to_string(),"input":"Change the sample text.",
+            "generation":{"provider":{"kind":"mock","command":[]},"model":"mock-model","data_root":data}
+        });
+        let lease = service.admit(&forge_protocol::message::Request {
+            id: 3,
+            method: "repository.generation".into(),
+            params: params.clone(),
+        })?;
+        let response = service
+            .dispatch(params.clone(), &harness, None, lease)
+            .await?;
+        assert_eq!(response.state, "ready");
+        assert!(response.message.is_some());
+        assert!(response.session_id.is_none());
+
+        forge_git::test_support::stage_and_commit(&workspace, &["change.txt"], "After");
+        let lease = service.admit(&forge_protocol::message::Request {
+            id: 4,
+            method: "repository.generation".into(),
+            params: params.clone(),
+        })?;
+        let failure = service
+            .dispatch(params, &harness, None, lease)
+            .await
+            .err()
+            .expect("a different repository HEAD rejects captured PR evidence");
+        assert!(
+            failure
+                .to_string()
+                .contains("HEAD changed before PR generation")
+        );
         assert!(
             forge_harness::storage::SqliteStore::open(&data)?
                 .list_session(None)?

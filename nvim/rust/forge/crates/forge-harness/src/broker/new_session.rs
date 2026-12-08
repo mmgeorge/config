@@ -90,7 +90,7 @@ pub fn prepare_new_session(
         native_fork: false,
         native_compact,
         context_usage: None,
-        background: None,
+        background: false,
         auto_compaction: Default::default(),
         last_compaction_turn: None,
     };

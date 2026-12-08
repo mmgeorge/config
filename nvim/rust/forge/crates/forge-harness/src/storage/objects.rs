@@ -64,11 +64,6 @@ impl ObjectStore {
         })
     }
 
-    /// Locate composer attachment metadata under this object store's version lease.
-    pub(crate) fn attachment_storage(&self) -> PathBuf {
-        self.state_directory.join("attachments")
-    }
-
     /// Locate retained native objects inside the same leased state version.
     pub(crate) fn git_storage(&self) -> PathBuf {
         self.root.with_file_name("git")

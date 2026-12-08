@@ -1,7 +1,6 @@
 use super::SqliteStore;
-use crate::exchange::{Exchange, ExchangeNode};
+use crate::exchange::Exchange;
 use anyhow::{Context, Result, ensure};
-use std::collections::{HashMap, HashSet};
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
 pub(crate) struct PreparedRollback(IndexedRollback);
@@ -99,65 +98,69 @@ impl SqliteStore {
     }
 
     fn require_event_descendants(&self, session_id: &str, parent_id: &str) -> Result<()> {
+        use super::event_store::{admission::read_id, state_code::StateCode};
         use rusqlite::{OptionalExtension, params};
-        let pending = self.connection.query_row(
-            "WITH RECURSIVE descendants(parent_id, exchange_id) AS (
-                 SELECT edge.parent_exchange_id, edge.child_exchange_id
-                 FROM exchange AS parent JOIN delegation AS edge ON edge.parent_exchange_id = parent.id
-                 WHERE parent.id = ?1 AND parent.session_id = ?2 AND edge.report_state <> 'retired'
+        let pending = self
+            .connection
+            .query_row(
+                "WITH RECURSIVE tree(id, session_id, assigning_exchange_id, state) AS (
+                 SELECT id, session_id, assigning_exchange_id, state FROM exchange
+                 WHERE id = ?1 AND session_id = ?2
                  UNION
-                 SELECT edge.parent_exchange_id, edge.child_exchange_id
-                 FROM descendants JOIN delegation AS edge ON edge.parent_exchange_id = descendants.exchange_id
-                 WHERE edge.report_state <> 'retired'
+                 SELECT child.id, child.session_id, child.assigning_exchange_id, child.state
+                 FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
              )
-             SELECT descendants.parent_id,
-                 COALESCE(child.session_id, (
-                     SELECT json_extract(admitted.details, '$.child_session_id')
-                     FROM exchange AS assigning
-                     JOIN session_event AS admitted ON admitted.session_id = assigning.session_id
-                         AND admitted.exchange_id = assigning.id AND admitted.kind = 'delegation'
-                     WHERE assigning.id = descendants.parent_id
-                         AND admitted.item_id = descendants.exchange_id
-                 )),
-                 descendants.exchange_id, child.state,
+             SELECT child.assigning_exchange_id, child.session_id, child.id, child.state,
                  EXISTS (
-                     SELECT 1 FROM session_event AS requested
-                     WHERE requested.exchange_id = child.id AND requested.kind = 'turn_requested'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM session_event AS finished
-                           WHERE finished.turn_id = requested.turn_id AND finished.kind = 'turn_finished'
-                       )
-                 ) AS has_open_turn
-             FROM descendants LEFT JOIN exchange AS child ON child.id = descendants.exchange_id
-             WHERE child.id IS NULL OR child.state IN ('queued', 'running', 'finalizing') OR has_open_turn
+                     SELECT 1 FROM turn WHERE turn.exchange_id = child.id AND turn.state IN (0, 1)
+                 ) AS has_open_turn,
+                 0 AS broken_assignment
+             FROM tree AS child
+             WHERE child.id <> ?1 AND (child.state IN (0, 1, 2) OR has_open_turn)
+             UNION ALL
+             SELECT owner.id, json_extract(admitted.details, '$.child_session_id'),
+                 CAST(admitted.item_id AS INTEGER), child.state, 0, 1
+             FROM tree AS owner
+             JOIN session_event AS admitted ON admitted.session_id = owner.session_id
+                 AND admitted.exchange_id = owner.id AND admitted.kind = 'delegation'
+             LEFT JOIN exchange AS child ON child.id = admitted.item_id
+             WHERE child.id IS NULL OR child.assigning_exchange_id IS NOT owner.id
+                 OR child.session_id IS NOT json_extract(admitted.details, '$.child_session_id')
              LIMIT 1",
-            params![parent_id, session_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?)),
-        ).optional()?;
-        if let Some((parent_id, child_session, exchange_id, state, has_open_turn)) = pending {
-            let child_session = child_session.with_context(|| {
-                format!("delegation for exchange {exchange_id} has no retained child identity")
-            })?;
-            let (agent_id, obligation) = if state.is_none() {
-                (child_session, DescendantObligation::Missing)
-            } else {
-                let obligation = if has_open_turn {
-                    DescendantObligation::RunningTurn
-                } else {
-                    DescendantObligation::Unfinished
-                };
-                (
-                    crate::session::HarnessSession::primary_agent_id(&child_session),
-                    obligation,
-                )
+                params![parent_id, session_id],
+                |row| {
+                    Ok((
+                        read_id(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        read_id(row, 2)?,
+                        row.get::<_, Option<StateCode<crate::exchange::ExchangeState>>>(3)?
+                            .map(|state| state.0),
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((
+            parent_id,
+            child_session,
+            exchange_id,
+            state,
+            has_open_turn,
+            broken_assignment,
+        )) = pending
+        {
+            let obligation = match (state, broken_assignment, has_open_turn) {
+                (None, true, _) => DescendantObligation::Missing,
+                (Some(_), true, _) => DescendantObligation::OwnerMismatch,
+                (_, false, true) => DescendantObligation::RunningTurn,
+                (_, false, false) => DescendantObligation::Unfinished,
             };
             return Err(DescendantUnsettled {
                 parent_exchange_id: Some(parent_id),
-                agent_id,
+                agent_id: crate::session::HarnessSession::primary_agent_id(&child_session),
                 exchange_id,
-                state: state
-                    .map(|value| serde_json::from_value(serde_json::Value::String(value)))
-                    .transpose()?,
+                state,
                 obligation,
             }
             .into());
@@ -270,6 +273,7 @@ mod tests {
         )?);
         let mut parent =
             crate::exchange::Exchange::agent_admission("session", 1, "delegate".into(), 1);
+        store.save_allocated_exchange_opening(&mut parent, None, None)?;
         let task = AgentTask {
             id: "child-task".into(),
             session_id: "session".into(),
@@ -289,7 +293,6 @@ mod tests {
             completed_at_ms: None,
         };
         let triggers = {
-            store.save_event_exchange_opening(&parent)?;
             "CREATE TEMP TRIGGER forbid_delegation_parent_rewrite BEFORE UPDATE ON exchange
              WHEN OLD.session_id='session'
              BEGIN SELECT RAISE(ABORT,'delegation rewrote the parent'); END;
@@ -297,20 +300,20 @@ mod tests {
              WHEN NEW.kind='assignment_opened'
              BEGIN SELECT RAISE(ABORT,'child task unavailable'); END;"
         };
-        parent.append_agent_task(&task)?;
         store.connection().execute_batch(triggers)?;
         let failed = store
             .admit_agent_task(&agent, &task, &parent, None)
             .unwrap_err();
         assert!(format!("{failed:#}").contains("child task unavailable"));
-        assert!(store.load_exchange(&task.id)?.is_none());
+        assert!(store.list_agent_exchange(&agent.id)?.is_empty());
         let before = store.load_exchange(&parent.id)?.context("stored parent")?;
         assert_eq!(before.source_node_count(), 0);
         assert!(store.list_agent_task("session")?.is_empty());
         store
             .connection()
             .execute_batch("DROP TRIGGER refuse_admitted_task")?;
-        store.admit_agent_task(&agent, &task, &parent, None)?;
+        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
+        parent.append_agent_task(&task)?;
         let saved = store
             .load_exchange(&parent.id)?
             .context("committed parent")?;

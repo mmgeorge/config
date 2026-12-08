@@ -153,9 +153,9 @@ mod tests {
     fn usage_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let exchange = super::super::test::running_exchange(id);
+        let mut exchange = super::super::test::running_exchange(id);
         {
-            store.save_event_exchange_opening(&exchange)?;
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         Ok(exchange)
     }
@@ -164,20 +164,21 @@ mod tests {
     fn session_token_spend_matches_editor_recording() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        for (owner, path) in [
+        for (owner, parent) in [
             ("session", None),
-            ("child", Some("/root/child")),
-            ("nested", Some("/root/child/nested")),
+            ("child", Some("session")),
+            ("nested", Some("child")),
             ("unrelated", None),
         ] {
             store.save_session(&super::super::test::session(owner, "D:/work"))?;
-            if let Some(path) = path {
+            if let Some(parent) = parent {
                 store.connection().execute(
-                    "UPDATE session SET purpose = json_object(
-                         'kind', 'managed_child', 'root_session_id', 'session',
-                         'agent_path', ?2, 'profile', 'worker'
-                     ) WHERE id = ?1",
-                    params![owner, path],
+                    "UPDATE session SET session_type = 4, parent_id = ?2 WHERE id = ?1",
+                    params![owner, parent],
+                )?;
+                store.connection().execute(
+                    "INSERT INTO subagent (session_id, profile, model_id, service_tier) VALUES (?1, 'worker', 'mock', 0)",
+                    [owner],
                 )?;
             }
             store.save_agent_run(&crate::agent::Agent::primary(owner, 0))?;
@@ -194,8 +195,8 @@ mod tests {
             exchange.session_id = owner.into();
             exchange.agent_id = format!("{owner}:agent:primary");
             exchange.ordinal = ordinal;
-            store.save_event_exchange_opening(&exchange)?;
-            let address = crate::turn::test_support::address(&exchange, "observed");
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+            let address = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
             start_usage_turn(&mut store, &mut exchange, &address, 30)?;
             let report = TurnUsageReport::tokens(
                 UsageReportId::new("tokens")?,
@@ -215,7 +216,7 @@ mod tests {
                 .context("token report must add new accounting")?;
             store.save_usage_report(&exchange, &mutation)?;
 
-            let queued = crate::turn::test_support::address(&exchange, "queued");
+            let queued = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
             super::super::test::seed_event_turn_request(&store, &queued.scope, 32)?;
         }
 
@@ -312,7 +313,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         let mut exchange = usage_exchange(&mut store, "settled-usage")?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_usage_turn(&mut store, &mut exchange, &address, 30)?;
         let report = TurnUsageReport::timing(UsageReportId::new("first")?, 48, 7);
         assert!(matches!(
@@ -375,12 +376,12 @@ mod tests {
         let outcome = crate::turn::TurnOutcome::Completed {
             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
         };
-        let first = crate::turn::test_support::address(&exchange, "first");
+        let first = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_usage_turn(&mut store, &mut exchange, &first, 30)?;
         {
             finish_indexed_usage_turn(&mut store, &mut exchange, &first, outcome, 35)?;
         }
-        let target = crate::turn::test_support::address(&exchange, "target");
+        let target = crate::storage::test::indexed_turn_address(&exchange, "2");
         start_usage_turn(&mut store, &mut exchange, &target, 36)?;
         {
             finish_indexed_usage_turn(&mut store, &mut exchange, &target, outcome, 42)?;
@@ -491,7 +492,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         let mut exchange = usage_exchange(&mut store, "usage")?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_usage_turn(&mut store, &mut exchange, &address, 30)?;
         {
             let reports: i64 = store.connection().query_row(

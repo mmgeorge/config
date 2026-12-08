@@ -37,7 +37,7 @@ impl SessionReader {
             .context("session does not exist");
     }
 
-    /// Visit each conversation section while its original exchange is loaded.
+    /// Visit each exchange under its durable identity.
     pub(crate) fn exchanges(
         &self,
         session: &HarnessSession,
@@ -47,36 +47,13 @@ impl SessionReader {
             &self.connection,
             &self.root,
             &session.id,
-            |exchange| visit_sections(exchange, &mut visit),
+            |exchange| visit(ConversationSection::whole(exchange)),
         );
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {
-        if let Some(exchange) = self.exchange_history(session, id)? {
-            if let Some(section) = exchange
-                .conversation_sections()
-                .and_then(|mut sections| sections.next())
-            {
-                return Ok(section.snapshot());
-            }
-            return Ok(exchange);
-        }
-        if let Some((owner, input_id)) = id.split_once(":follow-up:")
-            && let Some(exchange) = self.exchange_history(session, owner)?
-        {
-            return exchange
-                .conversation_sections()
-                .and_then(|mut sections| {
-                    sections.find(|section| section.starts_with_input(input_id))
-                })
-                .map(|section| section.snapshot())
-                .context("follow-up does not belong to the selected exchange");
-        }
-        anyhow::bail!("exchange does not belong to the selected session")
-    }
-
-    fn exchange_history(&self, session: &str, id: &str) -> Result<Option<Exchange>> {
-        return super::event_store::inspection::exchange(&self.connection, &self.root, session, id);
+        super::event_store::inspection::exchange(&self.connection, &self.root, session, id)?
+            .context("exchange does not belong to the selected session")
     }
 
     pub(crate) fn task(&self, session: &HarnessSession) -> Result<serde_json::Value> {
@@ -105,17 +82,4 @@ impl SessionReader {
             visit,
         );
     }
-}
-
-fn visit_sections(
-    exchange: &Exchange,
-    visit: &mut impl FnMut(ConversationSection<'_>) -> Result<()>,
-) -> Result<()> {
-    if let Some(sections) = exchange.conversation_sections() {
-        for section in sections {
-            visit(section)?;
-        }
-        return Ok(());
-    }
-    visit(ConversationSection::whole(exchange))
 }

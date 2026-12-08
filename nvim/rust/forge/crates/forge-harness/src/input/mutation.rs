@@ -56,6 +56,20 @@ impl<'queue> QueueMutation<'queue> {
         &self.snapshot.messages
     }
 
+    /// Set authored identities after the writer has committed them.
+    pub(super) fn bind_authored(&mut self, prompts: Vec<(String, crate::storage::PromptId)>) {
+        for (logical_id, prompt_id) in prompts {
+            if let Some(message) = self
+                .snapshot
+                .messages
+                .iter_mut()
+                .find(|message| message.id == logical_id)
+            {
+                message.bind_prompt(prompt_id);
+            }
+        }
+    }
+
     /// Save the addressed delivery facts before changing them.
     pub(super) fn delivery_mut(&mut self, index: usize) -> &mut InputMessage {
         let message = &mut self.snapshot.messages[index];

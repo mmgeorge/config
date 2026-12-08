@@ -186,6 +186,12 @@ pub(super) struct LivePublication {
 /// Name the notification that only tells the editor a newer document revision exists.
 const DOCUMENT_WAKE: &str = "document_changed";
 
+/// Keep the hand-off visible before the next exchange changes the same document.
+fn handoff_wake(event: &SessionEvent) -> bool {
+    event.event == DOCUMENT_WAKE
+        && event.payload["status"]["activity"].as_str() == Some("handing_off")
+}
+
 /// Coalesce document wakes, retaining the source revision of the newest status.
 fn overlay_wake(mut retained: SessionEvent, incoming: SessionEvent) -> SessionEvent {
     let status_revision = |payload: &serde_json::Value| {
@@ -293,6 +299,14 @@ impl SessionPublications {
             epoch: self.live_epoch,
             sequence,
         });
+        if event.event == DOCUMENT_WAKE {
+            self.stamp_document_wake(event);
+        }
+    }
+
+    /// Identify the owner for every document wake, including sequenced hand-offs.
+    fn stamp_document_wake(&self, event: &mut SessionEvent) {
+        event.payload["_live_owner_epoch"] = serde_json::json!(self.live_epoch);
     }
 
     fn enqueue_live(
@@ -360,7 +374,7 @@ impl SessionPublications {
     /// Keep only the newest document notification; delivery sends it once the outbox drains.
     fn retain_wake(&self, mut event: SessionEvent) -> Result<(), PublicationError> {
         self.validate(&event)?;
-        event.payload["_live_owner_epoch"] = serde_json::json!(self.live_epoch);
+        self.stamp_document_wake(&mut event);
         let mut wake = self
             .document_wake
             .lock()
@@ -371,6 +385,20 @@ impl SessionPublications {
         });
         drop(wake);
         self.changed.notify_one();
+        Ok(())
+    }
+
+    /// An ordered hand-off also covers any older, unsent document revision.
+    fn supersede_pending_wake(&self, event: &SessionEvent) -> Result<(), PublicationError> {
+        let mut wake = self
+            .document_wake
+            .lock()
+            .map_err(|_| PublicationError::Unavailable)?;
+        if let Some(retained) = wake.as_ref()
+            && retained.payload["revision"].as_u64() <= event.payload["revision"].as_u64()
+        {
+            wake.take();
+        }
         Ok(())
     }
 
@@ -571,17 +599,22 @@ impl SessionPublications {
 
     /// Retain one logical notification group atomically before the owner offers any of its frames.
     pub(super) fn publish_batch(&self, events: Vec<SessionEvent>) -> Result<(), PublicationError> {
-        let (wakes, events): (Vec<_>, Vec<_>) = events
-            .into_iter()
-            .partition(|event| event.event == DOCUMENT_WAKE);
-        for wake in wakes {
-            self.retain_wake(wake)?;
+        let mut ordered = Vec::new();
+        for event in events {
+            if handoff_wake(&event) {
+                self.supersede_pending_wake(&event)?;
+                ordered.push(event);
+            } else if event.event == DOCUMENT_WAKE {
+                self.retain_wake(event)?;
+            } else {
+                ordered.push(event);
+            }
         }
-        if events.is_empty() {
+        if ordered.is_empty() {
             return Ok(());
         }
         let key = uuid::Uuid::new_v4().to_string();
-        let events: Vec<_> = events
+        let events: Vec<_> = ordered
             .into_iter()
             .enumerate()
             .map(|(index, event)| {
@@ -643,7 +676,9 @@ impl SessionPublications {
         event: SessionEvent,
         transport: Option<&MessageSender>,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
-        if event.event == DOCUMENT_WAKE {
+        if handoff_wake(&event) {
+            self.supersede_pending_wake(&event)?;
+        } else if event.event == DOCUMENT_WAKE {
             return self.retain_wake(event).map(|()| None);
         }
         let mut pending = self

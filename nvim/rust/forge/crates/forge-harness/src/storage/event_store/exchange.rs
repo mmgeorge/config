@@ -3,7 +3,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    checkpoint, content, delivery::PendingDelivery, exchange_summary, turn::InterruptionCause,
+    admission::{self, ExchangeAdmission, read_id, row_id},
+    checkpoint,
+    delivery::PendingDelivery,
+    exchange_summary,
+    state_code::StateCode,
+    turn::InterruptionCause,
 };
 use crate::exchange::{
     Exchange, ExchangeOutcome, ExchangePhase, ExchangeState, HistoryDisposition,
@@ -20,7 +25,7 @@ pub(super) mod resume;
 mod rollback;
 pub(super) mod runtime;
 pub(super) mod source;
-mod stop;
+pub(super) mod stop;
 mod task_start;
 pub(super) mod wait;
 
@@ -180,73 +185,39 @@ impl ExchangeOwner<'_> {
         opening: &Opening,
         text: Option<OpeningText<'_>>,
     ) -> Result<i64> {
-        require_transaction(connection)?;
-        ensure!(
-            !self.exchange_id.trim().is_empty(),
-            "exchange identity is empty"
-        );
-        ensure!(
-            matches!(
-                opening.state,
-                ExchangeState::Queued | ExchangeState::Running
-            ),
-            "new exchange must be queued or running"
-        );
-        let authored_stream = opening
-            .prompt_id
-            .as_ref()
-            .map(|prompt_id| {
-                connection
-                    .query_row(
-                        "SELECT body_stream_id FROM prompt WHERE id = ?1 AND session_id = ?2
-                   AND state NOT IN ('recall_only', 'removed')",
-                        params![prompt_id, self.session_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .context("exchange prompt has no submitted record under this session")
-            })
-            .transpose()?;
-        let stream_id = match text {
-            Some(OpeningText::AuthoredPrompt) => {
-                Some(authored_stream.context("exchange opening has no authored prompt")?)
-            }
-            Some(OpeningText::Dispatched(text)) => {
-                let stream_id = format!("exchange-prompt:{}", self.exchange_id);
-                if !text.is_empty() {
-                    let stored = content::append(connection, &stream_id, 0, text)?;
-                    ensure!(
-                        stored == content::AppendDisposition::Written,
-                        "exchange prompt stream already exists"
-                    );
-                }
-                Some(stream_id)
-            }
-            None => None,
-        };
-        let details = serde_json::to_string(opening)?;
-        let changed = connection.execute(
-            "INSERT INTO exchange (id, session_id, state)
-             SELECT ?2, id, ?3 FROM session WHERE id = ?1 AND deleted = 0 AND fork_state IS NULL",
-            params![self.session_id, self.exchange_id, state_key(opening.state)],
+        let allocated = admission::allocate_exchange(
+            connection,
+            ExchangeAdmission {
+                session_id: self.session_id,
+                opened_at_ms: occurred_at_ms,
+                opening,
+                text,
+                input_id: None,
+                question_id: None,
+                assigning_exchange_id: None,
+            },
         )?;
         ensure!(
-            changed == 1,
-            "session {} cannot open exchanges",
-            self.session_id
+            allocated.as_str() == self.exchange_id,
+            "allocated exchange {allocated} did not match expected {}",
+            self.exchange_id
         );
-        self.append(
-            connection,
-            "exchange_opened",
-            occurred_at_ms,
-            Some(&details),
-            stream_id.as_deref(),
-        )
+        Ok(connection.query_row(
+            "SELECT opening_source_event_id FROM exchange WHERE id = ?1",
+            [row_id(self.exchange_id)?],
+            |row| row.get(0),
+        )?)
     }
 
     /// Transition a queued exchange to running in the caller's transaction.
     pub(super) fn start(self, connection: &Connection, occurred_at_ms: i64) -> Result<i64> {
         require_transaction(connection)?;
-        self.transition(connection, ExchangeState::Queued, ExchangeState::Running)?;
+        self.transition(
+            connection,
+            ExchangeState::Queued,
+            ExchangeState::Running,
+            None,
+        )?;
         self.append(connection, "exchange_started", occurred_at_ms, None, None)
     }
 
@@ -258,7 +229,12 @@ impl ExchangeOwner<'_> {
         decision: &str,
     ) -> Result<()> {
         require_transaction(connection)?;
-        self.transition(connection, ExchangeState::Complete, ExchangeState::Running)?;
+        self.transition(
+            connection,
+            ExchangeState::Complete,
+            ExchangeState::Running,
+            None,
+        )?;
         self.append(
             connection,
             "exchange_started",
@@ -357,7 +333,7 @@ impl ExchangeOwner<'_> {
         let state = self.state(connection)?;
         match state {
             ExchangeState::Running => {
-                self.transition(connection, state, ExchangeState::Finalizing)?;
+                self.transition(connection, state, ExchangeState::Finalizing, None)?;
             }
             ExchangeState::Finalizing => {
                 let (event_id, previous) = self
@@ -475,13 +451,12 @@ impl ExchangeOwner<'_> {
         require_transaction(connection)?;
         let manual: bool = connection.query_row(
             "SELECT EXISTS (
-                SELECT 1 FROM delegation AS edge
-                JOIN exchange AS child ON child.id = edge.child_exchange_id
+                SELECT 1 FROM exchange AS child
                 JOIN session_event AS admitted ON admitted.session_id = ?1
-                    AND admitted.exchange_id = edge.parent_exchange_id
-                    AND admitted.item_id = edge.child_exchange_id AND admitted.kind = 'delegation'
-                WHERE edge.parent_exchange_id = ?2 AND edge.child_exchange_id = ?3
-                    AND edge.report_state = 'not_required' AND child.state = 'queued'
+                    AND admitted.exchange_id = child.assigning_exchange_id
+                    AND admitted.item_id = CAST(child.id AS TEXT) AND admitted.kind = 'delegation'
+                WHERE child.assigning_exchange_id = ?2 AND child.id = ?3
+                    AND child.state = 0
                     AND json_extract(admitted.details, '$.source') = 'user'
                     AND NOT EXISTS (
                         SELECT 1 FROM session_event AS requested
@@ -564,7 +539,7 @@ impl ExchangeOwner<'_> {
             pending_question_ids: pending.pending_question_ids,
             pending_deliveries: pending.pending_deliveries,
         })?;
-        self.transition(connection, state, outcome.state())?;
+        self.transition(connection, state, outcome.state(), Some(occurred_at_ms))?;
         let closing_event_id = self.append(
             connection,
             "exchange_closed",
@@ -678,6 +653,15 @@ impl ExchangeOwner<'_> {
             Some(&details),
             None,
         )?;
+        connection.execute(
+            "UPDATE exchange SET history_disposition = ?3
+             WHERE session_id = ?1 AND id = ?2",
+            params![
+                self.session_id,
+                row_id(self.exchange_id)?,
+                StateCode(disposition)
+            ],
+        )?;
         exchange_summary::refresh_closed(connection, self)?;
         Ok(event_id)
     }
@@ -688,6 +672,13 @@ impl ExchangeOwner<'_> {
         connection: &Connection,
         cutoff: i64,
     ) -> Result<HistoryDisposition> {
+        if cutoff == i64::MAX {
+            return Ok(connection.query_row(
+                "SELECT history_disposition FROM exchange WHERE session_id = ?1 AND id = ?2",
+                params![self.session_id, row_id(self.exchange_id)?],
+                |row| Ok(row.get::<_, StateCode<HistoryDisposition>>(0)?.0),
+            )?);
+        }
         Ok(self
             .rollback_at(connection, cutoff)?
             .map(|(_, disposition)| disposition)
@@ -717,14 +708,17 @@ impl ExchangeOwner<'_> {
         connection: &Connection,
         previous: ExchangeState,
         next: ExchangeState,
+        closed_at_ms: Option<i64>,
     ) -> Result<()> {
         let changed = connection.execute(
-            "UPDATE exchange SET state = ?4 WHERE session_id = ?1 AND id = ?2 AND state = ?3",
+            "UPDATE exchange SET state = ?4, closed_at_ms = ?5
+             WHERE session_id = ?1 AND id = ?2 AND state = ?3",
             params![
                 self.session_id,
-                self.exchange_id,
-                state_key(previous),
-                state_key(next)
+                row_id(self.exchange_id)?,
+                StateCode(previous),
+                StateCode(next),
+                closed_at_ms,
             ],
         )?;
         ensure!(
@@ -748,7 +742,7 @@ impl ExchangeOwner<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING event_id",
             params![
                 self.session_id,
-                self.exchange_id,
+                row_id(self.exchange_id)?,
                 kind,
                 occurred_at_ms,
                 details,
@@ -773,19 +767,8 @@ impl ExchangeOwner<'_> {
             "exchange {} has outstanding check results",
             self.exchange_id
         );
-        // A child must settle before its parent can consume the report this edge owes.
-        let pending_delegation: bool = connection.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM delegation AS edge JOIN exchange AS child ON child.id = edge.child_exchange_id
-                 WHERE edge.parent_exchange_id = ?1 AND edge.report_state != 'retired'
-                   AND (edge.child_exchange_id IS NOT ?2 OR edge.report_state != 'not_required')
-                   AND (edge.report_state = 'pending' OR child.state IN ('queued', 'running', 'finalizing'))
-             )",
-            params![self.exchange_id, independent_child],
-            |row| row.get(0),
-        )?;
         ensure!(
-            !pending_delegation,
+            !super::delivery::child_report::has_open(connection, self, independent_child)?,
             "exchange {} has outstanding delegation obligations",
             self.exchange_id
         );
@@ -830,13 +813,13 @@ pub(super) fn unfinished_exchanges(
 ) -> Result<Vec<UnfinishedExchange>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, state FROM exchange
-         WHERE session_id = ?1 AND state IN ('queued', 'running', 'finalizing')
-         ORDER BY id",
+         WHERE session_id = ?1 AND retracted_at_ms IS NULL AND state IN (0, 1, 2)
+         ORDER BY opening_source_event_id",
     )?;
     Ok(statement
         .query_map([session_id], |row| {
             Ok(UnfinishedExchange {
-                exchange_id: row.get(0)?,
+                exchange_id: read_id(row, 0)?,
                 state: read_state(row, 1)?,
             })
         })?
@@ -851,37 +834,12 @@ fn require_transaction(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn state_key(state: ExchangeState) -> &'static str {
-    match state {
-        ExchangeState::Queued => "queued",
-        ExchangeState::Running => "running",
-        ExchangeState::Finalizing => "finalizing",
-        ExchangeState::Complete => "complete",
-        ExchangeState::Failed => "failed",
-        ExchangeState::Cancelled => "cancelled",
-        ExchangeState::Interrupted => "interrupted",
-    }
-}
-
-pub(super) fn read_state(
+/// Decode the stable integer exchange state.
+pub(in crate::storage) fn read_state(
     row: &rusqlite::Row<'_>,
     column: usize,
 ) -> rusqlite::Result<ExchangeState> {
-    let state: String = row.get(column)?;
-    match state.as_str() {
-        "queued" => Ok(ExchangeState::Queued),
-        "running" => Ok(ExchangeState::Running),
-        "finalizing" => Ok(ExchangeState::Finalizing),
-        "complete" => Ok(ExchangeState::Complete),
-        "failed" => Ok(ExchangeState::Failed),
-        "cancelled" => Ok(ExchangeState::Cancelled),
-        "interrupted" => Ok(ExchangeState::Interrupted),
-        _ => Err(rusqlite::Error::InvalidColumnType(
-            column,
-            state,
-            rusqlite::types::Type::Text,
-        )),
-    }
+    Ok(row.get::<_, StateCode<ExchangeState>>(column)?.0)
 }
 
 fn read_close(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalClose> {
@@ -890,7 +848,7 @@ fn read_close(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalClose> {
     })?;
     Ok(LocalClose {
         event_id: row.get(0)?,
-        exchange_id: row.get(1)?,
+        exchange_id: read_id(row, 1)?,
         details,
     })
 }
@@ -903,25 +861,25 @@ mod tests {
     #[test]
     fn exchange_close_preserves_pending_work_and_rejects_conflicting_replay() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         connection.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1),
-                    ('other', '/workspace', 'Other', '{}', 'codex', '{}', 0, 1, 1);",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1),
+                    ('other', '/workspace', 'Other', 0, 'codex', '{}', 0, 1, 1);",
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "exchange",
+            exchange_id: "2",
         };
         let other = ExchangeOwner {
             session_id: "other",
-            exchange_id: "exchange",
+            exchange_id: "2",
         };
         assert!(owner.open(&connection, 1, ExchangeState::Queued).is_err());
         let transaction = connection.transaction()?;
         let earlier = ExchangeOwner {
             session_id: "source",
-            exchange_id: "earlier",
+            exchange_id: "1",
         };
         earlier.open(&transaction, 1, ExchangeState::Running)?;
         let delivery = RecipientDelivery {
@@ -960,12 +918,8 @@ mod tests {
         let opened = owner.open(&transaction, 4, ExchangeState::Queued)?;
         assert!(other.start(&transaction, 2).is_err());
         assert!(owner.start(&transaction, 5)? > opened);
-        let attached = delivery.transition(
-            &transaction,
-            6,
-            delivery_event,
-            Transition::Attach("exchange"),
-        )?;
+        let attached =
+            delivery.transition(&transaction, 6, delivery_event, Transition::Attach("2"))?;
         delivery.transition(&transaction, 7, attached, Transition::Return)?;
 
         let finalizing = owner.begin_finalization(&transaction, 8, ExchangeOutcome::Interrupted)?;
@@ -981,13 +935,13 @@ mod tests {
         assert_eq!(
             unfinished_exchanges(&transaction, "source")?,
             [UnfinishedExchange {
-                exchange_id: "exchange".to_owned(),
+                exchange_id: "2".to_owned(),
                 state: ExchangeState::Finalizing
             }]
         );
         transaction.execute_batch(
-            "INSERT INTO artifact VALUES ('manifest', 'object', 'checkpoint', 0);
-             INSERT INTO checkpoint VALUES ('closing', 'manifest');",
+            "INSERT INTO artifact VALUES (1, 'object', 'checkpoint', 0);
+             INSERT INTO checkpoint VALUES ('closing', 1);",
         )?;
         let checkpoint = checkpoint::capture(
             &transaction,
@@ -1024,9 +978,9 @@ mod tests {
             latest_local_close(&transaction, "source")?
                 .map(|close| close.exchange_id)
                 .as_deref(),
-            Some("earlier"),
+            Some("1"),
         );
-        assert!(exchange_summary::read_one(&transaction, "source", "exchange")?.is_none());
+        assert!(exchange_summary::read_one(&transaction, "source", "2")?.is_none());
 
         let close = owner.close(
             &transaction,
@@ -1072,10 +1026,15 @@ mod tests {
         transaction.commit()?;
         let summaries = exchange_summary::read_local(&connection, "source")?;
         assert_eq!(summaries.len(), 2);
-        assert_eq!(summaries[0].exchange_id, "earlier");
-        assert_eq!(summaries[1].exchange_id, "exchange");
-        assert_eq!(summaries[1].opening_event_id, opened);
-        assert_eq!(summaries[1].closing_event_id, close);
+        assert_eq!(summaries[0].exchange_id, 1);
+        assert_eq!(summaries[1].exchange_id, 2);
+        assert_eq!(summaries[1].exchange_outcome, ExchangeOutcome::Interrupted);
+        let closed_at_ms: i64 = connection.query_row(
+            "SELECT closed_at_ms FROM exchange WHERE id = 2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(closed_at_ms, 11);
         assert!(exchange_summary::read_local(&connection, "other")?.is_empty());
         assert_eq!(owner.state(&connection)?, ExchangeState::Interrupted);
         assert_eq!(latest_local_close(&connection, "other")?, None);
@@ -1083,7 +1042,7 @@ mod tests {
             latest_local_close(&connection, "source")?,
             Some(LocalClose {
                 event_id: close,
-                exchange_id: "exchange".to_owned(),
+                exchange_id: "2".to_owned(),
                 details: ExchangeClose {
                     outcome: ExchangeOutcome::Interrupted,
                     cause: Some(InterruptionCause::OwnerLost),
@@ -1104,25 +1063,26 @@ mod tests {
     #[test]
     fn exchange_close_rejects_outstanding_checks_and_delegation() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1);",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);",
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "parent",
+            exchange_id: "1",
         };
         let child = ExchangeOwner {
             session_id: "source",
-            exchange_id: "child",
+            exchange_id: "2",
         };
         owner.open(&transaction, 1, ExchangeState::Running)?;
         child.open(&transaction, 2, ExchangeState::Running)?;
         transaction.execute_batch(
-            "INSERT INTO \"check\" VALUES ('check', 'parent', 'Check', 'collecting');
-             INSERT INTO delegation VALUES ('child', 'parent', 'pending');",
+            "INSERT INTO \"check\" (id, exchange_id, name, state, admitted_at_ms)
+             VALUES ('check', 1, 'Check', 11, 0);
+             UPDATE exchange SET assigning_exchange_id = 1 WHERE id = 2;",
         )?;
         let close = || {
             owner.close(
@@ -1139,10 +1099,7 @@ mod tests {
                 .to_string()
                 .contains("outstanding checks")
         );
-        transaction.execute(
-            "UPDATE \"check\" SET state = 'stopped' WHERE id = 'check'",
-            [],
-        )?;
+        transaction.execute("UPDATE \"check\" SET state = 10 WHERE id = 'check'", [])?;
         assert!(
             close()
                 .unwrap_err()
@@ -1152,7 +1109,7 @@ mod tests {
         assert_eq!(owner.state(&transaction)?, ExchangeState::Running);
         assert_eq!(latest_local_close(&transaction, "source")?, None);
         transaction.execute(
-            "UPDATE delegation SET report_state = 'retired' WHERE child_exchange_id = 'child'",
+            "UPDATE exchange SET state = 5, closed_at_ms = 3 WHERE id = 2",
             [],
         )?;
         close()?;

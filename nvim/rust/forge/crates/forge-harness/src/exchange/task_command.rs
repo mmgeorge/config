@@ -1050,35 +1050,35 @@ impl TaskCommandRun {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }));
             }
             TaskStage::PreparingExecution { task, .. } => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }));
             }
             TaskStage::PreparingOperation { task, .. } => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }));
             }
             TaskStage::Acquiring(task) => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }));
             }
             TaskStage::AcquiringDelivery(task) => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }));
             }
             TaskStage::Preflight

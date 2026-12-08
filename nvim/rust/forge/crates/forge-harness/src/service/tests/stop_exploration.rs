@@ -254,7 +254,7 @@ partition! {
     prompt_after_a_stop_before_dispatch: [Send, Stop, Send] + 0;
     prompt_after_a_stop_after_acceptance: [Send, Accept, Stop, Send] + 0;
     retry_of_a_returned_prompt: [Send, Stop, Retry] + 0;
-    resume_after_a_stop_while_sending: [Send, Dispatch, Stop, Resume] + 0;
+    explicit_send_after_a_stop_while_sending: [Send, Dispatch, Stop, Send] + 0;
     resume_of_a_follow_up_after_a_stop: [Send, Accept, Queue, Stop, Resume] + 0;
     second_stop_after_a_stop: [Send, Accept, Stop, Stop] + 0;
     stop_of_a_prompt_sent_after_a_stop: [Send, Accept, Stop, Send, Accept, Stop] + 0;

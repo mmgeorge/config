@@ -107,7 +107,7 @@ mod tests {
         use crate::exchange::ExchangeState;
         use crate::storage::test::execute_fixture_sql;
 
-        let (mut exchange, address) = start_indexed_checkpoint_exchange(store, "finalizing")?;
+        let (mut exchange, address) = start_indexed_checkpoint_exchange(store)?;
         complete_indexed_checkpoint_turn(store, &mut exchange, &address, 31)?;
         exchange.commit_agent_wait(true, 32, |staged, previous| {
             store.save_agent_wait(staged, previous)
@@ -165,7 +165,7 @@ mod tests {
         use crate::storage::test::execute_fixture_sql;
         use forge_provider_api::{ItemId, ProviderEvent, TextUpdate};
 
-        let (mut exchange, address) = start_indexed_checkpoint_exchange(store, "final")?;
+        let (mut exchange, address) = start_indexed_checkpoint_exchange(store)?;
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),
             session_id: exchange.session_id.clone(),
@@ -254,7 +254,7 @@ mod tests {
         let clock = |store: &SqliteStore| -> Result<(i64, i64)> {
             Ok(store.connection().query_row(
                 "SELECT event_id, json_extract(details, '$.occupancy.active_tools')
-                 FROM session_event WHERE exchange_id='final' AND kind='exchange_clock_changed'
+                 FROM session_event WHERE exchange_id = 1 AND kind = 'exchange_clock_changed'
                  ORDER BY event_id DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -315,14 +315,15 @@ mod tests {
 
     fn start_indexed_checkpoint_exchange(
         store: &mut SqliteStore,
-        id: &str,
     ) -> Result<(Exchange, crate::provider::TurnAddress)> {
         use crate::storage::test::{running_exchange, seed_checkpoint_turn_start, session};
 
         store.save_session(&session("session", "D:/work"))?;
-        let mut exchange = running_exchange(id);
+        let mut exchange = running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
-        let address = crate::turn::test_support::address(&exchange, "native");
+        let mut address = crate::turn::test_support::address(&exchange, "native");
+        address.scope.turn_id = forge_provider_api::TurnId::new("1")?;
+        address.turn_id = address.scope.turn_id()?;
         seed_checkpoint_turn_start(store, &mut exchange, &address, 30)?;
         Ok((exchange, address))
     }

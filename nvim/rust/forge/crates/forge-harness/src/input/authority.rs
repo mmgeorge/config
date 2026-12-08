@@ -12,6 +12,12 @@ pub(crate) fn input_purpose_is_current(
 ) -> Result<bool, InputAuthorityError> {
     let (revision, may_wait) = match purpose {
         InputPurpose::User => return Ok(true),
+        InputPurpose::ChildResults { .. } => {
+            return questions
+                .snapshot()
+                .map(|snapshot| !snapshot.required_pending())
+                .map_err(InputAuthorityError::Questions);
+        }
         InputPurpose::CheckResult { exchange_id, .. } => {
             return crate::storage::HistoryReader::current(root)
                 .and_then(|reader| reader.accepts_check_result(session, exchange_id))
@@ -112,6 +118,7 @@ pub(crate) fn input_purpose_is_current(
                     InputPurpose::Clarification { .. }
                     | InputPurpose::User
                     | InputPurpose::CheckResult { .. }
+                    | InputPurpose::ChildResults { .. }
                     | InputPurpose::Question { .. }
                     | InputPurpose::QuestionContinuation { .. }
                     | InputPurpose::ExplicitQuestionContinuation { .. } => {

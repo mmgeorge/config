@@ -214,8 +214,6 @@ struct AcpOperations {
         (BindingId, forge_provider_api::SteeringRequestIdentity),
         forge_provider_api::SteeringAcceptance,
     >,
-    reconcile:
-        Store<forge_provider_api::InputReconcileRequest, forge_provider_api::SubmissionEvidence>,
     retract: Store<
         (BindingId, forge_provider_api::InputRetractRequest),
         forge_provider_api::InputRetractOutcome,
@@ -250,7 +248,6 @@ impl AcpOperations {
             cancel: Store::registered(identities.clone()),
             submit: Store::registered(identities.clone()),
             steer: Store::registered(identities.clone()),
-            reconcile: Store::registered(identities.clone()),
             retract: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
@@ -296,9 +293,6 @@ impl AcpOperations {
             failures.push(error);
         }
         if let Err(error) = self.steer.join_all_except(id).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.reconcile.join_all_except(id).await {
             failures.push(error);
         }
         if let Err(error) = self.retract.join_all_except(id).await {
@@ -1299,7 +1293,7 @@ impl AcpProvider {
                     .echo_steering(&request.scope, submission_id.clone(), text)
                     .await?;
             }
-            Ok(forge_provider_api::SteeringAcceptance::Journaled { submission_id })
+            Ok(forge_provider_api::SteeringAcceptance::Tracked { submission_id })
         } else {
             Ok(forge_provider_api::SteeringAcceptance::Context)
         }
@@ -1423,49 +1417,6 @@ impl AcpProvider {
             .revoke_invocation_callbacks(&request.scope)
             .await;
         crate::turn_runner::interrupt_outcome(session.settlement(&request.scope).await)
-    }
-
-    async fn reconcile_input(
-        &self,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let token = request.token.as_ref();
-        let accepted_receipts = &request.accepted_receipts;
-        let Some(token) = token else {
-            return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-        };
-        let checkpoint = parse_checkpoint(token)?;
-        if checkpoint.submission_id != request.submission_id.as_str()
-            || checkpoint.attempt_id != request.attempt_id.as_str()
-            || request
-                .provider_session_id
-                .as_ref()
-                .is_some_and(|session| session.as_str() != checkpoint.session_id)
-        {
-            return Err(failure(
-                ProviderOperation::InputReconcile,
-                ProviderFailureKind::HistoryConflict,
-            ));
-        }
-        if checkpoint.accepted
-            && accepted_receipts
-                .iter()
-                .any(|receipt| receipt.as_bytes() == token.as_bytes())
-        {
-            let provider_session_id =
-                Some(checkpoint.session_id.to_owned().try_into().map_err(|_| {
-                    failure(
-                        ProviderOperation::InputReconcile,
-                        ProviderFailureKind::Protocol,
-                    )
-                })?);
-            return Ok(forge_provider_api::SubmissionEvidence::Accepted {
-                receipt: Some(token.clone()),
-                provider_session_id,
-            });
-        }
-        // ACP v1 does not expose a client-assigned input identity or exact history evidence.
-        Ok(forge_provider_api::SubmissionEvidence::Unknown)
     }
 
     async fn retract_input(
@@ -2067,34 +2018,6 @@ impl forge_provider_api::provider::Provider for AcpProvider {
             .await
     }
 
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let provider = self.clone();
-        let payload = request.clone();
-        self.operations
-            .reconcile
-            .observe(
-                context,
-                ProviderOperation::InputReconcile,
-                payload,
-                async move { provider.reconcile_input(request).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::InputReconcile,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
-            )
-            .await
-    }
-
     async fn input_retract(
         &self,
         context: OperationContext,
@@ -2356,7 +2279,7 @@ impl forge_provider_api::provider::Provider for AcpProvider {
     }
 }
 
-/// Get all journaled input identities accepted under the exact retained invocation.
+/// Get all tracked input identities accepted under the exact retained invocation.
 fn covered_inputs(
     session: &AcpBinding,
     scope: &forge_provider_api::InvocationScope,
@@ -2909,59 +2832,6 @@ fn flatten_failures(error: ProviderError, failures: &mut Vec<ProviderError>) {
     }
 }
 
-struct AcpCheckpoint {
-    accepted: bool,
-    session_id: String,
-    submission_id: String,
-    attempt_id: String,
-}
-
-/// Decode only exact-attempt receipts issued under the current host session contract.
-fn parse_checkpoint(
-    token: &forge_provider_api::RecoveryToken,
-) -> Result<AcpCheckpoint, ProviderError> {
-    let value: serde_json::Value = serde_json::from_slice(token.as_bytes()).map_err(|_| {
-        failure(
-            ProviderOperation::InputReconcile,
-            ProviderFailureKind::Protocol,
-        )
-    })?;
-    if value["version"] != 2
-        || !matches!(
-            value["method"].as_str(),
-            Some("session/prompt" | "_session/steering")
-        )
-    {
-        return Err(failure(
-            ProviderOperation::InputReconcile,
-            ProviderFailureKind::Protocol,
-        ));
-    }
-    let field = |name: &str| {
-        value[name]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::InputReconcile,
-                    ProviderFailureKind::Protocol,
-                )
-            })
-    };
-    Ok(AcpCheckpoint {
-        accepted: value["accepted"].as_bool().ok_or_else(|| {
-            failure(
-                ProviderOperation::InputReconcile,
-                ProviderFailureKind::Protocol,
-            )
-        })?,
-        session_id: field("session")?,
-        submission_id: field("submission")?,
-        attempt_id: field("attempt")?,
-    })
-}
-
 /// Explain how to resolve an unavailable runtime without exposing launch arguments.
 fn runtime_unavailable(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
     let cause = failure(operation, ProviderFailureKind::Runtime);
@@ -3400,7 +3270,6 @@ mod tests {
         assert!(ambiguous.groups.iter().all(|group| !group.active));
     }
     use super::*;
-    use forge_provider_api::provider::Provider;
 
     /// Describe submitted MCP launches without reporting a readiness observation.
     #[test]
@@ -3488,38 +3357,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Create a transport-free adapter for durable recovery-evidence decisions.
-    fn provider() -> AcpProvider {
-        AcpProvider::new(
-            forge_provider_api::ProviderId::new("antigravity").unwrap(),
-            vec!["must-not-launch".into()],
-            PathBuf::from("unused-acp-fixture"),
-        )
-        .unwrap()
-    }
-
-    /// Build adapter-issued opaque evidence for a single stored delivery attempt.
-    fn checkpoint(
-        accepted: bool,
-        submission: &str,
-        attempt: &str,
-    ) -> forge_provider_api::RecoveryToken {
-        forge_provider_api::RecoveryToken::new(serde_json::to_vec(&serde_json::json!({"version":2,"accepted":accepted,"method":"session/prompt","session":"history","submission":submission,"attempt":attempt})).unwrap()).unwrap()
-    }
-
-    /// Build a recovery query that never opens or writes native history.
-    fn reconciliation(
-        token: forge_provider_api::RecoveryToken,
-    ) -> forge_provider_api::InputReconcileRequest {
-        forge_provider_api::InputReconcileRequest {
-            submission_id: "input".try_into().unwrap(),
-            attempt_id: forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
-            provider_session_id: Some("history".to_owned().try_into().unwrap()),
-            token: Some(token),
-            accepted_receipts: Vec::new(),
-        }
-    }
-
     /// Fence a published invocation's next send before close waits for queued preparation.
     #[tokio::test]
     async fn close_stops_active_prompt_publication_before_waiting_for_queued_preparation() {
@@ -3558,30 +3395,18 @@ mod tests {
 
         // A force-collected transport can still leave the active prompt's delivery uncertain.
         settlement
-            .complete(Err(ProviderError::DeliveryUncertain))
+            .complete(Err(ProviderError::Observation(
+                forge_provider_api::ObservationFailure::Disconnected,
+            )))
             .await;
         drop(pending);
         close.await.unwrap();
         assert!(binding.history_released.load(Ordering::Acquire));
         assert!(matches!(
             binding.settlement(&scope).await,
-            Err(ProviderError::DeliveryUncertain)
+            Err(ProviderError::Observation(
+                forge_provider_api::ObservationFailure::Disconnected,
+            ))
         ));
-    }
-
-    /// An inconclusive read cannot authorize replay after a delayed native acceptance.
-    #[tokio::test]
-    async fn reconciliation_remains_unknown_without_an_exact_accepted_receipt() {
-        let provider = provider();
-        for accepted in [false, true] {
-            let request = reconciliation(checkpoint(accepted, "input", "attempt"));
-            assert!(matches!(
-                provider
-                    .input_reconcile(operation_context(), request)
-                    .await
-                    .unwrap(),
-                forge_provider_api::SubmissionEvidence::Unknown
-            ));
-        }
     }
 }

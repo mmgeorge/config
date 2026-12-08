@@ -2,7 +2,6 @@ if vim.g.forge_attachments_grid then
   local root = vim.fn.getcwd()
   local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
   local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
-  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
   local fixture_evidence = dofile("nvim/lua/forge/tests/support/evidence_directory.lua")("harness-attachments")
   local temporary = fixture_evidence.path
   local workspace, data = temporary .. "/workspace", temporary .. "/data"
@@ -38,36 +37,28 @@ if vim.g.forge_attachments_grid then
       "Harness did not open", wait_options)
     vim.api.nvim_set_current_win(state.composer_win)
     vim.api.nvim_paste('"' .. image_path .. '"', false, -1)
-    assert(attachment.pending(state.composer_buf), "file import did not run asynchronously")
+    assert(attachment.pending(state.composer_buf), "file selection did not run asynchronously")
     controller.submit()
     assert(#warnings == 1 and not require("forge.views.harness.activity").busy(state), "submission consumed an unfinished attachment")
-    vim.api.nvim_buf_set_text(state.composer_buf, 0, 0, 0, 0, { "Inspect " })
-    wait_until(function() return not attachment.pending(state.composer_buf) end, "image import did not finish", wait_options)
+    vim.api.nvim_buf_set_text(state.composer_buf, 0, 0, 0, 0, { "Inspect this file" })
+    wait_until(function() return not attachment.pending(state.composer_buf) end, "source selection did not finish", wait_options)
     local image_prompt = buffer.text(state.composer_buf)
-    assert(image_prompt == "Inspect [Image #1]", image_prompt)
+    assert(image_prompt == "Inspect this file", image_prompt)
     local image_attachment = attachment.capture(state.composer_buf).attachments[1]
-    assert(image_attachment and image_attachment.media_type == "image/png")
-    assert(vim.fn.delete(image_path) == 0)
+    assert(image_attachment == image_path)
 
     vim.cmd("redraw!")
     local screen = vim.fn.screenpos(state.composer_win, 1, 1)
     assert(screen.row > 0, "composer is outside the attached editor grid")
     local rendered = ""
-    for column = 1, 100 do rendered = rendered .. vim.fn.screenstring(screen.row, column) end
-    assert(rendered:find("Inspect [Image #1]", 1, true) and not rendered:find("forge-attachment", 1, true),
-      "attachment metadata was visible on the editor grid: " .. rendered)
+    for column = 1, 100 do rendered = rendered .. vim.fn.screenstring(screen.row + 1, column) end
+    assert(rendered:find("screen shot.png", 1, true), "attachment filename missing: " .. rendered)
 
-    local selected = attachment.capture(state.composer_buf).attachments[1]
-    vim.api.nvim_win_set_cursor(state.composer_win, { 1, selected.start })
-    vim.cmd("normal! v")
-    vim.api.nvim_win_set_cursor(state.composer_win, { 1, selected["end"] - 1 })
-    keymap.feed("y")
-    local image_reference = vim.fn.getreg('"')
-    assert(image_reference == "[Image #1]", "yank copied non-text payload")
     local mock = dofile(root .. "/nvim/lua/forge/tests/support/mock_provider.lua")
     local held = mock.hold(state.session.id, "chat")
     local captured = attachment.capture(state.composer_buf)
     buffer.set(state.composer_buf, { "Attachment editing fixture" })
+    attachment.restore(state.composer_buf, {})
     controller.submit()
     assert(held:wait().prompt == "Attachment editing fixture")
     buffer.set(state.composer_buf, { image_prompt })
@@ -96,7 +87,7 @@ if vim.g.forge_attachments_grid then
     assert(state.session.name == "Attachment editing fixture", "queued input replaced the conversation name")
     wait_until(function()
       for _, line in ipairs(buffer.lines(state.transcript_buf)) do
-        if line:find("Edited: Inspect [Image #1]", 1, true) and not line:find("Mock response", 1, true) then return true end
+        if line:find("Edited: Inspect this file", 1, true) and not line:find("Mock response", 1, true) then return true end
       end
       return false
     end, "prompt preview wrapped hidden attachment metadata", wait_options)
@@ -115,14 +106,10 @@ if vim.g.forge_attachments_grid then
     buffer.set(state.composer_buf, { "" })
     vim.api.nvim_win_set_cursor(state.composer_win, { 1, 0 })
     vim.api.nvim_paste('"' .. document_path .. '"', false, -1)
-    wait_until(function() return not attachment.pending(state.composer_buf) end, "PDF import did not finish", wait_options)
-    local document_reference = buffer.text(state.composer_buf)
-    assert(document_reference:match("^%[PDF #%d+%]$"), "PDF was not imported as an attachment")
+    wait_until(function() return not attachment.pending(state.composer_buf) end, "PDF selection did not finish", wait_options)
+    assert(buffer.text(state.composer_buf) == "", "source selection inserted text")
     local document_attachment = attachment.capture(state.composer_buf).attachments[1]
-    buffer.set(state.composer_buf, { "Image: " .. image_reference, "Document: " .. document_reference })
-    image_attachment.start, image_attachment["end"] = 7, 7 + #image_reference
-    document_attachment.start = #("Image: " .. image_reference .. "\nDocument: ")
-    document_attachment["end"] = document_attachment.start + #document_reference
+    assert(document_attachment == document_path)
     attachment.restore(state.composer_buf, { image_attachment, document_attachment })
     assert(#attachment.capture(state.composer_buf).attachments == 2)
     vim.cmd("redraw!")
@@ -186,6 +173,7 @@ if vim.g.forge_attachments_burst then
     file_path = file_path,
     compose = function(text)
       buffer.set(state.composer_buf, { text })
+      attachment.restore(state.composer_buf, {})
       warnings, submitted = {}, {}
     end,
     observe = function()
@@ -249,14 +237,14 @@ T["paste_and_submit_in_one_write"] = function()
   end
   local file_path = child.lua_get("_G.forge_burst.file_path")
 
-  -- A path pasted before Ctrl-S belongs to the draft: the submit waits for its import.
+  -- A path pasted before Ctrl-S belongs to the draft while the source check runs.
   child.lua([[_G.forge_burst.compose("Name this file: ")]])
   child.type_keys("A")
   child.api_notify.nvim_paste(file_path, false, -1)
   child.api_notify.nvim_input("<C-s>")
   local observed = settle(function(state) return not state.pending and #state.warnings > 0 end)
-  MiniTest.expect.equality({ observed.text:match("^Name this file: %[File #%d+%]$") ~= nil, observed.attachments,
-    observed.submitted, observed.warnings }, { true, 1, {}, { "Wait for the attachment import to finish" } })
+  MiniTest.expect.equality({ observed.text, observed.attachments, observed.submitted, observed.warnings },
+    { "Name this file: ", 1, {}, { "Wait for the attachment selection to finish" } })
 
   -- Keys typed after Ctrl-S in the same write never join the submitted text.
   child.type_keys("<Esc>")

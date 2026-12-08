@@ -4,23 +4,27 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use super::SqliteStore;
+use super::{
+    SqliteStore,
+    event_store::admission::{read_id, row_id},
+};
 use crate::exchange::{CommittedBackgroundTool, Exchange, ToolClock};
 
+const MANAGED_SESSION_TREE: &str = "
+    WITH RECURSIVE member(id) AS (
+        SELECT id FROM session WHERE id = ?1
+        UNION
+        SELECT child.id FROM session AS child JOIN member ON child.parent_id = member.id
+        WHERE child.session_type = 4
+    )";
+
 const INDEXED_DELEGATED_EXCHANGES: &str = "
-    FROM session AS child
+    FROM member JOIN session AS child ON child.id = member.id
+    JOIN subagent ON subagent.session_id = child.id
     JOIN exchange AS work ON work.session_id = child.id
-    JOIN delegation AS assignment ON assignment.child_exchange_id = work.id
-    JOIN exchange AS parent ON parent.id = assignment.parent_exchange_id
-    JOIN session AS parent_session ON parent_session.id = parent.session_id
-    JOIN session_event AS opened
-      ON opened.session_id = child.id AND opened.exchange_id = work.id AND opened.kind = 'exchange_opened'
-    WHERE json_extract(child.purpose, '$.kind') = 'managed_child'
-      AND json_extract(child.purpose, '$.root_session_id') = ?1
-      AND (parent_session.id = ?1 OR (json_extract(parent_session.purpose, '$.kind') = 'managed_child'
-          AND json_extract(parent_session.purpose, '$.root_session_id') = ?1))
-      AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-          WHERE retracted.exchange_id = work.id AND retracted.kind = 'exchange_retracted')";
+    JOIN exchange AS parent ON parent.id = work.assigning_exchange_id
+    JOIN member AS owner ON owner.id = parent.session_id
+    WHERE work.retracted_at_ms IS NULL";
 
 /// Resolve a late append before falling through to exchange-level events.
 pub(crate) enum SettledToolAppend {
@@ -277,14 +281,14 @@ impl SqliteStore {
                     .map(|agent| agent.id.as_str())
                     .collect::<Vec<_>>();
                 let mut statement = self.connection.prepare_cached(&format!(
-                    "SELECT work.id {INDEXED_DELEGATED_EXCHANGES}
+                    "{MANAGED_SESSION_TREE} SELECT work.id {INDEXED_DELEGATED_EXCHANGES}
                      AND child.deleted = 0 AND child.id IN (SELECT value FROM json_each(?2))
-                     ORDER BY child.id, opened.event_id",
+                     ORDER BY child.id, work.opening_source_event_id",
                 ))?;
                 let ids = statement
                     .query_map(
                         params![session, serde_json::to_string(&requested)?],
-                        |row| row.get::<_, String>(0),
+                        |row| read_id(row, 0),
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 ids.into_iter()
@@ -329,10 +333,12 @@ impl SqliteStore {
             let owned: bool = self
                 .connection
                 .prepare_cached(&format!(
-                    "SELECT EXISTS(SELECT 1 {INDEXED_DELEGATED_EXCHANGES}
+                    "{MANAGED_SESSION_TREE} SELECT EXISTS(SELECT 1 {INDEXED_DELEGATED_EXCHANGES}
                      AND child.id = ?2 AND work.id = ?3)",
                 ))?
-                .query_row(params![session_id, agent_id, exchange_id], |row| row.get(0))?;
+                .query_row(params![session_id, agent_id, row_id(exchange_id)?], |row| {
+                    row.get(0)
+                })?;
             if !owned {
                 return Ok(None);
             }
@@ -427,9 +433,9 @@ mod tests {
         store: &mut SqliteStore,
         exchange: &mut Exchange,
     ) -> Result<crate::provider::TurnAddress> {
-        let address = crate::turn::test_support::address(exchange, "turn");
+        store.save_allocated_exchange_opening(exchange, None, None)?;
+        let address = crate::storage::test::next_indexed_turn_address(store, exchange)?;
         {
-            store.save_event_exchange_opening(exchange)?;
             start_indexed_fixture_turn(store, exchange, &address)?;
         }
         Ok(address)
@@ -478,8 +484,8 @@ mod tests {
             access: root.access,
             approval_mode: root.approval_mode,
         });
-        let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
-        store.save_event_exchange_opening(&parent)?;
+        let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
+        store.save_allocated_exchange_opening(&mut parent, None, None)?;
         let task = AgentTask {
             id: id.into(),
             session_id: root.id,
@@ -498,10 +504,10 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        store.admit_agent_task(&agent, &task, &parent, None)?;
+        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
         store.start_agent_inbox_task(&agent, &task.id, &[])?;
         store
-            .load_exchange(id)?
+            .load_exchange(&task.id)?
             .context("indexed managed fixture exchange")
     }
 
@@ -559,7 +565,7 @@ mod tests {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
 
         let mut exchange = { open_indexed_managed_fixture_exchange(&mut store, "managed")? };
-        let address = crate::turn::test_support::address(&exchange, "managed-turn");
+        let address = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
         let scope = address.scope.clone().into();
         let item_id = ItemId::new("background")?;
         let outcome = crate::turn::TurnOutcome::Completed {
@@ -699,7 +705,8 @@ mod tests {
             let item = ItemId::new("tool")?;
             let address = {
                 let address = if managed {
-                    let address = crate::turn::test_support::address(&exchange, "turn");
+                    let address =
+                        crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
                     start_indexed_fixture_turn(&mut store, &mut exchange, &address)?;
                     address
                 } else {
@@ -752,10 +759,11 @@ mod tests {
             let replacement = observed
                 .tool_output_replacement
                 .context("accepted replacement")?;
+            let exchange_id = exchange.id.clone();
             let loaded_output =
                 |store: &SqliteStore| -> Result<(crate::turn::ToolOutputText, u64)> {
                     let loaded = store
-                        .load_exchange("active")?
+                        .load_exchange(&exchange_id)?
                         .context("retained exchange")?;
                     let (_, tool, _) = loaded
                         .tool_history_record(&replacement.call)
@@ -818,13 +826,11 @@ mod tests {
         exchange.metrics.user_wait_resume = true;
 
         {
-            store.save_event_exchange_opening(&exchange)?;
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
 
         let headers: String = store.connection().query_row(
-            {
-                "SELECT details FROM session_event WHERE exchange_id='active' AND kind='exchange_opened'"
-            },
+            { "SELECT details FROM session_event WHERE exchange_id=1 AND kind='exchange_opened'" },
             [],
             |row| row.get(0),
         )?;
@@ -833,7 +839,7 @@ mod tests {
         assert!(headers.get("duration_ms").is_none());
         assert_eq!(
             store
-                .load_exchange("active")?
+                .load_exchange(&exchange.id)?
                 .context("active exchange")?
                 .execution_started_at_ms(),
             Some(30)
@@ -850,7 +856,7 @@ mod tests {
 
         let reopened = SqliteStore::read_only(root.path())?;
         let restored = reopened
-            .load_exchange("active")?
+            .load_exchange(&exchange.id)?
             .context("reopened exchange")?;
         assert_eq!(restored.execution_started_at_ms(), None);
         assert_eq!(restored.duration_ms(), 520);
@@ -867,7 +873,7 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         let mut exchange = super::super::test::running_exchange("active");
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         exchange.cancellation_requested = true;
         exchange.pause(530);
         store.save_paused_exchange_clock(&exchange, 530)?;
@@ -881,7 +887,7 @@ mod tests {
 
         let reopened = SqliteStore::open(root.path())?;
         let retained = reopened
-            .load_exchange("active")?
+            .load_exchange(&exchange.id)?
             .context("reopened exchange")?;
         assert_eq!(retained.execution_started_at_ms(), None);
         assert_eq!(retained.duration_ms(), exchange.duration_ms());
@@ -1446,7 +1452,7 @@ mod tests {
         let saved_header = |store: &SqliteStore| -> Result<String> {
             Ok(store.connection().query_row(
                 {
-                    "SELECT details FROM session_event WHERE exchange_id='active' AND kind='exchange_opened'"
+                    "SELECT details FROM session_event WHERE exchange_id=1 AND kind='exchange_opened'"
                 },
                 [],
                 |row| row.get(0),
@@ -1564,7 +1570,7 @@ mod tests {
         );
 
         let remaining: i64 = reader.connection().query_row(
-            { "SELECT count(*) FROM exchange WHERE id='active'" },
+            { "SELECT count(*) FROM exchange WHERE id=1" },
             [],
             |row| row.get(0),
         )?;

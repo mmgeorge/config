@@ -10,12 +10,14 @@ use crate::{
 };
 
 use super::{
+    admission::{read_id, row_id},
     check::{self, CheckRecord},
     compaction, delegation,
     delivery::{self, Delivery, RecoveryBoundary},
     exchange::{self, LocalClose, PendingWork, UnfinishedExchange},
     question::{self, CurrentQuestion},
     session,
+    state_code::StateCode,
     tool::{ToolFinish, ToolOwner},
     turn::{InterruptionCause, TurnFinish, TurnOwner},
 };
@@ -156,7 +158,7 @@ pub(super) fn outstanding(connection: &Connection, session_id: &str) -> Result<O
         if !checks.is_empty() {
             checks_by_exchange.insert(exchange.exchange_id.clone(), checks);
         }
-        let arguments = params![session_id, exchange.exchange_id];
+        let arguments = params![session_id, row_id(&exchange.exchange_id)?];
         for turn in open_turns.query_map(arguments, read_turn)? {
             turns.push(turn?);
         }
@@ -202,17 +204,32 @@ pub(super) fn interrupt_detached(
             .owner()
             .timing(connection)?
             .and_then(|(_, timing)| timing.observed_duration_ms);
-        turn.owner().finish(
-            connection,
-            occurred_at_ms,
-            &TurnFinish {
-                outcome: TurnOutcome::Interrupted,
-                checkpoint_id: None,
-                observed_duration_ms: duration,
-                reported_duration_ms: None,
-                cause: Some(InterruptionCause::OwnerLost),
-            },
-        )?;
+        let (finished_at, finish) = match turn.owner().collection(connection)? {
+            Some(collected) => {
+                let result = collected.result();
+                (
+                    result.completed_at_ms(),
+                    TurnFinish {
+                        outcome: result.outcome(),
+                        checkpoint_id: result.checkpoint_id().cloned(),
+                        observed_duration_ms: duration,
+                        reported_duration_ms: result.reported_duration_ms(),
+                        cause: None,
+                    },
+                )
+            }
+            None => (
+                occurred_at_ms,
+                TurnFinish {
+                    outcome: TurnOutcome::Interrupted,
+                    checkpoint_id: None,
+                    observed_duration_ms: duration,
+                    reported_duration_ms: None,
+                    cause: Some(InterruptionCause::OwnerLost),
+                },
+            ),
+        };
+        turn.owner().finish(connection, finished_at, &finish)?;
     }
     for exchange in &unresolved.exchanges {
         let owner = exchange::ExchangeOwner {
@@ -281,33 +298,72 @@ impl SqliteStore {
                 session_id,
                 exchange_id: &exchange.exchange_id,
             };
-            if exchange.state == ExchangeState::Finalizing {
-                delegation::retire_pending_reports(&transaction, owner, now_ms)?;
-                continue;
-            }
-            if exchange.state == ExchangeState::Running
-                && !check::pending_result_ids(&transaction, owner)?.is_empty()
-            {
-                exchange::runtime::pause_detached_exchange(&transaction, owner, now_ms)?;
-                continue;
-            }
-            if exchange.state != ExchangeState::Running
-                || unresolved
-                    .checks_by_exchange
-                    .contains_key(&exchange.exchange_id)
-                || unresolved.questions.iter().any(|question| {
-                    question.exchange_id == exchange.exchange_id
-                        && question.opening.requirement
-                            == crate::question::QuestionRequirement::Required
-                })
-            {
-                continue;
-            }
-            delegation::retire_pending_reports(&transaction, owner, now_ms)?;
             let cancellation_requested =
                 exchange::runtime::clock_observation(&transaction, owner, i64::MAX)?
                     .is_some_and(|clock| clock.cancellation_requested);
+            for check in check::record::runs_in_order(&transaction, owner)? {
+                if check.result.is_none() {
+                    check::record::interrupt_detached(
+                        &transaction,
+                        &self.objects,
+                        check::CheckOwner {
+                            exchange: owner,
+                            check_id: &check.id,
+                        },
+                        now_ms,
+                    )?;
+                }
+            }
+            if !cancellation_requested {
+                delivery::child_report::recover(&transaction, owner, now_ms)?;
+            }
+            let required_question_pending = unresolved.questions.iter().any(|question| {
+                question.exchange_id == exchange.exchange_id
+                    && question.opening.requirement
+                        == crate::question::QuestionRequirement::Required
+            });
+            if matches!(
+                exchange.state,
+                ExchangeState::Running | ExchangeState::Finalizing
+            ) && !cancellation_requested
+                && (!check::record::replayable_results(&transaction, owner)?.is_empty()
+                    || match exchange.state {
+                        ExchangeState::Finalizing => {
+                            delegation::has_automatic_report(&transaction, owner)?
+                        }
+                        _ => !delivery::child_report::ready(&transaction, owner)?.is_empty(),
+                    })
+            {
+                if exchange.state == ExchangeState::Finalizing {
+                    let exchange_id = row_id(owner.exchange_id)?;
+                    transaction.execute(
+                        "UPDATE exchange SET state = ?3
+                         WHERE id = ?1 AND session_id = ?2 AND state = ?4",
+                        params![
+                            exchange_id,
+                            session_id,
+                            StateCode(ExchangeState::Running),
+                            StateCode(ExchangeState::Finalizing),
+                        ],
+                    )?;
+                    transaction.execute(
+                        "INSERT INTO session_event
+                            (session_id, exchange_id, kind, occurred_at_ms)
+                         VALUES (?1, ?2, 'exchange_reopened', ?3)",
+                        params![session_id, exchange_id, now_ms],
+                    )?;
+                }
+                exchange::runtime::pause_detached_exchange(&transaction, owner, now_ms)?;
+                continue;
+            }
+            if exchange.state != ExchangeState::Running {
+                continue;
+            }
             exchange::runtime::pause_detached_exchange(&transaction, owner, now_ms)?;
+            if required_question_pending && !cancellation_requested {
+                continue;
+            }
+            delegation::retire_pending_reports(&transaction, owner, now_ms)?;
             if cancellation_requested {
                 owner.begin_finalization(&transaction, now_ms, ExchangeOutcome::Cancelled)?;
             } else {
@@ -315,6 +371,27 @@ impl SqliteStore {
                     &transaction,
                     now_ms,
                     InterruptionCause::OwnerLost,
+                )?;
+            }
+        }
+
+        // Seal observed native checkpoints after recovery has committed the turn's display facts.
+        for turn in &unresolved.turns {
+            let owner = turn.owner();
+            let Some(finish) = super::lineage::turn_finish(&transaction, owner.turn_id)? else {
+                continue;
+            };
+            if finish
+                .details
+                .is_some_and(|details| details.checkpoint_id.is_some())
+            {
+                super::capture_terminal_timeline(
+                    &transaction,
+                    &self.objects,
+                    owner.session_id,
+                    owner.exchange_id,
+                    owner.turn_id,
+                    finish.occurred_at_ms,
                 )?;
             }
         }
@@ -362,8 +439,8 @@ fn carried_tools(
 fn read_turn(row: &Row<'_>) -> rusqlite::Result<DetachedTurn> {
     Ok(DetachedTurn {
         session_id: row.get(0)?,
-        exchange_id: row.get(1)?,
-        turn_id: row.get(2)?,
+        exchange_id: read_id(row, 1)?,
+        turn_id: read_id(row, 2)?,
     })
 }
 
@@ -387,84 +464,154 @@ mod tests {
     fn ordinary_owner_recovery_leaves_exactly_one_pending_finalization() -> Result<()> {
         use crate::session::SessionStore;
 
-        let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(directory.path())?;
-        store.save_session(&crate::storage::test::session("session", "/workspace"))?;
-        let exchange = crate::storage::test::running_exchange("running");
-        store.save_event_exchange_opening(&exchange)?;
-        assert!(store.interrupt_detached_execution("session").is_err());
-        store.lock_session("session", "replacement")?;
-        let transaction = store.connection_mut().transaction()?;
-        let turn = TurnOwner {
-            session_id: "session",
-            exchange_id: "running",
-            turn_id: "detached",
-        };
-        turn.request(&transaction, 23)?;
-        turn.observe_timing(
-            &transaction,
-            28,
-            TurnTiming {
-                native_started_at_ms: Some(24),
-                observed_duration_ms: Some(4),
-                access_label: None,
-            },
-        )?;
-        transaction.commit()?;
+        for saw_native_start in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let mut store = SqliteStore::open(directory.path())?;
+            store.save_session(&crate::storage::test::session("session", "/workspace"))?;
+            let mut exchange = crate::storage::test::running_exchange("provisional");
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+            assert!(store.interrupt_detached_execution("session").is_err());
+            store.lock_session("session", "replacement")?;
+            let transaction = store.connection_mut().transaction()?;
+            let turn_id = super::super::admission::allocate_turn(
+                &transaction,
+                "session",
+                &forge_provider_api::ExchangeId::from(exchange.id.as_str()),
+                "codex",
+                None,
+                23,
+                &super::super::admitted_input::AdmittedTurnInput::new(
+                    crate::provider::ProviderInput::from_user_text("admitted user input"),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            )?;
+            let turn = TurnOwner {
+                session_id: "session",
+                exchange_id: &exchange.id,
+                turn_id: turn_id.as_str(),
+            };
+            if saw_native_start {
+                turn.observe_timing(
+                    &transaction,
+                    28,
+                    TurnTiming {
+                        native_started_at_ms: Some(24),
+                        observed_duration_ms: Some(4),
+                        access_label: None,
+                    },
+                )?;
+            }
+            transaction.commit()?;
 
-        store.interrupt_detached_execution("session")?;
-        store.interrupt_detached_execution("session")?;
-        let owner = exchange::ExchangeOwner {
-            session_id: "session",
-            exchange_id: "running",
-        };
-        assert_eq!(owner.state(store.connection())?, ExchangeState::Finalizing);
-        assert_eq!(
-            owner.finalization_cause(store.connection())?,
-            Some(InterruptionCause::OwnerLost)
-        );
-        let finish = super::super::lineage::turn_finish(store.connection(), turn.turn_id)?
-            .and_then(|finish| finish.details)
-            .context("missing recovered turn")?;
-        assert_eq!(finish.observed_duration_ms, Some(4));
-        let count: i64 = store.connection().query_row(
-            "SELECT count(*) FROM session_event WHERE exchange_id = 'running' AND kind = 'exchange_finalizing'",
-            [], |row| row.get(0),
-        )?;
-        assert_eq!(count, 1);
-        assert!(exchange::latest_local_close(store.connection(), "session")?.is_none());
+            store.interrupt_detached_execution("session")?;
+            store.interrupt_detached_execution("session")?;
+            let owner = exchange::ExchangeOwner {
+                session_id: "session",
+                exchange_id: &exchange.id,
+            };
+            assert_eq!(owner.state(store.connection())?, ExchangeState::Finalizing);
+            assert_eq!(
+                owner.finalization_cause(store.connection())?,
+                Some(InterruptionCause::OwnerLost)
+            );
+            let finish = super::super::lineage::turn_finish(store.connection(), turn.turn_id)?
+                .and_then(|finish| finish.details)
+                .context("missing recovered turn")?;
+            assert_eq!(finish.outcome, TurnOutcome::Interrupted);
+            assert_eq!(finish.observed_duration_ms, saw_native_start.then_some(4));
+            let (requests, finishes, finalizations): (i64, i64, i64) =
+                store.connection().query_row(
+                    "SELECT count(*) FILTER (WHERE kind = 'turn_requested'),
+                            count(*) FILTER (WHERE kind = 'turn_finished'),
+                            count(*) FILTER (WHERE kind = 'exchange_finalizing')
+                     FROM session_event WHERE exchange_id = ?1",
+                    [row_id(&exchange.id)?],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            assert_eq!((requests, finishes, finalizations), (1, 1, 1));
+            assert_eq!(
+                store
+                    .load_exchange(&exchange.id)?
+                    .context("opening lost on recovery")?
+                    .prompt,
+                exchange.prompt,
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn recovery_follows_local_carries_and_skips_inherited_work() -> Result<()> {
+        use super::super::tool::ToolOpening;
+        use forge_provider_api::{InspectableArguments, ItemId, ToolDescriptor};
+
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize(&mut connection, crate::storage::state::VERSION)?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{\"kind\":\"conversation\"}', 'codex', '{}', 0, 1, 1);
-             INSERT INTO exchange (id, session_id, state)
-             VALUES ('old', 'source', 'complete'), ('current', 'source', 'running');
-             INSERT INTO session_event (event_id, session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms)
-             VALUES (1, 'source', 'old', 'old-turn', 'settled-late', 'tool_opened', 1),
-                    (2, 'source', 'old', 'old-turn', 'still-carried', 'tool_opened', 2),
-                    (3, 'source', 'old', 'old-turn', 'not-carried', 'tool_opened', 3),
-                    (4, 'source', 'current', 'current-turn', NULL, 'turn_requested', 4),
-                    (5, 'source', 'current', 'current-turn', 'current-tool', 'tool_opened', 5);
-             INSERT INTO session_event (event_id, session_id, exchange_id, kind, occurred_at_ms, details)
-             VALUES (6, 'source', 'old', 'exchange_closed', 6,
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'source', 3, 1, 0), (2, 'source', 1, 4, 0);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+             VALUES (1, 1, 'codex', 2, 1, 3), (2, 2, 'codex', 0, 4, NULL);
+             INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
+             VALUES ('source', 1, 1, 'turn_requested', 1),
+                    ('source', 2, 2, 'turn_requested', 4);",
+        )?;
+        let tool = |item_id, turn_id| ToolOwner {
+            turn: TurnOwner {
+                session_id: "source",
+                exchange_id: turn_id,
+                turn_id,
+            },
+            item_id,
+        };
+        for (item_id, turn_id, at_ms) in [
+            ("settled-late", "1", 1),
+            ("still-carried", "1", 2),
+            ("not-carried", "1", 3),
+            ("current-tool", "2", 5),
+        ] {
+            tool(item_id, turn_id).open(
+                &transaction,
+                at_ms,
+                &ToolOpening {
+                    native_item_id: ItemId::new(item_id)?,
+                    kind: crate::turn::ToolKind::ToolCall,
+                    descriptor: ToolDescriptor {
+                        name: "read".into(),
+                        title: "Read".into(),
+                        semantics: Default::default(),
+                        arguments: InspectableArguments::new(serde_json::Value::Null),
+                    },
+                    runtime: None,
+                },
+            )?;
+        }
+        transaction.execute_batch(
+            "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms, details)
+             VALUES ('source', 1, 'exchange_closed', 6,
                  '{\"outcome\":\"complete\",\"cause\":null,\"pending_tool_ids\":[\"settled-late\",\"still-carried\"],\"pending_question_ids\":[],\"pending_deliveries\":[]}');
-             INSERT INTO session_event (event_id, session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms)
-             VALUES (7, 'source', 'old', 'old-turn', 'settled-late', 'tool_finished', 7);
-             INSERT INTO session (id, workspace_path, name, purpose, parent_id, fork_event_id, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('child', '/workspace', 'Child', '{\"kind\":\"conversation\"}', 'source', 6, 'codex', '{}', 0, 8, 8);",
+             INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('child', '/workspace', 'Child', 5, 'source', 'codex', '{}', 0, 8, 8);
+             INSERT INTO fork (session_id, state, source_turn_id) VALUES ('child', 0, 1);",
+        )?;
+        tool("settled-late", "1").finish(
+            &transaction,
+            7,
+            &ToolFinish {
+                outcome: ToolOutcome::Succeeded,
+                observed_duration_ms: None,
+                cause: None,
+            },
         )?;
         let check = check::CheckOwner {
             check_id: "check",
             exchange: exchange::ExchangeOwner {
                 session_id: "source",
-                exchange_id: "current",
+                exchange_id: "2",
             },
         };
         check.admit(&transaction, 8, "Unit tests")?;
@@ -475,8 +622,8 @@ mod tests {
         assert!(child.questions.is_empty());
         assert!(child.checks_by_exchange.is_empty());
         let source = outstanding(&transaction, "source")?;
-        assert_eq!(source.exchanges[0].exchange_id, "current");
-        assert_eq!(source.turns[0].owner().turn_id, "current-turn");
+        assert_eq!(source.exchanges[0].exchange_id, "2");
+        assert_eq!(source.turns[0].owner().turn_id, "2");
         let tools: Vec<&str> = source
             .tools
             .iter()
@@ -514,8 +661,8 @@ mod tests {
         assert_eq!(interrupted.tools.len(), 2);
         let recovered = interrupt_detached(&transaction, "source", 10)?;
         assert!(recovered.turns.is_empty() && recovered.tools.is_empty());
-        assert_eq!(recovered.checks_by_exchange["current"][0].id, "check");
-        let finish = super::super::lineage::turn_finish(&transaction, "current-turn")?
+        assert_eq!(recovered.checks_by_exchange["2"][0].id, "check");
+        let finish = super::super::lineage::turn_finish(&transaction, "2")?
             .and_then(|event| event.details)
             .context("missing recovery finish")?;
         assert_eq!(finish.observed_duration_ms, Some(3));
@@ -530,7 +677,7 @@ mod tests {
         assert_eq!(output.content, "checkpoint output");
         let closed_state = exchange::ExchangeOwner {
             session_id: "source",
-            exchange_id: "old",
+            exchange_id: "1",
         }
         .state(&transaction)?;
         assert_eq!(closed_state, crate::exchange::ExchangeState::Complete);

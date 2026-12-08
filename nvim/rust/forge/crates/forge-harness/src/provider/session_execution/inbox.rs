@@ -845,11 +845,13 @@ mod tests {
 
             let directory = Arc::new(tempfile::tempdir()?);
             let workspace = directory.path().to_string_lossy().into_owned();
-            {
+            let scope = {
                 let mut history = SqliteStore::open(directory.path())?;
                 history.save_session(&test::session("session", &workspace))?;
-                history.save_event_exchange_opening(&test::running_exchange("exchange"))?;
-            }
+                let mut exchange = test::running_exchange("exchange");
+                history.save_allocated_exchange_opening(&mut exchange, None, None)?;
+                test::allocate_fixture_turn(&history, &exchange, 1)?.scope
+            };
             let trace = Arc::new(crate::trace::TraceStore::open(directory.path())?);
             let store = crate::provider::submission::SubmissionStore::open(
                 directory.path(),
@@ -874,7 +876,7 @@ mod tests {
                                 break;
                             }
                             if cancelled.changed().await.is_err() {
-                                return Err(ProviderError::DeliveryUncertain);
+                                return Err(ProviderError::MutationUnconfirmed);
                             }
                         }
                         Ok(crate::provider::test_support::native_result(
@@ -890,10 +892,6 @@ mod tests {
             )?;
             let provider = session.provider_handle();
             let registry = super::super::SessionExecutionRegistry::new(provider.clone(), trace);
-            let scope = crate::provider::InvocationScope::new(
-                crate::provider::ThreadOwner::root("session"),
-                "exchange",
-            );
             let engine = registry.owner(scope.owner().clone()).await?;
             let input = crate::provider::ProviderRequest {
                 dispatch: forge_provider_api::submission::DispatchTracker::default(),
@@ -911,6 +909,7 @@ mod tests {
                 provider_session_id: None,
                 submission: None,
                 acknowledged_child_reports: Vec::new(),
+                child_report_delivery_ids: Vec::new(),
                 recovered_input: Default::default(),
                 control_context: None,
                 child_agent: None,

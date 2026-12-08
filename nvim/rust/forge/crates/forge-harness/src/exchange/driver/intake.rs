@@ -285,14 +285,7 @@ impl ExchangeDriver {
                     let Some(message) = direct.map(|message| *message).or_else(|| {
                         snapshot.messages.iter().find(|message| message.id == input.id.as_str() && message.revision == input.revision).cloned()
                     }) else { return Ok(false); };
-                    if !outbox_reply && snapshot.messages.iter().any(|pending| {
-                        pending.delivery() == crate::input::InputDelivery::Unknown
-                            && pending.steering_kind() == message.steering_kind()
-                    }) {
-                        return Ok(false);
-                    }
-                    if !steering_admission.admits(&message.purpose)
-                        || !steering_input_eligible(&message, services, outbox_reply)?
+                    if !steering_input_eligible(&message, services, outbox_reply, steering_admission)?
                         || snapshot.suspended && !matches!(message.purpose, crate::input::InputPurpose::Question { .. } | crate::input::InputPurpose::Clarification { .. })
                         || *services.cancellation.subscribe().borrow() {
                         return Ok(false);
@@ -361,12 +354,15 @@ impl ExchangeDriver {
                 }
                 if let Some(selected) = direct {
                     let result = async {
+                        let mut broker = broker.lock().await;
                         let view = broker
-                            .lock()
-                            .await
                             .owner_control_view()
                             .map_err(InputOfferError::Queue)?;
                         let open = view.selection.is_some();
+                        let child_results = matches!(
+                            selected.purpose,
+                            crate::input::InputPurpose::ChildResults { .. }
+                        );
                         publish_input_events(
                             view.events,
                             Some(&output),
@@ -376,18 +372,31 @@ impl ExchangeDriver {
                             &input,
                             step,
                         );
-                        if checks_pending
-                            || open
-                                && !matches!(
-                                    selected.purpose,
-                                    crate::input::InputPurpose::Question { .. }
-                                        | crate::input::InputPurpose::Clarification { .. }
-                                )
+                        if !child_results
+                            && (checks_pending
+                                || open
+                                    && !matches!(
+                                        selected.purpose,
+                                        crate::input::InputPurpose::Question { .. }
+                                            | crate::input::InputPurpose::Clarification { .. }
+                                    ))
                         {
                             return Ok(false);
                         }
                         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let current = match &selected.purpose {
+                            crate::input::InputPurpose::ChildResults { exchange_id } => {
+                                if !view
+                                    .selection
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.id().as_str() == exchange_id)
+                                {
+                                    return Ok(false);
+                                }
+                                broker
+                                    .pending_child_result_input(exchange_id)
+                                    .map_err(InputOfferError::Queue)?
+                            }
                             crate::input::InputPurpose::Question { .. } => {
                                 crate::exchange::question_input::pending_reply(
                                     services,

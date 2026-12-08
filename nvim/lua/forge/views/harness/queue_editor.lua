@@ -201,7 +201,7 @@ function M.move(state, draft, direction)
   if entry.local_only and entry.draft_state == "pending" then
     return nil, "This message is still being submitted. Wait for acknowledgement before editing."
   end
-  if entry.delivery == "delivering" or entry.delivery == "unknown" or entry.draft_state == "unknown" then
+  if entry.delivery == "delivering" or entry.draft_state == "unknown" then
     return nil, "Delivery has started. The original message cannot be edited."
   end
   if edit then
@@ -290,7 +290,10 @@ function M.finish(state, draft, unqueue)
   -- The host answers the commit later, and later still when it waits for a reservation, so each
   -- saved row shows its saved text from this frame instead of the host's old copy.
   for _, entry in ipairs(entries) do
-    if not entry.local_only and edit.drafts[entry] ~= "" then input_state.hold_saved_edit(state, entry.id, edit.drafts[entry]) end
+    local selected = edit.attachments[entry] or entry.attachments or {}
+    if not entry.local_only and (edit.drafts[entry] ~= "" or #selected > 0) then
+      input_state.hold_saved_edit(state, entry.id, edit.drafts[entry])
+    end
   end
   local function failed(failure)
     if not failure then return end
@@ -327,8 +330,9 @@ function M.finish(state, draft, unqueue)
       local updated = edit.drafts[entry]
       if entry.local_only then
         input_state.discard_rejected(state, entry.id)
-        if updated:find("%S") then
-          input_state.submit(state, updated, edit.attachments[entry] or entry.attachments or {}, "queue", entry.config)
+        local selected = edit.attachments[entry] or entry.attachments or {}
+        if updated:find("%S") or #selected > 0 then
+          input_state.submit(state, updated, selected, "queue", entry.config)
         end
       end
     end
@@ -355,8 +359,6 @@ function M.staging(state, draft, entries)
       if entries ~= state.pending_steer and not entry.settling and not entry.received then
         text = "[submitting] " .. text
       end
-    elseif entry.resend_of and entry.delivery == "queued" then
-      text = "[delivery unknown · queued for resend] " .. text
     elseif entry.error then
       local keys = require("forge.shared.keymaps").view_keys_for("harness", "retry_input")
       local retry = keys[1] and (" " .. keys[1] .. " retry") or ""

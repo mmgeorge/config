@@ -206,8 +206,8 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         let session = test::session("session", "D:/work");
         store.save_session(&session)?;
-        let mut exchange = test::running_exchange("active");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         let scope = address.scope.clone().into();
 
         {

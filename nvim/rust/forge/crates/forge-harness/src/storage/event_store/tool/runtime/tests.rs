@@ -5,9 +5,13 @@ use forge_provider_api::{
 };
 
 use crate::{
+    provider::ProviderInput,
     session::SessionStore,
-    storage::test::session as fixture_session,
-    turn::{TurnOutcome, test_support},
+    storage::{
+        event_store::{admission, admitted_input::AdmittedTurnInput},
+        test::session as fixture_session,
+    },
+    turn::{ToolState, TurnOutcome, test_support},
 };
 
 use super::*;
@@ -19,16 +23,30 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     store.save_session(&fixture_session("session", "/workspace"))?;
     store.lock_session("session", "owner")?;
     let mut exchange = crate::storage::test::running_exchange("exchange");
-    store.save_event_exchange_opening(&exchange)?;
-    let address = test_support::address(&exchange, "native-turn");
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    let mut address = test_support::address(&exchange, "native-turn");
+    let transaction = store.connection_mut().transaction()?;
+    let turn_id = admission::allocate_turn(
+        &transaction,
+        &exchange.session_id,
+        &exchange.id.as_str().into(),
+        "mock",
+        None,
+        9,
+        &AdmittedTurnInput::new(
+            ProviderInput::from_user_text(&exchange.prompt),
+            Vec::new(),
+            Vec::new(),
+        ),
+    )?;
+    transaction.commit()?;
+    address.scope.turn_id = turn_id.clone();
+    address.turn_id = turn_id;
     let call = ToolAddress {
         turn: address.clone(),
         item_id: ItemId::new("command")?,
     };
     let owner = turn_owner("session", &call)?;
-    let transaction = store.connection_mut().transaction()?;
-    owner.request(&transaction, 9)?;
-    transaction.commit()?;
     let scope = address.scope.clone().into();
     let start = exchange
         .observe_provider_evidence(
@@ -146,7 +164,7 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
     };
     let pending =
         super::super::super::recovery::outstanding(&transaction, "session")?.pending_work();
-    let close = exchange_owner.close(
+    exchange_owner.close(
         &transaction,
         17,
         crate::exchange::ExchangeOutcome::Complete,
@@ -154,16 +172,17 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         pending,
     )?;
     transaction.commit()?;
-    let saved_summary = |store: &SqliteStore| -> Result<(i64, String, i64)> {
+    let saved_summary = |store: &SqliteStore| -> Result<(i64, u64, u64)> {
         Ok(store.connection().query_row(
-            "SELECT closing_event_id, summary, json_extract(summary, '$.tool_counts.completed')
-             FROM exchange_summary WHERE exchange_id = ?1",
+            "SELECT exchange.closed_at_ms, exchange_summary.tool_count, exchange_summary.tool_success_count
+             FROM exchange_summary JOIN exchange ON exchange.id = exchange_summary.exchange_id
+             WHERE exchange_summary.exchange_id = ?1",
             [&exchange.id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?)
     };
     let first_summary = saved_summary(&store)?;
-    assert_eq!((first_summary.0, first_summary.2), (close, 0));
+    assert_eq!(first_summary, (17, 1, 0));
     let SettledToolAppend::Appended {
         exchange_id,
         output,
@@ -189,7 +208,7 @@ fn ordinary_tool_writes_keep_the_original_group_and_stream_after_turn_settlement
         SettledToolUpdate::Updated { .. }
     ));
     let refreshed = saved_summary(&store)?;
-    assert_eq!((refreshed.0, refreshed.2), (close, 1));
+    assert_eq!(refreshed, (17, 1, 1));
     assert!(matches!(
         store.update_settled_tool("session", call.clone(), &completion, 26)?,
         SettledToolUpdate::Ignored

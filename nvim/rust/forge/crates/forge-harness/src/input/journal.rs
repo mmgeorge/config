@@ -1,7 +1,6 @@
 use super::{InputSnapshot, InputState, InputUpdate, SteeringTransfer};
 use crate::storage::SqliteStore;
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
 
 /// Persist active input separately from immutable idempotency receipts.
 pub(super) struct InputJournal {
@@ -13,20 +12,6 @@ pub(super) struct InputJournal {
 }
 
 impl InputJournal {
-    /// Delete this owner's active queue and every idempotency record atomically.
-    pub(super) fn delete(&mut self) -> Result<()> {
-        let mut connection = self.writer.connection()?;
-        {
-            // The session deletion and retention writer owns the canonical rows.
-            return Ok(());
-        }
-    }
-
-    /// Open the queue journal using the same durable SQLite policy as provider submissions.
-    pub(super) fn open(root: &std::path::Path, session_id: &str) -> Result<Self> {
-        Self::open_channel(root, session_id, super::InputChannel::User)
-    }
-
     /// Select independent tables while reusing the delivery receipt contract.
     pub(super) fn open_channel(
         root: &std::path::Path,
@@ -40,43 +25,6 @@ impl InputJournal {
             root: root.to_owned(),
             session_id: session_id.into(),
         })
-    }
-
-    /// Commit the accepted steer to its original exchange before recovery drops the queue copy.
-    pub(super) fn restore_accepted_steering(
-        &self,
-        message: &super::InputMessage,
-        submission: &crate::provider::submission::Submission,
-        scope: &forge_provider_api::InvocationScope,
-        delivery: crate::provider::session_execution::AcceptedInputDelivery,
-    ) -> Result<()> {
-        let owner = crate::provider::ThreadOwner::root(&self.session_id);
-        anyhow::ensure!(
-            scope.thread_id == owner.into(),
-            "steering receipt belongs to another owner"
-        );
-        {
-            let mut connection = self.writer.connection()?;
-            {
-                let record = submission.record()?;
-                ensure!(
-                    record.steering_target() == Some((scope, delivery)),
-                    "steering receipt belongs to another invocation",
-                );
-                let input = crate::exchange::command::InputId::new(&message.id)?;
-                let transaction = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                SqliteStore::restore_event_prompt_acceptance(
-                    &transaction,
-                    &self.root,
-                    scope,
-                    &record,
-                    &input,
-                    crate::broker::Clock::now_ms(&crate::broker::SystemClock),
-                )?;
-                return Ok(transaction.commit()?);
-            }
-        }
     }
 
     /// Get a table belonging only to this channel; names never contain caller input.
@@ -102,30 +50,28 @@ impl InputJournal {
             let bytes = uuid::Uuid::new_v4();
             let owner_revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
             let checks = self.channel == super::InputChannel::CheckResults;
-            let mut snapshot = if checks {
-                InputSnapshot {
-                    revision: owner_revision,
-                    control_revision: owner_revision,
-                    ..Default::default()
-                }
-            } else {
-                SqliteStore::load_event_prompt_queue(
+            let mut snapshot = InputSnapshot {
+                revision: owner_revision,
+                control_revision: owner_revision,
+                ..Default::default()
+            };
+            let restored = if checks {
+                SqliteStore::restore_collected_check_queue(
                     &transaction,
                     &self.root,
                     &self.session_id,
                     owner_revision,
-                    &submissions,
                 )?
-            };
-            snapshot
-                .messages
-                .extend(SqliteStore::restore_event_generated_queue(
+            } else {
+                SqliteStore::restore_event_generated_queue(
                     &transaction,
                     &self.session_id,
                     checks,
                     owner_revision,
                     &submissions,
-                )?);
+                )?
+            };
+            snapshot.messages.extend(restored);
             let admissions =
                 SqliteStore::event_generated_admissions(&transaction, &self.session_id, checks)?;
             transaction.commit()?;
@@ -184,111 +130,32 @@ impl InputJournal {
     pub(super) fn load_transferred_steer(&self, id: &str) -> Result<super::InputMessage> {
         let connection = self.writer.connection()?;
         {
-            return SqliteStore::load_event_steer_draft(
-                &connection,
-                &self.root,
-                &self.session_id,
-                id,
-            );
+            return SqliteStore::load_event_steer_draft(&connection, &self.session_id, id);
         }
     }
 
-    /// Keep Stop recovery in original submission order across overlapping acknowledgments.
-    pub(super) fn submission_order(&self, ids: &[&str]) -> Result<Vec<i64>> {
-        let connection = self.writer.connection()?;
-        let query = { "SELECT recall_order FROM prompt WHERE session_id=?1 AND id=?2" };
-        let mut statement = connection.prepare_cached(query)?;
-        ids.iter()
-            .map(|id| {
-                Ok(statement
-                    .query_row(params![self.session_id, id], |row| row.get(0))
-                    .optional()?
-                    .unwrap_or(i64::MAX))
-            })
-            .collect()
-    }
-
-    /// Resolve retained attachments using the same store as the queue.
+    /// Resolve file selections against this queue's owning workspace.
     pub(super) fn resolve_attachments(
         &self,
         selections: Vec<crate::attachment::AttachmentSelection>,
     ) -> Result<Vec<crate::attachment::InputAttachment>> {
         self.writer
-            .exclusive(|store| store.resolve_steering_attachments(selections))?
+            .exclusive(|store| store.resolve_steering_attachments(&self.session_id, selections))?
     }
 
-    /// Acknowledge a committed prompt operation against the current queue.
-    ///
-    /// Match the admitted submission or the saved removal before validating live queue revisions.
-    pub(super) fn replay_prompt_action(
-        &self,
-        operation_id: &str,
-        action: &super::InputAction,
-        snapshot: &InputSnapshot,
-    ) -> Result<Option<InputUpdate>> {
-        if self.channel != super::InputChannel::User {
-            return Ok(None);
-        }
-        let connection = self.writer.connection()?;
-        let transaction = connection.unchecked_transaction()?;
-        let replay = match action {
-            super::InputAction::Submit { message }
-                if matches!(message.purpose, super::InputPurpose::User) =>
-            {
-                let pending = crate::exchange::journal::prompt_intake_is_pending(
-                    &self.root,
-                    &self.session_id,
-                    operation_id,
-                    &message.id,
-                )?;
-                let saved = SqliteStore::event_prompt_is_replay(
-                    &transaction,
-                    &self.root,
-                    &self.session_id,
-                    message,
-                )?;
-                saved && !pending
-            }
-            super::InputAction::Remove { id, .. } => {
-                SqliteStore::event_prompt_is_removed(&transaction, &self.session_id, id)?
-            }
-            _ => false,
-        };
-        if !replay {
-            return Ok(None);
-        }
-        let update = InputUpdate {
-            operation_id: Some(operation_id.to_owned()),
-            ..InputUpdate::default()
-        }
-        .replay(snapshot);
-        let command = crate::exchange::journal::commit_input_command(
-            &transaction,
-            &self.root,
-            &self.session_id,
-            operation_id,
-            &update,
-        )?;
-        transaction.commit()?;
-        if let Some(command) = command {
-            command.publish();
-        }
-        Ok(Some(update))
-    }
-
-    /// Commit only active state and newly admitted receipts, never rewrite historical receipts.
+    /// Save authored inputs while keeping the live queue on its session owner.
     pub(super) fn save<'input>(
         &mut self,
         snapshot: &InputSnapshot,
         receipt: Option<(&str, &str, &InputUpdate)>,
         submitted: impl IntoIterator<Item = &'input str>,
         removed: &std::collections::HashSet<&str>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, crate::storage::PromptId)>> {
         let mut connection = self.writer.connection()?;
 
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Stage queue and delivery changes together.
+        let mut prompts = Vec::new();
         {
             let action = match receipt {
                 Some((_, request, outcome)) if outcome.error.is_none() => {
@@ -298,27 +165,51 @@ impl InputJournal {
             };
             let checks = self.channel == super::InputChannel::CheckResults;
             if !checks {
-                let edited_ids = match &action {
-                    Some(super::InputAction::Commit { edits, .. }) => {
-                        edits.iter().map(|edit| edit.id.as_str()).collect()
+                use crate::{
+                    attachment::PromptDraft,
+                    storage::{RecallEligibility, authored_insert},
+                };
+                let session_id = crate::provider::SessionId::from(self.session_id.as_str());
+                for logical_id in submitted {
+                    let Some(message) = snapshot.messages.iter().find(|message| {
+                        message.id == logical_id
+                            && matches!(message.purpose, super::InputPurpose::User)
+                    }) else {
+                        continue;
+                    };
+                    if message.prompt_id().is_some() {
+                        continue;
                     }
-                    _ => Default::default(),
-                };
-                let authored = match &action {
-                    Some(super::InputAction::Submit { message }) => message
-                        .authored_draft()
-                        .map(|draft| (message.id.as_str(), draft)),
-                    _ => None,
-                };
-                SqliteStore::save_event_prompt_queue(
-                    &transaction,
-                    &self.root,
-                    &self.session_id,
-                    snapshot,
-                    &edited_ids,
-                    authored,
-                    removed,
-                )?;
+                    let authored = match &action {
+                        Some(super::InputAction::Submit { message }) => message.authored_draft(),
+                        _ => None,
+                    };
+                    let draft = match authored {
+                        Some(draft) => draft.clone(),
+                        None => PromptDraft {
+                            text: message.text.clone(),
+                            attachments: message
+                                .attachments
+                                .iter()
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .collect::<serde_json::Result<_>>()?,
+                        },
+                    };
+                    let workspace: String = transaction.query_row(
+                        "SELECT workspace_path FROM session WHERE id = ?1",
+                        [session_id.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    let id = authored_insert(
+                        &transaction,
+                        &session_id,
+                        std::path::Path::new(&workspace),
+                        &draft,
+                        RecallEligibility::Submitted,
+                    )?;
+                    prompts.push((logical_id.to_owned(), id));
+                }
             }
             let admission = match (receipt, &action) {
                 (Some((operation, _, _)), Some(super::InputAction::Submit { message })) => {
@@ -355,6 +246,6 @@ impl InputJournal {
         if let Some(state) = command_state {
             state.publish();
         }
-        Ok(())
+        Ok(prompts)
     }
 }

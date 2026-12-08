@@ -30,16 +30,10 @@ pub struct InputMessage {
     pub intent: InputIntent,
     /// Original composer content carried only until the owner admits the prompt.
     authored: Option<crate::attachment::PromptDraft>,
+    /// Immutable authored prompt allocated by the live queue owner.
+    prompt_id: Option<crate::storage::PromptId>,
     /// Original prompt retained by the canonical queue for a host-created copy.
     source_prompt: Option<String>,
-    resend_of: Option<SubmissionId>,
-    /// Whether the Stop that queued this resend copy still waits for its interrupt to settle.
-    ///
-    /// The Stop keeps the provider, which can acknowledge the stopped send until then, and an
-    /// acknowledged send withdraws its copy. The copy is queued and durable from the Stop on,
-    /// so a crash never loses the prompt, but whether it stays is undecided, and an editor
-    /// that drew it would show a `delivery unknown` row that vanishes a moment later.
-    resend_unsettled: bool,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
     /// its display text. A Status diff request retains its typed context here too.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
@@ -59,11 +53,6 @@ enum DeliveryState {
         route: InputRoute,
         submission: SubmissionId,
     },
-    Unknown {
-        route: InputRoute,
-        submission: SubmissionId,
-        error: String,
-    },
     Failed {
         route: Option<InputRoute>,
         submission: Option<SubmissionId>,
@@ -78,8 +67,6 @@ pub(super) struct DeliveryUndo {
     revision: u64,
     intent: InputIntent,
     source_prompt: Option<String>,
-    resend_of: Option<SubmissionId>,
-    resend_unsettled: bool,
     state: DeliveryState,
 }
 
@@ -109,10 +96,6 @@ struct InputRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authored: Option<crate::attachment::PromptDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    resend_of: Option<SubmissionId>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    resend_unsettled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
     #[serde(default)]
     delivery: InputDelivery,
@@ -129,7 +112,7 @@ pub enum InputMessageError {
     MissingRoute,
     #[error("input delivery requires its submission receipt")]
     MissingReceipt,
-    #[error("failed or uncertain input requires a reason")]
+    #[error("failed input requires a reason")]
     MissingReason,
     #[error("input submission identity is invalid")]
     InvalidReceipt,
@@ -178,9 +161,8 @@ impl InputMessage {
             config,
             intent,
             authored: None,
+            prompt_id: None,
             source_prompt: None,
-            resend_of: None,
-            resend_unsettled: false,
             turn: None,
             state: DeliveryState::Queued { reservation: None },
         }
@@ -209,6 +191,16 @@ impl InputMessage {
     pub(crate) fn with_turn(mut self, turn: forge_provider_api::forge::TurnInput) -> Self {
         self.turn = Some(Box::new(turn));
         self
+    }
+
+    /// Get the authored prompt identity assigned before dispatch.
+    pub(crate) fn prompt_id(&self) -> Option<crate::storage::PromptId> {
+        self.prompt_id
+    }
+
+    /// Bind the saved authored input to this live queue entry.
+    pub(crate) fn bind_prompt(&mut self, id: crate::storage::PromptId) {
+        self.prompt_id = Some(id);
     }
 
     /// Get the typed Harness input, when Harness produced this message.
@@ -261,8 +253,6 @@ impl InputMessage {
             revision: self.revision,
             intent: self.intent.clone(),
             source_prompt: self.source_prompt.clone(),
-            resend_of: self.resend_of.clone(),
-            resend_unsettled: self.resend_unsettled,
             state: self.state.clone(),
         }
     }
@@ -272,8 +262,6 @@ impl InputMessage {
         self.revision = prior.revision;
         self.intent = prior.intent;
         self.source_prompt = prior.source_prompt;
-        self.resend_of = prior.resend_of;
-        self.resend_unsettled = prior.resend_unsettled;
         self.state = prior.state;
     }
 
@@ -321,7 +309,7 @@ impl InputMessage {
             && match self.delivery() {
                 InputDelivery::Queued => self.reservation().is_none(),
                 InputDelivery::Delivering => self.route() == Some(InputRoute::Steering),
-                InputDelivery::Accepted | InputDelivery::Failed | InputDelivery::Unknown => false,
+                InputDelivery::Accepted | InputDelivery::Failed => false,
             }
     }
 
@@ -360,9 +348,8 @@ impl InputMessage {
             config,
             intent: _,
             authored: _,
+            prompt_id,
             source_prompt,
-            resend_of: _,
-            resend_unsettled: _,
             turn,
             state: _,
         } = self;
@@ -375,9 +362,8 @@ impl InputMessage {
             config: config.clone(),
             intent: InputIntent::Queue,
             authored: None,
+            prompt_id: *prompt_id,
             source_prompt: Some(source_prompt.clone().unwrap_or_else(|| self.id.clone())),
-            resend_of: None,
-            resend_unsettled: false,
             turn: turn.clone(),
             state: DeliveryState::Failed {
                 route: None,
@@ -386,21 +372,6 @@ impl InputMessage {
                 error: reason.into(),
             },
         }
-    }
-
-    /// Give an uncertain send a fresh identity while retaining its previous receipt.
-    ///
-    /// `unsettled` marks a copy whose Stop keeps the provider and still waits for its
-    /// interrupt, which decides whether the copy stays. See [`Self::resend_unsettled`].
-    pub(crate) fn queue_resend(&mut self, previous: SubmissionId, unsettled: bool) {
-        if self.source_prompt.is_none() {
-            self.source_prompt = Some(self.id.clone());
-        }
-        self.id = format!("resend:{}", previous.as_str());
-        self.intent = InputIntent::Queue;
-        self.resend_of = Some(previous);
-        self.queue();
-        self.resend_unsettled = unsettled;
     }
 
     /// Access canonical source attribution for a copy made during Stop.
@@ -414,43 +385,6 @@ impl InputMessage {
             && self.error() == Some(super::STOP_DRAFT_RESTORED)
     }
 
-    /// Keep Stop recovery available while later input is eligible for automatic delivery.
-    pub(crate) fn requires_explicit_stop_recovery(&self) -> bool {
-        self.is_stop_return()
-            || self.resend_receipt().is_some() && self.error() == Some(super::STOP_OPENING_UNKNOWN)
-    }
-
-    /// Get the former provider receipt while this entry represents an uncertain resend.
-    pub(crate) fn resend_receipt(&self) -> Option<&SubmissionId> {
-        self.resend_of.as_ref()
-    }
-
-    /// Restore committed copy attribution without reviving a previous owner's interrupt wait.
-    pub(crate) fn restore_copy_source(&mut self, prompt: String, receipt: Option<SubmissionId>) {
-        self.source_prompt = Some(prompt);
-        self.resend_of = receipt;
-    }
-
-    /// Get whether this entry is the unsent copy a Stop queued for a prompt of unknown delivery.
-    pub(crate) fn awaits_resend(&self) -> bool {
-        self.resend_of.is_some() && matches!(self.state, DeliveryState::Queued { .. })
-    }
-
-    /// Get whether the Stop that queued this resend copy has not settled its interrupt yet.
-    pub(crate) fn resend_unsettled(&self) -> bool {
-        self.resend_unsettled && self.awaits_resend()
-    }
-
-    /// Record that the Stop's interrupt settled without an acknowledgment of the stopped send.
-    pub(super) fn settle_resend(&mut self) {
-        self.resend_unsettled = false;
-    }
-
-    /// Get whether this entry is the unsent copy a Stop queued for the send `previous` names.
-    pub(super) fn awaits_resend_of(&self, previous: &SubmissionId) -> bool {
-        self.awaits_resend() && self.resend_of.as_ref() == Some(previous)
-    }
-
     /// Consume content independently of the queue's delivery authority.
     pub(crate) fn into_draft(self) -> InputDraft {
         let Self {
@@ -462,9 +396,8 @@ impl InputMessage {
             config,
             intent,
             authored: _,
+            prompt_id: _,
             source_prompt: _,
-            resend_of: _,
-            resend_unsettled: _,
             turn: _,
             state: _,
         } = self;
@@ -484,7 +417,6 @@ impl InputMessage {
             DeliveryState::Queued { .. } => InputDelivery::Queued,
             DeliveryState::Delivering { .. } => InputDelivery::Delivering,
             DeliveryState::Accepted { .. } => InputDelivery::Accepted,
-            DeliveryState::Unknown { .. } => InputDelivery::Unknown,
             DeliveryState::Failed { .. } => InputDelivery::Failed,
         }
     }
@@ -493,9 +425,9 @@ impl InputMessage {
     pub fn route(&self) -> Option<InputRoute> {
         match self.state {
             DeliveryState::Queued { .. } => None,
-            DeliveryState::Delivering { route, .. }
-            | DeliveryState::Accepted { route, .. }
-            | DeliveryState::Unknown { route, .. } => Some(route),
+            DeliveryState::Delivering { route, .. } | DeliveryState::Accepted { route, .. } => {
+                Some(route)
+            }
             DeliveryState::Failed { route, .. } => route,
         }
     }
@@ -506,9 +438,7 @@ impl InputMessage {
             DeliveryState::Queued { reservation } | DeliveryState::Failed { reservation, .. } => {
                 reservation.as_deref()
             }
-            DeliveryState::Delivering { .. }
-            | DeliveryState::Accepted { .. }
-            | DeliveryState::Unknown { .. } => None,
+            DeliveryState::Delivering { .. } | DeliveryState::Accepted { .. } => None,
         }
     }
 
@@ -522,17 +452,14 @@ impl InputMessage {
             DeliveryState::Queued { .. } => None,
             DeliveryState::Delivering { submission, .. }
             | DeliveryState::Failed { submission, .. } => submission.as_ref(),
-            DeliveryState::Accepted { submission, .. }
-            | DeliveryState::Unknown { submission, .. } => Some(submission),
+            DeliveryState::Accepted { submission, .. } => Some(submission),
         }
     }
 
     /// Get the normalized failure reason without manufacturing a failure for cancelled input.
     pub fn error(&self) -> Option<&str> {
         match &self.state {
-            DeliveryState::Unknown { error, .. } | DeliveryState::Failed { error, .. } => {
-                Some(error)
-            }
+            DeliveryState::Failed { error, .. } => Some(error),
             DeliveryState::Queued { .. }
             | DeliveryState::Delivering { .. }
             | DeliveryState::Accepted { .. } => None,
@@ -542,7 +469,6 @@ impl InputMessage {
     /// Reset edited or explicitly retried content to unsent state, retiring old receipt authority.
     pub(super) fn queue(&mut self) {
         self.state = DeliveryState::Queued { reservation: None };
-        self.resend_unsettled = false;
     }
 
     /// Claim unsent content for the route chosen by the exchange owner.
@@ -552,7 +478,6 @@ impl InputMessage {
             submission: None,
         };
         // A claimed copy is being sent, so no Stop decides its place in the queue any more.
-        self.resend_unsettled = false;
     }
 
     /// Reserve or release only content whose delivery has not begun.
@@ -571,9 +496,9 @@ impl InputMessage {
                 *current = reservation;
                 Ok(())
             }
-            DeliveryState::Delivering { .. }
-            | DeliveryState::Accepted { .. }
-            | DeliveryState::Unknown { .. } => Err(InputMessageError::InvalidPhase),
+            DeliveryState::Delivering { .. } | DeliveryState::Accepted { .. } => {
+                Err(InputMessageError::InvalidPhase)
+            }
         }
     }
 
@@ -628,8 +553,6 @@ impl TryFrom<InputRecord> for InputMessage {
             config,
             intent,
             authored,
-            resend_of,
-            resend_unsettled,
             turn,
             delivery,
             route,
@@ -659,9 +582,8 @@ impl TryFrom<InputRecord> for InputMessage {
             config,
             intent,
             authored,
+            prompt_id: None,
             source_prompt: None,
-            resend_of,
-            resend_unsettled,
             turn,
             state,
         })
@@ -701,16 +623,6 @@ impl DeliveryState {
                     submission: submission.ok_or(InputMessageError::MissingReceipt)?,
                 }
             }
-            InputDelivery::Unknown => {
-                if reservation.is_some() {
-                    return Err(InputMessageError::InvalidPhase);
-                }
-                DeliveryState::Unknown {
-                    route: route.ok_or(InputMessageError::MissingRoute)?,
-                    submission: submission.ok_or(InputMessageError::MissingReceipt)?,
-                    error: error.ok_or(InputMessageError::MissingReason)?,
-                }
-            }
             InputDelivery::Failed => DeliveryState::Failed {
                 route,
                 submission,
@@ -725,11 +637,8 @@ impl Serialize for InputMessage {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let field_count = 12
-            + usize::from(self.authored.is_some())
-            + usize::from(self.resend_of.is_some())
-            + usize::from(self.resend_unsettled)
-            + usize::from(self.turn.is_some());
+        let field_count =
+            12 + usize::from(self.authored.is_some()) + usize::from(self.turn.is_some());
         let mut record = serializer.serialize_struct("InputRecord", field_count)?;
         record.serialize_field("id", &self.id)?;
         record.serialize_field("revision", &self.revision)?;
@@ -740,12 +649,6 @@ impl Serialize for InputMessage {
         record.serialize_field("intent", &self.intent)?;
         if let Some(authored) = &self.authored {
             record.serialize_field("authored", authored)?;
-        }
-        if let Some(resend_of) = &self.resend_of {
-            record.serialize_field("resend_of", resend_of)?;
-        }
-        if self.resend_unsettled {
-            record.serialize_field("resend_unsettled", &self.resend_unsettled)?;
         }
         if let Some(turn) = &self.turn {
             record.serialize_field("turn", turn)?;

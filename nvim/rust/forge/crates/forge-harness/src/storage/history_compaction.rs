@@ -84,31 +84,29 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        let row: Option<(String, String)> = self.connection.query_row(
-            "WITH preferred(id) AS (
-                 SELECT work.id FROM exchange AS work JOIN session_event AS opened ON opened.exchange_id = work.id
-                 WHERE work.session_id = ?1 AND work.state IN ('running', 'finalizing')
-                   AND opened.kind = 'exchange_opened'
-                   AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                       WHERE retracted.exchange_id = work.id AND retracted.kind = 'exchange_retracted')
-                 ORDER BY (work.state = 'running') DESC, opened.event_id DESC LIMIT 1
-             )
-             SELECT id, state FROM exchange WHERE id = coalesce(
-                 (SELECT id FROM preferred),
-                 (SELECT exchange_id FROM session_event AS opened WHERE session_id = ?1 AND kind = 'exchange_opened'
-                  AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                      WHERE retracted.exchange_id = opened.exchange_id AND retracted.kind = 'exchange_retracted')
-                  ORDER BY event_id DESC LIMIT 1))",
-            [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        row.map(|(id, state)| {
-            Ok((
-                id,
-                serde_json::from_value(serde_json::Value::String(state))?,
-            ))
-        })
-        .transpose()
+        use super::event_store::{admission::read_id, state_code::StateCode};
+        use crate::exchange::ExchangeState;
+
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, state FROM exchange
+             WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
+             ORDER BY CASE state WHEN ?2 THEN 2 WHEN ?3 THEN 1 ELSE 0 END DESC,
+                      opening_source_event_id DESC LIMIT 1",
+                rusqlite::params![
+                    session_id,
+                    StateCode(ExchangeState::Running),
+                    StateCode(ExchangeState::Finalizing)
+                ],
+                |row| {
+                    Ok((
+                        read_id(row, 0)?,
+                        row.get::<_, StateCode<ExchangeState>>(1)?.0,
+                    ))
+                },
+            )
+            .optional()?)
     }
 
     /// Resolve the original compaction owner from the source-node index.
@@ -192,7 +190,7 @@ mod tests {
         ));
 
         let mut unknown = address.clone();
-        unknown.scope.turn_id = forge_provider_api::TurnId::new("unknown-invocation")?;
+        unknown.scope.turn_id = forge_provider_api::TurnId::new("99")?;
         unknown.turn_id.clone_from(&unknown.scope.turn_id);
         assert!(
             store
@@ -217,7 +215,7 @@ mod tests {
         );
         let owner: String = store.connection().query_row(
             "SELECT turn_id FROM session_event WHERE exchange_id = ?1 AND kind = 'compaction_started'",
-            [&original.id], |row| row.get(0),
+            [&original.id], |row| crate::storage::event_store::admission::read_id(row, 0),
         )?;
         assert_eq!(owner, address.scope.turn_id.as_str());
         Ok(())
@@ -318,7 +316,9 @@ mod tests {
                 "SELECT turn_id FROM session_event WHERE exchange_id = ?1
              AND kind IN ('compaction_started', 'compaction_updated') ORDER BY event_id",
             )?
-            .query_map([&original.id], |row| row.get(0))?
+            .query_map([&original.id], |row| {
+                crate::storage::event_store::admission::read_id(row, 0)
+            })?
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(
             revisions,
@@ -340,8 +340,8 @@ mod tests {
         exchange.session_id = session_id.into();
         exchange.agent_id = HarnessSession::primary_agent_id(session_id);
         exchange.ordinal = ordinal;
-        store.save_event_exchange_opening(&exchange)?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let address = crate::storage::test::next_indexed_turn_address(store, &exchange)?;
         super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
         let started = exchange
             .observe_provider_evidence(
@@ -400,7 +400,7 @@ mod tests {
             &exchange.session_id,
             "D:/work",
         ))?;
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         let start = |store: &mut SqliteStore,
                      exchange: &mut Exchange,
                      address: &TurnAddress,
@@ -423,7 +423,7 @@ mod tests {
             assert!(store.save_native_turn_start(exchange, &started)?);
             Ok(())
         };
-        let older = crate::turn::test_support::address(&exchange, "older");
+        let older = crate::storage::test::indexed_turn_address(&exchange, "1");
         start(&mut store, &mut exchange, &older, 35)?;
         let older_result = forge_provider_api::TurnResult::new(
             crate::turn::TurnOutcome::Completed {
@@ -443,7 +443,7 @@ mod tests {
         store.save_terminal_turn(&exchange, &terminal)?;
         exchange.apply_terminal_turn(&terminal);
 
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "2");
         start(&mut store, &mut exchange, &address, 40)?;
         let scope = address.scope.clone().into();
         let commentary = exchange
@@ -554,7 +554,7 @@ mod tests {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    crate::storage::event_store::admission::read_id(row, 2)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1086,7 +1086,10 @@ mod tests {
         )?;
         let revisions = revisions
             .query_map([&exchange.id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    crate::storage::event_store::admission::read_id(row, 0)?,
+                    row.get::<_, i64>(1)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(

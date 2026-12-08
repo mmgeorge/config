@@ -163,12 +163,12 @@ pub enum SessionUpdate {
 pub struct SubmissionUpdate {
     pub document: Option<String>,
     pub token: u64,
-    pub state: SubmissionState,
+    pub state: SendAttemptState,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SubmissionState {
+pub enum SendAttemptState {
     Accepted,
     Rejected,
     Retracted,

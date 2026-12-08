@@ -249,7 +249,7 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "workspace"))?;
 
-        let mut exchange = super::super::test::running_exchange("exchange");
+        let mut exchange = super::super::test::running_exchange("1");
         {
             store.save_event_exchange_opening(&exchange)?;
         }
@@ -266,7 +266,7 @@ mod tests {
         {
             store.save_event_exchange_close(&exchange)?;
         }
-        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"exchange",
+        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"1",
             "set_id":"set","revision":1},"question_id":"question","response":{"kind":"selected","option":"First"}});
         store.connection.execute_batch({
             "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON session_event
@@ -281,7 +281,7 @@ mod tests {
         );
         assert!(
             store
-                .load_exchange("exchange")?
+                .load_exchange("1")?
                 .unwrap()
                 .elicitation()
                 .unwrap()
@@ -310,7 +310,7 @@ mod tests {
             assert!(format!("{failure:#}").contains("interaction question revision changed"));
         }
         let retained = store
-            .load_exchange("exchange")?
+            .load_exchange("1")?
             .context("answer lost its original owner")?;
         let answers = &retained
             .elicitation()
@@ -350,7 +350,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "workspace"))?;
-        let mut exchange = super::super::test::running_exchange("exchange");
+        let mut exchange = super::super::test::running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
         exchange.set_awaiting_input(true);
         exchange.set_elicitation(Some(PlanElicitation::new(serde_json::from_value(json!({
@@ -369,9 +369,9 @@ mod tests {
             .context("the closed exchange lost its decision set")?;
         assert!(pending.awaiting_input());
         assert_eq!(pending.state(), crate::exchange::ExchangeState::Complete);
-        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"exchange",
+        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"1",
             "set_id":"set","revision":1},"question_id":"question","response":{"kind":"selected","option":"First"}});
-        let stale = json!({"operation_id":"stale","target":{"owner":"interaction","id":"exchange",
+        let stale = json!({"operation_id":"stale","target":{"owner":"interaction","id":"1",
             "set_id":"set","revision":2},"question_id":"question","response":{"kind":"selected","option":"First"}});
         assert!(reopened.answer_question_command("session", &stale).is_err());
         let answered = reopened.answer_question_command("session", &request)?;

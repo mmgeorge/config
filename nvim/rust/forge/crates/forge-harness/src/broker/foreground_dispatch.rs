@@ -137,9 +137,6 @@ impl TurnTransaction {
                 let staged = admission.staged_interaction.as_ref();
                 TurnWaitDetails {
                     exchange_id: staged.map(|staged| staged.exchange.id.clone()),
-                    turn_id: staged
-                        .and_then(|staged| staged.reservation.as_ref())
-                        .map(|reservation| reservation.scope.turn_id.clone()),
                     admission_phase: Some(admission.phase),
                     collection_requested: admission.collection.is_some(),
                     ..TurnWaitDetails::default()
@@ -187,13 +184,7 @@ impl TurnTransaction {
     ) -> Result<Option<crate::provider::InvocationScope>, ProviderError> {
         let transaction = match self {
             Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction,
-            Self::Admitting(admission) => {
-                return Ok(admission
-                    .staged_interaction
-                    .as_ref()
-                    .and_then(|staged| staged.reservation.as_ref())
-                    .map(|reservation| reservation.scope.clone()));
-            }
+            Self::Admitting(_) => return Ok(None),
             Self::Done(_) | Self::Transitioning => return Ok(None),
         };
         let scope = transaction
@@ -321,49 +312,6 @@ impl TurnTransaction {
             .map(|submission| submission.receipt_id().clone())
     }
 
-    /// Name this turn's send once the provider acknowledged it.
-    ///
-    /// A Stop that met the send in flight queued a copy for resend. The owner reads this after
-    /// the Stop's interrupt settled, and withdraws that copy when the provider took the prompt.
-    pub(crate) fn acknowledged_send(&self) -> Result<Option<forge_provider_api::SubmissionId>> {
-        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
-        else {
-            return Ok(None);
-        };
-        let Some(submission) = transaction.request.submission.as_ref() else {
-            return Ok(None);
-        };
-        Ok(matches!(
-            submission.record()?.delivery,
-            crate::provider::submission::SubmissionState::Accepted { .. }
-        )
-        .then(|| submission.receipt_id().clone()))
-    }
-
-    /// Identify an opening draft whose exact send still lacks a provider acknowledgment.
-    pub(crate) fn unconfirmed_opening_send(
-        &self,
-    ) -> Result<Option<forge_provider_api::SubmissionId>> {
-        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
-        else {
-            return Ok(None);
-        };
-        let Some(submission) = &transaction.request.submission else {
-            return Ok(None);
-        };
-        let Some(opening) = &transaction.state.interaction.input_message_id else {
-            return Ok(None);
-        };
-        let record = submission.record()?;
-        Ok((record.is_user_input()
-            && record.input_message_id.as_ref() == Some(opening)
-            && !matches!(
-                record.delivery,
-                crate::provider::submission::SubmissionState::Accepted { .. }
-            ))
-        .then(|| submission.receipt_id().clone()))
-    }
-
     /// Name the opening user input whose acceptance a terminating Stop cannot rely on.
     ///
     /// An adapter confirms an input when it hands it to the provider, which can be a moment
@@ -406,7 +354,7 @@ impl TurnTransaction {
                         Some(Ok(record))
                             if matches!(
                                 record.delivery,
-                                crate::provider::submission::SubmissionState::Prepared
+                                crate::provider::submission::SendAttemptState::Prepared
                             ) =>
                         {
                             DispatchStage::Unsent
@@ -619,7 +567,8 @@ pub(crate) struct StagedInteraction {
     pub(crate) input: ProviderInput,
     pub(crate) submission: Arc<crate::provider::submission::Submission>,
     pub(super) resumed_user_steer: bool,
-    pub(super) reservation: Option<ForegroundReservation>,
+    pub(super) prepared_execution:
+        Option<Arc<crate::provider::session_execution::SessionExecution>>,
     task_configuration: Option<TaskInvocationConfiguration>,
     pub(crate) events: Vec<SessionEvent>,
     pub(crate) effects: Vec<AppliedProviderEvent>,
@@ -645,12 +594,6 @@ impl TaskInvocationConfiguration {
             request.service_tier = selected.service_tier;
         }
     }
-}
-
-/// Retain owner-issued cancellation authority before any native execution future is polled.
-pub(super) struct ForegroundReservation {
-    pub(super) scope: crate::provider::InvocationScope,
-    pub(super) engine: Arc<crate::provider::session_execution::SessionExecution>,
 }
 
 impl ForegroundAdmission {
@@ -928,12 +871,7 @@ impl HarnessBroker {
                         .execution_registry()
                         .existing_owner(&owner)?
                         .context("selected continuation has no retained execution owner")?;
-                    let scope = crate::provider::InvocationScope::new(
-                        owner,
-                        interaction.exchange.id.clone(),
-                    );
-                    engine.reserve_invocation(scope.clone(), interaction.submission.clone())?;
-                    interaction.reservation = Some(ForegroundReservation { scope, engine });
+                    interaction.prepared_execution = Some(engine);
                     admission.staged_interaction = Some(*interaction);
                     admission.clarification = clarification;
                     admission.planning = planning;
@@ -1052,25 +990,6 @@ impl HarnessBroker {
         self.stage_foreground_with_decision(text, mode, admission, input, selected, None)
     }
 
-    /// Stage the exact exchange continued by a retained answer or review decision.
-    pub(super) fn stage_terminal_foreground_interaction(
-        &mut self,
-        text: &str,
-        mode: PromptMode,
-        exchange_id: &crate::provider::ExchangeId,
-        input: ProviderInput,
-        decision: crate::storage::TerminalExchangeDecision<'_>,
-    ) -> Result<StagedInteraction> {
-        self.stage_foreground_with_decision(
-            text,
-            mode,
-            None,
-            input,
-            Some(exchange_id),
-            Some(decision),
-        )
-    }
-
     fn stage_foreground_with_decision(
         &mut self,
         text: &str,
@@ -1078,7 +997,7 @@ impl HarnessBroker {
         admission: Option<&ExchangeAdmission>,
         input: ProviderInput,
         selected: Option<&crate::provider::ExchangeId>,
-        decision: Option<crate::storage::TerminalExchangeDecision<'_>>,
+        answer: Option<&crate::question::QuestionRecord>,
     ) -> Result<StagedInteraction> {
         let submission = match self.input_submission.take() {
             Some(submission) => submission,
@@ -1111,7 +1030,7 @@ impl HarnessBroker {
             selected,
             &input,
             &submission,
-            decision,
+            answer,
         )?;
         Ok(StagedInteraction {
             exchange,
@@ -1120,7 +1039,7 @@ impl HarnessBroker {
             input,
             submission,
             resumed_user_steer: false,
-            reservation: None,
+            prepared_execution: None,
             task_configuration: None,
             events,
             effects,
@@ -1782,16 +1701,16 @@ impl HarnessBroker {
             } => ProviderInput::question_replies(reply, additional_replies),
             _ => ProviderInput::from_user_text(text.clone()),
         };
-        // The explicit recorded answer authorizes continuation. Preserve the previous
-        // close and bind the authorization to this exact prepared input.
+        // Bind the authorization to the exact prepared answer under the open exchange.
         let staged = {
             let selected = crate::provider::ExchangeId::from(exchange.id);
-            self.stage_terminal_foreground_interaction(
+            self.stage_foreground_with_decision(
                 &text,
                 mode,
-                &selected,
+                None,
                 input,
-                crate::storage::TerminalExchangeDecision::RequiredAnswer(question),
+                Some(&selected),
+                Some(question),
             )
         }?;
         Ok(Some(staged))
@@ -1828,12 +1747,14 @@ impl HarnessBroker {
                 )
             })
             .cloned();
-        if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose {
+        if let crate::input::InputPurpose::CheckResult { exchange_id, .. }
+        | crate::input::InputPurpose::ChildResults { exchange_id } = &admission.purpose
+        {
             let target = crate::provider::ExchangeId::from(exchange_id.clone());
             let turn = admission
                 .turn
                 .clone()
-                .context("check completion lost its typed result")?;
+                .context("result continuation lost its typed input")?;
             let mode = self.task_prompt_mode()?;
             if let Some(task) = self.task_controller.current()? {
                 admission.planning = self.planning_context(&task, mode)?;
@@ -2815,7 +2736,7 @@ mod tests {
             InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
             InputRoute,
         };
-        use crate::provider::submission::{SubmissionOrigin, SubmissionState};
+        use crate::provider::submission::{SendAttemptState, SubmissionOrigin};
 
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
@@ -2905,14 +2826,15 @@ mod tests {
         };
         assert_eq!(count("exchange_opened")?, 1);
         assert_eq!(count("turn_requested")?, 0);
-        assert_eq!(submission.record()?.delivery, SubmissionState::Prepared);
-        let linked_receipt: String = connection.query_row(
-            "SELECT json_extract(submission, '$.delivery.receipt') FROM prompt
-             WHERE session_id = ?1 AND id = ?2 AND exchange_id = ?3",
+        assert_eq!(submission.record()?.delivery, SendAttemptState::Prepared);
+        let authored_text: Vec<u8> = connection.query_row(
+            "SELECT bytes FROM exchange JOIN prompt ON prompt.id = exchange.opening_prompt_id
+             JOIN content_chunk ON stream_id = 'prompt:' || prompt.id
+             WHERE exchange.session_id = ?1 AND exchange.opening_input_id = ?2 AND exchange.id = ?3",
             (&session, input.as_str(), &exchange),
             |row| row.get(0),
         )?;
-        assert_eq!(linked_receipt, submission.id());
+        assert_eq!(authored_text, text.as_bytes());
         drop(dispatch);
         drop(queue);
         drop(broker);
@@ -2938,7 +2860,7 @@ mod tests {
             "the interrupted opening reentered the queue: {:?}",
             queue.messages
         );
-        assert_eq!(submission.record()?.delivery, SubmissionState::Cancelled);
+        assert_eq!(submission.record()?.delivery, SendAttemptState::Prepared);
         Ok(())
     }
 
@@ -2954,16 +2876,17 @@ mod tests {
         broker.checkpoint = None;
         let mut original =
             super::super::test::completed_interaction("original", &broker.session.id, Vec::new());
-        let address = crate::turn::test_support::address(&original, "check-requesting-turn");
+        original.phase = crate::exchange::ExchangePhase::Running;
+        original.resume(10)?;
+        broker
+            .store
+            .save_allocated_exchange_opening(&mut original, None, None)?;
+        let address = crate::storage::test::allocate_fixture_turn(&broker.store, &original, 20)?;
         let receipt = crate::codec::to_vec(&json!({
             "scope":address.scope, "call_id":"call", "request":crate::checks::RunRequest::default(),
             "run_id":"run", "state":"admitted"
         }))?;
         {
-            original.phase = crate::exchange::ExchangePhase::Running;
-            original.resume(10)?;
-            broker.store.save_event_exchange_opening(&original)?;
-            crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, 20)?;
             let started = ProviderEvent::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
@@ -3069,7 +2992,9 @@ mod tests {
         {
             original.phase = crate::exchange::ExchangePhase::Running;
             original.pause(1);
-            broker.store.save_event_exchange_opening(&original)?;
+            broker
+                .store
+                .save_allocated_exchange_opening(&mut original, None, None)?;
         }
         let turn = forge_provider_api::forge::TurnInput::new(
             forge_provider_api::forge::TurnKind::CheckResult {

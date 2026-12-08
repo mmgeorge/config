@@ -70,12 +70,17 @@ impl SqliteStore {
         verify_tail(&transaction, owner, predecessor)
             .context("accepted task start has a stale source boundary")?;
         wait::release_accepted_input_wait(&transaction, exchange, event.created_at_ms)?;
-        transaction.execute(
+        let event_id = transaction.query_row(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING event_id",
             params![owner.session_id, owner.exchange_id, scope.turn_id.as_str(), event.id,
                 kind, event.created_at_ms, crate::codec::to_string(event)?],
+            |row| row.get(0),
         )?;
+        if !review_only {
+            let turn_id = super::super::admission::row_id(scope.turn_id.as_str())?;
+            super::super::notice::record_task(&transaction, event_id, Some(turn_id), event)?;
+        }
         transaction.commit()?;
         Ok(true)
     }
@@ -90,7 +95,7 @@ fn replay(
 ) -> Result<bool> {
     let previous: Option<(String, String, String, String)> = connection
         .query_row(
-            "SELECT exchange_id, turn_id, kind, details FROM session_event
+            "SELECT CAST(exchange_id AS TEXT), CAST(turn_id AS TEXT), kind, details FROM session_event
          WHERE session_id = ?1 AND item_id = ?2
            AND (kind = 'task_start_accepted' OR (kind = 'task_timeline' AND turn_id IS NOT NULL))",
             params![owner.session_id, event.id],

@@ -336,7 +336,10 @@ impl SqliteStore {
 
         // Commit the observation and its measured interval together.
         let now_ms = crate::provider::retry::now_ms();
-        append(&transaction, owner, item, now_ms, &change)?;
+        let event_id = append(&transaction, owner, item, now_ms, &change)?;
+        if let WaitChange::ApprovalEnded { event } = &change {
+            retain_approval_timeout(&transaction, exchange, event, event_id, now_ms)?;
+        }
         Self::write_event_exchange_clock(&transaction, exchange, now_ms)?;
         transaction.commit()?;
         Ok(())
@@ -396,11 +399,76 @@ fn append(
     item: &str,
     now_ms: i64,
     change: &WaitChange,
-) -> Result<()> {
-    connection.execute(
+) -> Result<i64> {
+    Ok(connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
-         VALUES (?1, ?2, ?3, 'exchange_wait_changed', ?4, ?5)",
+         VALUES (?1, ?2, ?3, 'exchange_wait_changed', ?4, ?5) RETURNING event_id",
         params![owner.session_id, owner.exchange_id, item, now_ms, crate::codec::to_string(change)?],
+        |row| row.get(0),
+    )?)
+}
+
+fn retain_approval_timeout(
+    connection: &Connection,
+    exchange: &Exchange,
+    event: &PermissionApprovalEvent,
+    event_id: i64,
+    occurred_at_ms: i64,
+) -> Result<()> {
+    use super::super::{activity, admission::row_id, content, notice};
+    use crate::{buffer::tool_outcome, exchange::ThoughtCall, provider::PermissionDecision};
+
+    let PermissionApprovalEvent::Resolved(resolution) = event else {
+        return Ok(());
+    };
+    if !resolution
+        .targets
+        .iter()
+        .any(|target| matches!(target.decision, PermissionDecision::TimedOut))
+    {
+        return Ok(());
+    }
+    let Some((turn, tool)) = exchange.tools().find(|(turn, tool)| {
+        tool_outcome::matches_item(
+            event,
+            &turn.provider().thread_id,
+            turn.provider().turn_id.as_str(),
+            &tool.id,
+        )
+    }) else {
+        return Ok(());
+    };
+    let turn_id = turn.provider().scope.turn_id.as_str();
+    let Some(saved) = activity::tool(connection, row_id(turn_id)?, &tool.id)? else {
+        return Ok(());
+    };
+    let detail = tool_outcome::approval_timeout_body(
+        exchange,
+        &ThoughtCall {
+            id: &tool.id,
+            turn,
+            tool,
+        },
+    )?;
+    let stream_id = format!("approval-timeout:{event_id}");
+    content::append(connection, &stream_id, 0, &detail)?;
+    notice::insert(
+        connection,
+        notice::NoticeWrite {
+            owner: notice::NoticeOwner::invocation(&exchange.session_id, &exchange.id, turn_id)?,
+            position: notice::NoticePosition {
+                source_event_id: saved.position.introduction_id(),
+                relative: notice::RelativePosition::AtAnchor,
+                introduction_event_id: event_id,
+            },
+            display_at_ms: occurred_at_ms,
+            heading: tool_outcome::APPROVAL_TIMEOUT_HEADING,
+            body: Some(&notice::NoticeBody {
+                stream_id,
+                end_byte: u64::try_from(detail.len())?,
+            }),
+            kind: notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout),
+        },
     )?;
     Ok(())
 }
@@ -548,7 +616,7 @@ mod tests {
         let mut store = crate::storage::test::event_history(directory.path())?;
         store.save_session(&crate::storage::test::session("session", "."))?;
         let mut exchange = crate::storage::test::running_exchange("waits");
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
 
         exchange.commit_agent_wait(true, 35, |staged, previous| {
             store.save_agent_wait(staged, previous)
@@ -602,7 +670,7 @@ mod tests {
         let mut store = crate::storage::test::event_history(directory.path())?;
         store.save_session(&crate::storage::test::session("session", "."))?;
         let mut exchange = crate::storage::test::running_exchange("restart-waits");
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         exchange.commit_agent_wait(true, 35, |staged, previous| {
             store.save_agent_wait(staged, previous)
         })?;

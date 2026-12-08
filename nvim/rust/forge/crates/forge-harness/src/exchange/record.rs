@@ -3,6 +3,7 @@ use super::*;
 use crate::agent::Delegation;
 use crate::plan::PlanElicitation;
 use crate::provider::ScopeOwner;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 struct TurnSettlement {
@@ -17,6 +18,157 @@ struct ExchangeSettlementUndo {
     waiting: bool,
     retry: Option<crate::provider::retry::ProviderRetry>,
     activity: super::metrics::ActivityBeforeSettlement,
+}
+
+enum ExchangeFinishUndo {
+    AlreadyFinished(Option<crate::provider::retry::ProviderRetry>),
+    Staged(Box<StagedExchangeFinish>),
+}
+
+struct StagedExchangeFinish {
+    previous: ExchangeSettlementUndo,
+    entry: super::content::MessageEntrySettlement,
+    turns: Vec<TurnSettlement>,
+    tools: super::content::ToolSettlement,
+    collection: Option<ExchangeCollection>,
+    input: Vec<(SourcePosition, InputConsumption)>,
+}
+
+/// Own an admitted exchange while its display and workflow facts can still change.
+pub(crate) struct ActiveExchange {
+    record: Option<Exchange>,
+}
+
+/// Own the exchange facts staged for the closing transaction.
+pub(crate) struct CompletedExchange {
+    record: Exchange,
+}
+
+/// Carry the active state back to its owner when a closing transaction fails.
+pub(crate) struct ExchangeCompletionFailure {
+    pub(crate) active: ActiveExchange,
+    pub(crate) error: anyhow::Error,
+}
+
+impl ActiveExchange {
+    /// Take ownership of the exchange at its closing boundary.
+    pub(crate) fn new(record: Exchange) -> Self {
+        Self {
+            record: Some(record),
+        }
+    }
+
+    /// Move the exchange into the synchronous closing transaction.
+    pub(crate) fn take(&mut self) -> Self {
+        Self::new(self.record.take().expect("owned foreground exchange"))
+    }
+
+    /// Recover the mutable record for a retry.
+    pub(crate) fn into_record(self) -> Exchange {
+        self.record.expect("owned foreground exchange")
+    }
+
+    /// Move the staged record through the writer and restore it if the writer fails.
+    pub(crate) fn commit_finish(
+        mut self,
+        outcome: ExchangeOutcome,
+        now_ms: i64,
+        commit: impl FnOnce(&CompletedExchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<()>,
+    ) -> Result<CompletedExchange, ExchangeCompletionFailure> {
+        let undo = match self.stage_finish(outcome, now_ms) {
+            Ok(undo) => undo,
+            Err(error) => {
+                return Err(ExchangeCompletionFailure {
+                    active: self,
+                    error,
+                });
+            }
+        };
+        let mut completed = CompletedExchange {
+            record: self.into_record(),
+        };
+        let receipt = undo.receipt(&completed.record);
+        if let Err(error) = commit(&completed, receipt) {
+            undo.restore(&mut completed.record);
+            return Err(ExchangeCompletionFailure {
+                active: Self::new(completed.record),
+                error,
+            });
+        }
+        Ok(completed)
+    }
+}
+
+impl std::ops::Deref for ActiveExchange {
+    type Target = Exchange;
+
+    fn deref(&self) -> &Self::Target {
+        self.record.as_ref().expect("owned foreground exchange")
+    }
+}
+
+impl std::ops::DerefMut for ActiveExchange {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.record.as_mut().expect("owned foreground exchange")
+    }
+}
+
+impl CompletedExchange {
+    /// Borrow the final facts for history admission and rendering.
+    pub(crate) fn record(&self) -> &Exchange {
+        &self.record
+    }
+
+    /// Move the committed record into presentation ownership.
+    pub(crate) fn into_record(self) -> Exchange {
+        self.record
+    }
+}
+
+impl ExchangeFinishUndo {
+    fn receipt<'a>(&'a self, exchange: &'a Exchange) -> Option<CheckpointSettlement<'a>> {
+        let Self::Staged(undo) = self else {
+            return None;
+        };
+        if !undo.turns.is_empty()
+            || !undo.tools.is_empty()
+            || !matches!(
+                undo.previous.phase,
+                super::ExchangePhase::Running | super::ExchangePhase::Finalizing(_)
+            )
+        {
+            return None;
+        }
+        exchange.checkpoint_settlement(&undo.previous, undo.collection, &undo.input)
+    }
+
+    fn restore(self, exchange: &mut Exchange) {
+        let undo = match self {
+            Self::AlreadyFinished(retry) => {
+                exchange.provider_retry = retry;
+                return;
+            }
+            Self::Staged(undo) => undo,
+        };
+        exchange.collection = undo.collection;
+        exchange.restore_exchange_settlement(undo.previous);
+        for (index, consumption) in undo.input {
+            let ExchangeNode::ExchangeInput { prompt } = &mut exchange.node_list[index.handle]
+            else {
+                unreachable!("settlement retained the input's position");
+            };
+            prompt.consumption = consumption;
+            exchange.content_index.awaiting_input.insert(index);
+        }
+        exchange.restore_tool_settlement(undo.tools);
+        for turn in undo.turns.into_iter().rev() {
+            exchange.turn[turn.index].restore_finish(turn.previous);
+            for id in turn.streaming {
+                exchange.refresh_message_entry(turn.index, &id);
+            }
+        }
+        exchange.restore_message_entry_settlement(undo.entry);
+    }
 }
 
 /// Carry the addressed wait and terminal-receipt predecessor across an approval commit.
@@ -122,8 +274,6 @@ enum InputAppend {
     QuestionFeedback,
     /// The provider acknowledged receipt under this invocation.
     Acknowledged(forge_provider_api::InvocationScope),
-    /// The receipt survived its invocation and no further consumption evidence can arrive.
-    RecoveredSteering(forge_provider_api::InvocationScope),
     /// The provider accepted the input as the prompt of this invocation.
     Dispatched(forge_provider_api::InvocationScope),
     /// The provider accepted the fallback prompt before the owner wrote its history row.
@@ -201,12 +351,11 @@ pub(crate) struct InputSourceGap<'exchange> {
     pub(crate) next: Option<&'exchange str>,
 }
 
-/// The native source link and follow-up marker that an accepted input takes over.
+/// The native source link that an accepted input takes over.
 #[derive(Clone, Copy)]
 pub(crate) struct InputSourceAnchor<'exchange> {
     pub(crate) node: &'exchange ExchangeNode,
     pub(crate) adjacent: InputSourceGap<'exchange>,
-    pub(crate) follow_up_at_ms: Option<i64>,
 }
 
 /// Exact source edit for one acknowledgement of a journaled input.
@@ -225,7 +374,6 @@ pub(crate) enum CommittedInputPlacement {
     Replace {
         anchor: String,
         adjacent: CommittedInputGap,
-        follow_up_at_ms: Option<i64>,
         destination: Option<CommittedInputGap>,
     },
 }
@@ -245,7 +393,6 @@ impl AcceptedInputSourceEdit<'_> {
             } => CommittedInputPlacement::Replace {
                 anchor: anchor.node.id().to_owned(),
                 adjacent: anchor.adjacent.into(),
-                follow_up_at_ms: anchor.follow_up_at_ms,
                 destination: destination.map(CommittedInputGap::from),
             },
         }
@@ -275,7 +422,6 @@ impl CommittedInputPlacement {
                 Self::Replace {
                     anchor,
                     adjacent,
-                    follow_up_at_ms,
                     destination,
                 },
                 AcceptedInputSourceEdit::Replace {
@@ -285,7 +431,6 @@ impl CommittedInputPlacement {
             ) => {
                 anchor == retained.node.id()
                     && adjacent.matches(retained.adjacent)
-                    && *follow_up_at_ms == retained.follow_up_at_ms
                     && match (destination, retained_destination) {
                         (None, None) => true,
                         (Some(gap), Some(retained)) => gap.matches(retained),
@@ -478,7 +623,6 @@ pub(crate) enum NativeInputSourceEdit {
     Append {
         id: String,
         predecessor: Option<String>,
-        follows_response: bool,
     },
     MoveConsumed {
         id: String,
@@ -490,14 +634,8 @@ pub(crate) enum NativeInputSourceEdit {
 
 enum NativeInputProjection<'source> {
     MessageOnly,
-    Append {
-        node: &'source ExchangeNode,
-        follow_up_at_ms: Option<i64>,
-    },
-    Move {
-        handle: SourceHandle,
-        follow_up_at_ms: Option<i64>,
-    },
+    Append(&'source ExchangeNode),
+    Move(SourceHandle),
 }
 
 /// The identity and kind of one accepted message mutation.
@@ -930,9 +1068,6 @@ pub struct Exchange {
     /// detached them. An input acknowledged under one of them settles as unconfirmed at once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
-    /// Native input anchors that followed a completed response before acknowledgement.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) follow_up_anchors: std::collections::BTreeMap<String, i64>,
 }
 
 impl Exchange {
@@ -995,7 +1130,6 @@ impl Exchange {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
-            follow_up_anchors: Default::default(),
             question: super::ExchangeQuestion::None,
             clock,
         })
@@ -1107,8 +1241,6 @@ struct ExchangeRecord {
     pub checklist: Option<ChecklistSnapshot>,
     #[serde(default)]
     pub(crate) closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
-    #[serde(default)]
-    pub(crate) follow_up_anchors: std::collections::BTreeMap<String, i64>,
 }
 
 impl<'de> Deserialize<'de> for Exchange {
@@ -1133,23 +1265,6 @@ impl Exchange {
             return Err(serde::de::Error::custom(
                 "duplicate provider invocation in exchange history",
             ));
-        }
-        for node in &exchange.node_list {
-            if let ExchangeNode::ExchangeInput { prompt } = node
-                && prompt.follow_up_at_ms.is_some()
-                && (!prompt.consumption.is_consumed()
-                    || prompt.submission_id.is_none()
-                    || !matches!(
-                        &prompt.intent,
-                        InputIntent::User {
-                            content: crate::input::UserInputContent::UserText { .. }
-                        }
-                    ))
-            {
-                return Err(serde::de::Error::custom(
-                    "conversation follow-up requires confirmed native user steering",
-                ));
-            }
         }
         let mut retained_tools = std::collections::HashSet::new();
         for entry in exchange.entry.iter() {
@@ -1452,25 +1567,14 @@ impl Exchange {
             None if retained_count == committed_count && retained_tail == committed_tail => {
                 NativeInputProjection::MessageOnly
             }
-            Some(NativeInputSourceEdit::Append {
-                id,
-                predecessor,
-                follows_response,
-            }) if retained_count.checked_add(1) == Some(committed_count)
-                && retained_tail == predecessor.as_deref()
-                && committed_tail == Some(id.as_str())
-                && id == &native_id
-                && !self.has_content_node(id) =>
+            Some(NativeInputSourceEdit::Append { id, predecessor })
+                if retained_count.checked_add(1) == Some(committed_count)
+                    && retained_tail == predecessor.as_deref()
+                    && committed_tail == Some(id.as_str())
+                    && id == &native_id
+                    && !self.has_content_node(id) =>
             {
-                let node = source.source_node(retained_count)?;
-                let follow_up_at_ms = source.follow_up_anchors.get(id).copied();
-                if *follows_response != follow_up_at_ms.is_some() {
-                    return None;
-                }
-                NativeInputProjection::Append {
-                    node,
-                    follow_up_at_ms,
-                }
+                NativeInputProjection::Append(source.source_node(retained_count)?)
             }
             Some(NativeInputSourceEdit::MoveConsumed {
                 id,
@@ -1499,10 +1603,7 @@ impl Exchange {
                 {
                     return None;
                 }
-                NativeInputProjection::Move {
-                    handle,
-                    follow_up_at_ms: replacement.follow_up_at_ms,
-                }
+                NativeInputProjection::Move(handle)
             }
             _ => return None,
         };
@@ -1531,24 +1632,14 @@ impl Exchange {
         }
         match placement {
             NativeInputProjection::MessageOnly => {}
-            NativeInputProjection::Append {
-                node,
-                follow_up_at_ms,
-            } => {
-                if let Some(at) = follow_up_at_ms {
-                    self.follow_up_anchors.insert(node.id().to_owned(), at);
-                }
+            NativeInputProjection::Append(node) => {
                 self.append_content_node(node.clone());
             }
-            NativeInputProjection::Move {
-                handle,
-                follow_up_at_ms,
-            } => {
+            NativeInputProjection::Move(handle) => {
                 let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[handle] else {
                     unreachable!("validated consumed input");
                 };
                 prompt.consumption = InputConsumption::Consumed;
-                prompt.follow_up_at_ms = follow_up_at_ms;
                 self.advance_consumed_input(handle);
                 visible = true;
             }
@@ -1706,7 +1797,6 @@ impl Exchange {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
-            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -1773,7 +1863,6 @@ impl Exchange {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
-            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -2570,7 +2659,7 @@ impl Exchange {
                             };
                             let edit = reduction.native_input.get_or_insert_with(Default::default);
                             if let Some(prompt) =
-                                self.consume_input(index, &submission, anchor, now_ms, edit)
+                                self.consume_input(index, &submission, anchor, edit)
                             {
                                 reduction.consumed_input = Some(prompt);
                             }
@@ -2586,7 +2675,6 @@ impl Exchange {
                     if foreign {
                         self.append_native_input_node(
                             node,
-                            false,
                             reduction.native_input.get_or_insert_with(Default::default),
                         );
                     } else {
@@ -2595,12 +2683,8 @@ impl Exchange {
                 }
                 if !tool
                     && !admitted_now
-                    && let Some(prompt) = self.admit_read_native_input(
-                        index,
-                        item_id,
-                        now_ms,
-                        &mut reduction.native_input,
-                    )
+                    && let Some(prompt) =
+                        self.admit_read_native_input(index, item_id, &mut reduction.native_input)
                 {
                     reduction.consumed_input = Some(prompt);
                 }
@@ -3026,13 +3110,11 @@ impl Exchange {
             "required answer does not authorize this exchange"
         );
         anyhow::ensure!(
-            matches!(
-                self.state(),
-                ExchangeState::Running | ExchangeState::Complete
-            ) && self
-                .turn
-                .iter()
-                .all(|turn| turn.state() != crate::turn::TurnState::Running),
+            self.state() == ExchangeState::Running
+                && self
+                    .turn
+                    .iter()
+                    .all(|turn| turn.state() != crate::turn::TurnState::Running),
             "required answer cannot resume interrupted or active native work"
         );
         self.phase = super::ExchangePhase::Running;
@@ -3596,17 +3678,27 @@ impl Exchange {
         now_ms: i64,
         commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        let undo = self.stage_finish(outcome, now_ms)?;
+        let result = commit(self, undo.receipt(self));
+        if result.is_err() {
+            undo.restore(self);
+        }
+        result
+    }
+
+    fn stage_finish(
+        &mut self,
+        outcome: ExchangeOutcome,
+        now_ms: i64,
+    ) -> anyhow::Result<ExchangeFinishUndo> {
         if self.is_finished() {
             anyhow::ensure!(
                 self.state() == outcome.state(),
                 "completed exchange outcome cannot change"
             );
-            let retry = self.provider_retry.take();
-            let result = commit(self, None);
-            if result.is_err() {
-                self.provider_retry = retry;
-            }
-            return result;
+            return Ok(ExchangeFinishUndo::AlreadyFinished(
+                self.provider_retry.take(),
+            ));
         }
 
         // Settle execution before freezing the tool clock and changing the exchange phase.
@@ -3620,36 +3712,14 @@ impl Exchange {
         let mut phase = self.phase.clone();
         phase.complete(outcome, now_ms);
         let previous = self.stage_exchange_settlement(phase, now_ms);
-        let receipt = (turns.is_empty()
-            && tools.is_empty()
-            && matches!(
-                previous.phase,
-                super::ExchangePhase::Running | super::ExchangePhase::Finalizing(_)
-            ))
-        .then(|| self.checkpoint_settlement(&previous, collection, &input))
-        .flatten();
-        let result = commit(self, receipt);
-        if result.is_err() {
-            self.collection = collection;
-            self.restore_exchange_settlement(previous);
-            for (index, consumption) in input {
-                let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[index.handle]
-                else {
-                    unreachable!("settlement retained the input's position");
-                };
-                prompt.consumption = consumption;
-                self.content_index.awaiting_input.insert(index);
-            }
-            self.restore_tool_settlement(tools);
-            for turn in turns.into_iter().rev() {
-                self.turn[turn.index].restore_finish(turn.previous);
-                for id in turn.streaming {
-                    self.refresh_message_entry(turn.index, &id);
-                }
-            }
-            self.restore_message_entry_settlement(entry);
-        }
-        result
+        Ok(ExchangeFinishUndo::Staged(Box::new(StagedExchangeFinish {
+            previous,
+            entry,
+            turns,
+            tools,
+            collection,
+            input,
+        })))
     }
 
     fn stage_exchange_settlement(
@@ -3849,6 +3919,7 @@ impl Exchange {
             "steering identity already retained"
         );
         Ok(ExchangeInput {
+            steering_observation_event_id: None,
             id: message.id.clone(),
             text: message.text.clone(),
             created_at_ms: now_ms,
@@ -3858,13 +3929,12 @@ impl Exchange {
             submission_id: None,
             restarted_submission: None,
             consumption: InputConsumption::Unconfirmed,
-            follow_up_at_ms: None,
         })
     }
 
     /// Retain accepted native input while its original exchange is still settling.
     ///
-    /// Acknowledgement proves only that the provider owns the input. Journaled steering therefore
+    /// Acknowledgement proves only that the provider owns the input. Tracked steering therefore
     /// waits as [`InputConsumption::AwaitingConsumption`] until its native echo reports the
     /// position where the provider consumed it. An echo that arrived first left an ordering
     /// anchor, which this acknowledgement replaces with a consumed row at that position.
@@ -3890,30 +3960,43 @@ impl Exchange {
         .cloned()
     }
 
-    /// Restore an accepted user steer whose transcript append did not survive owner shutdown.
-    pub(crate) fn restore_accepted_steering(
+    /// Restore a normalized steering row with its retained consumption state.
+    pub(crate) fn restore_retained_steering(
         &mut self,
-        invocation: &forge_provider_api::InvocationScope,
+        observation_event_id: i64,
         id: String,
-        submission: forge_provider_api::SubmissionId,
         text: String,
-        delivery: crate::provider::session_execution::AcceptedInputDelivery,
+        consumption: InputConsumption,
         now_ms: i64,
-    ) -> anyhow::Result<&ExchangeInput> {
-        use crate::provider::session_execution::AcceptedInputDelivery;
-        let admission = match delivery {
-            AcceptedInputDelivery::Steering => InputAppend::RecoveredSteering(invocation.clone()),
-            AcceptedInputDelivery::TurnPrompt => InputAppend::RecoveredPrompt(invocation.clone()),
-        };
-        self.record_input(
-            admission,
-            Some(id),
-            Some(submission),
-            InputIntent::user_text(text.clone()),
-            text,
-            None,
-            now_ms,
-        )
+    ) {
+        self.append_content_node(ExchangeNode::ExchangeInput {
+            prompt: ExchangeInput {
+                steering_observation_event_id: Some(observation_event_id),
+                intent: InputIntent::user_text(text.clone()),
+                text,
+                id,
+                consumption,
+                created_at_ms: now_ms,
+                question: None,
+                adopted_attachments: None,
+                submission_id: None,
+                restarted_submission: None,
+            },
+        });
+    }
+
+    /// Restore a retained native echo into the owning turn without adding a transcript row.
+    pub(crate) fn restore_native_input_echo(
+        &mut self,
+        address: &crate::provider::TurnAddress,
+        item: &forge_provider_api::ItemId,
+        event: &forge_provider_api::ItemEvent,
+    ) -> anyhow::Result<()> {
+        let turn = self
+            .turn_position(address)
+            .context("retained native echo has no owning turn")?;
+        self.turn[turn].record_item_message(item, event, Vec::new())?;
+        Ok(())
     }
 
     /// Locate an accepted fallback prompt while recovering its original exchange.
@@ -3936,95 +4019,10 @@ impl Exchange {
         )
     }
 
-    /// Restore a steer that the live invocation accepted and can still consume.
-    pub(crate) fn restore_awaiting_steering(
-        &mut self,
-        invocation: &forge_provider_api::InvocationScope,
-        id: String,
-        submission: forge_provider_api::SubmissionId,
-        text: String,
-        now_ms: i64,
-    ) -> anyhow::Result<()> {
-        self.record_input(
-            InputAppend::Acknowledged(invocation.clone()),
-            Some(id),
-            Some(submission),
-            InputIntent::user_text(text.clone()),
-            text,
-            None,
-            now_ms,
-        )?;
-        Ok(())
-    }
-
-    /// Confirm an acknowledged steer from evidence collected as Stop settles.
-    pub(crate) fn confirm_stopped_steering(
-        &mut self,
-        id: &str,
-        receipt: &forge_provider_api::SubmissionId,
-    ) -> bool {
-        let Some(position) = self.input_handle(id) else {
-            return false;
-        };
-        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
-            unreachable!("input index must point to an input node");
-        };
-        if prompt.submission_id.as_ref() != Some(receipt)
-            || prompt.consumption != InputConsumption::Unconfirmed
-        {
-            return false;
-        }
-        prompt.consumption = InputConsumption::Consumed;
-        true
-    }
-
-    /// Recover the retained follow-up decision for this provider submission.
-    pub(crate) fn restore_steering_source_marker(
-        &mut self,
-        invocation: &forge_provider_api::InvocationScope,
-        receipt: &forge_provider_api::SubmissionId,
-        follow_up_at_ms: Option<i64>,
-    ) -> anyhow::Result<()> {
-        if let Some(handle) = self.consumption_anchor(invocation, receipt) {
-            let position = self.node_list.position(handle);
-            let id = self.node_list[handle].id();
-            if let Some(at) = follow_up_at_ms {
-                self.follow_up_anchors.insert(id.to_owned(), at);
-                self.content_index.native_follow_ups.insert(position);
-            } else {
-                self.follow_up_anchors.remove(id);
-                self.content_index.native_follow_ups.remove(&position);
-            }
-            return Ok(());
-        }
-        let position = self
-            .content_index
-            .input_by_submission
-            .get(receipt)
-            .and_then(|positions| positions.first())
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("native steering marker has no restored source"))?;
-        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position.handle] else {
-            unreachable!("steering receipt must point to an input node");
-        };
-        anyhow::ensure!(
-            prompt.consumption.is_consumed(),
-            "native steering marker has no consumed input"
-        );
-        prompt.follow_up_at_ms = follow_up_at_ms;
-        if follow_up_at_ms.is_some() {
-            self.content_index.follow_ups.insert(position);
-        } else {
-            self.content_index.follow_ups.remove(&position);
-        }
-        Ok(())
-    }
-
     /// Restore acknowledged check evidence at its native echo or current history boundary.
     pub(crate) fn restore_accepted_check_input(
         &mut self,
         id: String,
-        submission: forge_provider_api::SubmissionId,
         content: crate::input::UserInputContent,
         consumption: InputConsumption,
         occurred_at_ms: i64,
@@ -4035,29 +4033,19 @@ impl Exchange {
             "accepted check input changed its source identity"
         );
         let (intent, text) = content.exchange_input();
-        let anchor = match &consumption {
-            InputConsumption::AwaitingConsumption { invocation } => {
-                self.consumption_anchor(invocation, &submission)
-            }
-            InputConsumption::Consumed | InputConsumption::Unconfirmed => None,
-        };
         let prompt = ExchangeInput {
+            steering_observation_event_id: None,
             id,
             text,
             created_at_ms: occurred_at_ms,
             intent,
             question: None,
             adopted_attachments: None,
-            submission_id: Some(submission),
+            submission_id: None,
             restarted_submission: None,
-            consumption: if anchor.is_some() {
-                InputConsumption::Consumed
-            } else {
-                consumption
-            },
-            follow_up_at_ms: None,
+            consumption,
         };
-        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, anchor, None);
+        self.place_admitted_input(ExchangeNode::ExchangeInput { prompt }, None, None);
         Ok(())
     }
 
@@ -4148,7 +4136,6 @@ impl Exchange {
                     previous: position.checked_sub(1).and_then(node_id),
                     next: node_id(position + 1),
                 },
-                follow_up_at_ms: self.follow_up_anchors.get(node.id()).copied(),
             };
             return AcceptedInputSourceEdit::Replace {
                 anchor,
@@ -4308,7 +4295,7 @@ impl Exchange {
                 self.state(),
                 ExchangeState::Running | ExchangeState::Finalizing
             ),
-            InputAppend::RecoveredSteering(_) | InputAppend::RecoveredPrompt(_) => true,
+            InputAppend::RecoveredPrompt(_) => true,
         };
         let by_id = id.as_deref().and_then(|id| self.input_handle(id));
         let by_submission = submission_id
@@ -4337,20 +4324,20 @@ impl Exchange {
         // Only journaled provider steering can report consumption; other input is part of the
         // exchange as soon as Harness records it.
         let steering = match (&admission, &submission_id) {
-            (
-                InputAppend::Acknowledged(invocation) | InputAppend::RecoveredSteering(invocation),
-                Some(submission),
-            ) if matches!(intent, InputIntent::User { .. }) => Some((invocation, submission)),
+            (InputAppend::Acknowledged(invocation), Some(submission))
+                if matches!(intent, InputIntent::User { .. }) =>
+            {
+                Some((invocation, submission))
+            }
             _ => None,
         };
         let dispatched_invocation = match &admission {
             InputAppend::Dispatched(invocation) | InputAppend::RecoveredPrompt(invocation) => {
                 Some(invocation)
             }
-            InputAppend::User
-            | InputAppend::QuestionFeedback
-            | InputAppend::Acknowledged(_)
-            | InputAppend::RecoveredSteering(_) => None,
+            InputAppend::User | InputAppend::QuestionFeedback | InputAppend::Acknowledged(_) => {
+                None
+            }
         };
         let anchor = steering
             .or(dispatched_invocation.zip(submission_id.as_ref()))
@@ -4358,10 +4345,7 @@ impl Exchange {
         let consumption = match steering {
             None => InputConsumption::Consumed,
             Some(_) if anchor.is_some() => InputConsumption::Consumed,
-            Some((invocation, _))
-                if matches!(admission, InputAppend::RecoveredSteering(_))
-                    || self.closed_input_consumption.contains(invocation) =>
-            {
+            Some((invocation, _)) if self.closed_input_consumption.contains(invocation) => {
                 InputConsumption::Unconfirmed
             }
             Some((invocation, _)) => InputConsumption::AwaitingConsumption {
@@ -4377,33 +4361,8 @@ impl Exchange {
             .and_then(|turn| self.content_index.turn_nodes.get(turn.id())?.first())
             .map(|position| position.handle);
         let prompt_ordinal = self.content_index.input_positions.len() + 1;
-        let follow_up_at_ms = if submission_id.is_some()
-            && matches!(
-                &intent,
-                InputIntent::User {
-                    content: crate::input::UserInputContent::UserText { .. }
-                }
-            ) {
-            if dispatched_invocation.is_some() {
-                let boundary = dispatched_position
-                    .into_iter()
-                    .chain(anchor)
-                    .map(|handle| self.node_list.rank(handle))
-                    .min()
-                    .unwrap_or(self.node_list.len());
-                self.follows_completed_response(boundary, None)
-                    .then_some(now_ms)
-            } else {
-                anchor.and_then(|position| {
-                    self.follow_up_anchors
-                        .get(self.node_list[position].id())
-                        .copied()
-                })
-            }
-        } else {
-            None
-        };
         let prompt = ExchangeInput {
+            steering_observation_event_id: None,
             adopted_attachments: None,
             question,
             intent,
@@ -4413,7 +4372,6 @@ impl Exchange {
             submission_id,
             restarted_submission: None,
             consumption,
-            follow_up_at_ms,
         };
         let before = dispatched_position.filter(|&dispatch| {
             anchor.is_none_or(|anchor| self.node_list.rank(dispatch) < self.node_list.rank(anchor))
@@ -4474,7 +4432,6 @@ impl Exchange {
         &mut self,
         turn_index: usize,
         provider_item: &forge_provider_api::ItemId,
-        now_ms: i64,
         edit: &mut Option<NativeInputHistoryEdit>,
     ) -> Option<ExchangeInput> {
         let message_id = self.turn[turn_index]
@@ -4496,11 +4453,11 @@ impl Exchange {
         };
         match self.classify_native_input(turn_index, &message_id) {
             NativeInput::Foreign => {
-                self.append_native_input_node(node, false, edit);
+                self.append_native_input_node(node, edit);
                 None
             }
             NativeInput::Submission(submission) => {
-                self.consume_input(turn_index, &submission, node, now_ms, edit)
+                self.consume_input(turn_index, &submission, node, edit)
             }
             NativeInput::NotInput | NativeInput::HarnessAuthored | NativeInput::Unread => None,
         }
@@ -4782,55 +4739,6 @@ impl Exchange {
         Ok(())
     }
 
-    /// Decide whether a confirmed user input opens a new conversation section. A
-    /// dispatched prompt uses the prefix before its turn, even if output arrived first.
-    fn follows_completed_response(&self, end: usize, native_turn: Option<&str>) -> bool {
-        use std::ops::Bound::{Included, Unbounded};
-        let end = self
-            .node_list
-            .handle_at(end)
-            .map(|handle| self.node_list.position(handle));
-        let Some(response) = self.completed_response_before(end.as_ref(), native_turn) else {
-            return false;
-        };
-        let before_end = |position: &SourcePosition| end.as_ref().is_none_or(|end| position < end);
-        let follows_response = (Included(response), Unbounded);
-        if self
-            .content_index
-            .follow_ups
-            .range(follows_response)
-            .next()
-            .is_some_and(before_end)
-            || self
-                .content_index
-                .native_follow_ups
-                .range(follows_response)
-                .next()
-                .is_some_and(before_end)
-        {
-            return false;
-        }
-        if self
-            .input_position_after(response)
-            .filter(|position| before_end(position))
-            .is_some_and(|position| {
-                matches!(
-                    &self.input_at(position.handle).intent,
-                    InputIntent::User {
-                        content: crate::input::UserInputContent::CheckResult { .. }
-                    }
-                )
-            })
-        {
-            return false;
-        }
-        let node = &self.node_list[response.handle];
-        let message = self
-            .message_for_node(node)
-            .expect("indexed completed response");
-        !self.awaits_check_result(node, message)
-    }
-
     /// Apply one native consumption report for a journaled submission.
     ///
     /// An acknowledged input of the reporting invocation becomes consumed at the current tail,
@@ -4842,7 +4750,6 @@ impl Exchange {
         turn_index: usize,
         submission: &forge_provider_api::SubmissionId,
         anchor: ExchangeNode,
-        now_ms: i64,
         edit: &mut NativeInputHistoryEdit,
     ) -> Option<ExchangeInput> {
         let invocation = self.turn[turn_index].provider().scope.clone();
@@ -4860,8 +4767,6 @@ impl Exchange {
             {
                 return None;
             }
-            let follows_response = self
-                .follows_completed_response(self.node_list.len(), Some(self.turn[turn_index].id()));
             let index = self.source_boundary(self.node_list.rank(position));
             let neighbor = |position| self.source_node(position).map(|node| node.id().to_owned());
             edit.source = Some(NativeInputSourceEdit::MoveConsumed {
@@ -4874,14 +4779,6 @@ impl Exchange {
                 unreachable!("position matched an input node");
             };
             prompt.consumption = InputConsumption::Consumed;
-            prompt.follow_up_at_ms = (follows_response
-                && matches!(
-                    &prompt.intent,
-                    InputIntent::User {
-                        content: crate::input::UserInputContent::UserText { .. }
-                    }
-                ))
-            .then_some(now_ms);
             let consumed = prompt.clone();
             self.advance_consumed_input(position);
             return Some(consumed);
@@ -4893,22 +4790,11 @@ impl Exchange {
         {
             return None;
         }
-        let follows_response =
-            self.follows_completed_response(self.node_list.len(), Some(self.turn[turn_index].id()));
-        if follows_response {
-            self.follow_up_anchors
-                .insert(anchor.id().to_owned(), now_ms);
-        }
-        self.append_native_input_node(anchor, follows_response, edit);
+        self.append_native_input_node(anchor, edit);
         None
     }
 
-    fn append_native_input_node(
-        &mut self,
-        node: ExchangeNode,
-        follows_response: bool,
-        edit: &mut NativeInputHistoryEdit,
-    ) {
+    fn append_native_input_node(&mut self, node: ExchangeNode, edit: &mut NativeInputHistoryEdit) {
         let predecessor = self
             .source_node_count()
             .checked_sub(1)
@@ -4917,7 +4803,6 @@ impl Exchange {
         edit.source = Some(NativeInputSourceEdit::Append {
             id: node.id().to_owned(),
             predecessor,
-            follows_response,
         });
         self.append_content_node(node);
     }
@@ -5122,7 +5007,6 @@ mod test {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
-            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 0 },
@@ -5480,7 +5364,6 @@ mod test {
         let steer = submission("steer");
         acknowledge(&mut exchange, &original, &steer, 3);
         observe(&mut exchange, &echo(&original, "steer-echo", &steer), 4);
-        assert!(!exchange.has_follow_up());
         let result = |id: &str, complete| forge_provider_api::forge::CheckResult {
             run_id: id.to_owned(),
             exchange_id: "interaction-one".into(),
@@ -5532,22 +5415,20 @@ mod test {
         )?;
         let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
         assert_eq!(reopened.response().unwrap().1.text(), "Completed work");
-        assert!(reopened.conversation_sections().is_none());
         Ok(())
     }
 
     #[test]
-    fn split_response_requires_a_complete_result_before_it_in_its_own_section() -> anyhow::Result<()>
-    {
+    fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::Result<()> {
         use crate::turn::test_support;
 
         let mut exchange = interaction();
         exchange.resume(1)?;
         let first = running_turn(&mut exchange, "first", 1);
-        let result = |complete| InputIntent::User {
+        let result = |run: &str, complete| InputIntent::User {
             content: crate::input::UserInputContent::CheckResult {
                 result: Box::new(forge_provider_api::forge::CheckResult {
-                    run_id: "build".into(),
+                    run_id: run.into(),
                     exchange_id: "interaction-one".into(),
                     state: forge_provider_api::forge::CheckResultState::Failed,
                     complete,
@@ -5556,7 +5437,7 @@ mod test {
                 additional_results: Vec::new(),
             },
         };
-        exchange.append_input(result(true), "First results".into(), 2)?;
+        exchange.append_input(result("first-build", true), "First results".into(), 2)?;
         exchange.observe_event(
             &test_support::message(
                 &first,
@@ -5589,7 +5470,7 @@ mod test {
             "Next request".into(),
             5,
         )?;
-        exchange.append_input(result(false), "Partial results".into(), 6)?;
+        exchange.append_input(result("next-build", false), "Partial results".into(), 6)?;
 
         let respond = |exchange: &mut Exchange, id, text, at| -> anyhow::Result<()> {
             let HarnessEvent::Native { scope, event, .. } =
@@ -5597,21 +5478,18 @@ mod test {
             else {
                 unreachable!()
             };
-            exchange.observe_provider_evidence(&scope, &event, at, vec!["build".into()])?;
+            exchange.observe_provider_evidence(&scope, &event, at, vec!["next-build".into()])?;
             Ok(())
         };
         respond(&mut exchange, "waiting", "Waiting", 7)?;
         let read_last = |exchange: &Exchange| {
             exchange
-                .conversation_sections()
-                .expect("follow-up section")
-                .next_back()
-                .and_then(|section| section.response())
+                .response()
                 .map(|(_, message)| message.text().to_owned())
         };
-        assert_eq!(read_last(&exchange), None);
-        exchange.append_input(result(true), "Complete results".into(), 8)?;
-        assert_eq!(read_last(&exchange), None);
+        assert_eq!(read_last(&exchange).as_deref(), Some("First answer"));
+        exchange.append_input(result("next-build", true), "Complete results".into(), 8)?;
+        assert_eq!(read_last(&exchange).as_deref(), Some("First answer"));
         respond(&mut exchange, "last-answer", "Final answer", 9)?;
         assert_eq!(read_last(&exchange).as_deref(), Some("Final answer"));
         let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
@@ -5689,7 +5567,6 @@ mod test {
             .unwrap();
 
         assert_eq!(prompt.consumption, InputConsumption::Consumed);
-        assert_eq!(prompt.follow_up_at_ms, Some(6));
         expected_rows.extend([prompt.id, continuation_row]);
         assert_eq!(displayed(&exchange), expected_rows);
         let late = item_event(
@@ -5702,27 +5579,16 @@ mod test {
             },
         );
         assert!(exchange.observe_event(&late, 7).unwrap());
-        let sections: Vec<_> = exchange
-            .conversation_sections()
-            .unwrap()
-            .map(|section| section.snapshot())
-            .collect();
-        assert_eq!(sections.len(), 2);
-        assert_eq!(
-            sections[0].response().unwrap().1.text(),
-            "Original response"
-        );
-        assert_eq!(sections[1].prompt, "Prefer the short form");
-        assert!(sections[1].response().is_none());
-        let (turn, tool) = sections[0].tools().next().expect("original tool");
+        assert_eq!(exchange.response().unwrap().1.text(), "Original response");
+        let (turn, tool) = exchange.tools().next().expect("original tool");
         assert_eq!(turn.provider(), &original);
         assert_eq!(&*tool.output, "Late output");
-        assert_eq!(sections[1].tools().count(), 0);
         assert!(
-            sections[1]
-                .turn
+            exchange
+                .turn_by_address(&continuation)
+                .unwrap()
+                .messages()
                 .iter()
-                .flat_map(|turn| turn.messages())
                 .any(|message| message.text() == "Checking the next request")
         );
     }
@@ -6094,7 +5960,7 @@ mod test {
     }
 
     #[test]
-    fn unacknowledged_echo_reserves_one_follow_up_after_reload() -> anyhow::Result<()> {
+    fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
         let mut exchange = interaction();
         exchange.resume(1)?;
         let address = running_turn(&mut exchange, "first", 1);
@@ -6116,13 +5982,16 @@ mod test {
         observe(&mut exchange, &echo(&address, "first-echo", &first), 4);
         let mut exchange: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
         observe(&mut exchange, &echo(&address, "second-echo", &second), 5);
+        let second_input = acknowledge(&mut exchange, &address, &second, 6);
+        let first_input = acknowledge(&mut exchange, &address, &first, 7);
+        assert!(first_input.consumption.is_consumed());
+        assert!(second_input.consumption.is_consumed());
         assert_eq!(
-            acknowledge(&mut exchange, &address, &first, 6).follow_up_at_ms,
-            Some(4)
-        );
-        assert_eq!(
-            acknowledge(&mut exchange, &address, &second, 7).follow_up_at_ms,
-            None
+            exchange
+                .input_nodes()
+                .map(|input| input.id.as_str())
+                .collect::<Vec<_>>(),
+            [first_input.id.as_str(), second_input.id.as_str()]
         );
         Ok(())
     }
@@ -6249,21 +6118,30 @@ mod test {
             exchange.set_awaiting_input(true);
             Ok((exchange, prompt.id))
         };
-        let (mut exchange, id) = collected()?;
+        let (exchange, id) = collected()?;
         let initial = crate::codec::to_value(&exchange)?;
         let original_prompt = exchange.prompt.as_ptr();
-        let failure = exchange.commit_finish(ExchangeOutcome::Complete, 10, |staged, _| {
-            assert!(staged.is_finished());
-            assert_eq!(consumption(staged, &id), InputConsumption::Unconfirmed);
-            Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
-        });
-        assert_eq!(failure.unwrap_err().to_string(), "checkpoint write refused");
-        assert!(exchange.metrics.user_wait_resume);
-        assert!(exchange.awaiting_inputs().any(|input| input.id == id));
-        assert_eq!(crate::codec::to_value(&exchange)?, initial);
+        let failure = ActiveExchange::new(exchange)
+            .commit_finish(ExchangeOutcome::Complete, 10, |staged, _| {
+                assert!(staged.record().is_finished());
+                assert_eq!(
+                    consumption(staged.record(), &id),
+                    InputConsumption::Unconfirmed
+                );
+                Err(anyhow::anyhow!("checkpoint write refused"))
+            })
+            .err()
+            .expect("writer refused close");
+        assert_eq!(failure.error.to_string(), "checkpoint write refused");
+        assert!(failure.active.metrics.user_wait_resume);
+        assert!(failure.active.awaiting_inputs().any(|input| input.id == id));
+        assert_eq!(crate::codec::to_value(&*failure.active)?, initial);
         let (mut expected, _) = collected()?;
         expected.finish(ExchangeOutcome::Complete, 10)?;
-        exchange.commit_finish(ExchangeOutcome::Complete, 10, |_, _| Ok(()))?;
+        let completed = failure
+            .active
+            .commit_finish(ExchangeOutcome::Complete, 10, |_, _| Ok(()));
+        let exchange = completed.map_err(|failure| failure.error)?.into_record();
         assert!(exchange.awaiting_inputs().next().is_none());
         assert_eq!(
             crate::codec::to_value(&exchange)?,

@@ -1431,7 +1431,9 @@ mod tests {
         }))?;
         {
             exchange.phase = crate::exchange::ExchangePhase::Running;
-            broker.store.save_event_exchange_opening(&exchange)?;
+            broker
+                .store
+                .save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         Ok(ResolvingExecution {
             _workspace: workspace,
@@ -1446,12 +1448,11 @@ mod tests {
     fn start_indexed_review_turn(
         broker: &mut HarnessBroker,
         exchange: &mut Exchange,
-        address: &crate::provider::TurnAddress,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::provider::TurnAddress> {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
-        crate::storage::test::seed_event_turn_request(&broker.store, &address.scope, now)?;
+        let address = crate::storage::test::allocate_fixture_turn(&broker.store, exchange, now)?;
         let start = exchange
             .observe_provider_evidence(
                 &address.scope.clone().into(),
@@ -1466,7 +1467,7 @@ mod tests {
             .turn_start
             .context("fixture native turn was not admitted")?;
         assert!(broker.store.save_native_turn_start(exchange, &start)?);
-        Ok(())
+        Ok(address)
     }
 
     /// Commit the normal collection for a started fixture turn before applying terminal effects.
@@ -1614,11 +1615,8 @@ mod tests {
             fixture._workspace.path().join("src/owner.rs"),
             "pub struct Owner;\nfn helper() {}\n",
         )?;
-        let address = crate::turn::test_support::address(&fixture.exchange, "phase-native-turn");
         let broker = &mut fixture.broker;
-        {
-            start_indexed_review_turn(broker, &mut fixture.exchange, &address, 3)?;
-        }
+        let address = start_indexed_review_turn(broker, &mut fixture.exchange, 3)?;
         let task = broker.task_controller.current()?.unwrap();
         let execution = broker.current_execution()?.unwrap();
         let evidence = broker
@@ -1729,10 +1727,7 @@ mod tests {
         let baseline = broker
             .plan_file
             .read_working_document(&broker.session.id, &plan.id)?;
-        let address = crate::turn::test_support::address(exchange, "amendment-native-turn");
-        {
-            start_indexed_review_turn(broker, exchange, &address, 4)?;
-        }
+        let address = start_indexed_review_turn(broker, exchange, 4)?;
         broker
             .handle_execution_control(
                 &execution.id,
@@ -1827,7 +1822,7 @@ pub fn owner() {}
             execution_fixture
                 .broker
                 .store
-                .save_event_exchange_opening(&execution_fixture.exchange)?;
+                .save_allocated_exchange_opening(&mut execution_fixture.exchange, None, None)?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution {

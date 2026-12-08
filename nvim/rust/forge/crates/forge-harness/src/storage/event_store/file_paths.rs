@@ -19,7 +19,8 @@ pub(super) fn record(
     let owner: Option<(String, String, String, i64)> = connection.query_row(
         "SELECT source.session_id, source.exchange_id, source.turn_id, source.occurred_at_ms
          FROM session_event AS source
-         JOIN delegation AS assignment ON assignment.child_exchange_id = source.exchange_id
+         JOIN exchange AS assignment ON assignment.id = source.exchange_id
+             AND assignment.assigning_exchange_id IS NOT NULL
          WHERE source.event_id = ?1 AND (source.kind = 'managed_host_file_changed' OR (
              source.kind = 'tool_changes' AND EXISTS (
                  SELECT 1 FROM session_event AS opened
@@ -29,7 +30,7 @@ pub(super) fn record(
              )
          ))",
         [source_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, super::admission::read_id(row, 1)?, super::admission::read_id(row, 2)?, row.get(3)?)),
     ).optional()?;
     let Some((session_id, exchange_id, turn_id, occurred_at_ms)) = owner else {
         return Ok(());

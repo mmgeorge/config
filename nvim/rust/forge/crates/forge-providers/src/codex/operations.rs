@@ -1,10 +1,9 @@
 use forge_provider_api::{
     BindingId, CancelRequest, CompactionRequest, CompactionResult, ConfiguredSession,
-    InputAcceptance, InputReconcileRequest, InputRetractOutcome, InputRetractRequest,
-    OpenedSession, OperationContext, OperationId, PromptRequestIdentity, ProviderError,
-    ProviderForkResult, ProviderModel, ProviderOperation, SessionConfiguration, SessionForkRequest,
-    SessionRequestIdentity, SteeringAcceptance, SteeringRequestIdentity, SubmissionEvidence,
-    ThreadRewindRequest, TurnInterruptResult,
+    InputAcceptance, InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
+    OperationId, PromptRequestIdentity, ProviderError, ProviderForkResult, ProviderModel,
+    ProviderOperation, SessionConfiguration, SessionForkRequest, SessionRequestIdentity,
+    SteeringAcceptance, SteeringRequestIdentity, ThreadRewindRequest, TurnInterruptResult,
     catalog::{McpDefinition, McpQuery, QueryContext, SkillDefinition},
     retained_operation::{IdentityRegistry, Store},
     terminal::{TerminalId, TerminalInventory},
@@ -39,7 +38,6 @@ pub(super) struct Records {
     /// Retain exact active-invocation delivery with weak authority identity.
     pub(super) steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
     /// Retain read-only durable delivery observations.
-    pub(super) reconcile: Store<InputReconcileRequest, SubmissionEvidence>,
     /// Retain authorized destructive history mutation dispositions.
     pub(super) retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
     /// Retain settled conversation rewind dispositions; repeating one is an idempotent no-op.
@@ -73,7 +71,6 @@ impl Records {
             cancel: Store::registered(registry.clone()),
             submit: Store::registered(registry.clone()),
             steer: Store::registered(registry.clone()),
-            reconcile: Store::registered(registry.clone()),
             retract: Store::registered(registry.clone()),
             rewind: Store::registered(registry.clone()),
             shutdown: Store::registered(registry.clone()),
@@ -92,8 +89,8 @@ impl Records {
         let mut failures = Vec::new();
         macro_rules! collect { ($($store:ident),*) => { $(if let Err(error) = self.$store.join_all_except(id).await { failures.push(error); })* }; }
         collect!(
-            open, configure, fork, compact, close, cancel, submit, steer, reconcile, retract,
-            rewind, models, usage, skills, mcp, terminals, terminate
+            open, configure, fork, compact, close, cancel, submit, steer, retract, rewind, models,
+            usage, skills, mcp, terminals, terminate
         );
         match failures.split_first() {
             None => Ok(()),

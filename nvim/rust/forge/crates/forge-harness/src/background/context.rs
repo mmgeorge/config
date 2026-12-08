@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Pins repository identity and complete commit-message examples for one request.
@@ -23,8 +23,15 @@ impl BackgroundContext {
             .open(PathBuf::from(workspace))
             .await?
             .context("Background generation requires a Git worktree")?;
+        let workspace = repository
+            .identity
+            .worktree_root
+            .as_deref()
+            .context("Background generation requires a Git worktree")?
+            .to_string_lossy()
+            .into_owned();
         store
-            .read(repository, 0, |local, cancellation| {
+            .read(repository, 0, move |local, cancellation| {
                 let head = local.head().context("Read Background HEAD")?;
                 let branch = head
                     .referent_name()
@@ -43,11 +50,7 @@ impl BackgroundContext {
                     }
                 }
                 Ok(Self {
-                    workspace: local
-                        .workdir()
-                        .context("Background generation requires a worktree")?
-                        .to_string_lossy()
-                        .into_owned(),
+                    workspace,
                     branch,
                     head: object.map(|object| object.to_string()),
                     history,
@@ -65,47 +68,5 @@ impl BackgroundContext {
             "repository changed during commit comparison"
         );
         Ok(())
-    }
-
-    /// Stream ancestry until the saved revision is found, without retaining a graph-sized list.
-    pub(crate) async fn follows(
-        &self,
-        store: &RepositoryStore,
-        previous: Option<&str>,
-    ) -> Result<bool> {
-        let Some(previous) = previous else {
-            return Ok(true);
-        };
-        let Some(current) = self.head.clone() else {
-            return Ok(false);
-        };
-        if previous == current {
-            return Ok(true);
-        }
-        let previous = previous.to_owned();
-        let repository = store
-            .open(PathBuf::from(&self.workspace))
-            .await?
-            .context("Background worktree disappeared")?;
-        store
-            .read(Arc::clone(&repository), 0, move |local, cancellation| {
-                let previous = local
-                    .rev_parse_single(format!("{previous}^{{commit}}").as_str())
-                    .context("Read previous Background revision")?
-                    .detach();
-                let commit = local
-                    .rev_parse_single(format!("{current}^{{commit}}").as_str())?
-                    .object()?
-                    .try_into_commit()?;
-                for entry in commit.ancestors().all()? {
-                    cancellation.check()?;
-                    if entry?.id == previous {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-            .await
-            .map(|read| read.value)
     }
 }

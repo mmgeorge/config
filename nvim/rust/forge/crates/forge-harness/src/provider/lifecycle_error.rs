@@ -53,7 +53,7 @@ pub(crate) fn diagnostic(
             ProviderError::Cleanup(_)
             | ProviderError::Observation(_)
             | ProviderError::Delivery(_)
-            | ProviderError::DeliveryUncertain
+            | ProviderError::MutationUnconfirmed
             | ProviderError::Retryable(_) => ProviderFailureKind::Transport,
             ProviderError::Unsupported(_)
             | ProviderError::NotConsumed

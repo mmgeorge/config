@@ -103,27 +103,41 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     request("session.prompt.submit", { text = "FIRST_SUBMISSION_MARKER" }, lost)
     local first = settle(1)
     assert(first.state == (lost and "failed" or "complete"), vim.inspect(first))
-    request("session.prompt.submit", { text = "SECOND_SUBMISSION_MARKER" })
     if lost then
+      local first_snapshot = assert(request("session.input.get"))
+      local queued = assert(request("session.input.apply", {
+        id = "queue-second-submission",
+        control_revision = first_snapshot.control_revision,
+        action = { kind = "submit", message = {
+          id = "second-submission", text = "SECOND_SUBMISSION_MARKER", intent = "queue",
+        } },
+      }))
+      assert(queued.error == nil or queued.error == vim.NIL, vim.inspect(queued))
       local snapshot
       wait_until(function()
         local current = assert(request("session.input.get"))
         snapshot = current
-        local first_input, second_input = unpack(current.messages)
-        return first_input and first_input.delivery == "unknown"
+        local first_input, second_input
+        for _, message in ipairs(current.messages) do
+          if message.text == "FIRST_SUBMISSION_MARKER" then first_input = message end
+          if message.id == "second-submission" then second_input = message end
+        end
+        return #current.messages == 2 and first_input and first_input.delivery == "failed"
           and second_input and second_input.delivery == "queued"
-      end, "uncertain delivery did not block the next input", { context = function() return vim.inspect(snapshot) end })
+      end, "failed delivery did not leave the follow-up queued", { context = function() return vim.inspect(snapshot) end })
       assert(#request("session.exchange.list") == 1, "a queued input opened another exchange")
       assert(#vim.fn.readfile(sent) == 1, "the provider received another prompt after losing the reply")
-      local failure_text = snapshot.messages[1].error or ""
-      assert(failure_text:find("Delivery unconfirmed", 1, true), failure_text)
+      local failed = assert(vim.iter(snapshot.messages):find(function(message) return message.delivery == "failed" end))
+      local failure_text = failed.error or ""
+      assert(failure_text:find("provider TurnStart failed: Protocol", 1, true), failure_text)
       assert(not failure_text:find("session/prompt", 1, true), "native protocol detail escaped normalization: " .. failure_text)
       local status = state.presentation.status_view.buffer
       wait_until(function()
         return buffer.text(status):find("Input needs recovery", 1, true) ~= nil
-      end, "status hid the unconfirmed input blocking delivery", { context = function() return buffer.text(status) end })
+      end, "status hid the failed input blocking delivery", { context = function() return buffer.text(status) end })
       assert(not buffer.text(status):find("FIRST_SUBMISSION_MARKER", 1, true), "status repeated the transcript prompt")
     else
+      request("session.prompt.submit", { text = "SECOND_SUBMISSION_MARKER" })
       local second = settle(2)
       assert(second.state == "complete", vim.inspect(second))
       local native = vim.fn.readfile(sent)
@@ -167,8 +181,11 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       local read_label = "Read .rulesync/skills/fixture/SKILL.md"
       local expanded = {}
       local function assert_activity()
+        local entries = {}
         for index = 0, transcript.sequence:count() - 1 do
-          local node = transcript.sequence:at(index).entry.metadata.node
+          local entry = transcript.sequence:at(index).entry
+          local node = entry.metadata.node
+          if node and node ~= vim.NIL then entries[node.id] = { node = node, index = index } end
           if node and node ~= vim.NIL and (node.kind == "thought" or node.kind == "tool_group")
             and node.display ~= "full" and not expanded[node.id] then
             expanded[node.id] = true
@@ -177,24 +194,32 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         end
         local found = {}
         for row, text in ipairs(buffer.lines(state.transcript_buf)) do
-          for _, label in ipairs({ read_label, "Edits" }) do
-            if text:find(label, 1, true) and not text:find("Edits unavailable", 1, true) then
+          for _, label in ipairs({ read_label, "File changes", "Changed 1 file" }) do
+            if text:find(label, 1, true) then
               local location = require("forge.buffer").locate(transcript, row - 1, 0)
               local entry = transcript.sequence.node[location.block].entry
-              assert(entry.metadata.layout.indent == 6, label .. " escaped activity indentation: " .. vim.inspect(entry.metadata))
-              found[label] = true
+              local node = entry.metadata.node
+              local current = node and node ~= vim.NIL and entries[node.id]
+              local parent = current and entries[node.parent]
+              while parent and parent.node.kind ~= "tool_group" do
+                parent = entries[parent.node.parent]
+              end
+              if parent and current and parent.index < current.index then
+                if label == "File changes" then
+                  found[label] = vim.iter(entry.metadata.decoration or {}):any(function(decoration)
+                    return decoration.capture == "ForgeHarnessToolInterrupted"
+                  end)
+                else
+                  found[label] = true
+                end
+              end
             end
           end
         end
-        -- The failed edit's outcome reaches the group summary in a later publication than its rows.
-        return found[read_label] and found["Edits"]
-          and buffer.text(state.transcript_buf):find("1 unsuccessful", 1, true) ~= nil
+        return found[read_label] and found["File changes"] and found["Changed 1 file"]
       end
       wait_until(assert_activity, "activity events did not render", { timeout_ms = 1000,
         context = function() return buffer.text(state.transcript_buf) .. "\n" .. table.concat(errors, "\n") end })
-      local visible = buffer.text(state.transcript_buf)
-      assert(visible:find(read_label, 1, true) and visible:find("Edits", 1, true))
-      assert(visible:find("1 unsuccessful", 1, true), "failed ACP edit lost its outcome")
       vim.api.nvim_set_current_win(state.transcript_win)
       local function expand_row(label, kind)
         local section
@@ -212,7 +237,6 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         end, label .. " did not appear")
         state.presentation.set_section(section, true, false)
       end
-      expand_row("Edits · 2 operations", "changes")
       expand_row("Changed 1 file", "changes")
       assert(not buffer.text(state.transcript_buf):find("New title", 1, true), "closed diff loaded its body")
       expand_row("walkthrough.json", "file")
@@ -234,16 +258,17 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         return false
       end, "opened patch hunk did not get source and diff highlights")
       for row, text in ipairs(buffer.lines(state.transcript_buf)) do
-        if text:find(read_label, 1, true) or text:find("Edits", 1, true) then
+        if text:find(read_label, 1, true) or text:find("Changed 1 file", 1, true) then
           vim.api.nvim_win_set_cursor(state.transcript_win, { row, 0 })
           vim.cmd("normal! zz")
           assert(vim.api.nvim_get_current_line() == text, "activity navigation selected another row")
         end
       end
       set_activity(false)
+      local visible
       wait_until(function()
         visible = buffer.text(state.transcript_buf)
-        return not visible:find(read_label, 1, true) and not visible:find("▸ Edits", 1, true)
+        return not visible:find(read_label, 1, true) and not visible:find("Changed 1 file", 1, true)
       end, "collapsed activity left its events outside the fold", { timeout_ms = 4000 })
       assert(visible:find("ACP_SUBMISSION_ACCEPTED", 1, true), "activity collapse hid the final response")
     end

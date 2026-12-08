@@ -132,7 +132,7 @@ pub(super) fn after_probe(editor: &Editor, world: &World) -> Vec<Violation> {
     let mut held = false;
     for entry in &world.queue {
         match entry.delivery {
-            InputDelivery::Failed | InputDelivery::Unknown => held = true,
+            InputDelivery::Failed => held = true,
             InputDelivery::Queued | InputDelivery::Delivering | InputDelivery::Accepted
                 if !held =>
             {

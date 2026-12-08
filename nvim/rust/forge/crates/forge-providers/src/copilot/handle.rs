@@ -42,14 +42,6 @@ pub struct SkillSelection {
     pub enabled: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum SubmissionReconciliation {
-    Found(String),
-    NotFound,
-    Ambiguous,
-    ContentMismatch,
-}
-
 /// Distinguish a removed input from an ordinary stop that kept the original history.
 pub(super) enum Withdrawal {
     Removed,
@@ -787,79 +779,6 @@ impl CopilotSession {
         ))
     }
 
-    /// Read one pinned durable snapshot without creating, resuming, or activating native history.
-    pub async fn find_unclaimed_submission_in(
-        client: &github_copilot_sdk::Client,
-        session_id: &str,
-        anchor: Option<&str>,
-        known_receipts: &HashSet<String>,
-        content_digest: Option<&str>,
-    ) -> std::result::Result<SubmissionReconciliation, ProviderError> {
-        let mut cursor = None;
-        let mut candidates = Vec::new();
-        let mut after_boundary = anchor.is_none();
-        loop {
-            let history = client
-                .rpc()
-                .sessions()
-                .read_persisted_events(SessionsReadPersistedEventsRequest {
-                    session_id: SessionId::new(session_id),
-                    cursor,
-                    direction: Some(EventsReadDirection::Forward),
-                    max: Some(100),
-                })
-                .trace_request("sessions.readPersistedEvents")
-                .await
-                .map_err(|error| {
-                    transport_failure(
-                        forge_provider_api::ProviderOperation::InputReconcile,
-                        &error,
-                    )
-                })?;
-            if history.cursor_status != EventsCursorStatus::Ok {
-                return Ok(SubmissionReconciliation::Ambiguous);
-            }
-            for event in history.events {
-                if !after_boundary {
-                    after_boundary = Some(event.id.as_str()) == anchor;
-                    continue;
-                }
-                if event.agent_id.is_some()
-                    || event.event_type != "user.message"
-                    || event
-                        .data
-                        .get("isAutopilotContinuation")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                    || event
-                        .data
-                        .get("source")
-                        .is_some_and(|source| !source.is_null())
-                {
-                    continue;
-                }
-                let Some(message_id) = event.data.get("messageId").and_then(Value::as_str) else {
-                    continue;
-                };
-                candidates.push((
-                    message_id.to_owned(),
-                    event
-                        .data
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                ));
-            }
-            if !history.has_more {
-                return Ok(if after_boundary {
-                    resolve_unclaimed_submissions(&candidates, known_receipts, content_digest)
-                } else {
-                    SubmissionReconciliation::Ambiguous
-                });
-            }
-            cursor = Some(history.cursor);
-        }
-    }
     pub async fn rewind(
         &self,
         target: super::turn::CopilotRetraction,
@@ -1171,7 +1090,7 @@ impl CopilotSession {
                         super::error::trace_failure_kind(&error),
                         None,
                     );
-                    ProviderError::DeliveryUncertain
+                    error
                 })?;
         }
         Ok(accepted)
@@ -1284,40 +1203,6 @@ pub fn model_options(
     };
     options = options.with_context_tier(context_tier);
     Ok(options)
-}
-
-/// Compare a native history message with the private digest in a Sending checkpoint.
-pub(super) fn content_matches(expected: Option<&str>, content: &str) -> bool {
-    expected.is_none_or(|expected| hex::encode(Sha256::digest(content.as_bytes())) == expected)
-}
-
-/// Select exactly one unclaimed history input matching the persisted content evidence.
-pub(super) fn resolve_unclaimed_submissions(
-    candidates: &[(String, Option<String>)],
-    known_receipts: &HashSet<String>,
-    content_digest: Option<&str>,
-) -> SubmissionReconciliation {
-    let unclaimed = candidates
-        .iter()
-        .filter(|(message_id, _)| !known_receipts.contains(message_id))
-        .collect::<Vec<_>>();
-    let matching = unclaimed
-        .iter()
-        .filter(|(_, content)| {
-            content_digest.is_none_or(|expected| {
-                content
-                    .as_deref()
-                    .is_some_and(|content| content_matches(Some(expected), content))
-            })
-        })
-        .map(|(message_id, _)| message_id.as_str())
-        .collect::<Vec<_>>();
-    match matching.as_slice() {
-        [message_id] => SubmissionReconciliation::Found((*message_id).to_owned()),
-        [] if unclaimed.is_empty() => SubmissionReconciliation::NotFound,
-        [] => SubmissionReconciliation::ContentMismatch,
-        _ => SubmissionReconciliation::Ambiguous,
-    }
 }
 
 /// Retain the native cause before replacing it with the provider's sanitized transport category.
@@ -1816,37 +1701,6 @@ mod tests {
             recorded.contains("list Copilot models") && recorded.contains("native-catalog-cause"),
             "{recorded}"
         );
-        assert!(!recorded.contains("private-rpc-data"));
-        client.stop().await.unwrap();
-        peer.collected().await;
-    }
-
-    /// Keep persisted-history failures actionable without exposing native RPC data to callers.
-    #[tokio::test]
-    async fn reconciliation_failure_logs_native_cause_before_normalization() {
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber =
-            tracing_subscriber::Registry::default().with(CapturedError(captured.clone()));
-        let (client, peer) = super::super::test_peer::client(|request| {
-            vec![
-                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                    "code":-32603,"message":"native-history-cause","data":{"token":"private-rpc-data"}
-                }}),
-            ]
-        });
-        let error = CopilotSession::find_unclaimed_submission_in(
-            &client,
-            "native-session",
-            None,
-            &HashSet::new(),
-            None,
-        )
-        .with_subscriber(subscriber)
-        .await
-        .unwrap_err();
-        assert!(!error.to_string().contains("native-history-cause"));
-        let recorded = captured.lock().unwrap().join("\n");
-        assert!(recorded.contains("native-history-cause"), "{recorded}");
         assert!(!recorded.contains("private-rpc-data"));
         client.stop().await.unwrap();
         peer.collected().await;

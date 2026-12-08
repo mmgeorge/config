@@ -97,9 +97,7 @@ mod tests {
             &root, "review",
         )?);
         let mut parent = Exchange::agent_admission("session", 1, "review".into(), 1);
-        {
-            store.save_event_exchange_opening(&parent)?;
-        }
+        store.save_allocated_exchange_opening(&mut parent, None, None)?;
         let task = AgentTask {
             id: "first-task".into(),
             session_id: agent.session_id.clone(),
@@ -118,12 +116,12 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
+        let task = store.admit_agent_task(&agent, &task, &parent, None)?;
         parent.append_agent_task(&task)?;
-        store.admit_agent_task(&agent, &task, &parent, None)?;
 
         let reject_header_update = {
             "CREATE TEMP TRIGGER reject_agent_header_update BEFORE UPDATE ON session
-             WHEN json_extract(OLD.purpose, '$.kind') = 'managed_child'
+             WHEN OLD.session_type = 4
              BEGIN SELECT RAISE(ABORT,'header rewritten'); END;"
         };
         super::super::test::execute_fixture_sql(&store, reject_header_update)?;

@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::exchange::{Exchange, ExchangeNode, ExchangeState, NativeTurnStart, PreparedInput};
 use crate::provider::session_execution::AcceptedInputDelivery;
-use crate::provider::submission::{Submission, SubmissionState};
+use crate::provider::submission::{SendAttemptState, Submission};
 use crate::provider::{ScopeOwner, TurnAddress};
 use crate::turn::TurnState;
 
@@ -136,7 +136,7 @@ mod tests {
     use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
     fn observe_start(exchange: &mut Exchange, name: &str, now_ms: i64) -> Result<NativeTurnStart> {
-        let address = crate::turn::test_support::address(exchange, name);
+        let address = crate::storage::test::indexed_turn_address(exchange, name);
         let event = ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
@@ -156,16 +156,16 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&session("session", "D:/work"))?;
-        let mut exchange = running_exchange("turn-start");
+        let mut exchange = running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
-        let address = crate::turn::test_support::address(&exchange, "first");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         seed_event_turn_request(&store, &address.scope, 10)?;
         exchange.collection = Some(ExchangeCollection::Pending);
         exchange.cancellation_requested = true;
         exchange.pause(20);
         store.save_event_exchange_clock(&exchange, 20)?;
 
-        let start = observe_start(&mut exchange, "first", 30)?;
+        let start = observe_start(&mut exchange, "1", 30)?;
         exchange.cancellation_requested = start.previous_cancellation_requested;
         assert!(store.save_native_turn_start(&exchange, &start)?);
         let saved = store
@@ -191,17 +191,17 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("turn-start");
+        let mut exchange = super::super::test::running_exchange("1");
 
         let clock = exchange.clock;
         exchange.cancellation_requested = true;
         {
             store.save_event_exchange_opening(&exchange)?;
-            let address = crate::turn::test_support::address(&exchange, "first");
+            let address = crate::storage::test::indexed_turn_address(&exchange, "1");
             super::super::test::seed_event_turn_request(&store, &address.scope, 30)?;
         }
 
-        let start = observe_start(&mut exchange, "first", 40)?;
+        let start = observe_start(&mut exchange, "1", 40)?;
         store.connection.execute_batch({
             "CREATE TEMP TRIGGER reject_stop_clear BEFORE INSERT ON session_event
              WHEN NEW.kind = 'exchange_clock_changed'
@@ -229,7 +229,7 @@ mod tests {
         assert!(exchange.cancellation_requested);
         assert_eq!(exchange.stop_unrecorded_provider_work, !true);
 
-        let start = observe_start(&mut exchange, "first", 40)?;
+        let start = observe_start(&mut exchange, "1", 40)?;
         assert!(store.save_native_turn_start(&exchange, &start)?);
         let durable = store
             .load_exchange(&exchange.id)?
@@ -247,14 +247,14 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("turn-tail");
+        let mut exchange = super::super::test::running_exchange("1");
 
         {
             store.save_event_exchange_opening(&exchange)?;
-            let address = crate::turn::test_support::address(&exchange, "first");
+            let address = crate::storage::test::indexed_turn_address(&exchange, "1");
             super::super::test::seed_event_turn_request(&store, &address.scope, 39)?;
         }
-        let first = observe_start(&mut exchange, "first", 40)?;
+        let first = observe_start(&mut exchange, "1", 40)?;
         {
             assert!(store.save_native_turn_start(&exchange, &first)?);
             let result = forge_provider_api::TurnResult::new(
@@ -274,7 +274,7 @@ mod tests {
                 .context("preceding terminal evidence")?;
             exchange.apply_terminal_turn(&terminal);
 
-            let second = observe_start(&mut exchange, "second", 50)?;
+            let second = observe_start(&mut exchange, "2", 50)?;
             let failure = store
                 .save_native_turn_start(&exchange, &second)
                 .unwrap_err();
@@ -284,7 +284,7 @@ mod tests {
             store.save_terminal_turn(&exchange, &terminal)?;
             super::super::test::seed_event_turn_request(&store, &second.address.scope, 49)?;
         }
-        let second = observe_start(&mut exchange, "second", 50)?;
+        let second = observe_start(&mut exchange, "2", 50)?;
         assert!(store.save_native_turn_start(&exchange, &second)?);
         let durable = store
             .load_exchange(&exchange.id)?

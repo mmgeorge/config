@@ -215,6 +215,22 @@ pub enum PlanExecutionLifecycleEvent {
     },
 }
 
+impl PlanExecutionLifecycleEvent {
+    /// Format the transcript headline for an execution observation.
+    pub(crate) fn heading(&self) -> String {
+        match self {
+            Self::Review {
+                title, revision, ..
+            } => format!("{title} · revision {revision}"),
+            Self::Completed { title } => format!("Plan complete: {title}"),
+            Self::Failed { title, reason } => format!(
+                "Plan failed: {title} — {}",
+                reason.replace(['\n', '\r'], " ")
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Positions an execution event within its owning exchange.
 pub struct PlanExecutionLifecycleRecord {

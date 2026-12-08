@@ -426,7 +426,7 @@ impl HarnessBroker {
                     let _ = reply.send(if live.committed {
                         Ok(crate::provider::LiveHostCommit::Committed)
                     } else {
-                        Err(ProviderError::DeliveryUncertain)
+                        Err(ProviderError::MutationUnconfirmed)
                     });
                 }
                 Err(error)
@@ -466,7 +466,7 @@ impl ForegroundTransaction {
             let _ = reply.send(if live.committed {
                 Ok(crate::provider::LiveHostCommit::Committed)
             } else {
-                Err(ProviderError::DeliveryUncertain)
+                Err(ProviderError::MutationUnconfirmed)
             });
         }
         self.live_host_receiver.close();

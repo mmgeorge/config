@@ -475,7 +475,7 @@ impl HarnessBroker {
         selected: Option<&crate::provider::ExchangeId>,
         input: &ProviderInput,
         submission: &crate::provider::submission::Submission,
-        decision: Option<crate::storage::TerminalExchangeDecision<'_>>,
+        answer: Option<&crate::question::QuestionRecord>,
     ) -> Result<(Exchange, bool, Vec<SessionEvent>, Vec<AppliedProviderEvent>)> {
         let submission_record = submission.record()?;
         let input_message_id = submission_record.input_message_id.clone();
@@ -498,10 +498,10 @@ impl HarnessBroker {
                 selected,
             )?;
         let continuing = !new_interaction;
-        let continuing_completed = decision.is_some() && interaction.is_finished();
-        let delivers_check = matches!(
+        let delivers_result = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
+                | forge_provider_api::forge::TurnKind::ChildResults
         );
         let question_discussion = selected.is_some()
             && matches!(
@@ -515,18 +515,18 @@ impl HarnessBroker {
                 .elicitation()
                 .is_some_and(|question| question.clarification_active);
         let selected_user_resume = selected.is_some()
-            && !delivers_check
+            && !delivers_result
             && !question_discussion
             && submission_record.is_user_input()
             && input_message_id.is_some();
-        let selected_check_resume = { selected_user_resume || delivers_check };
-        if selected_check_resume {
+        let selected_result_resume = selected_user_resume || delivers_result;
+        if selected_result_resume {
             anyhow::ensure!(
                 selected.is_some_and(|owner| owner.as_str() == interaction.id)
                     && interaction.session_id == self.session.id
                     && interaction.is_parked()
                     && interaction.disposition() == crate::exchange::HistoryDisposition::Current,
-                "check delivery or steering requires its original parked exchange"
+                "result delivery or steering requires its original parked exchange"
             );
             if selected_user_resume {
                 anyhow::ensure!(
@@ -543,9 +543,9 @@ impl HarnessBroker {
         let resume = (continuing
             && (mode == PromptMode::Chat
                 || selected_workflow_resume
-                || selected_check_resume
+                || selected_result_resume
                 || question_discussion
-                || decision.is_some())
+                || answer.is_some())
             && !automatic_repair
             && admission.is_none_or(|admission| {
                 admission.plan_event_id.is_none()
@@ -559,28 +559,18 @@ impl HarnessBroker {
                 submission.receipt_id(),
             )
         });
-        use crate::storage::TerminalExchangeDecision;
-        if let Some(decision) = &decision {
+        if let Some(answer) = answer {
             anyhow::ensure!(
                 resume.is_some(),
-                "the decision did not select a retained exchange"
+                "the required answer did not select an open exchange"
             );
-            match decision {
-                TerminalExchangeDecision::RequiredAnswer(question) => {
-                    interaction.continue_required_question(question, now_ms)?;
-                }
-            }
+            interaction.continue_required_question(answer, now_ms)?;
         } else if continuing {
             interaction.resume(now_ms)?;
         }
-        if continuing_completed {
-            interaction.checkpoint_after = None;
-            interaction.checkpoint_diff_text = None;
-            interaction.attributed_matches_checkpoint = false;
-        }
         // Internal continuations have their own journal record but no new user input identity.
         // Keep the originating input link when they resume the same retained exchange.
-        if !selected_check_resume && decision.is_none() {
+        if !selected_result_resume && answer.is_none() {
             interaction.input_message_id = input_message_id.or(interaction.input_message_id);
         }
         interaction.approval_mode = Some(self.session.approval_mode);
@@ -596,14 +586,6 @@ impl HarnessBroker {
                 interaction.check_setup = self.continued_check_setup(admission)?;
             }
             interaction.check_owner.clone_from(&admission.check_owner);
-            if let Some(run_id) = admission.agent_run_id.as_deref()
-                && let Some(run) = self.agent_registry.get(run_id).cloned()
-            {
-                self.agent_registry.execution_mut(run_id).parent_exchange_id =
-                    Some(interaction.id.clone());
-                self.store.save_agent_run(&run)?;
-                self.agent_registry.insert(run);
-            }
             if interaction.checklist.is_none() && self.current_execution()?.is_some() {
                 interaction.checklist = self
                     .store
@@ -627,12 +609,14 @@ impl HarnessBroker {
             interaction.bind_restarted_steering(input_id, submission.receipt_id().clone())?;
         }
         interaction.resume(self.clock.now_ms())?;
-        if let Some(decision) = decision {
-            let previous = resume.as_ref().context("missing decision predecessor")?;
-            self.store.save_terminal_exchange_resume(
+        if let Some(answer) = answer {
+            let previous = resume
+                .as_ref()
+                .context("missing required answer predecessor")?;
+            self.store.save_required_answer_resume(
                 &interaction,
                 previous,
-                decision,
+                answer,
                 &submission_record,
             )?;
         } else if let Some(previous) = &resume
@@ -641,14 +625,29 @@ impl HarnessBroker {
             self.store
                 .save_question_discussion_resume(&interaction, previous)?;
         } else if let Some(previous) = &resume
-            && (interaction.elicitation().is_none() || selected_check_resume)
+            && (interaction.elicitation().is_none() || selected_result_resume)
         {
             self.store.save_resumed_exchange(&interaction, previous)?;
-        } else if let Some(decision) = admission.and_then(|value| value.plan_event_id.as_deref()) {
-            self.store.save_revision_exchange(&interaction, decision)?;
         } else if new_interaction {
-            self.store
-                .save_event_exchange_opening_with_receipt(&interaction, submission)?;
+            let prompt_id = match interaction.input_message_id.as_deref() {
+                Some(input_id) if submission_record.is_user_input() => {
+                    self.authored_prompt_id(input_id)?
+                }
+                Some(_) | None => None,
+            };
+            self.store.save_allocated_exchange_opening(
+                &mut interaction,
+                prompt_id,
+                admission.and_then(|value| value.plan_event_id.as_deref()),
+            )?;
+            if let Some(run_id) = admission.and_then(|value| value.agent_run_id.as_deref())
+                && let Some(run) = self.agent_registry.get(run_id).cloned()
+            {
+                self.agent_registry.execution_mut(run_id).parent_exchange_id =
+                    Some(interaction.id.clone());
+                self.store.save_agent_run(&run)?;
+                self.agent_registry.insert(run);
+            }
         } else {
             anyhow::bail!("retained exchange admission has no recorded resume");
         }
@@ -721,6 +720,21 @@ impl HarnessBroker {
             },
         ));
         Ok((interaction, new_interaction, events, effects))
+    }
+
+    /// Get the saved authored prompt of the exact live input being admitted.
+    pub(super) fn authored_prompt_id(
+        &self,
+        input_id: &str,
+    ) -> Result<Option<crate::storage::PromptId>> {
+        Ok(self
+            .observer
+            .input
+            .snapshot()?
+            .messages
+            .iter()
+            .find(|message| message.id == input_id)
+            .and_then(crate::input::InputMessage::prompt_id))
     }
 
     /// Give the live timeline its own addressed record of a committed fresh opening.
@@ -960,11 +974,8 @@ mod receipt_tests {
         let (mut exchange, _, _) = broker
             .test_stage_interaction_for_turn(text, true, 100)
             .await?;
-        let scope = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root(&broker.session.id),
-            exchange.id.clone(),
-        );
-        let address = crate::provider::test_support::address(&scope);
+        let address = crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 100)?;
+        let scope = address.scope.clone();
         let event = crate::provider::ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
@@ -973,8 +984,6 @@ mod receipt_tests {
             )),
         };
         {
-            broker.store.save_event_exchange_opening(&exchange)?;
-            crate::storage::test::seed_event_turn_request(&broker.store, &scope, 100)?;
             let start = exchange
                 .observe_provider_evidence(&scope.into(), &event, 100, Vec::new())?
                 .turn_start

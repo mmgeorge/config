@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::{ArtifactChange, PlanSubmissionNodes};
@@ -10,6 +10,8 @@ use crate::plan::{
 };
 use crate::storage::{PlanAmendmentHistory, PlanSubmissionHistory};
 
+pub(super) mod record;
+pub(super) use record::{get, list};
 mod runtime;
 pub(super) use runtime::task_notice_detail;
 
@@ -56,30 +58,6 @@ struct FrozenRevision {
 pub(super) struct AmendmentEvent {
     pub(super) execution_id: String,
     pub(super) lifecycle: PlanExecutionLifecycleRecord,
-}
-
-/// Get plan metadata by its stable identity without touching its files.
-pub(super) fn get(connection: &Connection, id: &str) -> Result<Option<PlanRow>> {
-    let mut statement = connection.prepare(
-        "SELECT id, session_id, title, state, draft_revision, submitted_revision, accepted_revision
-         FROM plan WHERE id = ?1",
-    )?;
-    let mut rows = statement.query([id])?;
-    rows.next()?.map(decode).transpose()
-}
-
-/// List a session's plans in stable ID order using the session index.
-pub(super) fn list(connection: &Connection, session_id: &str) -> Result<Vec<PlanRow>> {
-    let mut statement = connection.prepare(
-        "SELECT id, session_id, title, state, draft_revision, submitted_revision, accepted_revision
-         FROM plan WHERE session_id = ?1 ORDER BY id",
-    )?;
-    let mut rows = statement.query([session_id])?;
-    let mut plans = Vec::new();
-    while let Some(row) = rows.next()? {
-        plans.push(decode(row)?);
-    }
-    Ok(plans)
 }
 
 /// Prepare a reviewed revision through the existing immutable file journal.
@@ -170,37 +148,34 @@ pub(super) fn write(
             )?;
         }
     }
-    let state: String = serde_json::from_value(serde_json::to_value(row.state)?)?;
-    connection.execute(
-        "INSERT INTO plan (id, session_id, title, state, draft_revision, submitted_revision, accepted_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
-             draft_revision = excluded.draft_revision, submitted_revision = excluded.submitted_revision,
-             accepted_revision = excluded.accepted_revision",
-        params![
-            row.id, row.session_id, row.title, state, i64::try_from(row.draft_revision)?,
-            row.submitted_revision, row.accepted_revision,
-        ],
-    )?;
+    record::save(connection, &row)?;
     for event in lifecycle {
-        append_lifecycle(connection, &row, event)?;
+        append_lifecycle(connection, files, &row, event)?;
     }
     Ok(())
 }
 
 fn append_lifecycle(
     connection: &Connection,
+    files: &PlanFileStore,
     row: &PlanRow,
     event: &PlanLifecycleRecord,
 ) -> Result<()> {
-    append_lifecycle_with_source(connection, row, event, None)
+    append_lifecycle_with_source(connection, files, row, event, None)
+}
+
+struct SubmissionSource<'source> {
+    turn_id: &'source str,
+    stream_id: &'source str,
+    artifact: &'source ArtifactChange,
 }
 
 fn append_lifecycle_with_source(
     connection: &Connection,
+    files: &PlanFileStore,
     row: &PlanRow,
     event: &PlanLifecycleRecord,
-    source: Option<(&str, &str)>,
+    source: Option<SubmissionSource<'_>>,
 ) -> Result<()> {
     use rusqlite::OptionalExtension;
     ensure!(
@@ -208,14 +183,17 @@ fn append_lifecycle_with_source(
         "plan lifecycle event does not belong to its plan"
     );
     let previous: Option<(String, Option<String>, Option<String>)> = connection.query_row(
-        "SELECT details, turn_id, stream_id FROM session_event WHERE session_id = ?1 AND item_id = ?2
+        "SELECT details, CAST(turn_id AS TEXT), stream_id FROM session_event WHERE session_id = ?1 AND item_id = ?2
          AND kind = 'plan_lifecycle' AND json_extract(details, '$.id') = ?3
          ORDER BY event_id DESC LIMIT 1",
         params![row.session_id, row.id, event.id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
     let details = serde_json::to_string(event)?;
-    let (turn_id, stream_id) = source.unzip();
+    let (turn_id, stream_id) = source
+        .as_ref()
+        .map(|source| (source.turn_id, source.stream_id))
+        .unzip();
     if let Some((previous, previous_turn, previous_stream)) = previous {
         ensure!(
             previous == details
@@ -226,19 +204,30 @@ fn append_lifecycle_with_source(
         );
         return Ok(());
     }
-    connection.execute(
+    let event_id = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-         VALUES (?1, ?2, ?3, ?4, 'plan_lifecycle', ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, 'plan_lifecycle', ?5, ?6, ?7) RETURNING event_id",
         params![
             row.session_id, event.anchor.as_ref().map(|anchor| anchor.exchange_id.as_str()),
             turn_id, row.id, event.created_at_ms, details, stream_id,
         ],
+        |row| row.get(0),
     )?;
-    Ok(())
+    super::notice::record_plan(
+        connection,
+        files.settings_root(),
+        event_id,
+        turn_id.map(super::admission::row_id).transpose()?,
+        &row.title,
+        event,
+        source.map(|source| source.artifact),
+    )?;
+    super::question::interaction::plan_lifecycle_display(connection, event, event_id)
 }
 
 fn append_submission(
     connection: &Connection,
+    files: &PlanFileStore,
     row: &PlanRow,
     submission: &PlanSubmissionHistory<'_>,
 ) -> Result<()> {
@@ -263,14 +252,20 @@ fn append_submission(
     append_plan_source(connection, owner, &stream_id, submission.nodes)?;
     append_lifecycle_with_source(
         connection,
+        files,
         row,
         event,
-        Some((submission.turn_id, &stream_id)),
+        Some(SubmissionSource {
+            turn_id: submission.turn_id,
+            stream_id: &stream_id,
+            artifact: &submission.nodes.artifact,
+        }),
     )
 }
 
 fn append_amendment(
     connection: &Connection,
+    files: &PlanFileStore,
     row: &PlanRow,
     execution: &PlanExecutionRecord,
     amendment: &PlanAmendmentHistory<'_>,
@@ -312,7 +307,7 @@ fn append_amendment(
     })?;
     let previous: Option<(String, String)> = connection
         .query_row(
-            "SELECT turn_id, details FROM session_event
+            "SELECT CAST(turn_id AS TEXT), details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND item_id = ?3
            AND kind = 'plan_amendment_submitted' AND stream_id = ?4",
             params![row.session_id, anchor.exchange_id, row.id, stream_id],
@@ -326,13 +321,21 @@ fn append_amendment(
         );
         return Ok(());
     }
-    connection.execute(
+    let event_id = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
-         VALUES (?1, ?2, ?3, ?4, 'plan_amendment_submitted', ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, 'plan_amendment_submitted', ?5, ?6, ?7) RETURNING event_id",
         params![row.session_id, anchor.exchange_id, amendment.turn_id, row.id,
             amendment.lifecycle.occurred_at_ms, details, stream_id],
+        |row| row.get(0),
     )?;
-    Ok(())
+    super::notice::record_amendment(
+        connection,
+        files.settings_root(),
+        event_id,
+        &row.session_id,
+        revision,
+        amendment,
+    )
 }
 
 fn append_plan_source(
@@ -505,21 +508,6 @@ fn append_event(
         params![row.session_id, exchange_id, row.id, kind, timestamp, serde_json::to_string(details)?],
     )?;
     Ok(())
-}
-
-fn decode(row: &Row<'_>) -> Result<PlanRow> {
-    let state = serde_json::from_value(serde_json::Value::String(row.get(3)?))
-        .context("decode plan lifecycle state")?;
-    Ok(PlanRow {
-        id: row.get(0)?,
-        session_id: row.get(1)?,
-        title: row.get(2)?,
-        state,
-        draft_revision: u64::try_from(row.get::<_, i64>(4)?)
-            .context("plan draft revision cannot be negative")?,
-        submitted_revision: row.get(5)?,
-        accepted_revision: row.get(6)?,
-    })
 }
 
 #[cfg(test)]

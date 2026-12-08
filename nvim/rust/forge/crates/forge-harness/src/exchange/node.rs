@@ -134,13 +134,6 @@ impl ExchangeNode {
         }
     }
 
-    pub(super) fn follow_up(&self) -> Option<(&ExchangeInput, i64)> {
-        match self {
-            Self::ExchangeInput { prompt } => prompt.follow_up_at_ms.map(|at| (prompt, at)),
-            _ => None,
-        }
-    }
-
     /// Identify the complete results included in one accepted check delivery.
     pub(super) fn complete_check_results(&self) -> impl Iterator<Item = &str> {
         let results = match self {
@@ -304,6 +297,9 @@ impl InputIntent {
 /// Retains acknowledged user input in exchange order.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExchangeInput {
+    /// Durable observation that owns a hydrated provider steer.
+    #[serde(skip)]
+    pub(crate) steering_observation_event_id: Option<i64>,
     /// Retained attachments of a queue-only steer adopted before native dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_attachments: Option<Vec<crate::attachment::InputAttachment>>,
@@ -322,9 +318,6 @@ pub struct ExchangeInput {
     /// What the provider has reported about this input joining its running turn.
     #[serde(default, skip_serializing_if = "InputConsumption::is_consumed")]
     pub consumption: InputConsumption,
-    /// Observed read time when the provider had already completed its final response.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) follow_up_at_ms: Option<i64>,
 }
 
 impl ExchangeInput {

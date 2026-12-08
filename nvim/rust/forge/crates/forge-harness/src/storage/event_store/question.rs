@@ -5,14 +5,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::question::{
-    QuestionContent, QuestionDelivery, QuestionId, QuestionMessage, QuestionRecord,
-    QuestionRequirement, QuestionResolution,
+    QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessage,
+    QuestionMessageKind, QuestionRecord, QuestionRequirement, QuestionResolution, answer_text,
 };
 use crate::storage::status_question::{Link, Scope};
 use crate::task::TaskPhase;
 
-use super::exchange::LocalClose;
+use super::admission::{read_id, row_id};
+use super::{exchange::LocalClose, transcript::SourcePosition};
 
+pub(super) mod display;
 pub(in crate::storage) mod interaction;
 
 const KINDS: &str =
@@ -35,7 +37,7 @@ pub(crate) fn continuation_current(
              WHERE retracted.exchange_id = opened.exchange_id AND retracted.kind = 'exchange_retracted')
          ORDER BY event_id DESC LIMIT 1",
         [session_id],
-        |row| row.get(0),
+        |row| read_id(row, 0),
     ).optional()?;
     if latest.as_deref() != Some(selection.id().as_str()) {
         return Ok(false);
@@ -144,10 +146,18 @@ pub(in crate::storage) fn answer_plan(
         elicitation.require_review_confirmation();
     }
     crate::storage::question::apply_plan_response(elicitation, request)?;
+    let now = crate::provider::retry::now_ms();
+    interaction::plan_answer_display(
+        connection,
+        session_id,
+        request.source_id(),
+        elicitation,
+        now,
+    )
+    .map_err(PlanQuestionAnswerError::State)?;
     let result = PlanQuestionAnswerCommit::new(request, elicitation.clone())?;
     let plan = crate::storage::SqliteStore::event_plan_write(connection, files, &plan, &[])
         .map_err(PlanQuestionAnswerError::State)?;
-    let now = crate::provider::retry::now_ms();
     if let Some(task) = task.as_mut().filter(|_| attached) {
         SessionTaskController::apply_plan_answer(task, plan)
             .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
@@ -270,6 +280,13 @@ pub(crate) fn discuss(
         occurred_at_ms,
         message,
     )?;
+    save_display_message(
+        connection,
+        session_id,
+        &question.id,
+        message,
+        occurred_at_ms,
+    )?;
     Ok(())
 }
 
@@ -338,7 +355,7 @@ pub(crate) fn open(
         );
         return Ok(previous.opening_event_id);
     }
-    append(
+    let event_id = append(
         connection,
         session_id,
         exchange_id,
@@ -346,7 +363,17 @@ pub(crate) fn open(
         "question_opened",
         occurred_at_ms,
         opening,
-    )
+    )?;
+    save_display_opening(
+        connection,
+        session_id,
+        exchange_id,
+        id,
+        opening,
+        event_id,
+        occurred_at_ms,
+    )?;
+    Ok(event_id)
 }
 
 /// Retain the authenticated call even if its native tool opening arrives later.
@@ -377,13 +404,15 @@ pub(crate) fn open_from_tool(
         .context("question has no original tool item")?
         .as_str()
         .into();
-    let inserted = connection.execute(
+    let event_id = connection.query_row(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
          SELECT session_id, exchange_id, turn_id, ?4, 'question_opened', ?5, ?6 FROM session_event
-         WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3 AND kind = 'turn_requested'",
+         WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3 AND kind = 'turn_requested'
+         RETURNING event_id",
         params![session, exchange, scope.turn_id.as_str(), id.as_str(), now, serde_json::to_string(&details)?],
-    )?;
-    ensure!(inserted == 1, "question tool has no admitted original turn");
+        |row| row.get(0),
+    ).context("question tool has no admitted original turn")?;
+    save_display_opening(connection, session, exchange, id, opening, event_id, now)?;
     Ok(())
 }
 
@@ -426,19 +455,54 @@ pub(super) fn position_for_tool(
     now: i64,
 ) -> Result<()> {
     require_transaction(connection)?;
-    connection.execute(
-        "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO session_event
+           (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details,
+            source_event_id, source_relative_position)
          SELECT question.session_id, question.exchange_id, question.turn_id, question.item_id,
-                'question_positioned', ?5, json_object('source_event_id', ?6)
+                'question_positioned', ?5, json_object('source_event_id', ?6), ?6, 1
          FROM session_event AS question WHERE question.session_id = ?1 AND question.exchange_id = ?2
            AND question.turn_id = ?3 AND question.kind = 'question_opened'
            AND json_extract(question.details, '$.tool_item_id') = ?4
            AND NOT EXISTS (SELECT 1 FROM session_event AS positioned
              WHERE positioned.session_id = question.session_id AND positioned.item_id = question.item_id
                AND positioned.kind = 'question_positioned')
-         ORDER BY question.event_id",
-        params![turn.session_id, turn.exchange_id, turn.turn_id, native_item, now, source],
+         ORDER BY question.event_id RETURNING item_id",
     )?;
+    let positioned = insert
+        .query_map(
+            params![
+                turn.session_id,
+                turn.exchange_id,
+                turn.turn_id,
+                native_item,
+                now,
+                source
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !positioned.is_empty() {
+        let tool_id = connection
+            .query_row(
+                "SELECT id FROM tool_call WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
+                params![
+                    row_id(turn.exchange_id)?,
+                    row_id(turn.turn_id)?,
+                    native_item
+                ],
+                |row| row.get(0),
+            )
+            .context("positioned question has no display tool")?;
+        for id in positioned {
+            display::position_for_tool(
+                connection,
+                turn.session_id,
+                &QuestionId::try_from(id)?,
+                tool_id,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -460,7 +524,7 @@ pub(crate) fn revise(
         current.content.revision.checked_add(1) == Some(content.revision),
         "question content revision changed"
     );
-    append(
+    let event_id = append(
         connection,
         session_id,
         &current.exchange_id,
@@ -468,7 +532,9 @@ pub(crate) fn revise(
         "question_revised",
         occurred_at_ms,
         content,
-    )
+    )?;
+    display::revise(connection, session_id, id, content)?;
+    Ok(event_id)
 }
 
 /// Validate every answer before writing any answer and replay exact operation IDs.
@@ -550,19 +616,28 @@ pub(crate) fn answers(
                 || !matches!(decision.resolution, QuestionResolution::Dismissed),
             "required question cannot be dismissed"
         );
-        owners.push(current.exchange_id);
+        owners.push(current);
     }
     let mut events = Vec::with_capacity(decisions.len());
-    for ((decision, details), exchange) in decisions.iter().zip(prepared).zip(owners) {
+    for ((decision, details), current) in decisions.iter().zip(prepared).zip(owners) {
         events.push(insert(
             connection,
             session_id,
-            &exchange,
+            &current.exchange_id,
             decision.question_id,
             "question_answered",
             occurred_at_ms,
             &details,
         )?);
+        if interaction::visible(connection, session_id, decision.question_id, i64::MAX)?.is_none() {
+            save_display_resolution(
+                connection,
+                session_id,
+                &current,
+                decision.resolution,
+                occurred_at_ms,
+            )?;
+        }
     }
     Ok(BatchAdmission::Written(events))
 }
@@ -590,6 +665,12 @@ pub(crate) fn withdraw(
             && matches!(current.resolution, QuestionResolution::Pending),
         "question state changed"
     );
+    let is_interaction = interaction::visible(connection, session_id, id, i64::MAX)?.is_some();
+    if is_interaction {
+        interaction::retire_display(connection, session_id, &current, &outcome)?;
+    } else {
+        save_display_resolution(connection, session_id, &current, &outcome, occurred_at_ms)?;
+    }
     append(
         connection,
         session_id,
@@ -623,7 +704,7 @@ pub(super) fn get(
             .query_row(params![session_id, id.as_str(), cutoff, kind], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
+                    read_id(row, 1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                 ))
@@ -715,7 +796,14 @@ pub(in crate::storage) fn link_status_question(
     link.validate()?;
     connection.execute(
         "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
-         VALUES (?1, (SELECT exchange_id FROM prompt WHERE id = ?2 AND session_id = ?1),
+         VALUES (?1, COALESCE(
+                      (SELECT id FROM exchange
+                       WHERE session_id = ?1 AND opening_input_id = ?2 AND retracted_at_ms IS NULL
+                       ORDER BY id DESC LIMIT 1),
+                      (SELECT exchange_id FROM session_event
+                       WHERE session_id = ?1 AND item_id = ?2 AND kind = 'steering_requested'
+                       ORDER BY event_id DESC LIMIT 1)
+                  ),
                  ?2, 'status_question_linked', ?3, ?4)
          ON CONFLICT DO NOTHING",
         params![session_id, link.input_id, occurred_at_ms, serde_json::to_string(link)?],
@@ -748,6 +836,116 @@ fn require_transaction(connection: &Connection) -> Result<()> {
         "question mutation requires a write transaction"
     );
     Ok(())
+}
+
+fn save_display_opening(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: &str,
+    id: &QuestionId,
+    opening: &Opening,
+    event_id: i64,
+    occurred_at_ms: i64,
+) -> Result<()> {
+    let (question_set_id, ordinal) = id.operation_group().unwrap_or((id.as_str(), 0));
+    display::open(
+        connection,
+        display::QuestionOpening {
+            session_id,
+            exchange_id: row_id(exchange_id)?,
+            id,
+            question_set_id,
+            ordinal,
+            display_at_ms: occurred_at_ms,
+            position: SourcePosition::at(event_id),
+            requirement: opening.requirement,
+            allow_freeform: true,
+            content: &opening.content,
+        },
+    )
+}
+
+fn save_display_message(
+    connection: &Connection,
+    session_id: &str,
+    id: &QuestionId,
+    message: &QuestionMessage,
+    occurred_at_ms: i64,
+) -> Result<()> {
+    let key = display::stored_id(session_id, id);
+    let text = display::QuestionText::write(
+        connection,
+        format!("question:{}:{key}:message:{}", key.len(), message.id),
+        &message.text,
+    )?;
+    display::discuss(
+        connection,
+        session_id,
+        id,
+        &display::SavedQuestionMessage {
+            id: message.id.clone(),
+            exchange_id: None,
+            display_at_ms: occurred_at_ms,
+            kind: message.kind,
+            text,
+            reply_to_id: message.reply_to.clone(),
+        },
+    )
+}
+
+fn save_display_resolution(
+    connection: &Connection,
+    session_id: &str,
+    current: &CurrentQuestion,
+    resolution: &QuestionResolution,
+    occurred_at_ms: i64,
+) -> Result<()> {
+    let resolution = match resolution {
+        QuestionResolution::Pending => anyhow::bail!("question resolution is still pending"),
+        QuestionResolution::Answered { answer, message_id } => {
+            let key = display::stored_id(session_id, &current.id);
+            let message_exists = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM question_message WHERE question_id = ?1 AND id = ?2)",
+                params![key, message_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !message_exists {
+                save_display_message(
+                    connection,
+                    session_id,
+                    &current.id,
+                    &QuestionMessage {
+                        id: message_id.clone(),
+                        kind: QuestionMessageKind::Answer,
+                        text: answer_text(&current.content, answer)?,
+                        reply_to: None,
+                    },
+                    occurred_at_ms,
+                )?;
+            }
+            display::Resolution::Answered {
+                source: display::ResolutionSource::User,
+                selected_option_id: match answer {
+                    QuestionAnswer::Selected { option_id, .. } => Some(option_id.clone()),
+                    QuestionAnswer::Other { .. } => None,
+                },
+                answer_message_id: message_id.clone(),
+                opening_exchange_id: None,
+            }
+        }
+        QuestionResolution::Dismissed => {
+            display::Resolution::Dismissed(display::ResolutionSource::User)
+        }
+        QuestionResolution::Withdrawn { reason } => display::Resolution::Withdrawn(reason.clone()),
+        QuestionResolution::Retired { reason } => display::Resolution::Retired(reason.clone()),
+    };
+    display::resolve(
+        connection,
+        session_id,
+        &current.id,
+        current.content.revision,
+        &resolution,
+    )
 }
 
 fn append(
@@ -795,29 +993,23 @@ mod tests {
         question::QuestionAnswer,
     };
 
-    use super::super::exchange::{self, ExchangeOwner, PendingWork};
+    use super::super::{
+        admission::{ExchangeAdmission, allocate_exchange},
+        exchange::{self, ExchangeOwner, Opening as ExchangeOpening, OpeningInput, PendingWork},
+    };
     use super::*;
 
     #[test]
     fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1)",
-            [],
-        )?;
-        let owner = ExchangeOwner {
-            session_id: "source",
-            exchange_id: "work",
-        };
-        owner.open(&transaction, 1, ExchangeState::Running)?;
+        let exchange = fixture_exchange(&transaction)?;
         let id = QuestionId::try_from("required".to_owned())?;
         open(
             &transaction,
             "source",
-            "work",
+            exchange.as_str(),
             &id,
             &Opening {
                 task_id: Some("task".to_owned()),
@@ -854,18 +1046,13 @@ mod tests {
     #[test]
     fn answers_are_atomic_replayable_and_remove_carried_questions() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1)",
-            [],
-        )?;
+        let exchange = fixture_exchange(&transaction)?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "exchange",
+            exchange_id: exchange.as_str(),
         };
-        owner.open(&transaction, 1, ExchangeState::Running)?;
         let first = QuestionId::try_from("first".to_owned())?;
         let second = QuestionId::try_from("second".to_owned())?;
         let opening = Opening {
@@ -880,8 +1067,22 @@ mod tests {
                 options: vec![],
             },
         };
-        open(&transaction, "source", "exchange", &first, &opening, 2)?;
-        open(&transaction, "source", "exchange", &second, &opening, 2)?;
+        open(
+            &transaction,
+            "source",
+            exchange.as_str(),
+            &first,
+            &opening,
+            2,
+        )?;
+        open(
+            &transaction,
+            "source",
+            exchange.as_str(),
+            &second,
+            &opening,
+            2,
+        )?;
         let revision = QuestionContent {
             revision: 2,
             question: "Which files?".to_owned(),
@@ -936,5 +1137,134 @@ mod tests {
         assert!(matches!(historical.resolution, QuestionResolution::Pending));
         assert_eq!(historical.content.revision, 2);
         Ok(())
+    }
+
+    #[test]
+    fn interaction_questions_persist_timeout_and_skipped_answers_with_their_set() -> Result<()> {
+        use crate::plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
+
+        let mut connection = Connection::open_in_memory()?;
+        super::super::schema::initialize_current(&mut connection)?;
+        let transaction = connection.transaction()?;
+        let exchange = fixture_exchange(&transaction)?;
+        let mut elicitation = PlanElicitation::new(PlanQuestionSet {
+            id: "plan-set".to_owned(),
+            questions: vec![
+                PlanQuestion {
+                    id: "scope".to_owned(),
+                    header: "Scope".to_owned(),
+                    question: "Which files?".to_owned(),
+                    options: vec![PlanQuestionOption {
+                        label: "Changed".to_owned(),
+                        description: "Use the changed paths".to_owned(),
+                        recommended: true,
+                    }],
+                    allow_freeform: false,
+                },
+                PlanQuestion {
+                    id: "notes".to_owned(),
+                    header: "Notes".to_owned(),
+                    question: "Any other constraints?".to_owned(),
+                    options: Vec::new(),
+                    allow_freeform: true,
+                },
+            ],
+        });
+        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 2)?;
+        elicitation.expire()?;
+        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 3)?;
+        assert!(interaction::consume(
+            &transaction,
+            "source",
+            exchange.as_str(),
+            4
+        )?);
+        transaction.commit()?;
+
+        let questions = display::set(
+            &connection,
+            "source",
+            row_id(exchange.as_str())?,
+            "plan-set",
+        )?;
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].id.as_str(), "scope");
+        assert!(!questions[0].allow_freeform);
+        assert!(matches!(
+            questions[0].resolution,
+            display::Resolution::Answered {
+                source: display::ResolutionSource::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(
+            questions[1].resolution,
+            display::Resolution::Skipped(display::ResolutionSource::Timeout)
+        );
+        let details = display::details(&connection, &questions[0])?;
+        assert_eq!(details.messages[0].text.read(&connection)?, "Changed");
+        Ok(())
+    }
+
+    #[test]
+    fn status_links_bind_to_admitted_input_without_a_prompt_queue() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        super::super::schema::initialize_current(&mut connection)?;
+        let transaction = connection.transaction()?;
+        let exchange = fixture_exchange(&transaction)?;
+        transaction.execute(
+            "UPDATE exchange SET opening_input_id = 'admitted-input' WHERE id = ?1",
+            [row_id(exchange.as_str())?],
+        )?;
+        for input in ["admitted-input", "queued-input"] {
+            let link = serde_json::from_value::<Link>(serde_json::json!({
+                "scope": { "workspace": "/workspace", "base": "HEAD" },
+                "input_id": input, "path": "file.rs", "anchor": "line", "body": "Why?",
+                "context": "line", "excerpt": [],
+            }))?;
+            link_status_question(&transaction, "source", &link, 2)?;
+        }
+        let mut lookup = transaction.prepare(
+            "SELECT exchange_id FROM session_event WHERE kind = 'status_question_linked' ORDER BY event_id",
+        )?;
+        let owners = lookup
+            .query_map([], |row| row.get::<_, Option<i64>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(owners, [Some(row_id(exchange.as_str())?), None]);
+        let scope = serde_json::from_value(
+            serde_json::json!({ "workspace": "/workspace", "base": "HEAD" }),
+        )?;
+        assert_eq!(status_links(&transaction, "source", &scope)?.len(), 2);
+        Ok(())
+    }
+
+    fn fixture_exchange(
+        transaction: &rusqlite::Transaction<'_>,
+    ) -> Result<forge_provider_api::ExchangeId> {
+        transaction.execute(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider,
+                                  settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1)",
+            [],
+        )?;
+        allocate_exchange(
+            transaction,
+            ExchangeAdmission {
+                session_id: "source",
+                opened_at_ms: 1,
+                opening: &ExchangeOpening {
+                    ordinal: 1,
+                    state: ExchangeState::Running,
+                    prompt_id: None,
+                    approval_mode: None,
+                    access_label: None,
+                    input: OpeningInput::UserText,
+                },
+                text: None,
+                input_id: None,
+                question_id: None,
+                assigning_exchange_id: None,
+            },
+        )
     }
 }

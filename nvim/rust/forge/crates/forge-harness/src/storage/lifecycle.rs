@@ -39,7 +39,7 @@ impl SqliteStore {
     /// Confirm the direct source of a retained fork.
     pub(crate) fn session_forked_from(&self, session_id: &str, source: &str) -> Result<bool> {
         return Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND parent_id = ?2 AND deleted = 0)",
+            "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id WHERE session.id = ?1 AND session.parent_id = ?2 AND session.deleted = 0)",
             params![session_id, source],
             |row| row.get(0),
         )?);

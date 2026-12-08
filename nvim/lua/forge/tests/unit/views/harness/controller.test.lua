@@ -10,6 +10,29 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["detach_removes_the_selected_source_path_without_submitting"] = function()
+  local controller = require("forge.views.harness.controller")
+  local attachment = require("forge.views.harness.attachment")
+  local state = require("forge.session").harness
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local requests = mock_client.record()
+  state.session = { id = "detach-session" }
+  state.composer_buf = buffer.scratch({ "/detach" })
+  state.composer_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_buf(state.composer_buf)
+  attachment.attach(state.composer_buf, function() end)
+  attachment.restore(state.composer_buf, { "C:/first/note.txt", "C:/second/note.txt" })
+  local opened
+  stub(require("forge.views.picker"), "open", function(spec) opened = spec end)
+
+  controller.submit()
+  local option = opened.page_list[1].option_list[2]
+  eq({ option.label, option.detail }, { "note.txt", "C:/second/note.txt" })
+  opened.on_confirm({ option = option })
+  eq(attachment.capture(state.composer_buf), { text = "", attachments = { "C:/first/note.txt" } })
+  eq(#requests, 0)
+end
+
 T["context_command_opens_the_source_session_without_submitting"] = function()
   local controller = require("forge.views.harness.controller")
   local state = require("forge.session").harness
@@ -183,6 +206,11 @@ T["timeline_activation_dispatches_quickfix_and_source_columns"] = function()
   action = { kind = "url", url = "nested/source.rs#L9" }
   controller.open_timeline_entry()
   eq(received, { "workspace", action.url })
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.views.harness.questions"), "open_saved",
+    function(_, questions) received = questions end)
+  action = { kind = "historical_questions", question_set_id = "saved-set", questions = { { status = "Answered" } } }
+  controller.open_timeline_entry()
+  eq(received, action.questions)
 end
 
 T["unavailable_owner_shows_failure_and_preserves_prompt"] = function()
@@ -450,14 +478,13 @@ T["composer_admission"] = function()
     transitions[#transitions + 1] = action
   end
   state.composer_buf = buffer.scratch()
-  attachment.attach(state.composer_buf)
+  attachment.attach(state.composer_buf, function() end)
   state.ready = false
   state.execution_notice = "retained startup notice"
   state.prompt_history = { { text = "older prompt", attachments = {} } }
   state.prompt_history_index = 1
   state.prompt_history_draft = { text = "retained navigation draft", attachments = {} }
-  local selected_attachment = { id = "fixture-attachment", label = "[file]", name = "fixture.txt",
-    media_type = "text/plain", start = 7, ["end"] = 13 }
+  local selected_attachment = "C:/fixture.txt"
 
   ---@param text string
   local function compose(text)
@@ -1243,19 +1270,18 @@ T["indexed_admission_keeps_the_authored_draft_in_one_prompt"] = function()
   state.presentation = { capture_prompt = function()
     return { document = "composer", buffer = state.composer_buf, is_current = function() return true end }
   end }
-  attachment.attach(state.composer_buf, state.session.id)
+  attachment.attach(state.composer_buf, function() end)
   input.attach(state, function() end)
 
   local prefix, body = "/model chosen high ", "Inspect Report"
-  local selected = { id = "file", name = "report.txt", label = "Report", media_type = "text/plain",
-    start = #prefix + 8, ["end"] = #prefix + #body }
+  local selected = "C:/report.txt"
   buffer.set(state.composer_buf, prefix .. body)
   attachment.restore(state.composer_buf, { selected })
   controller.queue_submit()
   local queued = requests[2].spec.params.action.message
   eq(queued.text, body)
   eq(queued.authored, { text = prefix .. body, attachments = { selected } })
-  eq(queued.attachments, { vim.tbl_extend("force", selected, { start = 8, ["end"] = #body }) })
+  eq(queued.attachments, { selected })
 
   buffer.set(state.composer_buf, "Ordinary prompt")
   controller.submit()
@@ -1543,7 +1569,6 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
   requests[1].callback({ revision = 1, control_revision = 4, suspended = true, messages = {
     { id = "queued", revision = 1, text = "Next prompt", delivery = "queued", intent = "queue" },
     { id = "failed", revision = 2, text = "Failed prompt", delivery = "failed" },
-    { id = "unknown", revision = 3, text = "Unconfirmed prompt", delivery = "unknown" },
     { id = "continuation", revision = 1, text = "Continue task", delivery = "queued", purpose = { kind = "task_continuation" } },
     { id = "running", revision = 1, text = "Running prompt", delivery = "delivering", route = "turn" },
   } })
@@ -1551,8 +1576,8 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
   controller.submit()
 
   eq(buffer.text(state.composer_buf), "")
-  eq(#requests, 4)
-  for index, id in ipairs({ "queued", "failed", "unknown" }) do
+  eq(#requests, 3)
+  for index, id in ipairs({ "queued", "failed" }) do
     local spec = requests[index + 1].spec
     eq(spec.method, "session.input.apply")
     eq(spec.params.action, { kind = "remove", id = id, revision = index })
@@ -1564,7 +1589,7 @@ T["queue_clear_discards_waiting_and_failed_follow_ups"] = function()
   eq(state.input.suspended, true)
 end
 
-T["unknown_input_can_be_discarded_without_retrying"] = function()
+T["unconfirmed_local_submission_can_be_discarded_without_retrying"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local input = require("forge.views.harness.input_state")
@@ -1576,16 +1601,18 @@ T["unknown_input_can_be_discarded_without_retrying"] = function()
   state.session = { id = "unconfirmed-queue", provider = "mock" }
   state.composer_buf = buffer.scratch()
   input.attach(state, function() end)
-  requests[1].callback({ revision = 1, suspended = true, messages = {
-    { id = "unknown", revision = 3, text = "Delivery unconfirmed", delivery = "unknown", intent = "auto", attachments = {} },
-  } })
+  state.input.drafts = {
+    { id = "unknown", revision = 3, text = "Submission unconfirmed", local_only = true, draft_state = "unknown" },
+  }
+  requests[1].callback({ revision = 1, suspended = true, messages = {} })
   local retry = require("forge.shared.view_command_set").action(controller.command_set(), "retry_input").run
   retry({})
   eq(opened ~= nil, true)
   eq(#requests, 1)
-  local discard = opened.page_list[1].option_list[2]
+  local discard = opened.page_list[1].option_list[1]
   opened.on_confirm({ option = discard })
-  eq(requests[#requests].spec.params.action, { kind = "remove", id = "unknown", revision = 3 })
+  eq(#requests, 1)
+  eq(state.input.drafts, {})
 end
 
 T["deferred_submit_keeps_the_originating_composer"] = function()
@@ -1678,7 +1705,7 @@ T["paused_queue_heading_names_the_resume_key"] = function()
   eq(paused[#paused], false)
 end
 
-T["stop_prepends_restored_drafts_with_attachment_offsets"] = function()
+T["stop_prepends_restored_drafts_and_orders_their_attachment_paths"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local attachment = require("forge.views.harness.attachment")
@@ -1691,29 +1718,27 @@ T["stop_prepends_restored_drafts_with_attachment_offsets"] = function()
   requests[1].callback({ revision = 1, control_revision = 5, suspended = false, messages = {} })
   state.composer_buf = buffer.scratch()
   vim.api.nvim_set_current_buf(state.composer_buf)
-  attachment.attach(state.composer_buf, state.session.id)
+  attachment.attach(state.composer_buf, function() end)
   buffer.set(state.composer_buf, { "text at keypress" })
 
   controller.cancel_turn()
   local stop = requests[#requests]
   eq(stop.spec.method, "session.turn.cancel")
-  buffer.set(state.composer_buf, { "typed later @new" })
-  local current = { id = "new", label = "@new", name = "new.txt", media_type = "text/plain", start = 12, ["end"] = 16 }
+  buffer.set(state.composer_buf, { "typed later" })
+  local current = "C:/new.txt"
   attachment.restore(state.composer_buf, { current })
   vim.api.nvim_win_set_cursor(0, { 1, 5 })
-  local steer = "λ first @old"
+  local steer = "λ first"
   local follow_up = "queued next"
-  local carried = { id = "old", label = "@old", name = "old.txt", media_type = "text/plain", start = 9, ["end"] = 13 }
+  local carried = "C:/old.txt"
   stop.callback({ input_control_revision = 6, restored_drafts = {
     { text = steer, attachments = { carried } },
     { text = follow_up, attachments = {} },
   }, restored_draft_ids = { { id = "stop-copy-old", revision = 1 }, { id = "stop-copy-next", revision = 2 } } })
 
   local restored = attachment.capture(state.composer_buf)
-  eq(restored.text, steer .. "\n\n" .. follow_up .. "\n\n" .. "typed later @new")
+  eq(restored.text, steer .. "\n\n" .. follow_up .. "\n\n" .. "typed later")
   eq(vim.api.nvim_win_get_cursor(0), { 5, 5 })
-  local offset = #steer + #follow_up + 4
-  current.start, current["end"] = current.start + offset, current["end"] + offset
   eq(restored.attachments, { carried, current })
   eq(requests[3].spec.method, "session.input.apply")
   eq(requests[3].spec.params.control_revision, 6)
@@ -2642,7 +2667,7 @@ local function undo_scene(interaction, busy, earlier_exchanges)
   return scene
 end
 
-T["fork_at_previews_an_exchange_and_forks_without_rollback_choices"] = function()
+T["fork_at_selects_a_turn_and_previews_its_exchange"] = function()
   local controller = require("forge.views.harness.controller")
   local state = require("forge.session").harness
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -2664,11 +2689,10 @@ T["fork_at_previews_an_exchange_and_forks_without_rollback_choices"] = function(
     requests[#requests + 1] = spec
     if spec.method == "session.exchange.list" then
       callback({
-        { id = "first", ordinal = 1, disposition = "current", prompt = "First", state = "complete",
-          elapsed_ms = 2000, edits = { file_count = 1, additions = 4, deletions = 2 } },
-        { id = "second", ordinal = 2, disposition = "current", prompt = "Second", state = "complete" },
-        { id = "running", ordinal = 3, disposition = "current", prompt = "In progress", state = "running",
-          fork_unavailable = "This exchange has not finished" },
+        { id = "first", ordinal = 1, turn_id = "turn-1", turn_ordinal = 1, prompt = "First", elapsed_ms = 2000 },
+        { id = "first", ordinal = 1, turn_id = "turn-2", turn_ordinal = 2, prompt = "First" },
+        { id = "running", ordinal = 2, turn_id = "turn-3", turn_ordinal = 1, prompt = "In progress",
+          fork_unavailable = "The selected turn has no recorded provider checkpoint" },
       })
     elseif spec.method == "session.fork" then
       callback({ session = { id = "child" } })
@@ -2678,13 +2702,16 @@ T["fork_at_previews_an_exchange_and_forks_without_rollback_choices"] = function(
   buffer.set(state.composer_buf, { "/fork-at" })
   controller.submit()
   eq(requests[1] and requests[1].method, "session.exchange.list")
+  eq(requests[1].params, { picker = "fork" })
   eq(#specs, 1)
   local spec = specs[1]
   local page = spec.page_list[1]
   eq(page.title, "Fork at")
   eq(page.selected_index, 2)
-  eq(page.option_list[1].columns, { "2s", "1 · +4 −2", "First" })
-  eq(page.option_list[3].disabled_reason, "This exchange has not finished")
+  eq(page.option_list[1].columns, { "2s", "—", "First" })
+  eq(page.option_list[1].label, "Exchange 1 · Turn 1")
+  eq(page.option_list[2].label, "Exchange 1 · Turn 2")
+  eq(page.option_list[3].disabled_reason, "The selected turn has no recorded provider checkpoint")
   spec.on_change({ option = page.option_list[1], preview_height = 8 })
   eq(preview[1], { "first", 8 })
   spec.on_dispose()
@@ -2697,7 +2724,7 @@ T["fork_at_previews_an_exchange_and_forks_without_rollback_choices"] = function(
   spec.on_confirm({ option = spec.page_list[1].option_list[1] })
   eq(#requests, 3)
   eq(requests[3].method, "session.fork")
-  eq(requests[3].params, { session_id = "source", retained_exchange_id = "first" })
+  eq(requests[3].params, { session_id = "source", exchange_id = "first", turn_id = "turn-1" })
   eq(#specs, 2)
   eq(child, "child")
 end
@@ -2965,6 +2992,30 @@ T["select_agent_reverts_on_failure"] = function()
   controller.select_agent("child")
   settle(nil)
   eq(state.selected_agent_run_id, "child")
+end
+
+T["saved_child_link_targets_the_exact_exchange"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  controller.render = function() end
+  state.transcript_buf = vim.api.nvim_get_current_buf()
+  local selection, settle
+  state.presentation = {
+    activate = function(callback)
+      callback({ kind = "agent_exchange", session_id = "saved-child", exchange_id = "9007199254740993" }, {})
+    end,
+    open_output = function() return false end,
+    select_agent = function(id, callback, navigation, exchange_id)
+      selection, settle = { id, navigation, exchange_id }, callback
+    end,
+  }
+  controller.open_timeline_entry()
+  eq(selection, { "saved-child", "follow", "9007199254740993" })
+  eq(state.selected_agent_run_id, "saved-child")
+  eq(state.selected_agent_exchange_id, "9007199254740993")
+  settle("The selected child exchange is unavailable")
+  eq(state.selected_agent_run_id, nil)
+  eq(state.selected_agent_exchange_id, nil)
 end
 
 T["with_state_restores_after_failure"] = function()

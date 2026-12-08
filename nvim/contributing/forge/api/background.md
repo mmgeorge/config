@@ -1,6 +1,6 @@
 # Background methods
 
-Each Forge host owns its own background generation conversation per repository, independently of the selected interactive session. It reuses that conversation within the host, but a new host starts fresh. Persisted conversations remain available for inspection and are never automatically resumed by another host. Session ownership locks remain held until provider collection completes. Closing the last generation consumer cancels its unfinished request. These calls never accept an envelope `session_id` or start a provider.
+Each Forge host retains a Background generation conversation per workspace, independently of the selected interactive session. The host reuses the conversation across branch and commit changes while the provider and model match. A new host starts a fresh conversation. Saved conversations remain available for inspection. The host holds session ownership locks until provider collection completes. Closing the last generation consumer cancels its unfinished request. These calls never accept an envelope `session_id` or start a provider.
 
 All calls inherit the [request lifecycle and failure contract](lua-client.md#requestspec-callback-progress). Method failures do not select another session or close an otherwise valid connection.
 
@@ -29,13 +29,13 @@ Read or operate on a persisted background conversation.
 | Parameter | Type and default | Contract |
 | --- | --- | --- |
 | `data_root` | Required path string | Root containing persisted background sessions and settings. |
-| `workspace` | Required path string | Existing repository whose current branch selects the default background conversation. |
-| `session_id` | Optional string, omitted/null means current branch | Selects a persisted background session within this workspace. This is a payload selector, not envelope context. An explicit unknown ID fails. |
+| `workspace` | Required path string | Existing Git worktree that owns the Background conversations. |
+| `session_id` | Optional string | Selects a saved Background session within the workspace. Omission or null selects the most recently active session. An unknown ID fails. |
 | `presentation` | Optional presentation-operation object, omitted/null means no operation | Operates on the selected background conversation's document. Uses the same typed presentation operations as the session document service. |
 | `auto_compaction` | Optional `{enabled: boolean, threshold_tokens: integer}` | Updates the selected conversation's policy. Its threshold must satisfy the current context policy. |
 | `expected_revision` | Optional unsigned integer | Required when updating `auto_compaction`. Must match the current settings revision. |
 
-When no conversation exists for the branch, the result is `{sessions: [], session: null}` or the workspace's other background sessions with `session: null`. No new conversation is created. A selected conversation returns `sessions`, `session`, its effective `settings`, retained `events`, and the nested presentation `result` or null. Presentation operations retain their document IDs, revisions, view IDs, and sequence requirements. A highlight operation returns an empty object after applying its result to the owned document.
+When the workspace has no Background conversation, the result is `{sessions: [], session: null}`. A selected conversation returns `sessions`, `session`, its effective `settings`, and the nested presentation `result` or null. Presentation operations retain their document IDs, revisions, view IDs, and sequence requirements. Opening and refreshing the transcript uses the saved timeline projection. An active conversation in the same host also publishes updates from its live owner. A highlight operation returns an empty object after applying its result to the owned document.
 
 There is no progress callback for this request. Reads inspect local Git and SQLite state. Policy updates write local settings with a revision check, so a stale update cannot overwrite a newer value. A nested presentation change can mutate the in-memory document view but does not execute model work. Retrying reads is safe. After a policy-write response is lost, read the settings before attempting another write. Keep the captured workspace/session selector and document generation when adopting asynchronous results.
 

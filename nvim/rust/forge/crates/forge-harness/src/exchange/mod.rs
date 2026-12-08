@@ -105,6 +105,7 @@ pub(crate) use record::{
     PreparedInput, ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
     ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
 };
+pub(crate) use record::{ActiveExchange, CompletedExchange, ExchangeCompletionFailure};
 pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
 pub use record::{
     Exchange, ExchangeCollection, ExchangeComment, ExchangeOutcome, ExchangeState,

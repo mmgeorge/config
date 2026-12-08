@@ -277,7 +277,7 @@ fn interrupted_turn(
 
 /// Classify a history recovery failure without exposing native history or SDK diagnostics.
 fn failure(kind: ProviderFailureKind) -> ProviderError {
-    super::error::native_failure(ProviderOperation::InputReconcile, kind)
+    super::error::native_failure(ProviderOperation::ThreadOpen, kind)
 }
 
 #[cfg(test)]
@@ -716,7 +716,7 @@ mod tests {
         ];
         assert!(
             matches!(incomplete_suffix(&history), Err(ProviderError::Failure(error))
-            if error.operation() == ProviderOperation::InputReconcile
+            if error.operation() == ProviderOperation::ThreadOpen
                 && error.kind() == ProviderFailureKind::HistoryConflict)
         );
     }

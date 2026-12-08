@@ -45,17 +45,11 @@ impl<'source> ConversationSection<'source> {
     /// Classify the saved comparison evidence owned by this section.
     pub(crate) fn change_result(&self) -> ExchangeChangeResult<'source> {
         let exchange = self.exchange;
-        if self.is_first() && exchange.opening == super::ExchangeOpening::NativeAgent {
+        if exchange.opening == super::ExchangeOpening::NativeAgent {
             return ExchangeChangeResult::Delegated;
         }
-        let before = exchange
-            .checkpoint_before
-            .as_deref()
-            .filter(|_| self.is_first());
-        let after = exchange
-            .checkpoint_after
-            .as_deref()
-            .filter(|_| !self.is_split());
+        let before = exchange.checkpoint_before.as_deref();
+        let after = exchange.checkpoint_after.as_deref();
         let previous = match (before, after, exchange.checkpoint_diff_text.as_deref()) {
             (Some(before), Some(after), Some(text)) => Some(CheckpointComparison {
                 text,

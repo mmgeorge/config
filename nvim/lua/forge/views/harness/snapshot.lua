@@ -146,9 +146,11 @@ function HarnessSnapshot.apply(state, result)
     local selected_exists = vim.iter(state.agent.run or {}):any(function(run)
       return run.id == state.selected_agent_run_id
     end)
-    if not selected_exists then
+    local saved_selection = state.selected_agent_exchange_id ~= nil
+    if (saved_selection and session_changed) or (not saved_selection and not selected_exists) then
       -- The composer now addresses Main, so the transcript must stop showing the vanished child.
       state.selected_agent_run_id = nil
+      state.selected_agent_exchange_id = nil
       if state.presentation and state.presentation.select_agent then state.presentation.select_agent(nil) end
     end
   end

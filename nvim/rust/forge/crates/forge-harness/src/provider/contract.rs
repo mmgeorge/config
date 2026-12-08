@@ -39,6 +39,9 @@ pub struct ProviderRequest {
     /// Identify child reports actually carried by this original explicit user input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acknowledged_child_reports: Vec<ExchangeId>,
+    /// Identify the exact durable inbox deliveries selected for this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) child_report_delivery_ids: Vec<String>,
     #[serde(skip, default)]
     pub control_context: Option<crate::tools::ControlTurnContext>,
     /// The child agent this request runs as, delivered as the standing `<agent>` section; root
@@ -67,6 +70,7 @@ impl ProviderRequest {
             submission: _,
             recovered_input,
             acknowledged_child_reports,
+            child_report_delivery_ids,
             control_context: _,
             child_agent,
         } = self;
@@ -87,6 +91,7 @@ impl ProviderRequest {
             submission: None,
             recovered_input: recovered_input.clone(),
             acknowledged_child_reports: acknowledged_child_reports.clone(),
+            child_report_delivery_ids: child_report_delivery_ids.clone(),
             control_context: None,
             child_agent: child_agent.clone(),
         }
@@ -116,6 +121,7 @@ impl ProviderRequest {
             approval_mode: self.approval_mode,
             provider_session_id: self.provider_session_id.clone(),
             acknowledged_child_reports: self.acknowledged_child_reports.clone(),
+            child_report_delivery_ids: self.child_report_delivery_ids.clone(),
             child_agent: self.child_agent.clone(),
         }
     }
@@ -136,6 +142,7 @@ pub(crate) struct SubmissionInvocation {
     approval_mode: ApprovalMode,
     provider_session_id: Option<forge_provider_api::ProviderSessionId>,
     acknowledged_child_reports: Vec<ExchangeId>,
+    child_report_delivery_ids: Vec<String>,
     child_agent: Option<forge_provider_api::forge::ChildAgent>,
 }
 
@@ -166,6 +173,7 @@ impl SubmissionInvocation {
             approval_mode,
             provider_session_id,
             acknowledged_child_reports,
+            child_report_delivery_ids,
             child_agent,
         } = self;
         request.execution_owner = execution_owner;
@@ -178,6 +186,7 @@ impl SubmissionInvocation {
         request.approval_mode = approval_mode;
         request.provider_session_id = provider_session_id;
         request.acknowledged_child_reports = acknowledged_child_reports;
+        request.child_report_delivery_ids = child_report_delivery_ids;
         request.child_agent = child_agent;
     }
 }

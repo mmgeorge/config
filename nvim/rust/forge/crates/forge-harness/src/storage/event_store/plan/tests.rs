@@ -53,14 +53,16 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
 
     let mut exchange = running_exchange("revision");
     exchange.ordinal = store.next_exchange_ordinal("session")?;
-    store.save_revision_exchange(&exchange, &decision.id)?;
+    store.save_allocated_exchange_opening(&mut exchange, None, Some(&decision.id))?;
     let mut duplicate = running_exchange("duplicate");
     duplicate.ordinal = store.next_exchange_ordinal("session")?;
+    let unadmitted = duplicate.id.clone();
     assert!(
         store
-            .save_revision_exchange(&duplicate, &decision.id)
+            .save_allocated_exchange_opening(&mut duplicate, None, Some(&decision.id))
             .is_err()
     );
+    assert_eq!(duplicate.id, unadmitted);
     drop(store);
 
     let reopened = SqliteStore::open(directory.path())?;
@@ -74,7 +76,6 @@ fn revision_opening_and_review_anchor_commit_together() -> Result<()> {
         reopened.next_exchange_ordinal("session")?,
         exchange.ordinal + 1
     );
-    assert!(reopened.load_exchange(&duplicate.id)?.is_none());
     assert!(
         reopened
             .unanchored_revision_request(&plan.session_id, &plan.id)?
@@ -293,7 +294,7 @@ fn committed_plan_metadata_reopens_and_keeps_accepted_revision_during_review() -
     drop(connection);
 
     let connection = Connection::open(&path)?;
-    schema::validate(&connection, 1)?;
+    schema::validate_current(&connection)?;
     let rows = list(&connection, "session")?;
     assert_eq!(
         rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
@@ -369,12 +370,11 @@ fn frozen_paths_require_a_commit_and_reject_conflicting_contents() -> Result<()>
 }
 
 fn initialize(connection: &mut Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    schema::initialize(connection, 1)?;
+    schema::initialize_current(connection)?;
     connection.execute_batch(
-        r#"INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('session', '/workspace', 'Session', '{"kind":"conversation"}', 'codex', '{}', 0, 1, 1),
-                ('other', '/workspace', 'Other', '{"kind":"conversation"}', 'codex', '{}', 0, 1, 1);"#,
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('session', '/workspace', 'Session', 0, 'codex', '{}', 0, 1, 1),
+                ('other', '/workspace', 'Other', 0, 'codex', '{}', 0, 1, 1);",
     )?;
     Ok(())
 }

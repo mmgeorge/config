@@ -68,7 +68,7 @@ impl LiveHostEffectSender {
         }
         response
             .await
-            .map_err(|_| ProviderError::DeliveryUncertain)?
+            .map_err(|_| ProviderError::MutationUnconfirmed)?
     }
 }
 

@@ -878,17 +878,13 @@ impl ProviderBridge {
         drop(_preparation);
         drop(_admission);
         let native_scope = request.scope.clone();
-        crate::storage::SqliteStore::persist_provider_turn_request(
-            &self.root,
-            native_scope.clone(),
-            submission,
-            request.attempt_id.clone(),
-            super::retry::now_ms(),
-        )
-        .await
-        .map_err(|error| {
-            ProviderError::PreparationFailed(Box::new(super::submission::journal_failure(error)))
-        })?;
+        crate::storage::SqliteStore::verify_provider_scope(&self.root, native_scope.clone())
+            .await
+            .map_err(|error| {
+                ProviderError::PreparationFailed(Box::new(super::submission::journal_failure(
+                    error,
+                )))
+            })?;
         let result = super::operation::observe(
             self.trace.clone(),
             &self.core_events,
@@ -986,6 +982,7 @@ impl ProviderBridge {
         let prepared_attachments = prepare_attachments(
             request.input.clone(),
             self.native.image_attachment_delivery(),
+            ProviderOperation::TurnStart,
         )
         .await?;
         let input = neutralized_input(request.input.normalized());
@@ -1001,8 +998,12 @@ impl ProviderBridge {
             recovered_inputs.push(forge_provider_api::RecoveredInput {
                 covered_input,
                 input: neutralized_input(recovered.normalized()),
-                attachments: prepare_attachments(recovered.clone(), recovered_image_delivery)
-                    .await?,
+                attachments: prepare_attachments(
+                    recovered.clone(),
+                    recovered_image_delivery,
+                    ProviderOperation::TurnStart,
+                )
+                .await?,
             });
         }
         let binding = self.binding_under_admission(&request).await?;
@@ -1311,7 +1312,7 @@ impl ProviderBridge {
         }
         .map_err(|error| input_rejection(ProviderOperation::TurnSteer, error))?;
         let actual = match accepted {
-            forge_provider_api::SteeringAcceptance::Journaled { submission_id } => {
+            forge_provider_api::SteeringAcceptance::Tracked { submission_id } => {
                 Some(submission_id)
             }
             forge_provider_api::SteeringAcceptance::Context => None,
@@ -1381,6 +1382,7 @@ impl ProviderBridge {
                 let attachments = prepare_attachments(
                     record.request.input.clone(),
                     self.native.image_attachment_delivery(),
+                    ProviderOperation::TurnSteer,
                 )
                 .await?;
                 let delivery_receipt = receipt.receipt_for_attempt()?;
@@ -1393,7 +1395,7 @@ impl ProviderBridge {
                 .await
                 .map_err(super::submission::journal_failure)?;
                 (
-                    forge_provider_api::SteeringDelivery::Journaled {
+                    forge_provider_api::SteeringDelivery::Tracked {
                         receipt: delivery_receipt,
                     },
                     normalized,
@@ -2466,33 +2468,6 @@ impl ProviderBridge {
         self.rewind_at_binding(owner, binding.id, after).await
     }
 
-    /// Rewind only the existing binding that owned the interrupted invocation.
-    pub(crate) async fn rewind_live_thread(
-        &self,
-        owner: ThreadOwner,
-        binding: BindingId,
-        after: Option<String>,
-    ) -> Result<(), ProviderError> {
-        let _admission = self.admission.read().await;
-        self.ensure_admission(ProviderOperation::ThreadRewind)?;
-        if self.binding_source_status(&binding, &owner, None)? != NativeBindingStatus::Active {
-            return Err(failure(
-                ProviderOperation::ThreadRewind,
-                ProviderFailureKind::BindingClosed,
-            ));
-        }
-        let after = after
-            .map(forge_provider_api::CheckpointId::new)
-            .transpose()
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadRewind,
-                    ProviderFailureKind::Rejected,
-                )
-            })?;
-        self.rewind_at_binding(owner, binding, after).await
-    }
-
     async fn rewind_at_binding(
         &self,
         owner: ThreadOwner,
@@ -2694,7 +2669,7 @@ impl ProviderBridge {
             super::submission::SubmissionRetirement::Cancelled => {}
             super::submission::SubmissionRetirement::Sending
             | super::submission::SubmissionRetirement::Accepted => {
-                return Err(ProviderError::DeliveryUncertain);
+                return Err(ProviderError::MutationUnconfirmed);
             }
         }
         self.collect_unconsumed_invocation(scope, OperationControl::cancellation_collection()?)
@@ -3328,20 +3303,6 @@ impl ProviderBridge {
         Ok(retired_binding)
     }
 
-    /// Observe durable delivery evidence without admitting a new input or mutating its journal.
-    pub(crate) async fn input_reconcile(
-        &self,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        self.ensure_admission(ProviderOperation::InputReconcile)?;
-        self.native
-            .input_reconcile(
-                OperationControl::fresh(ProviderOperation::InputReconcile)?.context(),
-                request,
-            )
-            .await
-    }
-
     /// Prove successful native collection ended before the original invocation ever started.
     pub(crate) async fn not_started_error(
         &self,
@@ -3894,17 +3855,33 @@ fn neutralized_input(
 async fn prepare_attachments(
     input: ProviderInput,
     image_delivery: forge_provider_api::input::ImageAttachmentDelivery,
+    operation: ProviderOperation,
 ) -> Result<Arc<[forge_provider_api::FileAttachment]>, ProviderError> {
     tokio::task::spawn_blocking(move || {
         input
             .attachments()
             .iter()
-            .map(|attachment| attachment.prepare(image_delivery))
-            .collect::<Result<Arc<[_]>, crate::attachment::AttachmentPreparationError>>()
+            .map(|attachment| {
+                attachment.prepare(image_delivery).map_err(|error| {
+                    ProviderError::PreparationFailed(Box::new(ProviderError::Explained {
+                        cause: Box::new(ProviderError::Failure(
+                            ProviderFailure::new(operation, ProviderFailureKind::Rejected)
+                                .at_phase(
+                                    forge_provider_api::ProviderPhase::Preparation,
+                                    forge_provider_api::FailureDisposition::Unchanged,
+                                ),
+                        )),
+                        explanation: forge_provider_api::diagnostic::SanitizedMessage::new(
+                            format!("{error:#}"),
+                        )
+                        .expect("attachment errors have a nonempty diagnostic"),
+                    }))
+                })
+            })
+            .collect::<Result<Arc<[_]>, ProviderError>>()
     })
     .await
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))
+    .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?
 }
 
 /// Keep host failures typed and independent of native diagnostics.

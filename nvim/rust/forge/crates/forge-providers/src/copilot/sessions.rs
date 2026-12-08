@@ -1232,7 +1232,9 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                         forge_provider_api::ProviderOperation::ThreadOpen,
                         forge_provider_api::ProviderFailureKind::Runtime,
                     )),
-                    cleanup: Box::new(ProviderError::DeliveryUncertain),
+                    cleanup: Box::new(ProviderError::Observation(
+                        forge_provider_api::ObservationFailure::Disconnected,
+                    )),
                 }
                 .into());
             }

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use rusqlite::TransactionBehavior;
 
 use crate::exchange::{
     AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeNode, ExchangeResumePredecessor,
@@ -33,8 +34,9 @@ impl SqliteStore {
     pub(crate) fn has_durable_input_acceptance(
         &self,
         exchange: &Exchange,
+        scope: &forge_provider_api::InvocationScope,
         input_id: &str,
-        receipt: &forge_provider_api::SubmissionId,
+        record: &crate::provider::submission::SubmissionRecord,
     ) -> Result<bool> {
         self.settle_write_behind();
         if let Some(failure) = self.write_behind_failure(&exchange.session_id) {
@@ -44,14 +46,15 @@ impl SqliteStore {
             return Ok(Self::has_event_prompt_acceptance(
                 &self.connection,
                 &exchange.session_id,
-                &exchange.id,
+                scope,
                 input_id,
-                receipt,
+                record,
             )? || Self::has_event_generated_acceptance(
                 &self.connection,
                 &exchange.session_id,
+                scope,
                 input_id,
-                receipt,
+                record,
             )?);
         }
     }
@@ -116,29 +119,14 @@ impl SqliteStore {
                 .connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             super::event_store::commit_message(&transaction, exchange, now, update)?;
-            if is_user_steering && let Some(source) = &edit.source {
-                let follow_up_at_ms = match source {
-                    NativeInputSourceEdit::Append {
-                        id,
-                        follows_response,
-                        ..
-                    } => exchange
-                        .follow_up_anchors
-                        .get(id)
-                        .copied()
-                        .filter(|_| *follows_response),
-                    NativeInputSourceEdit::MoveConsumed { id, .. } => exchange
-                        .input_node(id)
-                        .and_then(|prompt| prompt.follow_up_at_ms),
-                };
+            if is_user_steering && edit.source.is_some() {
                 super::event_store::retain_steering_source_slot(
                     &transaction,
                     &exchange.session_id,
                     &address.scope,
-                    receipt,
+                    &record,
                     message.id(),
                     now,
-                    follow_up_at_ms,
                 )?;
             }
             if !edit.restarted.is_empty() {
@@ -210,6 +198,45 @@ impl SqliteStore {
         self.save_indexed_input_acceptance_at(exchange, scope, receipt, prompt, None, now_ms)
     }
 
+    /// Apply a native echo to the stopped turn's admitted steer.
+    pub(crate) fn retain_stopped_steer_echo(
+        &mut self,
+        scope: &crate::provider::InvocationScope,
+        record: &crate::provider::submission::SubmissionRecord,
+        input_id: &str,
+        source_item_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        use crate::provider::ScopeOwner;
+
+        let session_id = scope.owner().session_id().to_owned();
+        self.settle_write_behind();
+        if let Some(failure) = self.write_behind_failure(session_id.as_str()) {
+            return Err(failure.into());
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::event_store::retain_steering_source_slot(
+            &transaction,
+            session_id.as_str(),
+            scope,
+            record,
+            source_item_id,
+            now_ms,
+        )?;
+        Self::retain_event_prompt_acceptance(
+            &transaction,
+            scope,
+            record,
+            &crate::exchange::command::InputId::new(input_id)?,
+            true,
+            now_ms,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     fn save_indexed_input_acceptance_at(
         &mut self,
         exchange: &Exchange,
@@ -234,7 +261,7 @@ impl SqliteStore {
         )? {
             if !record.is_user_input() && record.request.input.turn().is_question_response() {
                 use crate::provider::ScopeOwner;
-                use crate::provider::submission::SubmissionState;
+                use crate::provider::submission::SendAttemptState;
 
                 // The question ledger owns the transcript rows for outbox replies.
                 ensure!(
@@ -243,9 +270,9 @@ impl SqliteStore {
                         && record
                             .steering_target()
                             .is_some_and(|(target, _)| target == scope)
-                        && (matches!(record.delivery, SubmissionState::Accepted { .. })
+                        && (matches!(record.delivery, SendAttemptState::Accepted { .. })
                             || prompt.consumption.is_consumed()
-                                && matches!(record.delivery, SubmissionState::Sending { .. })),
+                                && matches!(record.delivery, SendAttemptState::Sending { .. })),
                     "question reply acceptance does not match its delivery receipt",
                 );
                 super::event_store::release_accepted_input_wait(&transaction, exchange, now_ms)?;
@@ -259,13 +286,7 @@ impl SqliteStore {
             })
                 })
                 .map(|edit| {
-                    super::event_store::dispatch_source(
-                        &transaction,
-                        exchange,
-                        scope,
-                        edit,
-                        prompt.follow_up_at_ms,
-                    )
+                    super::event_store::dispatch_source(&transaction, exchange, scope, edit)
                 })
                 .transpose()?;
             Self::retain_event_prompt_acceptance_at(
@@ -370,9 +391,9 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = event_history(root.path())?;
         store.save_session(&session("session", "."))?;
-        let mut exchange = running_exchange("accepted-task-start");
+        let mut exchange = running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         let scope = &address.scope;
         seed_event_turn_request(&store, scope, 30)?;
         exchange.commit_agent_wait(true, 35, |staged, previous| {
@@ -487,7 +508,7 @@ mod tests {
         let mut replay = replay;
         replay.owner = TimelineOwner::exchange(&exchange);
         assert!(!store.save_task_start_acceptance(&exchange, scope, &replay, false)?);
-        let other_scope = crate::turn::test_support::address(&exchange, "different-turn").scope;
+        let other_scope = crate::storage::test::indexed_turn_address(&exchange, "99").scope;
         assert!(
             store
                 .save_task_start_acceptance(&exchange, &other_scope, &replay, false)
@@ -534,8 +555,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let mut exchange = super::super::test::running_exchange("task-start");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 
         {
             store.save_event_exchange_opening(&exchange)?;

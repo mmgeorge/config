@@ -44,7 +44,7 @@ impl HistoryConnection {
         let directory = super::state::directory(root);
         let _bootstrap =
             super::bootstrap_lock(&directory, "harness").map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(&directory, OpenFlags::default())?;
+        let mut connection = connection_open(&super::state::database(root), OpenFlags::default())?;
         super::event_store::initialize_current(&mut connection)
             .map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
@@ -57,9 +57,8 @@ impl HistoryConnection {
     /// Read current history without admitting schema writes.
     pub(crate) fn read_only(root: &Path) -> Result<Self, DatabaseError> {
         let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
-        let directory = super::state::directory(root);
         let connection = connection_open(
-            &directory,
+            &super::state::database(root),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
         super::event_store::validate_current(&connection).map_err(DatabaseError::Initialization)?;
@@ -153,12 +152,12 @@ pub(crate) fn retry_while_busy<Value>(
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply one contention and durability policy to every history handle.
-fn connection_open(directory: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
+fn connection_open(path: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place a history connection is opened"
     )]
-    let connection = Connection::open_with_flags(directory.join("harness.sqlite3"), flags)?;
+    let connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;

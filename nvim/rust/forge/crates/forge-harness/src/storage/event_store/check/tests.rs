@@ -3,7 +3,7 @@ use crate::exchange::ExchangeOutcome;
 
 const EXCHANGE: ExchangeOwner<'static> = ExchangeOwner {
     session_id: "root",
-    exchange_id: "exchange",
+    exchange_id: "1",
 };
 
 #[test]
@@ -15,7 +15,7 @@ fn collected_tool_check_blocks_close_until_delivery_or_stop() -> Result<()> {
     let mut store = crate::storage::test::event_history(directory.path())?;
     store.save_session(&crate::storage::test::session("session", "."))?;
     let mut exchange = crate::storage::test::running_exchange("check-owner");
-    store.save_event_exchange_opening(&exchange)?;
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let run: crate::checks::CheckRun = serde_json::from_value(json!({
         "id":"collected-check", "owner":{"kind":"exchange", "session_id":exchange.session_id,
             "exchange_id":exchange.id, "node_count":0},
@@ -72,7 +72,10 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let mut store = crate::storage::test::event_history(directory.path())?;
     store.save_session(&crate::storage::test::session("session", "."))?;
     let mut exchange = crate::storage::test::running_exchange("check-owner");
-    store.save_event_exchange_opening(&exchange)?;
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    let original_log = directory.path().join("check.log");
+    let log = b"fixture check output\n";
+    std::fs::write(&original_log, log)?;
     let mut run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
         "id":"retired-check", "owner":{"kind":"exchange", "session_id":exchange.session_id,
             "exchange_id":exchange.id, "node_count":0},
@@ -80,7 +83,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
         "started_at_ms":30, "state":"running", "workspace_digest":{},
         "commands":[{"id":"command", "command":"fixture check command", "state":"running",
             "selected":true, "started_at_ms":30, "stdout":"unused.stdout", "stderr":"unused.stderr",
-            "output":"unused.output", "output_bytes":0, "preview":""}],
+            "output":original_log, "output_bytes":log.len(), "preview":""}],
         "progress":crate::plan::execution::SemanticProgress::default()
     }))?;
     assert!(store.event_check_write(&run, None)?);
@@ -113,6 +116,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].exit_code = Some(0);
     assert!(store.event_check_write(&run, None)?);
     assert!(store.event_check_write(&run, None)?);
+    std::fs::remove_file(&original_log)?;
     let after = store
         .indexed_transcript_summary(&exchange.session_id, &exchange.id, &width)?
         .context("missing refreshed check summary")?;
@@ -148,6 +152,11 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .rows()
             .any(|row| row.contains("fixture check command"))
     }));
+    let (saved_log, bytes) = store
+        .saved_check_log(&run.id, 0, false)?
+        .context("saved check log is unavailable")?;
+    assert_eq!(bytes, u64::try_from(log.len())?);
+    assert_eq!(std::fs::read(saved_log)?, log);
     let history = store
         .event_check_history(&exchange.session_id)?
         .context("no indexed checks")?;
@@ -195,7 +204,8 @@ fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Resul
             .is_err()
     );
     assert_eq!(EXCHANGE.state(&transaction)?, ExchangeState::Finalizing);
-    let finished = check.finish(&transaction, 5, finish_with_exit_code(1))?;
+    let artifact = result_artifact(&transaction)?;
+    let finished = check.finish(&transaction, 5, finish_with_exit_code(1), artifact)?;
     transaction.commit()?;
 
     assert_eq!(EXCHANGE.state(&connection)?, ExchangeState::Finalizing);
@@ -206,7 +216,7 @@ fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Resul
     let repair = TurnOwner {
         session_id: EXCHANGE.session_id,
         exchange_id: EXCHANGE.exchange_id,
-        turn_id: "repair",
+        turn_id: "1",
     };
     assert!(repair.request(&transaction, 6)? > finished);
     repair.finish(
@@ -222,7 +232,7 @@ fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Resul
             cause: None,
         },
     )?;
-    let close = EXCHANGE.close(
+    EXCHANGE.close(
         &transaction,
         8,
         ExchangeOutcome::Complete,
@@ -231,7 +241,7 @@ fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Resul
     )?;
     assert!(
         TurnOwner {
-            turn_id: "too-late",
+            turn_id: "2",
             ..repair
         }
         .request(&transaction, 9)
@@ -242,7 +252,7 @@ fn automatic_check_collection_and_repair_keep_the_exchange_finalizing() -> Resul
     let summary =
         exchange_summary::read_one(&connection, EXCHANGE.session_id, EXCHANGE.exchange_id)?
             .context("settled repair exchange has no summary")?;
-    assert_eq!(summary.closing_event_id, close);
+    assert_eq!(summary.exchange_outcome, ExchangeOutcome::Complete);
     Ok(())
 }
 
@@ -255,7 +265,7 @@ fn committed_run_keeps_its_exchange_and_retains_output_after_scratch_cleanup() -
     let mut connection = fixture()?;
     let mut run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
         "id": "run",
-        "owner": {"kind": "exchange", "session_id": "root", "exchange_id": "exchange", "node_count": 0},
+        "owner": {"kind": "exchange", "session_id": EXCHANGE.session_id, "exchange_id": EXCHANGE.exchange_id, "node_count": 0},
         "revision": 0, "shell": "system", "executable": null, "workspace": ".",
         "environment_digest": "test", "started_at_ms": 1, "completed_at_ms": null,
         "state": "running", "progress": crate::plan::execution::SemanticProgress::default(),
@@ -294,7 +304,7 @@ fn committed_run_keeps_its_exchange_and_retains_output_after_scratch_cleanup() -
     std::fs::remove_file(&output)?;
     assert!(runtime::history(&connection, &objects, "other")?.is_empty());
     let retained = runtime::history(&connection, &objects, "root")?;
-    assert_eq!(retained[0].owner.exchange_id(), Some("exchange"));
+    assert_eq!(retained[0].owner.exchange_id(), Some(EXCHANGE.exchange_id));
     assert_eq!(retained[0].state, CheckState::Failed);
     assert_eq!(
         std::fs::read(&retained[0].commands[0].output)?,
@@ -320,18 +330,21 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
             id: "run".into(),
             name: "lint".into(),
             state: CheckRunState::Collecting,
+            admitted_at_ms: 1,
+            result: None,
         }]
     );
     assert!(check.collect(&transaction, 4, Some(0)).is_err());
+    let artifact = result_artifact(&transaction)?;
     assert!(
         check
-            .finish(&transaction, 4, finish_with_exit_code(0))
+            .finish(&transaction, 4, finish_with_exit_code(0), artifact)
             .is_err()
     );
-    let finished = check.finish(&transaction, 5, finish_with_exit_code(1))?;
+    let finished = check.finish(&transaction, 5, finish_with_exit_code(1), artifact)?;
     assert!(outstanding(&transaction, EXCHANGE)?.is_empty());
     assert_eq!(
-        check.finish(&transaction, 6, finish_with_exit_code(1))?,
+        check.finish(&transaction, 6, finish_with_exit_code(1), artifact)?,
         finished
     );
     assert_eq!(check.admit(&transaction, 7, "lint")?, admitted);
@@ -389,7 +402,7 @@ fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<
     };
     let other_exchange = ExchangeOwner {
         session_id: "other",
-        exchange_id: "other-exchange",
+        exchange_id: "2",
     };
     let other = CheckOwner {
         exchange: other_exchange,
@@ -427,24 +440,35 @@ fn finish_with_exit_code(exit_code: i32) -> CheckFinish {
         outcome: CheckState::Failed,
         exit_code: Some(exit_code),
         diagnostic: Some("lint failed".into()),
+        facts: None,
+        origin: CheckFinishOrigin::Collected,
     }
 }
 
 fn fixture() -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;
-    super::super::schema::initialize(&mut connection, 107)?;
+    super::super::schema::initialize_current(&mut connection)?;
     connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('root', '/workspace', 'Root', '{}', 'mock', '{}', 0, 0, 0),
-                ('other', '/other', 'Other', '{}', 'mock', '{}', 0, 0, 0);",
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('root', '/workspace', 'Root', 0, 'mock', '{}', 0, 0, 0),
+                ('other', '/other', 'Other', 0, 'mock', '{}', 0, 0, 0);",
     )?;
     let transaction = connection.transaction()?;
     EXCHANGE.open(&transaction, 0, ExchangeState::Running)?;
     ExchangeOwner {
         session_id: "other",
-        exchange_id: "other-exchange",
+        exchange_id: "2",
     }
     .open(&transaction, 0, ExchangeState::Running)?;
     transaction.commit()?;
     Ok(connection)
+}
+
+fn result_artifact(connection: &Connection) -> Result<ArtifactId> {
+    Ok(connection.query_row(
+        "INSERT INTO artifact (storage_kind, object_key, byte_length)
+         VALUES ('object', 'result-fixture', 0) RETURNING id",
+        [],
+        |row| row.get(0),
+    )?)
 }

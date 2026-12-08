@@ -336,6 +336,36 @@ impl Drop for ActiveSteering {
 }
 
 impl SteerCommand {
+    /// Return an undispatched ordinary user message for independent turn admission.
+    pub(crate) fn release_as_follow_up(mut self) -> Result<Option<Self>> {
+        let Some(submission) = &self.submission else {
+            return Ok(Some(self));
+        };
+        let record = submission.record()?;
+        use forge_provider_api::forge::TurnKind;
+        if self.task_start.is_some()
+            || !matches!(
+                record.request.input.turn().kind(),
+                TurnKind::UserMessage { .. }
+                    | TurnKind::PendingQuestions { .. }
+                    | TurnKind::PlanDiscussion { .. }
+            )
+        {
+            return Ok(Some(self));
+        }
+        anyhow::ensure!(
+            matches!(
+                record.delivery,
+                super::submission::SendAttemptState::Prepared
+            ),
+            "deferred user steer crossed native dispatch"
+        );
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(Err(ProviderError::NotConsumed));
+        }
+        Ok(None)
+    }
+
     /// Release a terminal owner's undispatched input without authorizing automatic replay.
     pub(crate) async fn cancel_undispatched(self) -> Result<()> {
         if let Some(submission) = &self.submission {
@@ -413,7 +443,7 @@ impl SteerCommand {
             .is_some_and(|record| {
                 matches!(
                     record.delivery,
-                    super::submission::SubmissionState::Accepted { .. }
+                    super::submission::SendAttemptState::Accepted { .. }
                 )
             });
         self.complete(if accepted {
@@ -453,7 +483,7 @@ impl SteerCommand {
                     .is_some_and(|record| {
                         matches!(
                             record.delivery,
-                            super::submission::SubmissionState::Prepared
+                            super::submission::SendAttemptState::Prepared
                         )
                     });
                 if not_consumed && prepared {
@@ -546,7 +576,7 @@ impl Drop for SteerCommand {
     /// journal proves: an unsent input was not admitted, an input retired before dispatch was
     /// cancelled, and every other state leaves delivery unknown.
     fn drop(&mut self) {
-        use super::submission::SubmissionState;
+        use super::submission::SendAttemptState;
 
         if let Some(completion) = self.completion.take() {
             let delivery = self
@@ -555,14 +585,14 @@ impl Drop for SteerCommand {
                 .and_then(|submission| submission.record().ok())
                 .map(|record| record.delivery);
             let error = match delivery {
-                Some(SubmissionState::Prepared) => not_admitted(),
-                Some(SubmissionState::Cancelled) => ProviderError::Cancelled,
+                Some(SendAttemptState::Prepared) => not_admitted(),
+                Some(SendAttemptState::Cancelled) => ProviderError::Cancelled,
                 Some(
-                    SubmissionState::Sending { .. }
-                    | SubmissionState::Accepted { .. }
-                    | SubmissionState::Discarded,
+                    SendAttemptState::Sending { .. }
+                    | SendAttemptState::Accepted { .. }
+                    | SendAttemptState::Discarded,
                 )
-                | None => ProviderError::DeliveryUncertain,
+                | None => ProviderError::MutationUnconfirmed,
             };
             let _ = completion.send(Err(error));
         }
@@ -665,7 +695,7 @@ mod test {
         assert!(active.try_receive().is_none());
         assert!(matches!(
             submission.record()?.delivery,
-            crate::provider::submission::SubmissionState::Sending { .. }
+            crate::provider::submission::SendAttemptState::Sending { .. }
         ));
         Ok(())
     }

@@ -407,24 +407,6 @@ impl ExchangeDriver {
                 );
             }
         }
-        match self.input_receipts.restore(services) {
-            Ok(updates) => {
-                for update in updates {
-                    publish_input_observation(update, None, services, trace, session_id, step);
-                }
-            }
-            Err(error) => {
-                let error = anyhow::Error::new(error);
-                self.startup_fail(services, "Restore input receipts", &error);
-                trace.record(
-                    session_id,
-                    "exchange.input_receipt.recovery_failed",
-                    serde_json::json!({
-                        "update_step":step,"reason":error.to_string(),
-                    }),
-                );
-            }
-        }
         match super::task_input::retire_queue_copies(services) {
             Ok(Some(update)) => {
                 publish_input_observation(update, None, services, trace, session_id, step)
@@ -775,6 +757,11 @@ impl ExchangeDriver {
             }
             PendingInput::Empty | PendingInput::Waiting => None,
             PendingInput::WaitExecution if reply_scope.is_some() => None,
+            PendingInput::WaitExecution
+                if services.execution.available_permits() > 0 && view.selection.is_some() =>
+            {
+                None
+            }
             PendingInput::WaitExecution if checks_running => {
                 return Ok(CandidateAdmission::Waiting);
             }
@@ -801,13 +788,16 @@ impl ExchangeDriver {
         };
         let direct = if reply.is_some() {
             reply
-        } else if at_task_boundary
-            && after_steers
-            && !snapshot
-                .messages
-                .iter()
-                .any(|input| input.delivery() == crate::input::InputDelivery::Unknown)
+        } else if services.execution.available_permits() > 0
+            && queued
+                .as_ref()
+                .is_none_or(|message| matches!(message.purpose, crate::input::InputPurpose::User))
+            && let Some(selection) = &view.selection
         {
+            broker
+                .pending_child_result_input(selection.id().as_str())
+                .map_err(InputOfferError::Queue)?
+        } else if at_task_boundary && after_steers {
             let continuation = super::question_input::pending_continuation(services, &snapshot)
                 .map_err(InputOfferError::Queue)?;
             if continuation.is_some() {
@@ -864,8 +854,7 @@ impl ExchangeDriver {
             Err(tokio::sync::TryAcquireError::NoPermits) => {}
         }
         if !steerable
-            || !steering_admission.admits(&message.purpose)
-            || !steering_input_eligible(message, services, direct.is_some())?
+            || !steering_input_eligible(message, services, direct.is_some(), steering_admission)?
         {
             return Ok(CandidateAdmission::WaitExecution);
         }
@@ -1070,9 +1059,11 @@ fn steering_input_eligible(
     message: &crate::input::InputMessage,
     services: &OwnerServices,
     outbox_reply: bool,
+    admission: SteeringAdmission,
 ) -> Result<bool, InputOfferError> {
     use crate::input::{InputDelivery, InputPurpose};
-    if message.steering_kind().is_none()
+    if !admission.admits(&message.purpose)
+        || message.steering_kind().is_none()
         || message.delivery() != InputDelivery::Queued
         || message.reservation().is_some()
         || crate::task::command::SessionCommand::queued_input(message)
@@ -1083,10 +1074,13 @@ fn steering_input_eligible(
     }
     Ok(match &message.purpose {
         InputPurpose::User => true,
-        InputPurpose::CheckResult { .. } => services
-            .observer
-            .native_steer_supported()
-            .map_err(InputOfferError::Queue)?,
+        InputPurpose::CheckResult { .. } => {
+            matches!(admission, SteeringAdmission::Parked)
+                || services
+                    .observer
+                    .native_steer_supported()
+                    .map_err(InputOfferError::Queue)?
+        }
         InputPurpose::Question { task_id, .. } => {
             let task = services.tasks.current().map_err(InputOfferError::Queue)?;
             outbox_reply && task_id.is_none()
@@ -1455,7 +1449,6 @@ struct FailedForeground {
     /// Why a Stop's native interrupt did not settle, worded for the user.
     stop_failure: Option<String>,
     stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
-    stop_drafts: Option<crate::input::StopDraftCollection>,
     collected_children: Vec<(crate::provider::ThreadOwner, String)>,
 }
 
@@ -1629,7 +1622,6 @@ enum ForegroundRetirement {
         quiescence: crate::agent::AgentQuiescence,
         /// Carries the warning for an interrupt that is slow to settle.
         publications: Arc<super::publication::SessionPublications>,
-        drafts: Option<crate::input::StopDraftCollection>,
     },
 }
 
@@ -1637,7 +1629,7 @@ enum ForegroundRetirement {
 async fn collect_failed_foreground(
     mut runtime: Option<ActiveTurn>,
     original: anyhow::Error,
-    mut retirement: ForegroundRetirement,
+    retirement: ForegroundRetirement,
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     session: String,
     trace: Arc<TraceStore>,
@@ -1656,10 +1648,6 @@ async fn collect_failed_foreground(
     let owner = crate::provider::ThreadOwner::root(&session);
     let mut stop = None;
     let mut stop_failure = None;
-    let stop_drafts = match &mut retirement {
-        ForegroundRetirement::Interrupt => None,
-        ForegroundRetirement::Stop { drafts, .. } => drafts.take(),
-    };
     let stopped_settlement = match &retirement {
         ForegroundRetirement::Interrupt => None,
         ForegroundRetirement::Stop { settlement, .. } => settlement.clone(),
@@ -1905,8 +1893,8 @@ async fn collect_failed_foreground(
     })
     .catch_unwind();
     let (approvals, native) = tokio::join!(approvals, native);
-    let approvals = approvals.unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
-    let native = native.unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+    let approvals = approvals.unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
+    let native = native.unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
     let cleanup = match (approvals, native) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -1935,7 +1923,6 @@ async fn collect_failed_foreground(
         stop,
         stop_failure,
         stopped_settlement,
-        stop_drafts,
         collected_children,
     }
 }
@@ -2032,6 +2019,7 @@ enum ForegroundProgress {
 enum SteeringAdmission {
     Open,
     HistoricalCheck,
+    Parked,
     Closed,
 }
 
@@ -2041,6 +2029,7 @@ impl SteeringAdmission {
         match self {
             Self::Open => true,
             Self::HistoricalCheck => !matches!(purpose, crate::input::InputPurpose::User),
+            Self::Parked => matches!(purpose, crate::input::InputPurpose::CheckResult { .. }),
             Self::Closed => false,
         }
     }
@@ -2049,7 +2038,12 @@ impl SteeringAdmission {
 impl From<Option<&ActiveTurn>> for SteeringAdmission {
     /// Capture the exact foreground state without retaining its non-Sync runtime across await.
     fn from(foreground: Option<&ActiveTurn>) -> Self {
-        if foreground.is_some_and(|runtime| !runtime.transaction.accepts_steering()) {
+        if foreground.is_some_and(|runtime| {
+            matches!(&runtime.transaction, TurnTransaction::Running { transaction, .. }
+                if transaction.native_ready_parked && transaction.collection.is_none())
+        }) {
+            Self::Parked
+        } else if foreground.is_some_and(|runtime| !runtime.transaction.accepts_steering()) {
             Self::Closed
         } else if foreground.is_some_and(|runtime| {
             matches!(&runtime.transaction, TurnTransaction::Running { transaction, .. } if transaction.historical_check)
@@ -2325,7 +2319,7 @@ impl ActiveTurn {
     ) -> ForegroundProgress {
         match signal {
             ForegroundSignal::LiveHost(request) => {
-                request.reject(crate::provider::ProviderError::DeliveryUncertain);
+                request.reject(crate::provider::ProviderError::MutationUnconfirmed);
             }
             signal if needs_forward(&signal) => {
                 if completed_publication {
@@ -2638,7 +2632,7 @@ fn retain_review_answer(
 /// Collect a stop's native work on a task, reporting a panic as unknown delivery.
 ///
 /// A panic inside collection proves nothing about what the provider received, so it reports
-/// `DeliveryUncertain` and the stop's finish handler restarts the provider.
+/// `MutationUnconfirmed` and the stop's finish handler restarts the provider.
 fn stop_collect_spawn(
     running_stops: &mut JoinSet<CollectedCancellation>,
     command_id: CommandId,
@@ -2650,7 +2644,7 @@ fn stop_collect_spawn(
         let outcome = std::panic::AssertUnwindSafe(retained.collect(&services))
             .catch_unwind()
             .await
-            .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+            .unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
         CollectedCancellation {
             command_id,
             retained,

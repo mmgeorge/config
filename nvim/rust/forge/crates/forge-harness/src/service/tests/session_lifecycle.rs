@@ -350,7 +350,7 @@ async fn session_list_includes_a_session_new_created() -> Result<()> {
     Ok(())
 }
 
-/// Stop a live session, preserve its paused queue, and require an explicit resume to reopen it.
+/// Stop a live session and reopen its history with an empty queue and authored recall.
 #[test]
 fn session_stop_preserves_saved_work_until_explicit_resume() -> Result<()> {
     run_on_host_worker(verify_session_stop())
@@ -470,7 +470,7 @@ async fn verify_session_stop() -> Result<()> {
         .context("stopped session missing from saved history")?;
     assert_eq!(entry["active"], false, "{listed}");
 
-    // Reopen the saved session and verify its queue remains suspended with the same input.
+    // The reopened owner has its own queue. Recall keeps the prompt the previous owner saved.
     dispatch(
         Some(session.clone()),
         7,
@@ -485,10 +485,13 @@ async fn verify_session_stop() -> Result<()> {
     assert_ne!(new_epoch, old_epoch);
     assert_eq!(resumed["result"]["runtime_epoch"], new_epoch);
     let restored = reopened.coordinator.submissions.snapshot()?;
-    assert!(restored.suspended);
-    assert_eq!(restored.messages.len(), 1);
-    assert_eq!(restored.messages[0].id, "queued-input");
-    assert_eq!(restored.messages[0].text, "Keep this queued");
+    assert!(restored.messages.is_empty());
+    assert!(
+        history
+            .list_prompt_history()?
+            .iter()
+            .any(|prompt| prompt.text == "Keep this queued")
+    );
     drop(reopened);
     host.shutdown(Duration::from_secs(1)).await?;
     Ok(())
@@ -753,10 +756,12 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
         request
     };
     // The first host is dropped without shutdown, which leaves what a killed host leaves.
-    let session_id = {
+    let (session_id, exchange_id) = {
         let mut stopped = super::super::HarnessBroker::initialize(request(None))?;
-        crate::broker::test::save_host_interrupted_exchange(&mut stopped, "host-interrupted").await;
-        stopped.snapshot()?.session.id
+        let exchange =
+            crate::broker::test::save_host_interrupted_exchange(&mut stopped, "host-interrupted")
+                .await;
+        (stopped.snapshot()?.session.id, exchange.id)
     };
     std::fs::write(
         workspace.path().join("seed.txt"),
@@ -797,7 +802,7 @@ async fn session_start_captures_the_closing_checkpoint_of_a_host_interrupted_exc
     assert!(reopened.error().is_none(), "{:?}", reopened.error());
     let store = SqliteStore::open(data.path())?;
     let restored = store
-        .load_exchange("host-interrupted")?
+        .load_exchange(&exchange_id)?
         .context("the interrupted exchange is missing")?;
     assert_eq!(
         restored.state(),

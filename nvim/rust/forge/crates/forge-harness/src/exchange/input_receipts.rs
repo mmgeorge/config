@@ -13,18 +13,18 @@ use crate::{
     input::{
         InputDelivery, InputDeliveryGuard, InputMessage, InputPurpose, InputRoute, InputUpdate,
     },
-    provider::submission::{Submission, SubmissionRetirement, SubmissionState},
+    provider::submission::{SendAttemptState, Submission, SubmissionRetirement},
 };
 
-/// Describe an observed native execution result without transporting native diagnostic text.
+/// Describe how a live provider send finished.
 #[derive(Clone)]
 pub(crate) enum InputExecutionResult {
     /// Execution returned without an error; acceptance still requires receipt evidence.
     Completed,
     /// Execution was intentionally cancelled; delivery evidence still determines consumption.
     Cancelled,
-    /// Execution failed; the receipt determines whether delivery is uncertain or accepted.
-    Failed,
+    /// Execution failed with a concrete diagnostic.
+    Failed(String),
     /// Prompt admission refused the input before any provider work, for this reason. The
     /// prepared receipt was never sent, so the entry stays failed with the reason and its task
     /// keeps running.
@@ -49,6 +49,8 @@ pub(crate) enum InputAbandonment {
     Superseded,
     /// Explicit delivery control prevented dispatch.
     Paused,
+    /// A native turn ended before dispatching the user steer.
+    FollowUp,
     /// Host admission retracted the input before native dispatch, or the provider confirmed
     /// retraction of its output-free native history.
     Retracted,
@@ -152,7 +154,7 @@ impl InputReceipts {
                 .record()
                 .map_err(InputReceiptError::Receipt)?
                 .delivery,
-            SubmissionState::Prepared
+            SendAttemptState::Prepared
         ) {
             return Err(InputReceiptError::DispatchUnavailable);
         }
@@ -179,77 +181,6 @@ impl InputReceipts {
             return Err(InputReceiptError::StaleInput);
         }
         Ok(message)
-    }
-
-    /// Restore only durable receipt evidence; reopening a session never dispatches input.
-    pub(super) fn restore(
-        &mut self,
-        services: &OwnerServices,
-    ) -> Result<Vec<InputUpdate>, InputReceiptError> {
-        let mut updates = Vec::new();
-        let mut snapshot = services
-            .input
-            .snapshot()
-            .map_err(InputReceiptError::Queue)?;
-        snapshot.messages.extend(
-            services
-                .check_inbox
-                .snapshot()
-                .map_err(InputReceiptError::Queue)?
-                .messages,
-        );
-        for message in snapshot.messages {
-            let Some(id) = &message.submission_id() else {
-                continue;
-            };
-            let submission = services
-                .submissions
-                .submission(id)
-                .map_err(InputReceiptError::Receipt)?;
-            let record = submission.record().map_err(InputReceiptError::Receipt)?;
-            if !matches!(
-                record.delivery,
-                SubmissionState::Accepted { .. } | SubmissionState::Sending { .. }
-            ) {
-                continue;
-            }
-            if record.request.harness_session_id != services.observer.session_id()
-                || record.input_message_id.as_deref() != Some(message.id.as_str())
-            {
-                return Err(InputReceiptError::IdentityMismatch);
-            }
-            let id = submission.receipt_id().clone();
-            let acceptance = submission.acceptance();
-            let task_permit = record.task_receipt.clone();
-            let route = message.route().ok_or(InputReceiptError::IdentityMismatch)?;
-            self.pending.insert(
-                id.clone(),
-                TrackedInput {
-                    input: InputRevision {
-                        id: InputId::new(message.id)
-                            .map_err(|_| InputReceiptError::IdentityMismatch)?,
-                        revision: message.revision,
-                    },
-                    purpose: message.purpose,
-                    direct: None,
-                    task_permit,
-                    route,
-                    submission,
-                    binding: ReceiptBinding::Bound,
-                    acceptance,
-                    observation: ReceiptObservation::Watching,
-                    work: ReceiptWork::DeliveryUncertain,
-                    accepted: false,
-                },
-            );
-            if matches!(record.delivery, SubmissionState::Accepted { .. })
-                && let Some(update) =
-                    self.apply(InputReceiptFact::Acceptance { submission: id }, services)?
-            {
-                updates.push(update);
-            }
-        }
-        Ok(updates)
     }
 
     /// Await independent receipt evidence even after the original input worker returns.
@@ -324,7 +255,9 @@ impl InputReceipts {
                     return self.apply(
                         InputReceiptFact::Settled {
                             submission,
-                            result: InputExecutionResult::Failed,
+                            result: InputExecutionResult::Failed(
+                                "Provider stopped before accepting input".into(),
+                            ),
                             activity: InputDispatchActivity::Active,
                         },
                         services,
@@ -400,6 +333,20 @@ impl InputReceipts {
                     self.pending.remove(&submission);
                     return Ok(None);
                 }
+                let result = if let InputExecutionResult::Failed(reason) = result {
+                    let submission = &tracked.submission;
+                    submission
+                        .failed(reason.clone())
+                        .map_err(InputReceiptError::Receipt)?;
+                    let reason = submission
+                        .record()
+                        .map_err(InputReceiptError::Receipt)?
+                        .error
+                        .unwrap_or(reason);
+                    InputExecutionResult::Failed(reason)
+                } else {
+                    result
+                };
                 let retirement = tracked
                     .submission
                     .retire_prepared()
@@ -407,11 +354,18 @@ impl InputReceipts {
                 if retirement == SubmissionRetirement::Accepted {
                     tracked.observe_acceptance(services)?;
                     if tracked.awaiting_transcript()? {
-                        let update = tracked.commit_delivery(
+                        let update = match tracked.commit_delivery(
                             services,
                             Some(InputDelivery::Accepted),
                             None,
-                        )?;
+                        ) {
+                            Ok(update) => update,
+                            Err(InputReceiptError::StaleInput) => {
+                                self.pending.remove(&submission);
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         tracked.work = ReceiptWork::AwaitingTranscript;
                         return Ok(Some(update));
                     }
@@ -430,7 +384,7 @@ impl InputReceipts {
                         Some(InputDelivery::Queued)
                     }
                     SubmissionRetirement::Cancelled => Some(InputDelivery::Failed),
-                    SubmissionRetirement::Sending => Some(InputDelivery::Unknown),
+                    SubmissionRetirement::Sending => Some(InputDelivery::Failed),
                 };
                 if delivery == Some(InputDelivery::Failed)
                     && !matches!(result, InputExecutionResult::Refused(_))
@@ -442,16 +396,15 @@ impl InputReceipts {
                     | (None, InputExecutionResult::Completed | InputExecutionResult::Cancelled) => {
                         None
                     }
-                    (Some(InputDelivery::Unknown), _) => {
-                        Some("Delivery unconfirmed. Reconcile before retrying.".into())
-                    }
-                    (Some(InputDelivery::Failed), InputExecutionResult::Refused(reason)) => {
-                        Some(reason.clone())
-                    }
+                    (
+                        Some(InputDelivery::Failed),
+                        InputExecutionResult::Failed(reason)
+                        | InputExecutionResult::Refused(reason),
+                    ) => Some(reason.clone()),
                     (Some(InputDelivery::Failed), _) => {
                         Some("Provider did not confirm message acceptance".into())
                     }
-                    (None, InputExecutionResult::Failed | InputExecutionResult::Refused(_)) => {
+                    (None, InputExecutionResult::Failed(_) | InputExecutionResult::Refused(_)) => {
                         Some("Input execution failed after message acceptance".into())
                     }
                     (Some(InputDelivery::Delivering | InputDelivery::Accepted), _) => {
@@ -472,13 +425,17 @@ impl InputReceipts {
                         Err(error) => return Err(error),
                     }
                 } else {
-                    tracked.commit_delivery(services, delivery, error)?
+                    match tracked.commit_delivery(services, delivery, error) {
+                        Ok(update) => update,
+                        Err(InputReceiptError::StaleInput) => {
+                            // Stop may have retained this input in history and retired its live row.
+                            self.pending.remove(&submission);
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 };
-                if retirement == SubmissionRetirement::Sending {
-                    tracked.work = ReceiptWork::DeliveryUncertain;
-                } else {
-                    self.pending.remove(&submission);
-                }
+                self.pending.remove(&submission);
                 Ok(Some(update))
             }
             InputReceiptFact::Abandoned { submission, reason } => {
@@ -492,7 +449,8 @@ impl InputReceipts {
                     return Ok(None);
                 }
                 let retirement = match reason {
-                    InputAbandonment::Paused
+                    InputAbandonment::FollowUp
+                    | InputAbandonment::Paused
                     | InputAbandonment::Reconfigured
                     | InputAbandonment::Shutdown => tracked.submission.retire_prepared_for_queue(),
                     InputAbandonment::Cancelled
@@ -505,12 +463,13 @@ impl InputReceipts {
                 }
                 let delivery = match retirement {
                     SubmissionRetirement::Accepted => None,
-                    SubmissionRetirement::Sending => Some(InputDelivery::Unknown),
+                    SubmissionRetirement::Sending => Some(InputDelivery::Failed),
                     SubmissionRetirement::Cancelled => match reason {
                         InputAbandonment::Cancelled
                         | InputAbandonment::Superseded
                         | InputAbandonment::Retracted => None,
-                        InputAbandonment::Paused
+                        InputAbandonment::FollowUp
+                        | InputAbandonment::Paused
                         | InputAbandonment::Reconfigured
                         | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
                     },
@@ -523,7 +482,8 @@ impl InputReceipts {
                         retirement,
                         SubmissionRetirement::Cancelled | SubmissionRetirement::Accepted
                     ),
-                    InputAbandonment::Paused
+                    InputAbandonment::FollowUp
+                    | InputAbandonment::Paused
                     | InputAbandonment::Reconfigured
                     | InputAbandonment::Shutdown
                     | InputAbandonment::Superseded => false,
@@ -539,19 +499,24 @@ impl InputReceipts {
                 }
                 let update = if retracted {
                     tracked.commit_retraction(services)?
+                } else if matches!(reason, InputAbandonment::FollowUp)
+                    && retirement == SubmissionRetirement::Cancelled
+                {
+                    services
+                        .input_store(tracked.input.id.as_str())
+                        .map_err(InputReceiptError::Queue)?
+                        .follow_up_if_current(tracked.input.id.as_str(), tracked.guard())
+                        .map_err(InputReceiptError::Queue)?
+                        .ok_or(InputReceiptError::StaleInput)?
                 } else {
                     tracked.commit_delivery(
                         services,
                         delivery,
                         (retirement == SubmissionRetirement::Sending)
-                            .then(|| "Delivery unconfirmed. Reconcile before retrying.".into()),
+                            .then(|| "Provider send ended before acceptance.".into()),
                     )?
                 };
-                if retirement == SubmissionRetirement::Sending {
-                    tracked.work = ReceiptWork::DeliveryUncertain;
-                } else {
-                    self.pending.remove(&submission);
-                }
+                self.pending.remove(&submission);
                 Ok(Some(update))
             }
         }
@@ -591,6 +556,7 @@ impl InputReceipts {
                 reason:
                     InputAbandonment::Reconfigured
                     | InputAbandonment::Shutdown
+                    | InputAbandonment::FollowUp
                     | InputAbandonment::Paused,
                 ..
             } => tracked.submission.retire_prepared_for_queue(),
@@ -603,7 +569,7 @@ impl InputReceipts {
                 && matches!(
                     fact,
                     InputReceiptFact::Settled {
-                        result: InputExecutionResult::Failed | InputExecutionResult::Refused(_),
+                        result: InputExecutionResult::Failed(_) | InputExecutionResult::Refused(_),
                         ..
                     }
                 )
@@ -651,7 +617,6 @@ impl InputReceipts {
         {
             return Err(InputReceiptError::IdentityMismatch);
         }
-        self.release_reconciled(services)?;
         if self.pending.contains_key(submission.receipt_id()) {
             return Err(InputReceiptError::AlreadyRegistered);
         }
@@ -730,46 +695,6 @@ impl InputReceipts {
             .map(Some)
     }
 
-    /// Retire uncertain-worker watches only after receipt proof and an explicit queue transition.
-    fn release_reconciled(&mut self, services: &OwnerServices) -> Result<(), InputReceiptError> {
-        let mut snapshot = services
-            .input
-            .snapshot()
-            .map_err(InputReceiptError::Queue)?;
-        snapshot.messages.extend(
-            services
-                .check_inbox
-                .snapshot()
-                .map_err(InputReceiptError::Queue)?
-                .messages,
-        );
-        let mut retired = Vec::new();
-        for (id, tracked) in &mut self.pending {
-            if !matches!(tracked.work, ReceiptWork::DeliveryUncertain) {
-                continue;
-            }
-            let record = tracked
-                .submission
-                .record()
-                .map_err(InputReceiptError::Receipt)?;
-            if matches!(record.delivery, SubmissionState::Sending { .. }) {
-                continue;
-            }
-            let still_bound = snapshot.messages.iter().any(|message| {
-                message.id == tracked.input.id.as_str()
-                    && message.submission_id() == Some(id.as_str())
-            });
-            if !still_bound {
-                tracked.observe_acceptance(services)?;
-                retired.push(id.clone());
-            }
-        }
-        for id in retired {
-            self.pending.remove(&id);
-        }
-        Ok(())
-    }
-
     /// Report whether acceptance of this receipt also acknowledges task entry or continuation
     /// input, which changes task state that clients read from the session snapshot.
     pub(super) fn carries_task_input(&self, id: &SubmissionId) -> bool {
@@ -830,7 +755,6 @@ struct TrackedInput {
 /// Keep uncertain delivery observed after its dispatch worker has finished.
 enum ReceiptWork {
     Running,
-    DeliveryUncertain,
     AwaitingTranscript,
 }
 
@@ -938,7 +862,7 @@ impl TrackedInput {
                     .record()
                     .map_err(InputReceiptError::Receipt)?
                     .delivery,
-                SubmissionState::Accepted { .. }
+                SendAttemptState::Accepted { .. }
             )
         {
             return Ok(());
@@ -984,6 +908,7 @@ impl TrackedInput {
             InputPurpose::Clarification { .. }
             | InputPurpose::User
             | InputPurpose::CheckResult { .. }
+            | InputPurpose::ChildResults { .. }
             | InputPurpose::Question { .. }
             | InputPurpose::QuestionContinuation { .. }
             | InputPurpose::ExplicitQuestionContinuation { .. } => None,
@@ -1027,6 +952,7 @@ impl TrackedInput {
             InputPurpose::Clarification { .. }
             | InputPurpose::User
             | InputPurpose::CheckResult { .. }
+            | InputPurpose::ChildResults { .. }
             | InputPurpose::Question { .. }
             | InputPurpose::QuestionContinuation { .. }
             | InputPurpose::ExplicitQuestionContinuation { .. } => return Ok(()),

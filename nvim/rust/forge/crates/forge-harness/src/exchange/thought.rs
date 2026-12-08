@@ -3,7 +3,7 @@ use crate::turn::{
     Message, MessageState, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState,
 };
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 pub(crate) struct ThoughtCall<'source> {
     pub id: &'source str,
@@ -111,9 +111,10 @@ impl Exchange {
     /// Select the latest visible answer by transcript order. Empty yields and interrupted drafts
     /// leave the previous answer in place.
     pub(crate) fn response(&self) -> Option<(&ExchangeNode, &Message)> {
-        let node = self.last_response_node()?;
-        let message = self.message_for_node(node)?;
-        (!self.awaits_check_result(node, message)).then_some((node, message))
+        self.response_nodes().rev().find_map(|node| {
+            let message = self.message_for_node(node)?;
+            (!self.awaits_check_result(node, message)).then_some((node, message))
+        })
     }
 
     /// A delayed acknowledgement can place a result before a message that already streamed.
@@ -124,7 +125,7 @@ impl Exchange {
             .any(|run| !self.check_result_precedes(run, node))
     }
 
-    /// Identify the check continuation boundary for activity placement and native follow-ups.
+    /// Identify the check continuation boundary for activity placement.
     pub(crate) fn response_continues_with_checks(&self, node: &ExchangeNode) -> bool {
         let Some(position) = self.content_node_position(node.id()) else {
             return false;
@@ -143,51 +144,26 @@ impl Exchange {
 impl<'source> ConversationSection<'source> {
     /// Select the latest response in this section when it has all of its result dependencies.
     pub(crate) fn response(&self) -> Option<(&'source ExchangeNode, &'source Message)> {
-        if !self.is_split() {
-            return self.exchange.response();
-        }
-        self.response_where(|_| true)
+        self.exchange.response()
     }
 
     /// Choose among indexed response candidates that belong to the requested question branch.
     pub(crate) fn response_where(
         &self,
-        includes: impl FnMut(&ExchangeNode) -> bool,
+        mut includes: impl FnMut(&ExchangeNode) -> bool,
     ) -> Option<(&'source ExchangeNode, &'source Message)> {
-        let node = self
-            .exchange
-            .section_response_node(self.range(), includes)?;
-        let message = self.exchange.message_for_node(node)?;
-        (!self.awaits_check_result(node, message)).then_some((node, message))
+        self.exchange.response_nodes().rev().find_map(|node| {
+            let message = self.exchange.message_for_node(node)?;
+            (includes(node) && !self.awaits_check_result(node, message)).then_some((node, message))
+        })
     }
 
     pub(crate) fn awaits_check_result(&self, node: &ExchangeNode, message: &Message) -> bool {
-        if !self.is_split() {
-            return self.exchange.awaits_check_result(node, message);
-        }
-        message.pending_check_results.iter().any(|run| {
-            !self
-                .exchange
-                .check_result_in_section(run, self.range(), node)
-        })
+        self.exchange.awaits_check_result(node, message)
     }
 
     pub(crate) fn response_continues_with_checks(&self, node: &ExchangeNode) -> bool {
-        if !self.is_split() {
-            return self.exchange.response_continues_with_checks(node);
-        }
-        let Some(position) = self.exchange.content_node_position(node.id()) else {
-            return false;
-        };
-        self.exchange.input_after(position).is_some_and(|prompt| {
-            self.contains_node(&prompt.id)
-                && matches!(
-                    &prompt.intent,
-                    super::InputIntent::User {
-                        content: crate::input::UserInputContent::CheckResult { .. }
-                    }
-                )
-        })
+        self.exchange.response_continues_with_checks(node)
     }
 
     /// Borrow commentary and tools at their retained section-local positions.
@@ -209,7 +185,6 @@ impl<'source> ConversationSection<'source> {
             .map(|(position, node)| (node.id(), position))
             .collect();
         let mut visible_tools = HashMap::<&str, Vec<((usize, usize), ThoughtCall<'source>)>>::new();
-        let mut inherited = BTreeMap::new();
         let mut has_question = false;
         let mut delegating_turns = HashSet::new();
         for node in self.nodes() {
@@ -223,15 +198,9 @@ impl<'source> ConversationSection<'source> {
                     item: TurnItem::Tool { id },
                     ..
                 } => {
-                    let Some((key, entry, order, tool)) = exchange.tool_content(turn_id, id) else {
+                    let Some((_, entry, order, tool)) = exchange.tool_content(turn_id, id) else {
                         continue;
                     };
-                    if self.is_split()
-                        && !self.contains_node(entry.anchor())
-                        && !(self.is_first() && entry.anchor() == exchange.id)
-                    {
-                        inherited.insert(key, entry);
-                    }
                     if visible.contains_key(node.id()) {
                         let turn = exchange
                             .turn_by_id(turn_id)
@@ -249,48 +218,9 @@ impl<'source> ConversationSection<'source> {
                 _ => {}
             }
         }
-        let range = self.range();
-        let entries = if self.is_split() {
-            let mut entries = Vec::new();
-            if self.is_first() {
-                entries.extend(exchange.entry.initial_entries().filter_map(|(_, entry)| {
-                    (entry.anchor() == exchange.id).then_some((entry, false))
-                }));
-            }
-            entries.extend(inherited.into_values().map(|entry| (entry, true)));
-            if let Some((first, last)) = exchange
-                .node_list
-                .handle_at(range.start)
-                .zip(
-                    range
-                        .end
-                        .checked_sub(1)
-                        .and_then(|last| exchange.node_list.handle_at(last)),
-                )
-                .filter(|_| !range.is_empty())
-            {
-                entries.extend(
-                    exchange
-                        .entry
-                        .in_source_range(
-                            exchange.node_list.position(first).order,
-                            exchange.node_list.position(last).order,
-                        )
-                        .map(|(_, entry)| (entry, false)),
-                );
-            }
-            entries
-        } else {
-            exchange
-                .entry
-                .iter()
-                .map(|entry| (entry, false))
-                .collect::<Vec<_>>()
-        };
-        let active = entries.iter().copied()
-            .rev()
-            .find(|(entry, inherited)| match entry {
-                ExchangeEntry::Commentary { commentary } => *inherited || exchange.commentary_is_eligible(commentary)
+        let active = exchange.entry.iter().rev()
+            .find(|entry| match entry {
+                ExchangeEntry::Commentary { commentary } => exchange.commentary_is_eligible(commentary)
                     || matches!(&commentary.source, CommentarySource::Provider { turn_id, message_id }
                         if exchange.turn_by_id(turn_id)
                             .and_then(|turn| turn.message(message_id))
@@ -305,9 +235,9 @@ impl<'source> ConversationSection<'source> {
                 }),
                 ExchangeEntry::Steering { .. } => false,
             })
-            .filter(|(entry, inherited)| matches!(entry, ExchangeEntry::Commentary { commentary }
-                if *inherited || exchange.commentary_is_eligible(commentary)))
-            .map(|(entry, _)| entry.id());
+            .filter(|entry| matches!(entry, ExchangeEntry::Commentary { commentary }
+                if exchange.commentary_is_eligible(commentary)))
+            .map(ExchangeEntry::id);
         // A parked, finalizing, or finished exchange runs nothing, so only a running execution
         // clock keeps the newest group open; otherwise its label would report stale running tools.
         // A stop pauses that clock as it begins collecting, yet it settles the exchange moments
@@ -319,26 +249,23 @@ impl<'source> ConversationSection<'source> {
             part: Vec::new(),
         };
         let mut ordered = Vec::new();
-        for (entry, inherited) in entries {
+        for entry in exchange.entry.iter() {
             let ExchangeEntry::Commentary { commentary } = entry else {
                 continue;
             };
-            let position = if (inherited || entry.anchor() == exchange.id) && include_initial {
+            let position = if entry.anchor() == exchange.id && include_initial {
                 0
             } else if let Some(position) = visible.get(entry.anchor()) {
                 *position
             } else {
                 continue;
             };
-            let (turn, message) = match (&commentary.source, inherited) {
-                (_, true) | (CommentarySource::Initial { .. }, false) => (None, None),
-                (
-                    CommentarySource::Provider {
-                        turn_id,
-                        message_id,
-                    },
-                    false,
-                ) => {
+            let (turn, message) = match &commentary.source {
+                CommentarySource::Initial { .. } => (None, None),
+                CommentarySource::Provider {
+                    turn_id,
+                    message_id,
+                } => {
                     let turn = exchange
                         .turn_by_id(turn_id)
                         .context("commentary references a missing turn")?;
@@ -356,9 +283,7 @@ impl<'source> ConversationSection<'source> {
             }
             let live = executing && active == Some(commentary.id.as_str());
             let mut view = CommentaryView {
-                id: if inherited {
-                    format!("{}:{}", self.id(), commentary.id)
-                } else if matches!(commentary.source, CommentarySource::Provider { .. })
+                id: if matches!(commentary.source, CommentarySource::Provider { .. })
                     && message.is_none()
                 {
                     format!("{}:activity", commentary.id)
@@ -368,15 +293,11 @@ impl<'source> ConversationSection<'source> {
                 turn,
                 message,
                 initial_heading: false,
-                checks: if inherited {
-                    Vec::new()
-                } else {
-                    commentary
-                        .check
-                        .iter()
-                        .map(std::sync::Arc::as_ref)
-                        .collect()
-                },
+                checks: commentary
+                    .check
+                    .iter()
+                    .map(std::sync::Arc::as_ref)
+                    .collect(),
                 tools: ThoughtGroup {
                     call: Vec::new(),
                     live,

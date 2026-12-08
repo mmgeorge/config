@@ -158,7 +158,7 @@ pub(super) async fn dispatch(
                 let store = crate::storage::HistoryReader::current(&root)?;
                 ensure!(
                     store.load_session(&session_id)?.is_some_and(|session| {
-                        session.background.is_none()
+                        !session.background
                             && session.purpose == crate::session::SessionPurpose::Conversation
                     }),
                     "session to {operation} does not exist or is not a conversation"
@@ -672,19 +672,26 @@ async fn list_sessions(
     let store = crate::storage::HistoryReader::current(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
-    let active_session_ids: std::collections::HashSet<_> = registry
+    let live_queue_by_session = registry
         .controller_by_id
         .read()
         .await
-        .keys()
-        .cloned()
-        .collect();
+        .iter()
+        .map(|(session_id, controller)| {
+            let queue = controller.coordinator.submissions.snapshot()?;
+            Ok((session_id.clone(), !queue.messages.is_empty()))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let sessions = store
         .list_user_session((scope != "all").then_some(workspace.as_str()))?
         .into_iter()
-        .map(|listed| SessionListEntry {
-            active: active_session_ids.contains(&listed.session.id),
-            listed,
+        .map(|mut listed| {
+            let queued = live_queue_by_session.get(&listed.session.id);
+            listed.has_conversation |= queued.copied().unwrap_or(false);
+            SessionListEntry {
+                active: queued.is_some(),
+                listed,
+            }
         })
         .collect::<Vec<_>>();
     message_sink

@@ -26,10 +26,6 @@ impl SqliteStore {
         turn: &Turn,
         occurred_at_ms: i64,
     ) -> Result<()> {
-        // Split sections derive attempt membership from their source items.
-        if exchange.has_follow_up() {
-            return Ok(());
-        }
         let Some(previous) = previous else {
             return Ok(());
         };

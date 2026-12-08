@@ -72,7 +72,7 @@ pub trait Provider: Send + Sync + 'static {
     /// Select how the adapter receives verified images. Negotiated capability checks
     /// still run at native dispatch.
     fn image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {
-        crate::input::ImageAttachmentDelivery::RetainedPath
+        crate::input::ImageAttachmentDelivery::SourcePath
     }
 
     /// Select how the adapter receives images from earlier undelivered input.
@@ -258,20 +258,6 @@ pub trait Provider: Send + Sync + 'static {
         context.check_admission(ProviderOperation::TurnSteer)?;
         let _ = (binding, request);
         Err(UnsupportedCapability(ProviderFeature::NativeSteer).into())
-    }
-
-    /// Observe native evidence for one stored input attempt without sending or changing history.
-    /// Remain callable after the original binding is lost. Report acceptance, positive final proof
-    /// of non-consumption, or Unknown; absent or incomplete history alone is not negative proof.
-    /// Unknown never authorizes replay. The host revalidates and durably commits the evidence.
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        context.check_admission(ProviderOperation::InputReconcile)?;
-        let _ = request;
-        Ok(SubmissionEvidence::Unknown)
     }
 
     /// Retract only the authorized cancelled submission at its checked settled history boundary.

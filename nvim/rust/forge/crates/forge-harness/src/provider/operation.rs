@@ -128,7 +128,6 @@ pub(crate) fn operation_timeout(operation: ProviderOperation) -> Option<Duration
         // They are neither generation nor discovery/whole-binding cleanup operations.
         ProviderOperation::ThreadFork
         | ProviderOperation::ThreadCompact
-        | ProviderOperation::InputReconcile
         | ProviderOperation::InputRetract
         | ProviderOperation::ThreadRewind
         | ProviderOperation::TerminalTerminate => Some(Duration::from_secs(120)),
@@ -392,7 +391,6 @@ pub(super) async fn observe_owned<T>(
             match operation {
                 ProviderOperation::TurnStart
                 | ProviderOperation::TurnSteer
-                | ProviderOperation::InputReconcile
                 | ProviderOperation::InputRetract
                 | ProviderOperation::ThreadRewind
                 | ProviderOperation::ThreadFork
@@ -460,7 +458,7 @@ pub(super) fn primary_failure(error: &ProviderError) -> Option<ProviderFailure> 
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::NotConsumed
-        | ProviderError::DeliveryUncertain
+        | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)

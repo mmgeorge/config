@@ -910,7 +910,7 @@ pub(super) async fn provider_fixture(
     (fixture, provider, opened)
 }
 
-/// Build an ordinary prompt with a journaled input and the fixture host callbacks.
+/// Build an ordinary prompt with a tracked input and the fixture host callbacks.
 fn fixture_prompt(
     opened: &forge_provider_api::OpenedSession,
     prompt: &str,
@@ -1226,7 +1226,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
         &binding,
         SteeringRequest {
             scope,
-            delivery: SteeringDelivery::Journaled {
+            delivery: SteeringDelivery::Tracked {
                 receipt: steer_receipt.clone(),
             },
             dispatch: None,
@@ -1316,7 +1316,7 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
             &binding,
             SteeringRequest {
                 scope,
-                delivery: SteeringDelivery::Journaled {
+                delivery: SteeringDelivery::Tracked {
                     receipt: receipt.clone(),
                 },
                 dispatch: None,
@@ -1414,7 +1414,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
             &binding,
             SteeringRequest {
                 scope: scope.clone(),
-                delivery: SteeringDelivery::Journaled {
+                delivery: SteeringDelivery::Tracked {
                     receipt: receipt.clone(),
                 },
                 dispatch: None,

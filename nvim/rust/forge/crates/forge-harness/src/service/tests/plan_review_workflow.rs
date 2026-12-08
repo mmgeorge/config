@@ -2335,14 +2335,17 @@ impl ReviewFixture {
     }
 
     fn submitted_turns_for(&self, session_id: &str) -> Result<Vec<Value>> {
-        let journal = rusqlite::Connection::open_with_flags(
-            crate::storage::state::directory(&self.controller.data_root)
-                .join("provider-submissions.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let mut statement = journal.prepare(
-            "SELECT json_extract(payload,'$.request.input.turn') FROM submission \
-             WHERE json_extract(payload,'$.request.harness_session_id')=?1 ORDER BY rowid",
+        let history = crate::storage::test::raw_connection(&self.controller.data_root)?;
+        let mut statement = history.prepare(
+            "SELECT json_extract((
+                 SELECT group_concat(piece, '') FROM (
+                     SELECT CAST(chunk.bytes AS TEXT) AS piece FROM content_chunk AS chunk
+                     WHERE chunk.stream_id = requested.stream_id ORDER BY chunk.byte_offset
+                 )
+             ), '$.input.turn')
+             FROM session_event AS requested
+             WHERE requested.session_id = ?1 AND requested.kind = 'turn_requested'
+             ORDER BY requested.event_id",
         )?;
         let turns = statement
             .query_map([session_id], |row| row.get::<_, String>(0))?

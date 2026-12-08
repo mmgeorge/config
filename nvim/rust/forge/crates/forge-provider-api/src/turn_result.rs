@@ -69,6 +69,13 @@ impl CompletedTurn {
     pub fn collected_at_ms(&self) -> i64 {
         self.collected_at_ms
     }
+
+    /// Copy the retained outcome without the live input and attempt identities.
+    pub fn without_input_coverage(&self) -> Self {
+        let mut completed = self.clone();
+        completed.result.covered_inputs.clear();
+        completed
+    }
 }
 
 #[derive(Deserialize)]

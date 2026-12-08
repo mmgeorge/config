@@ -1508,7 +1508,7 @@ mod test {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let history = database_list
             .iter()
-            .find(|(_, _, file)| file.ends_with("harness.sqlite3"))
+            .find(|(_, _, file)| file.ends_with("state.sqlite3"))
             .expect("settings store attaches history");
         let settings = database_list
             .iter()

@@ -305,9 +305,7 @@ impl HarnessBroker {
         else {
             anyhow::bail!("native completion has no running owner");
         };
-        if let Some(receipt) = &transaction.request.submission {
-            self.acknowledge_user_child_reports(&transaction.state.scope, receipt)?;
-        }
+        self.acknowledge_user_child_reports(&transaction.state.scope)?;
         if let Some(timeout) = transaction.native.watchdog.timeout()? {
             if transaction.collection.is_none() {
                 return self.handle_foreground_timeout(transaction, timeout);
@@ -470,6 +468,15 @@ impl HarnessBroker {
                 while let Some(input) = transaction.steering.active.try_receive() {
                     transaction.steering.deferred.push_back(input);
                 }
+                // Generated inputs can continue this exchange. Return ordinary follow-ups to
+                // the owner so their next admission allocates a new exchange.
+                let deferred = &mut transaction.steering.deferred;
+                for _ in 0..deferred.len() {
+                    let input = deferred.pop_front().expect("deferred input");
+                    if let Some(input) = input.release_as_follow_up()? {
+                        deferred.push_back(input);
+                    }
+                }
             }
             if self.agent_coordinator.is_quiescing() {
                 // Quiescence release bumps the agent revision, which unparks this result.
@@ -477,22 +484,21 @@ impl HarnessBroker {
                 transaction.native_ready_parked = true;
                 return Ok(ForegroundAction::Wait);
             }
-            let active = self
-                .agent_coordinator
-                .has_active_task(&transaction.state.interaction.id);
-            // A child the parent's model interrupted reports beside its siblings but never starts
-            // a continuation alone; a child the user cancelled does, even when the user cancelled
-            // every child, so the parent never settles waiting for reports that cannot come.
-            let reportable = !stopped_child
-                && self
-                    .agent_coordinator
-                    .has_continuation_result(&transaction.state.interaction.id);
-            // A stopped child leaves its report unreported until user authorization, so only
-            // still-running children keep this exchange waiting.
-            let waiting_for_children = active || reportable;
+            let exchange = &transaction.state.interaction;
+            let ready_reports = if stopped_child {
+                Vec::new()
+            } else {
+                self.store
+                    .ready_child_reports(&exchange.session_id, &exchange.id)?
+            };
+            let waiting_for_children = if stopped_child {
+                self.agent_coordinator.has_active_task(&exchange.id)
+            } else {
+                self.store
+                    .has_open_child_work(&exchange.session_id, &exchange.id)?
+            };
             let resume_input = !stopped_child && !transaction.steering.deferred.is_empty();
-            let child_continuation =
-                transaction.steering.deferred.is_empty() && !active && reportable;
+            let child_continuation = !resume_input && !ready_reports.is_empty();
             if (resume_input || child_continuation || !waiting_for_children)
                 && self
                     .active_wait_projection
@@ -507,18 +513,15 @@ impl HarnessBroker {
                 )));
             }
             if resume_input || child_continuation {
-                let exchange_id = &transaction.state.interaction.id;
-                let results = if resume_input {
-                    self.deliverable_child_results(exchange_id)?
-                } else {
-                    self.agent_coordinator.unreported_results(|task| {
-                        task.source == crate::agent::AgentSource::Model
-                            && task.parent_exchange_id == exchange_id.as_str()
-                    })
-                };
-                let reports = results
+                let reports = ready_reports
                     .iter()
-                    .map(|task| self.agent_result(task))
+                    .map(|(child_exchange_id, _)| {
+                        let task = self
+                            .agent_coordinator
+                            .task_handle(child_exchange_id.as_str())
+                            .context("ready child report has no restored assignment")?;
+                        self.agent_result(&task)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 if child_continuation {
                     anyhow::ensure!(
@@ -551,6 +554,11 @@ impl HarnessBroker {
                 transaction.request.input = input;
                 transaction.request.submission = submission;
                 transaction.request.recovered_input = Default::default();
+                transaction.request.acknowledged_child_reports.clear();
+                transaction.request.child_report_delivery_ids = ready_reports
+                    .into_iter()
+                    .map(|(_, delivery_id)| delivery_id)
+                    .collect();
                 let provider = ProviderSubmission {
                     request: transaction.request.clone(),
                     engine: transaction.engine.clone(),
@@ -564,7 +572,6 @@ impl HarnessBroker {
                 transaction.native.restart(provider.run())?;
                 transaction.native_open = true;
                 transaction.question_enabled = true;
-                transaction.attached_results = results;
                 return Ok(ForegroundAction::Wait);
             }
             if waiting_for_children {

@@ -6,9 +6,7 @@ use rusqlite::{
     types::{FromSql, ToSql},
 };
 
-#[cfg(test)]
-use super::reachable;
-use super::{Retained, reachable_with_pending_deletions};
+use super::graph::{RetainedHistory, retained_history};
 use crate::{plan::PlanFileStore, storage::SqliteStore};
 
 impl SqliteStore {
@@ -61,7 +59,7 @@ impl SqliteStore {
         if eligible.is_empty() {
             return Ok(());
         }
-        let mut retained = reachable_with_pending_deletions(&transaction, Some(&eligible))?;
+        let mut retained = retained_history(&transaction, &self.objects, &eligible)?;
         reclaim_submitted_revisions(&transaction, &plan_files, &eligible, &mut retained)?;
         for (session_id, cleanup) in callbacks {
             if !retained.sessions.contains(&session_id) {
@@ -70,7 +68,7 @@ impl SqliteStore {
                 })?;
             }
         }
-        prune(&transaction, &retained)?;
+        prune_reachable(&transaction, &retained)?;
         let pending = version_root.join(crate::storage::OBJECT_RECLAMATION_PENDING);
         match OpenOptions::new()
             .write(true)
@@ -98,7 +96,7 @@ fn reclaim_submitted_revisions(
     connection: &Connection,
     files: &PlanFileStore,
     deleting: &BTreeSet<String>,
-    retained: &mut Retained,
+    retained: &mut RetainedHistory,
 ) -> Result<()> {
     let mut query = connection.prepare(
         "SELECT frozen.event_id, frozen.session_id, frozen.item_id,
@@ -123,6 +121,9 @@ fn reclaim_submitted_revisions(
         let current_revision =
             retained.plans.contains(&plan_id) && [submitted, accepted].contains(&Some(revision));
         if current_revision
+            || retained
+                .plan_revisions
+                .contains(&(plan_id.clone(), revision))
             || !files.remove_unreachable_submitted_revision(&session_id, &plan_id, revision)?
         {
             // These files still have an owner. Keep the event so later cleanup can recheck it.
@@ -132,142 +133,167 @@ fn reclaim_submitted_revisions(
     Ok(())
 }
 
-/// Reclaim unreachable database history from committed deletion flags.
-///
-/// The caller takes the maintenance write lease, then starts an immediate transaction
-/// before calling this operation. Surviving forks retain their source rows and shared
-/// streams. The caller can commit this cleanup before reconciling physical file roots.
-#[cfg(test)]
-pub(in crate::storage::event_store) fn prune_deleted_history(
-    transaction: &Connection,
-) -> Result<()> {
-    let retained = reachable(transaction)?;
-    prune(transaction, &retained)
-}
-
-fn prune(transaction: &Connection, retained: &Retained) -> Result<()> {
+/// Delete rows excluded by the v108 retention graph before releasing their artifacts.
+pub(super) fn prune_reachable(connection: &Connection, retained: &RetainedHistory) -> Result<()> {
     ensure!(
-        !transaction.is_autocommit(),
+        !connection.is_autocommit(),
         "history pruning requires a write transaction"
     );
     let dead_sessions = candidates::<String>(
-        transaction,
+        connection,
         "SELECT id FROM session WHERE deleted = 1",
         &retained.sessions,
     )?;
-    let events = candidates::<i64>(transaction,
-        "SELECT event.event_id FROM session_event AS event JOIN session ON session.id = event.session_id
-         WHERE session.deleted = 1", &retained.events)?;
-    let prompts = candidates::<String>(
-        transaction,
-        "SELECT prompt.id FROM prompt JOIN session ON session.id = prompt.session_id WHERE session.deleted = 1",
-        &retained.prompts,
+    let dead_exchanges =
+        candidates::<i64>(connection, "SELECT id FROM exchange", &retained.exchanges)?;
+    let dead_turns = candidates::<i64>(connection, "SELECT id FROM turn", &retained.turns)?;
+    let dead_events = candidates::<i64>(
+        connection,
+        "SELECT event_id FROM session_event",
+        &retained.events,
     )?;
-    let plans = candidates::<String>(
-        transaction,
-        "SELECT plan.id FROM plan JOIN session ON session.id = plan.session_id WHERE session.deleted = 1",
-        &retained.plans,
+    let dead_prompts = candidates::<i64>(connection, "SELECT id FROM prompt", &retained.prompts)?;
+    let dead_plans = candidates::<String>(connection, "SELECT id FROM plan", &retained.plans)?;
+    let dead_checks =
+        candidates::<String>(connection, "SELECT id FROM \"check\"", &retained.checks)?;
+    let dead_notices = candidates::<i64>(connection, "SELECT id FROM notice", &retained.notices)?;
+    let dead_compactions = candidates::<i64>(
+        connection,
+        "SELECT id FROM compaction",
+        &retained.compactions,
     )?;
-    let checks = candidates::<String>(
-        transaction,
-        "SELECT run.id FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
-         JOIN session ON session.id = exchange.session_id WHERE session.deleted = 1",
-        &retained.checks,
-    )?;
-    let delegations = candidates::<String>(
-        transaction,
-        "SELECT assignment.child_exchange_id FROM delegation AS assignment
-         JOIN exchange AS parent ON parent.id = assignment.parent_exchange_id
-         JOIN exchange AS child ON child.id = assignment.child_exchange_id
-         JOIN session AS parent_session ON parent_session.id = parent.session_id
-         JOIN session AS child_session ON child_session.id = child.session_id
-         WHERE parent_session.deleted = 1 OR child_session.deleted = 1",
-        &retained.delegations,
-    )?;
-    let exchanges = candidates::<String>(
-        transaction,
-        "SELECT exchange.id FROM exchange JOIN session ON session.id = exchange.session_id WHERE session.deleted = 1",
-        &retained.exchanges,
-    )?;
-    let streams = candidates::<String>(transaction,
-        "SELECT event.stream_id FROM session_event AS event JOIN session ON session.id = event.session_id
-         WHERE session.deleted = 1 AND event.stream_id IS NOT NULL
-         UNION
-         SELECT prompt.body_stream_id FROM prompt JOIN session ON session.id = prompt.session_id
-         WHERE session.deleted = 1", &retained.streams)?;
-    let checkpoints = candidates::<String>(
-        transaction,
+    let dead_checkpoints = candidates::<String>(
+        connection,
         "SELECT id FROM checkpoint",
         &retained.checkpoints,
     )?;
-    let artifacts =
-        candidates::<String>(transaction, "SELECT id FROM artifact", &retained.artifacts)?;
+    let dead_streams = candidates::<String>(
+        connection,
+        "SELECT DISTINCT stream_id FROM content_chunk",
+        &retained.streams,
+    )?;
+    let exchanges = serde_json::to_string(&dead_exchanges)?;
+    let sessions = serde_json::to_string(&dead_sessions)?;
 
-    // Release unreachable child pointers before removing their referenced events.
-    for session in &dead_sessions {
-        transaction.execute(
-            "UPDATE session SET parent_id = NULL, fork_event_id = NULL, fork_state = NULL WHERE id = ?1",
-            [session],
-        )?;
+    // Release dependent displays and structural links before removing their owners.
+    remove(
+        connection,
+        "DELETE FROM notice WHERE id = ?1",
+        &dead_notices,
+    )?;
+    remove(
+        connection,
+        "DELETE FROM compaction WHERE id = ?1",
+        &dead_compactions,
+    )?;
+    connection.execute(
+        "DELETE FROM fork WHERE session_id IN (SELECT value FROM json_each(?1))",
+        [&sessions],
+    )?;
+    connection.execute(
+        "DELETE FROM subagent WHERE session_id IN (SELECT value FROM json_each(?1))",
+        [&sessions],
+    )?;
+    for statement in [
+        "DELETE FROM exchange_summary WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM checklist_item WHERE checklist_id IN (
+             SELECT id FROM checklist WHERE exchange_id IN (SELECT value FROM json_each(?1))
+         )",
+        "DELETE FROM checklist WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM question_message WHERE question_id IN (
+             SELECT id FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))
+         )",
+        "DELETE FROM question_option WHERE question_id IN (
+             SELECT id FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))
+         )",
+        "DELETE FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM skill_read WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM instruction_read WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM exchange_text WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM steer WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM tool_call WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+    ] {
+        connection.execute(statement, [&exchanges])?;
     }
-    prune_artifact_references(transaction, &retained.artifact_owners)?;
     remove(
-        transaction,
-        "DELETE FROM checkpoint WHERE id = ?1",
-        &checkpoints,
+        connection,
+        "DELETE FROM session_event WHERE event_id = ?1",
+        &dead_events,
     )?;
     remove(
-        transaction,
-        "DELETE FROM artifact WHERE id = ?1",
-        &artifacts,
+        connection,
+        "DELETE FROM \"check\" WHERE id = ?1",
+        &dead_checks,
+    )?;
+    remove(connection, "DELETE FROM turn WHERE id = ?1", &dead_turns)?;
+    remove(
+        connection,
+        "DELETE FROM exchange WHERE id = ?1",
+        &dead_exchanges,
+    )?;
+    remove(
+        connection,
+        "DELETE FROM prompt WHERE id = ?1",
+        &dead_prompts,
+    )?;
+    remove(connection, "DELETE FROM plan WHERE id = ?1", &dead_plans)?;
+    connection.execute(
+        "DELETE FROM session WHERE id IN (SELECT value FROM json_each(?1))",
+        [&sessions],
     )?;
 
-    // Remove referencing rows before their owned exchange and session records.
+    // All still-owned references are present. Mark rows by identity and bytes by object key.
+    prune_unowned_references(connection, retained)?;
     remove(
-        transaction,
-        "DELETE FROM session_event WHERE event_id = ?1",
-        &events,
+        connection,
+        "DELETE FROM checkpoint WHERE id = ?1",
+        &dead_checkpoints,
     )?;
-    remove(transaction, "DELETE FROM prompt WHERE id = ?1", &prompts)?;
-    remove(transaction, "DELETE FROM plan WHERE id = ?1", &plans)?;
-    remove(transaction, "DELETE FROM \"check\" WHERE id = ?1", &checks)?;
-    remove(
-        transaction,
-        "DELETE FROM delegation WHERE child_exchange_id = ?1",
-        &delegations,
-    )?;
-    remove(
-        transaction,
-        "DELETE FROM exchange WHERE id = ?1",
-        &exchanges,
+    let unused_artifacts = candidates::<super::super::artifact::record::ArtifactId>(
+        connection,
+        "SELECT id FROM artifact AS candidate WHERE NOT EXISTS (
+             SELECT 1 FROM artifact_reference WHERE artifact_id = candidate.id
+         )",
+        &retained.artifacts,
     )?;
     remove(
-        transaction,
-        "DELETE FROM session WHERE id = ?1",
-        &dead_sessions,
+        connection,
+        "DELETE FROM artifact WHERE id = ?1",
+        &unused_artifacts,
     )?;
     remove(
-        transaction,
+        connection,
         "DELETE FROM content_chunk WHERE stream_id = ?1",
-        &streams,
+        &dead_streams,
     )?;
     Ok(())
 }
 
-fn prune_artifact_references(
-    transaction: &Connection,
-    retained: &BTreeSet<(String, String)>,
-) -> Result<()> {
+fn prune_unowned_references(connection: &Connection, retained: &RetainedHistory) -> Result<()> {
     let mut statement =
-        transaction.prepare("SELECT DISTINCT owner_kind, owner_id FROM artifact_reference")?;
+        connection.prepare("SELECT DISTINCT owner_kind, owner_id FROM artifact_reference")?;
     let owners = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut remove = transaction
+    let mut delete = connection
         .prepare("DELETE FROM artifact_reference WHERE owner_kind = ?1 AND owner_id = ?2")?;
-    for owner in owners {
-        if !retained.contains(&owner) {
-            remove.execute(params![owner.0, owner.1])?;
+    for (kind, id) in owners {
+        let survives = match kind.as_str() {
+            "event" => retained.events.contains(&id.parse()?),
+            "exchange" => retained.exchanges.contains(&id.parse()?),
+            "turn" => retained.turns.contains(&id.parse()?),
+            "notice" => retained.notices.contains(&id.parse()?),
+            "session" => retained.sessions.contains(&id),
+            "check" => retained.checks.contains(&id),
+            "plan" => retained.plans.contains(&id),
+            "checkpoint" => retained.checkpoints.contains(&id),
+            "tool" => retained.tools.contains(&id),
+            _ => true,
+        };
+        if !survives {
+            delete.execute(params![kind, id])?;
         }
     }
     Ok(())

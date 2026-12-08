@@ -203,7 +203,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::Unsupported(_)
         | ProviderError::NotConsumed
-        | ProviderError::DeliveryUncertain
+        | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_) => false,
@@ -229,7 +229,7 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::Unsupported(_)
         | ProviderError::NotConsumed
-        | ProviderError::DeliveryUncertain
+        | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_) => {

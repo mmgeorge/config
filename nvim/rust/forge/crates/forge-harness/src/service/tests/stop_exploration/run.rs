@@ -67,10 +67,7 @@ impl QueueEntry {
 
     /// Report whether the entry waits in the queue rather than with a delivery in flight.
     pub(super) fn waits(&self) -> bool {
-        matches!(
-            self.delivery,
-            InputDelivery::Queued | InputDelivery::Failed | InputDelivery::Unknown
-        )
+        matches!(self.delivery, InputDelivery::Queued | InputDelivery::Failed)
     }
 }
 

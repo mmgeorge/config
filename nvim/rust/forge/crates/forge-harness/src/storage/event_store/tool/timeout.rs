@@ -3,7 +3,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{exchange::Exchange, provider::tool_timeout::ToolTimeoutRecord};
 
-use super::super::{exchange::ExchangeOwner, item, turn::TurnOwner};
+use super::super::{
+    exchange::ExchangeOwner,
+    item,
+    notice::{self, NoticeOwner, StatusNotice},
+    turn::TurnOwner,
+};
 
 /// Commit each watchdog receipt under the tool that exceeded its deadline.
 pub(in crate::storage::event_store) fn retain(
@@ -43,11 +48,23 @@ pub(in crate::storage::event_store) fn retain(
             );
             continue;
         }
-        connection.execute(
+        let event_id = connection.query_row(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-             VALUES (?1, ?2, ?3, ?4, 'tool_timed_out', ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, 'tool_timed_out', ?5, ?6) RETURNING event_id",
             params![turn.session_id, turn.exchange_id, turn.turn_id, item.id, occurred_at_ms,
                 serde_json::to_string(record)?],
+            |row| row.get(0),
+        )?;
+        let call = exchange.tools().find_map(|(owner, call)| {
+            (owner.provider() == address && call.id == record.item_id.as_str()).then_some(call)
+        });
+        notice::record_turn_status(
+            connection,
+            NoticeOwner::invocation(turn.session_id, turn.exchange_id, turn.turn_id)?,
+            event_id,
+            occurred_at_ms,
+            StatusNotice::ToolTimeout,
+            &crate::buffer::tool_outcome::timeout_notice_for(call, record),
         )?;
     }
     Ok(())

@@ -102,7 +102,7 @@ impl QuestionInputs {
             if record.is_some_and(|record| {
                 matches!(
                     record.delivery,
-                    crate::provider::submission::SubmissionState::Accepted { .. }
+                    crate::provider::submission::SendAttemptState::Accepted { .. }
                 )
             }) {
                 services
@@ -174,14 +174,14 @@ impl QuestionInputs {
 }
 
 fn directed_delivery_settled(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
-    use crate::provider::submission::SubmissionState;
+    use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
         .latest_input_record(services.observer.session_id(), id)?
         .is_some_and(|record| match record.delivery {
-            SubmissionState::Accepted { .. } | SubmissionState::Discarded => true,
-            SubmissionState::Cancelled => !record.returns_to_queue(),
-            SubmissionState::Prepared | SubmissionState::Sending { .. } => false,
+            SendAttemptState::Accepted { .. } | SendAttemptState::Discarded => true,
+            SendAttemptState::Cancelled => !record.returns_to_queue(),
+            SendAttemptState::Prepared | SendAttemptState::Sending { .. } => false,
         }))
 }
 
@@ -191,7 +191,7 @@ pub(super) fn pending_reply(
     active: Option<&crate::provider::InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Option<InputMessage>> {
-    use crate::provider::submission::SubmissionState;
+    use crate::provider::submission::SendAttemptState;
     let outbox = services.questions.outbox_for_delivery(active.is_some())?;
     if outbox.is_empty() {
         return Ok(None);
@@ -210,14 +210,14 @@ pub(super) fn pending_reply(
             .submissions
             .latest_input_record(services.observer.session_id(), &message.id)?;
         if receipt.is_some_and(|record| match record.delivery {
-            SubmissionState::Sending { .. }
-            | SubmissionState::Accepted { .. }
-            | SubmissionState::Discarded => true,
-            SubmissionState::Cancelled => match record.steering_target() {
+            SendAttemptState::Sending { .. }
+            | SendAttemptState::Accepted { .. }
+            | SendAttemptState::Discarded => true,
+            SendAttemptState::Cancelled => match record.steering_target() {
                 Some((scope, _)) => Some(scope) == active,
                 None => !record.returns_to_queue(),
             },
-            SubmissionState::Prepared => false,
+            SendAttemptState::Prepared => false,
         }) {
             continue;
         }
@@ -328,13 +328,13 @@ pub(super) fn pending_explicit_continuation(
 }
 
 fn directed_delivery_ready(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
-    use crate::provider::submission::SubmissionState;
+    use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
         .latest_input_record(services.observer.session_id(), id)?
         .is_none_or(|record| {
-            matches!(record.delivery, SubmissionState::Prepared)
-                || record.delivery == SubmissionState::Cancelled && record.returns_to_queue()
+            matches!(record.delivery, SendAttemptState::Prepared)
+                || record.delivery == SendAttemptState::Cancelled && record.returns_to_queue()
         }))
 }
 

@@ -24,6 +24,7 @@ use crate::{
 };
 
 use super::super::{
+    admission::read_id,
     checkpoint,
     compaction::{self, ExchangeCompaction},
     content,
@@ -65,16 +66,15 @@ impl SqliteStore {
     pub(in crate::storage) fn list_event_exchanges(&self, session: &str) -> Result<Vec<Exchange>> {
         self.read_snapshot(|| {
             let mut statement = self.connection.prepare_cached(
-                "SELECT exchange_id FROM session_event AS opened WHERE session_id = ?1
-                   AND kind = 'exchange_opened'
-                   AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                       WHERE retracted.exchange_id = opened.exchange_id AND retracted.kind = 'exchange_retracted')
-                 ORDER BY event_id",
+                "SELECT id FROM exchange WHERE session_id = ?1 AND retracted_at_ms IS NULL
+                 ORDER BY opening_source_event_id",
             )?;
             let mut exchanges = Vec::new();
-            for id in statement.query_map([session], |row| row.get::<_, String>(0))? {
-                exchanges.push(load(&self.connection, &id?, Some(&self.data_root), true)?
-                    .context("opened exchange is missing")?);
+            for id in statement.query_map([session], |row| read_id(row, 0))? {
+                exchanges.push(
+                    load(&self.connection, &id?, Some(&self.data_root), true)?
+                        .context("opened exchange is missing")?,
+                );
             }
             Ok(exchanges)
         })
@@ -116,23 +116,20 @@ impl SqliteStore {
         input: &str,
     ) -> Result<Option<Exchange>> {
         self.read_snapshot(|| {
-            let id: Option<String> = self.connection.query_row(
-                "SELECT opening.exchange_id FROM session_event AS opening
-                 WHERE opening.session_id = ?1 AND opening.kind = 'exchange_opened'
-                   AND (json_extract(opening.details, '$.prompt_id') = ?2 OR EXISTS (
-                       SELECT 1 FROM session_event AS generated
-                       WHERE generated.session_id = opening.session_id
-                         AND generated.exchange_id = opening.exchange_id
-                         AND generated.kind = 'exchange_generated_input' AND generated.item_id = ?2
-                   ))
-                   AND NOT EXISTS (SELECT 1 FROM session_event AS rollback
-                     WHERE rollback.exchange_id = opening.exchange_id AND rollback.kind = 'exchange_rolled_back')
-                   AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                     WHERE retracted.exchange_id = opening.exchange_id AND retracted.kind = 'exchange_retracted')
-                 ORDER BY opening.event_id DESC LIMIT 1",
-                params![session, input], |row| row.get(0),
-            ).optional()?;
-            let Some(id) = id else { return Ok(None); };
+            let id: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT id FROM exchange
+                 WHERE session_id = ?1 AND opening_input_id = ?2
+                   AND history_disposition = 0 AND retracted_at_ms IS NULL
+                 ORDER BY opening_source_event_id DESC LIMIT 1",
+                    params![session, input],
+                    |row| read_id(row, 0),
+                )
+                .optional()?;
+            let Some(id) = id else {
+                return Ok(None);
+            };
             load(&self.connection, &id, Some(&self.data_root), true)
         })
     }
@@ -205,7 +202,7 @@ fn hydrate_through(
     let row = connection
         .query_row(
             "SELECT work.session_id, work.state, opened.event_id, opened.occurred_at_ms,
-                opened.details, opened.stream_id
+                opened.details, opened.stream_id, work.opening_input_id
          FROM exchange AS work LEFT JOIN session_event AS opened
            ON opened.session_id = work.session_id AND opened.exchange_id = work.id
                 AND opened.kind = 'exchange_opened'
@@ -219,11 +216,13 @@ fn hydrate_through(
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((session_id, state, opening_event, created_at_ms, opened, stream)) = row else {
+    let Some((session_id, state, opening_event, created_at_ms, opened, stream, input_id)) = row
+    else {
         return Ok(None);
     };
     let opening_event = opening_event.context("exchange has no opening event")?;
@@ -249,14 +248,7 @@ fn hydrate_through(
         opening.state,
         created_at_ms,
     )?;
-    exchange.input_message_id = opening.prompt_id.or(connection
-        .query_row(
-            "SELECT item_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
-               AND kind = 'exchange_generated_input' AND event_id <= ?3 ORDER BY event_id LIMIT 1",
-            params![exchange.session_id, exchange.id, cutoff],
-            |row| row.get(0),
-        )
-        .optional()?);
+    exchange.input_message_id = input_id;
     exchange.approval_mode = opening.approval_mode;
     exchange.opening_access_label = opening.access_label;
     let owner = ExchangeOwner {
@@ -296,25 +288,9 @@ fn hydrate_through(
     exchange.restore_turn_usage();
     super::wait::restore(connection, &mut exchange, cutoff)?;
     super::runtime::restore_clock(connection, &mut exchange, cutoff)?;
-    super::host_effect::restore(connection, &mut exchange, cutoff)?;
-    let mut file_changes = connection.prepare_cached(
-        "WITH recorded AS (
-            SELECT min(event_id) AS first, max(event_id) AS latest FROM session_event
-            WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 'managed_host_file_changed'
-              AND event_id <= ?3
-            GROUP BY item_id
-         )
-         SELECT change.details FROM recorded JOIN session_event AS change ON change.event_id = recorded.latest
-         ORDER BY recorded.first",
-    )?;
-    let changes = file_changes
-        .query_map(params![exchange.session_id, exchange.id, cutoff], |row| {
-            row.get::<_, String>(0)
-        })?;
-    for change in changes {
-        exchange
-            .host_file_changes
-            .push(serde_json::from_str(&change?)?);
+    if let Some(history_root) = history_root {
+        super::host_effect::restore(connection, history_root, &mut exchange, cutoff)?;
+        super::host_effect::restore_managed(connection, history_root, &mut exchange, cutoff)?;
     }
     exchange.output_store = deferred_output.map(std::path::Path::to_path_buf);
     let owner = ExchangeOwner {
@@ -386,16 +362,11 @@ fn restore_turns(
     if read_messages {
         restore_turnless_steering(connection, history_root, exchange, cutoff)?;
     }
-    let mut source: Vec<_> = accepted_check_inputs(
-        connection,
-        &exchange.session_id,
-        &exchange.id,
-        cutoff,
-        read_messages,
-    )?
-    .into_iter()
-    .map(|input| (input.position, ExchangeSource::CheckInput(input)))
-    .collect();
+    let mut source: Vec<_> =
+        accepted_check_inputs(connection, &exchange.session_id, &exchange.id, cutoff)?
+            .into_iter()
+            .map(|input| (input.position, ExchangeSource::CheckInput(input)))
+            .collect();
     let owner = ExchangeOwner {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
@@ -443,7 +414,7 @@ fn restore_turns(
     let thread_id = ThreadOwner::root(exchange.session_id.as_str()).thread_id();
     let rows = statement.query_map(params![exchange.id, exchange.session_id, cutoff], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            read_id(row, 0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
@@ -562,7 +533,9 @@ fn restore_items(
     source: &mut Peekable<impl Iterator<Item = (i64, ExchangeSource)>>,
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
-        "SELECT item_id, occurred_at_ms, details, kind, stream_id, event_id FROM session_event AS visible
+        "SELECT item_id, occurred_at_ms, details, kind, stream_id, event_id,
+                coalesce(source_event_id, event_id)
+         FROM session_event AS visible
          WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
            AND (kind IN ('message_opened', 'commentary_opened', 'native_input_echo_opened',
                          'tool_opened', 'steering_unconfirmed', 'steering_confirmed', 'steering_adopted')
@@ -577,7 +550,7 @@ fn restore_items(
                SELECT 1 FROM session_event AS finished WHERE finished.kind = 'turn_finished'
                  AND finished.turn_id = visible.turn_id AND finished.event_id <= ?5
            ))
-         ORDER BY event_id",
+         ORDER BY coalesce(source_event_id, event_id), source_relative_position, event_id",
     )?;
     let openings = statement.query_map(
         params![
@@ -595,12 +568,13 @@ fn restore_items(
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         },
     )?;
     for row in openings {
-        let (local_id, timestamp, opening, kind, stream_id, opened) = row?;
-        restore_sources_through(connection, exchange, source, opened)?;
+        let (local_id, timestamp, opening, kind, stream_id, opened, source_position) = row?;
+        restore_sources_through(connection, exchange, source, source_position)?;
         if kind == "plan_lifecycle" {
             super::super::plan::read_submission_nodes(
                 connection,
@@ -618,17 +592,10 @@ fn restore_items(
             continue;
         }
         if kind == "steering_adopted" {
-            let facts: super::super::steering::Details<'_> = serde_json::from_str(&opening)?;
+            let facts = serde_json::from_str(&opening)?;
             let text = read_text(connection, stream_id.as_deref())?;
             super::super::steering::restore_adoption(
-                connection,
-                history_root,
-                exchange,
-                facts.prompt_id,
-                &local_id,
-                text,
-                timestamp,
-                cutoff,
+                connection, exchange, facts, text, timestamp, cutoff,
             )?;
             continue;
         }
@@ -636,100 +603,47 @@ fn restore_items(
             kind.as_str(),
             "prompt_accepted" | "steering_confirmed" | "steering_unconfirmed"
         ) {
-            use super::super::steering::{self, Restart};
-            use crate::provider::session_execution::AcceptedInputDelivery;
+            use super::super::steering;
+            use crate::exchange::InputConsumption;
 
             let details: steering::Details<'_> = serde_json::from_str(&opening)?;
             let text = read_text(connection, stream_id.as_deref())?;
-            let original = forge_provider_api::SubmissionId::try_from(local_id)?;
-            if kind == "prompt_accepted" {
-                exchange.restore_awaiting_steering(
-                    &address.scope,
-                    details.prompt_id.to_owned(),
-                    original,
-                    text,
-                    timestamp,
-                )?;
-                continue;
-            }
-            if kind == "steering_confirmed" {
-                let confirmation: steering::Confirmation<'_> = serde_json::from_str(&opening)?;
-                if confirmation.delivery == Some(AcceptedInputDelivery::TurnPrompt) {
-                    exchange.restore_accepted_steering(
-                        &address.scope,
-                        details.prompt_id.to_owned(),
-                        original.clone(),
-                        text,
-                        AcceptedInputDelivery::TurnPrompt,
-                        timestamp,
-                    )?;
-                    exchange.restore_steering_source_marker(
-                        &address.scope,
-                        &original,
-                        confirmation.follow_up_at_ms,
-                    )?;
-                    continue;
-                }
-            }
             let owner = ExchangeOwner {
                 session_id: &exchange.session_id,
                 exchange_id: &exchange.id,
             };
-            let restart = if kind == "steering_confirmed" {
-                Some(Restart::Consumed)
+            let consumption = if kind == "prompt_accepted" {
+                InputConsumption::AwaitingConsumption {
+                    invocation: address.scope.clone(),
+                }
+            } else if kind == "steering_confirmed"
+                || steering::restart_consumed(connection, owner, details.prompt_id, cutoff)?
+            {
+                InputConsumption::Consumed
             } else {
-                steering::restart(connection, owner, original.as_str(), cutoff)?
+                InputConsumption::Unconfirmed
             };
-            let original = exchange.restore_accepted_steering(
-                &address.scope,
+            exchange.restore_retained_steering(
+                opened,
                 details.prompt_id.to_owned(),
-                original,
                 text,
-                crate::provider::session_execution::AcceptedInputDelivery::Steering,
+                consumption,
                 timestamp,
-            )?;
-            if kind == "steering_confirmed" && original.consumption.is_consumed() {
-                continue;
-            }
-            match restart {
-                Some(Restart::Bound(replacement)) => {
-                    exchange.bind_restarted_steering(details.prompt_id, replacement)?
-                }
-                Some(Restart::Consumed) => {
-                    exchange.restore_restarted_steering_consumed(details.prompt_id)?
-                }
-                None => {}
-            }
+            );
             continue;
         }
         if kind != "tool_opened" {
-            let (opening, submission_id) = if kind == "native_input_echo_opened" {
-                let echo: message::NativeEchoOpening = serde_json::from_str(&opening)?;
-                (echo.message, Some(echo.submission_id))
-            } else {
-                (serde_json::from_str(&opening)?, None)
-            };
             restore_message(
                 connection,
                 exchange,
                 address,
                 &local_id,
                 timestamp,
-                opening,
-                submission_id.clone(),
+                serde_json::from_str(&opening)?,
+                kind == "native_input_echo_opened",
                 &stream_id.context("message opening has no stream")?,
                 cutoff,
             )?;
-            if let Some(receipt) = submission_id {
-                super::super::steering::restore_native_source_slot(
-                    connection,
-                    exchange,
-                    &address.scope,
-                    &receipt,
-                    &local_id,
-                    cutoff,
-                )?;
-            }
             continue;
         }
         let ToolOpening {
@@ -906,25 +820,22 @@ fn restore_turnless_steering(
     cutoff: i64,
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
-        "SELECT item_id, occurred_at_ms, details, stream_id FROM session_event
+        "SELECT occurred_at_ms, details, stream_id FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id IS NULL
            AND kind = 'steering_adopted' AND event_id <= ?3 ORDER BY event_id",
     )?;
     let mut rows = statement.query(params![exchange.session_id, exchange.id, cutoff])?;
     while let Some(row) = rows.next()? {
-        let item: String = row.get(0)?;
-        let details: String = row.get(2)?;
-        let facts: super::super::steering::Details<'_> = serde_json::from_str(&details)?;
-        let stream: String = row.get(3)?;
+        let details: String = row.get(1)?;
+        let facts = serde_json::from_str(&details)?;
+        let stream: String = row.get(2)?;
         let text = read_text(connection, Some(&stream))?;
         super::super::steering::restore_adoption(
             connection,
-            history_root,
             exchange,
-            facts.prompt_id,
-            &item,
+            facts,
             text,
-            row.get(1)?,
+            row.get(0)?,
             cutoff,
         )?;
     }
@@ -941,7 +852,6 @@ fn restore_sources_through(
         match source {
             ExchangeSource::CheckInput(input) => exchange.restore_accepted_check_input(
                 input.id,
-                input.receipt,
                 input.content,
                 input.consumption,
                 input.accepted_at_ms,
@@ -1069,7 +979,7 @@ fn restore_message(
     local_id: &str,
     timestamp: i64,
     opening: message::Opening,
-    submission_id: Option<forge_provider_api::SubmissionId>,
+    native_echo: bool,
     stream_id: &str,
     cutoff: i64,
 ) -> Result<()> {
@@ -1084,6 +994,9 @@ fn restore_message(
         item_id: local_id,
     };
     let mut apply = |event, checks| -> Result<()> {
+        if native_echo {
+            return exchange.restore_native_input_echo(address, &opening.native_item_id, &event);
+        }
         exchange.observe_provider_evidence(
             &address.scope.clone().into(),
             &ProviderEvent::Item {
@@ -1101,7 +1014,7 @@ fn restore_message(
     let start = match opening.kind {
         MessageKind::User => ItemStart::UserMessage(UserMessageStart {
             text: original,
-            submission_id,
+            submission_id: None,
         }),
         MessageKind::Assistant | MessageKind::Unknown => {
             ItemStart::AgentMessage(AgentMessageStart {
@@ -1224,11 +1137,12 @@ fn restore_phase(
     let mut statement = connection.prepare_cached(
         "SELECT kind, occurred_at_ms, details FROM session_event
          WHERE session_id = ?1 AND exchange_id = ?2
-            AND kind IN ('exchange_opened', 'exchange_finalizing', 'exchange_closed',
-                'turn_requested', 'turn_resolved', 'turn_finished',
-                'tool_opened', 'tool_state_changed', 'tool_finished')
             AND kind IN ('exchange_finalizing', 'exchange_closed') AND event_id <= ?3
-            AND event_id > ?4
+            AND event_id > MAX(?4, COALESCE((
+                SELECT MAX(event_id) FROM session_event
+                WHERE session_id = ?1 AND exchange_id = ?2
+                    AND kind = 'exchange_reopened' AND event_id <= ?3
+            ), ?4))
          ORDER BY event_id",
     )?;
     let rows = statement.query_map(
@@ -1334,23 +1248,24 @@ mod tests {
 
     #[test]
     fn indexed_read_rows_restore_in_order_through_history_cutoff() -> Result<()> {
-        use forge_provider_api::{AgentMessageRole, InstructionRead, TurnEvent};
+        use forge_provider_api::{
+            AgentMessageRole, InspectableArguments, InstructionRead, ToolDescriptor, TurnEvent,
+        };
 
         use crate::{
             exchange::ExchangeNode,
             provider::HostEvent,
             session::SessionStore,
-            storage::test::{event_history, running_exchange, seed_event_turn_request, session},
+            storage::test::{allocate_fixture_turn, event_history, running_exchange, session},
         };
 
         let directory = tempfile::tempdir()?;
         let mut store = event_history(directory.path())?;
         store.save_session(&session("session", "."))?;
         let mut exchange = running_exchange("read-owner");
-        store.save_event_exchange_opening(&exchange)?;
-        let address = crate::turn::test_support::address(&exchange, "reads");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let address = allocate_fixture_turn(&store, &exchange, 30)?;
         let scope = address.scope.clone().into();
-        seed_event_turn_request(&store, &address.scope, 30)?;
         let turn_event = |event| ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
@@ -1423,16 +1338,37 @@ mod tests {
             [&exchange.id],
             |row| row.get(0),
         )?;
+        let tool_item_id = ItemId::new("skill-tool")?;
+        let tool = exchange
+            .observe_provider_evidence(
+                &scope,
+                &ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    item_id: tool_item_id.clone(),
+                    event: ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                        name: "read".into(),
+                        title: "Read setup".into(),
+                        arguments: InspectableArguments::new(serde_json::Value::Null),
+                        semantics: Default::default(),
+                    })),
+                },
+                43,
+                Vec::new(),
+            )?
+            .tool_lifecycle
+            .context("missing skill tool admission")?;
+        assert!(store.save_addressed_item_admission(&exchange, None, Some(&tool))?);
         let skill_start = exchange.source_node_count();
         let skill = HostEvent::SkillRead {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
-            item_id: item_id.clone(),
+            item_id: tool_item_id.clone(),
             read: vec![crate::skill::SkillRead {
                 resource_id: "setup".into(),
                 name: "Setup".into(),
                 path: "/workspace/setup/SKILL.md".into(),
-                tool_id: item_id.as_str().into(),
+                tool_id: tool_item_id.as_str().into(),
             }],
         };
         assert!(exchange.observe_host_event(&scope, &skill, 43)?);
@@ -1454,17 +1390,17 @@ mod tests {
         assert_eq!(before_skill.source_node_count(), 2);
         assert!(
             matches!(before_skill.source_node(1), Some(ExchangeNode::InstructionRead { id, turn_id, read })
-            if id == "read-owner:turn:1:instruction:/workspace/AGENTS.md" && turn_id == "read-owner:turn:1"
+            if id == "1:turn:1:instruction:/workspace/AGENTS.md" && turn_id == "1:turn:1"
                 && read.file_name == "AGENTS.md")
         );
         let restored = store
             .load_exchange(&exchange.id)?
             .context("missing read owner")?;
-        assert_eq!(restored.source_node_count(), 3);
+        assert_eq!(restored.source_node_count(), skill_start + 1);
         assert!(
-            matches!(restored.source_node(2), Some(ExchangeNode::SkillRead { id, turn_id, read })
-            if id == "read-owner:turn:1:skill:setup" && turn_id == "read-owner:turn:1"
-                && read.path == "/workspace/setup/SKILL.md" && read.tool_id == "commentary")
+            matches!(restored.source_node(skill_start), Some(ExchangeNode::SkillRead { id, turn_id, read })
+            if id == "1:turn:1:skill:setup" && turn_id == "1:turn:1"
+                && read.path == "/workspace/setup/SKILL.md" && read.tool_id == "skill-tool")
         );
         assert_eq!(
             restored.metrics.observed_elapsed_ms,
@@ -1520,7 +1456,7 @@ mod tests {
             resource_id: "follow-up".into(),
             name: "Follow up".into(),
             path: "/workspace/follow-up/SKILL.md".into(),
-            tool_id: item_id.as_str().into(),
+            tool_id: tool_item_id.as_str().into(),
         }];
         let crate::storage::RetainedRead::Committed(edit) = store.save_retained_read_rows(
             &exchange.session_id,
@@ -1534,12 +1470,9 @@ mod tests {
         };
         assert!(edit.turn_settled);
         assert_eq!(edit.clock.completed_at_ms, Some(48));
-        assert_eq!(
-            edit.predecessor.as_deref(),
-            Some("read-owner:turn:1:skill:setup")
-        );
+        assert_eq!(edit.predecessor.as_deref(), Some("1:turn:1:skill:setup"));
         assert_eq!(edit.rows.len(), 1);
-        assert_eq!(edit.rows[0].id(), "read-owner:turn:1:skill:follow-up");
+        assert_eq!(edit.rows[0].id(), "1:turn:1:skill:follow-up");
         let crate::storage::RetainedRead::Committed(replay) = store.save_retained_read_rows(
             &exchange.session_id,
             &address,
@@ -1573,8 +1506,8 @@ mod tests {
         use forge_provider_api::AgentMessageRole;
 
         use super::super::super::{
-            delegation::Assignment,
-            session::{self, Purpose, SessionRow},
+            delegation::{Admission, Assignment},
+            session::{self, SessionRow},
         };
         use crate::{
             agent::AgentSource, exchange::ExchangeNode, storage::test::session as fixture_session,
@@ -1582,26 +1515,22 @@ mod tests {
         };
 
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, 107)?;
+        schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         let root = SessionRow::from_session(&fixture_session("root", "/workspace"), None);
         session::create(&transaction, &root)?;
         let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
-        child.purpose = Purpose::ManagedChild {
-            root_session_id: root.id.clone(),
-            agent_path: "/root/child".into(),
-            profile: "writer".into(),
-        };
+        child.parent = session::SessionParent::Subagent(root.id.clone());
         session::create(&transaction, &child)?;
         let parent = ExchangeOwner {
             session_id: "root",
-            exchange_id: "parent",
+            exchange_id: "1",
         };
         parent.open(&transaction, 1, ExchangeState::Running)?;
         let turn = TurnOwner {
             session_id: "root",
-            exchange_id: "parent",
-            turn_id: "local-turn",
+            exchange_id: "1",
+            turn_id: "1",
         };
         turn.request(&transaction, 2)?;
         turn.observe_timing(
@@ -1634,17 +1563,18 @@ mod tests {
             Ok(())
         };
         response("before", "Before assignment", 4)?;
-        Assignment {
+        let Admission::Inserted { child_exchange_id } = (Assignment {
             parent,
             child_session_id: "child",
-            child_exchange_id: "child-work",
             operation_id: "delegation-request",
             source: AgentSource::Model,
             instruction: "Inspect the patch",
         }
-        .admit(&transaction, 5)?;
+        .admit(&transaction, 5)?) else {
+            anyhow::bail!("fresh assignment replayed");
+        };
         let introduction: i64 = transaction.query_row(
-            "SELECT event_id FROM session_event WHERE exchange_id = 'parent' AND kind = 'delegation'",
+            "SELECT event_id FROM session_event WHERE exchange_id = 1 AND kind = 'delegation'",
             [],
             |row| row.get(0),
         )?;
@@ -1679,16 +1609,16 @@ mod tests {
                 })
                 .collect()
         };
-        let before = load_through(&transaction, "parent", None, true, introduction - 1)?
+        let before = load_through(&transaction, "1", None, true, introduction - 1)?
             .context("missing parent before delegation")?;
         assert_eq!(source_text(&before), ["Before assignment"]);
-        let introduced = load_through(&transaction, "parent", None, true, introduction)?
+        let introduced = load_through(&transaction, "1", None, true, introduction)?
             .context("missing parent at delegation cutoff")?;
         assert_eq!(
             source_text(&introduced),
             ["Before assignment", "Inspect the patch"]
         );
-        let restored = load(&transaction, "parent", None, true)?.context("missing parent")?;
+        let restored = load(&transaction, "1", None, true)?.context("missing parent")?;
         assert_eq!(
             source_text(&restored),
             ["Before assignment", "Inspect the patch", "After assignment"]
@@ -1701,13 +1631,13 @@ mod tests {
                 _ => None,
             })
             .context("missing delegation reference")?;
-        assert_eq!(agent.id, "parent:agent:child:delegation-request");
-        assert_eq!(agent.parent_turn_id.as_deref(), Some("parent:turn:1"));
+        assert_eq!(agent.id, "1:agent:child:delegation-request");
+        assert_eq!(agent.parent_turn_id.as_deref(), Some("1:turn:1"));
         assert_eq!(agent.child_agent_id, "child");
-        assert_eq!(agent.child_exchange_id, "child-work");
+        assert_eq!(agent.child_exchange_id, child_exchange_id);
         assert_eq!(agent.created_at_ms, 5);
 
-        let metadata = load_through(&transaction, "parent", None, false, introduction)?
+        let metadata = load_through(&transaction, "1", None, false, introduction)?
             .context("missing parent metadata at delegation cutoff")?;
         assert_eq!(metadata.source_node_count(), 1);
         assert!(
@@ -1726,7 +1656,10 @@ mod tests {
     }
 
     fn check_result_delivery(route: crate::input::InputRoute) -> Result<()> {
-        use super::super::super::delivery::{self, RecipientDelivery, Transition};
+        use super::super::super::{
+            delivery::{self, RecipientDelivery},
+            prompt::generated,
+        };
         use crate::input::{InputDraft, InputIntent, InputMessage, InputPurpose, InputRoute};
         use forge_provider_api::{
             AgentMessageRole,
@@ -1734,16 +1667,16 @@ mod tests {
         };
 
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, 107)?;
+        schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1)",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1)",
             [],
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "work",
+            exchange_id: "1",
         };
         owner.open_with_prompt(
             &transaction,
@@ -1760,8 +1693,8 @@ mod tests {
         )?;
         let turn = TurnOwner {
             session_id: "source",
-            exchange_id: "work",
-            turn_id: "reply",
+            exchange_id: "1",
+            turn_id: "1",
         };
         turn.request(&transaction, 2)?;
         turn.observe_timing(
@@ -1798,7 +1731,7 @@ mod tests {
             id: "check-result:run".into(),
             text: "Check completed".into(),
             purpose: InputPurpose::CheckResult {
-                exchange_id: "work".into(),
+                exchange_id: "1".into(),
                 run_id: "run".into(),
             },
             attachments: Vec::new(),
@@ -1808,7 +1741,7 @@ mod tests {
         .with_turn(TurnInput::new(TurnKind::CheckResult {
             result: CheckResult {
                 run_id: "run".into(),
-                exchange_id: "work".into(),
+                exchange_id: "1".into(),
                 state: CheckResultState::Failed,
                 complete: true,
                 checks: Vec::new(),
@@ -1827,7 +1760,7 @@ mod tests {
         let opened = delivery.open(
             &transaction,
             5,
-            Some("work"),
+            Some("1"),
             &delivery::Opening {
                 operation_id: input.id.clone(),
                 source: delivery::Source::CheckResult {
@@ -1854,7 +1787,7 @@ mod tests {
                     },
                 )?;
                 let continuation = TurnOwner {
-                    turn_id: "check-reply",
+                    turn_id: "2",
                     ..turn
                 };
                 continuation.request(&transaction, 7)?;
@@ -1867,36 +1800,33 @@ mod tests {
                         access_label: None,
                     },
                 )?;
-                transaction.execute(
-                    "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-                     VALUES ('source', 'work', 'check-reply', ?1, 'queued_input_bound', 7, ?2)",
-                    params![input.id, r#"{"receipt":"receipt","attempt":"attempt","route":"turn"}"#],
-                )?;
                 response(continuation, "answer", "The check failed", 8)?;
                 continuation
             }
         };
-        let callback_scope = (route == InputRoute::Steering).then_some(receiving_turn.turn_id);
-        transaction.execute(
-            "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-             VALUES ('source', 'work', ?1, ?2, 'queued_input_phase', 9, ?3)",
-            params![callback_scope, input.id, serde_json::json!({
-                "delivery": "accepted",
-                "route": route,
-                "receipt": "receipt",
-                "error": null,
-            }).to_string()],
+        let pending = delivery::recover(&transaction, "source", None)?
+            .into_iter()
+            .find(|delivery| delivery.identity.delivery_id == input.id)
+            .context("check result delivery is not pending")?;
+        generated::record_generated_input_acceptance(
+            &transaction,
+            "source",
+            &pending,
+            "1",
+            receiving_turn.turn_id,
+            route,
+            false,
+            9,
         )?;
-        delivery.transition(&transaction, 9, opened, Transition::Acknowledge)?;
         if route == InputRoute::Steering {
             response(receiving_turn, "answer", "The check failed", 10)?;
         }
 
-        let before = load_through(&transaction, "work", None, true, opened)?
+        let before = load_through(&transaction, "1", None, true, opened)?
             .context("missing exchange before acknowledgement")?;
         assert!(!before.has_complete_check_result("run"));
         assert!(before.response().is_none());
-        let reopened = load(&transaction, "work", None, true)?.context("missing exchange")?;
+        let reopened = load(&transaction, "1", None, true)?.context("missing exchange")?;
         assert!(reopened.has_complete_check_result("run"));
         assert_eq!(
             reopened.response().map(|(_, message)| message.text()),
@@ -1918,16 +1848,16 @@ mod tests {
     #[test]
     fn hydrate_uses_positive_start_and_exact_local_turn_identity() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, 107)?;
+        schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1)",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1)",
             [],
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "work",
+            exchange_id: "1",
         };
         owner.open_with_prompt(
             &transaction,
@@ -1944,8 +1874,8 @@ mod tests {
         )?;
         let unstarted = TurnOwner {
             session_id: "source",
-            exchange_id: "work",
-            turn_id: "unstarted",
+            exchange_id: "1",
+            turn_id: "1",
         };
         unstarted.request(&transaction, 2)?;
         unstarted.finish(
@@ -1961,8 +1891,8 @@ mod tests {
         )?;
         let started = TurnOwner {
             session_id: "source",
-            exchange_id: "work",
-            turn_id: "local-turn",
+            exchange_id: "1",
+            turn_id: "2",
         };
         started.request(&transaction, 4)?;
         started.resolve(&transaction, 5, &TurnId::new("native-turn")?)?;
@@ -2028,13 +1958,12 @@ mod tests {
             PendingWork::default(),
         )?;
 
-        let stored =
-            load(&transaction, "work", None, true)?.context("exchange was not hydrated")?;
+        let stored = load(&transaction, "1", None, true)?.context("exchange was not hydrated")?;
         assert_eq!(stored.prompt, "Do the work");
         assert_eq!(stored.state(), ExchangeState::Complete);
         assert_eq!(stored.completed_at_ms(), Some(10));
         assert_eq!(stored.turn.len(), 1);
-        assert_eq!(stored.turn[0].provider().turn_id.as_str(), "local-turn");
+        assert_eq!(stored.turn[0].provider().turn_id.as_str(), "2");
         assert_eq!(stored.turn[0].started_at_ms(), 6);
         assert_eq!(stored.turn[0].duration_ms(), Some(1));
         let call = crate::turn::ToolAddress {
@@ -2048,7 +1977,7 @@ mod tests {
         assert_eq!(stored.native_checkpoint(), Some("native-checkpoint"));
         let metadata = load(
             &transaction,
-            "work",
+            "1",
             Some(std::path::Path::new("retained")),
             false,
         )?
@@ -2061,7 +1990,7 @@ mod tests {
             metadata.output_store.as_deref(),
             Some(std::path::Path::new("retained"))
         );
-        assert!(load(&transaction, "absent", None, true)?.is_none());
+        assert!(load(&transaction, "3", None, true)?.is_none());
         Ok(())
     }
 }

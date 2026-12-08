@@ -82,3 +82,7 @@ Copilot and Codex keep a CLI warm under the generation owner and open their spar
 The helper delivers the validated draft as soon as the provider settles the turn. A retained worker closes and collects the conversation while the editor can submit a new request. Cancellation reaches the addressed job and still triggers cleanup. Errors before delivery include any cleanup failure. Cleanup failures after delivery go to the provider trace, and host shutdown collects remaining jobs and runtimes.
 
 When a CLI cannot launch or is below its adapter's minimum version, generation reports the selected executable and normalized cause. Versions above the minimum remain eligible without an exact-version certification gate.
+
+## Background conversation reuse
+
+A host retains one Background conversation per workspace. It reuses the conversation while its provider and model match the request, even when the workspace's branch or commit changes. The request still captures its Git context so the provider receives evidence from the intended comparison. The Background viewer lists saved workspace conversations by last activity and accepts an explicit session ID within that workspace.

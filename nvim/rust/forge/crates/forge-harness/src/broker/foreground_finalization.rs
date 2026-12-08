@@ -226,6 +226,7 @@ impl ForegroundFinalization {
         runtime: &mut ExchangeRuntime,
         exchange: &mut Exchange,
         outcome: crate::exchange::ExchangeOutcome,
+        delivered_question_replies: &[forge_provider_api::QuestionReply],
     ) -> Result<ForegroundAction> {
         anyhow::ensure!(
             self.phase == FinalizationPhase::AwaitingPublication,
@@ -250,10 +251,9 @@ impl ForegroundFinalization {
         } else if outcome == crate::exchange::ExchangeOutcome::Complete
             && broker
                 .questions
-                .snapshot()?
-                .required_pending_in_exchange(&exchange.id)
+                .has_required_exchange_work(&exchange.id, delivered_question_replies)?
         {
-            // Steering can end a native question tool without resolving its durable decision.
+            // A detached answer can arrive before the native turn releases its required question.
             exchange.set_awaiting_input(true);
             {
                 let patch = broker.present_clock_stop(exchange)?;
@@ -622,7 +622,7 @@ impl HarnessBroker {
         {
             return Ok(ForegroundAction::Wait);
         }
-        transaction.state.interaction = self
+        *transaction.state.interaction = self
             .store
             .load_exchange(&transaction.state.interaction.id)?
             .context("stale continuation exchange disappeared")?;
@@ -1327,11 +1327,11 @@ impl HarnessBroker {
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
                         anyhow::ensure!(
                             matches!(
-                                self.commit_final_checkpoint_as(
+                                self.commit_owned_final_checkpoint(
                                     interaction,
                                     checkpoint,
                                     outcome,
-                                    Some(&mut admission.events)
+                                    &mut admission.events
                                 )?,
                                 checkpoint_settlement::FinalCheckpointCommit::Committed(_)
                             ),
@@ -1394,6 +1394,9 @@ impl HarnessBroker {
                 }
                 let mut events = std::mem::take(&mut admission.events);
                 finalization.submission.take();
+                let retain_restart_input = finalization.collection
+                    == Some(ForegroundCollection::Restart)
+                    && transaction.state.interaction.is_parked();
                 transaction.steering.active.retire();
                 let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
                 let TurnTransaction::Finalizing {
@@ -1409,7 +1412,15 @@ impl HarnessBroker {
                 transaction.delivery_sink = None;
                 admission.sink = None;
                 if closed_indexed_root {
-                    self.publish_indexed_settlement(transaction.state.interaction, &mut events)?;
+                    self.publish_indexed_settlement(
+                        transaction.state.interaction.into_record(),
+                        &mut events,
+                    )?;
+                } else if retain_restart_input {
+                    self.collected_turn_input = Some((
+                        transaction.state.scope.clone(),
+                        transaction.request.input.clone(),
+                    ));
                 }
                 drop(admission);
                 *dispatch = super::foreground_dispatch::TurnTransaction::Done(DispatchResult {
@@ -1896,7 +1907,19 @@ impl HarnessBroker {
             .runtime
             .as_mut()
             .context("finalization runtime is missing")?;
-        finalization.effects_delivered(self, runtime, &mut transaction.state.interaction, outcome)
+        use forge_provider_api::forge::TurnKind;
+        let delivered_question_replies = match transaction.request.input.turn().kind() {
+            TurnKind::QuestionResponse { response } => std::slice::from_ref(response),
+            TurnKind::QuestionBatch { responses } => responses.as_slice(),
+            _ => &[],
+        };
+        finalization.effects_delivered(
+            self,
+            runtime,
+            &mut transaction.state.interaction,
+            outcome,
+            delivered_question_replies,
+        )
     }
 
     /// Advance automatic checks without retaining the broker during discovery or execution.
@@ -2873,6 +2896,7 @@ mod cancellation_tests {
             transaction.state.runtime.as_mut().context("no runtime")?,
             &mut transaction.state.interaction,
             crate::exchange::ExchangeOutcome::Complete,
+            &[],
         )?;
         assert!(finalization.take_check_request());
         let reopened = event_history(data.path())?;

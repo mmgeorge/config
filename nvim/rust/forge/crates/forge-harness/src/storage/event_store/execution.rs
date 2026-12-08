@@ -1,25 +1,17 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{CompactionState, DeliveryAttemptId, InvocationScope};
+use forge_provider_api::{CompactionState, InvocationScope};
 use rusqlite::{Connection, TransactionBehavior};
-use std::sync::Arc;
 
 use crate::{
-    exchange::{
-        Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn, command::InputId,
-    },
-    input::InputRoute,
-    provider::{
-        ScopeOwner,
-        submission::{Submission, SubmissionState},
-    },
+    exchange::{Exchange, MessageAppend, MessageUpdate, NativeTurnStart, TerminalTurn},
+    provider::ScopeOwner,
     storage::{SqliteStore, writer::HistoryWriter},
     turn::{MessageDelivery, MessageState, TurnState},
 };
 
 use super::{
     compaction, item, lineage,
-    message::{BodyVersion, MessageOwner, NativeEchoOpening, Opening, Placement},
-    prompt,
+    message::{BodyVersion, MessageOwner, Opening, Placement},
     tool::{ToolFinish, ToolOwner},
     turn::{TurnFinish, TurnOwner, TurnTiming},
     usage,
@@ -66,16 +58,8 @@ pub(in crate::storage) fn commit_message(
                 byte_end: message.text().len(),
             },
         };
-        if let Some(submission_id) = message.submission_id() {
-            owner.open_native_echo(
-                connection,
-                occurred_at_ms,
-                &NativeEchoOpening {
-                    message: opening,
-                    submission_id: submission_id.clone(),
-                },
-                message.text(),
-            )?;
+        if message.submission_id().is_some() {
+            owner.open_native_echo(connection, occurred_at_ms, &opening, message.text())?;
             return Ok(());
         }
         let placement = match message.delivery() {
@@ -153,6 +137,15 @@ pub(in crate::storage) fn commit_native_start(
             access_label: access_label.map(str::to_owned),
         },
     )?;
+    super::delivery::child_report::acknowledge_turn(
+        connection,
+        super::exchange::ExchangeOwner {
+            session_id,
+            exchange_id: owner.exchange_id,
+        },
+        owner.turn_id,
+        started_at_ms,
+    )?;
     Ok(())
 }
 
@@ -202,7 +195,7 @@ pub(in crate::storage) fn commit_terminal(
                 && previous.exchange_id == owner.exchange_id
                 && previous.occurred_at_ms == completed_at_ms
                 && previous.details.as_ref() == Some(&finish)
-                && owner.collection(connection)?.as_ref() == Some(&turn.completed),
+                && owner.collection(connection)? == Some(turn.completed.without_input_coverage()),
             "native completion conflicts with the retained turn boundary"
         );
         return Ok(previous.event_id);
@@ -210,6 +203,17 @@ pub(in crate::storage) fn commit_terminal(
 
     // Settle every visible dependency before assigning the cutoff event ID.
     commit_collection(connection, owner, terminal)?;
+    if matches!(result.outcome(), crate::turn::TurnOutcome::Completed { .. }) {
+        super::delivery::child_report::acknowledge_turn(
+            connection,
+            super::exchange::ExchangeOwner {
+                session_id,
+                exchange_id: owner.exchange_id,
+            },
+            owner.turn_id,
+            completed_at_ms,
+        )?;
+    }
     super::exchange::runtime::release_turn_tools(
         connection,
         super::exchange::ExchangeOwner {
@@ -320,7 +324,7 @@ impl SqliteStore {
         };
         if let Some(previous) = owner.collection(&transaction)? {
             ensure!(
-                previous == terminal.turn.completed,
+                previous == terminal.turn.completed.without_input_coverage(),
                 "collected turn result cannot change"
             );
             return Ok(SettledTerminal::Duplicate);
@@ -381,69 +385,35 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Commit the admitted turn and bind its prepared input before provider dispatch.
-    pub(crate) async fn persist_provider_turn_request(
+    /// Confirm that the native handoff names one committed, dispatchable request.
+    pub(crate) async fn verify_provider_scope(
         root: &std::path::Path,
         scope: InvocationScope,
-        submission: Arc<Submission>,
-        attempt_id: DeliveryAttemptId,
-        occurred_at_ms: i64,
     ) -> Result<()> {
+        use super::{admission::row_id, state_code::StateCode, turn::record::Lifecycle};
+
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
             HistoryWriter::for_root(&root)?.commit(move |transaction| {
                 let owner = scope.owner();
-                let session_id = owner.session_id();
-                let record = submission.record()?;
-                ensure!(
-                    record.request.owner()? == owner
-                        && record.attempt_id == attempt_id
-                        && matches!(record.delivery, SubmissionState::Prepared),
-                    "turn dispatch has no prepared receipt for this owner"
-                );
-                let turn = TurnOwner {
-                    session_id: session_id.as_str(),
-                    exchange_id: scope.exchange_id.as_str(),
-                    turn_id: scope.turn_id.as_str(),
-                };
-                turn.request(transaction, occurred_at_ms)?;
-                super::exchange::resume::bind_dispatch(transaction, turn, &record, occurred_at_ms)?;
-                if let Some(input_id) = record
-                    .input_message_id
-                    .as_deref()
-                    .filter(|_| record.is_user_input() && record.task_receipt.is_none())
-                {
-                    let input_id = InputId::new(input_id)?;
-                    let key = prompt::PromptKey {
-                        session_id,
-                        id: &input_id,
-                    };
-                    if let Some(retained) = key.get(transaction)? {
-                        let route = retained
-                            .delivery()
-                            .map_or(InputRoute::Turn, |delivery| delivery.route);
-                        key.transition(
-                            transaction,
-                            prompt::Transition::Send {
-                                exchange_id: &scope.exchange_id,
-                                delivery: prompt::Delivery {
-                                    route,
-                                    receipt: Some(submission.receipt_id().clone()),
-                                },
-                            },
-                        )?;
-                    } else {
-                        ensure!(
-                            Self::bind_event_generated_dispatch(
-                                transaction,
-                                &scope,
-                                &record,
-                                input_id.as_str()
-                            )?,
-                            "turn dispatch has no saved input"
-                        );
-                    }
-                }
+                let has_request: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM turn JOIN session_event AS event
+                          ON event.turn_id = turn.id AND event.exchange_id = turn.exchange_id
+                        JOIN exchange ON exchange.id = turn.exchange_id
+                        WHERE turn.id = ?1 AND turn.exchange_id = ?2 AND turn.state = ?3
+                          AND event.session_id = ?4 AND event.kind = 'turn_requested'
+                          AND event.stream_id IS NOT NULL AND exchange.retracted_at_ms IS NULL
+                    )",
+                    rusqlite::params![
+                        row_id(scope.turn_id.as_str())?,
+                        row_id(scope.exchange_id.as_str())?,
+                        StateCode(Lifecycle::Requested),
+                        owner.session_id().as_str(),
+                    ],
+                    |row| row.get(0),
+                )?;
+                ensure!(has_request, "native handoff has no committed turn request");
                 Ok(())
             })
         })

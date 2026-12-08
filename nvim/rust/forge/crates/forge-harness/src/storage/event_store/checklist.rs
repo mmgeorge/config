@@ -12,6 +12,8 @@ use super::{
     turn::{self, TurnOwner},
 };
 
+pub(super) mod record;
+
 impl SqliteStore {
     /// Commit a live provider checklist and the observed exchange clock together.
     pub(in crate::storage) fn save_event_checklist_update(
@@ -139,6 +141,11 @@ fn record(
         "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
          VALUES (?1, ?2, ?3, 'checklist_revised', ?4, ?5)",
         params![turn.session_id, turn.exchange_id, turn.turn_id, now_ms, serde_json::to_string(snapshot)?],
+    )?;
+    record::write(
+        connection,
+        super::admission::row_id(turn.exchange_id)?,
+        snapshot,
     )?;
     Ok(())
 }

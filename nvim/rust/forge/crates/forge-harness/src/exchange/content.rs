@@ -5,7 +5,7 @@ use crate::turn::{ToolCall, ToolStore, TurnItem};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::{Bound, Range};
+use std::ops::Bound;
 use std::sync::Arc;
 
 /// Orders visible exchange content independently of provider execution boundaries.
@@ -153,20 +153,6 @@ impl EntryList {
         self.ordered.values()
     }
 
-    /// Borrow initial and anchored rows without visiting entries outside the section.
-    pub(super) fn in_source_range(
-        &self,
-        first: SourceOrder,
-        last: SourceOrder,
-    ) -> impl DoubleEndedIterator<Item = (&EntryPosition, &ExchangeEntry)> {
-        self.ordered
-            .range((Some(first), 0)..=(Some(last), usize::MAX))
-    }
-
-    pub(super) fn initial_entries(&self) -> impl Iterator<Item = (&EntryPosition, &ExchangeEntry)> {
-        self.ordered.range(..=(None, usize::MAX))
-    }
-
     pub(super) fn insert(
         &mut self,
         anchor: Option<SourceOrder>,
@@ -207,7 +193,6 @@ impl<'de> Deserialize<'de> for EntryList {
 pub(crate) struct ContentIndex {
     pub(super) approval_resolution: HashMap<String, usize>,
     pub(super) turn: HashMap<String, usize>,
-    pub(super) follow_ups: BTreeSet<SourcePosition>,
     pub(super) compactions: BTreeSet<SourcePosition>,
     tools: HashMap<String, HashMap<String, ToolPosition>>,
     running_tools: BTreeSet<RunningToolPosition>,
@@ -230,9 +215,6 @@ pub(crate) struct ContentIndex {
     commentary: BTreeSet<EntryPosition>,
     check_owner: HashMap<String, EntryPosition>,
     responses: BTreeSet<SourcePosition>,
-    completed_responses: BTreeSet<SourcePosition>,
-    completed_responses_by_turn: HashMap<String, BTreeSet<SourcePosition>>,
-    pub(super) native_follow_ups: BTreeSet<SourcePosition>,
     has_final_assistant: bool,
     check_results: HashMap<String, BTreeSet<SourcePosition>>,
     layout_response_boundaries: BTreeSet<SourcePosition>,
@@ -240,22 +222,6 @@ pub(crate) struct ContentIndex {
 }
 
 impl ContentIndex {
-    fn index_completed_response(&mut self, turn: &str, position: &SourcePosition, completed: bool) {
-        if completed {
-            self.completed_responses.insert(position.clone());
-            if let Some(positions) = self.completed_responses_by_turn.get_mut(turn) {
-                positions.insert(position.clone());
-            } else {
-                self.completed_responses_by_turn
-                    .insert(turn.to_owned(), BTreeSet::from([position.clone()]));
-            }
-        } else if self.completed_responses.remove(position)
-            && let Some(positions) = self.completed_responses_by_turn.get_mut(turn)
-        {
-            positions.remove(position);
-        }
-    }
-
     fn index_layout_response(
         &mut self,
         position: &SourcePosition,
@@ -350,25 +316,14 @@ impl ContentIndex {
         }
     }
 
-    fn index_node(
-        &mut self,
-        position: &SourcePosition,
-        node: &ExchangeNode,
-        native_follow_up: bool,
-    ) {
+    fn index_node(&mut self, position: &SourcePosition, node: &ExchangeNode) {
         self.nodes.insert(node.id().to_owned(), position.handle);
         self.index_turn_node(position, node);
         if let ExchangeNode::ExchangeInput { prompt } = node {
             self.index_input(position, prompt);
         }
-        if native_follow_up {
-            self.native_follow_ups.insert(position.clone());
-        }
         if matches!(node, ExchangeNode::Compaction { .. }) {
             self.compactions.insert(position.clone());
-        }
-        if node.follow_up().is_some() {
-            self.follow_ups.insert(position.clone());
         }
         if node.is_projected_question() {
             self.projected_questions.insert(position.clone());
@@ -392,7 +347,6 @@ impl ContentIndex {
     ) {
         self.input_positions.remove(position);
         self.awaiting_input.remove(position);
-        self.follow_ups.remove(position);
         self.question_replies.remove(position);
         if let Some(submission) = &prompt.submission_id {
             remove_placement(&mut self.input_by_submission, submission, position);
@@ -583,9 +537,6 @@ impl Exchange {
         self.content_index.running_tools.clear();
         self.content_index.nodes.clear();
         self.content_index.responses.clear();
-        self.content_index.completed_responses.clear();
-        self.content_index.completed_responses_by_turn.clear();
-        self.content_index.native_follow_ups.clear();
         self.content_index.has_final_assistant = self
             .turn
             .iter()
@@ -602,7 +553,6 @@ impl Exchange {
         self.content_index.question_calls.clear();
         self.content_index.question_replies.clear();
         self.content_index.projected_questions.clear();
-        self.content_index.follow_ups.clear();
         self.content_index.compactions.clear();
         for (position, node) in self.node_list.placements() {
             if let Some((invocation, submission)) = self.consumption_anchor_submission(node) {
@@ -620,19 +570,12 @@ impl Exchange {
             {
                 let displayed = self.displays_node(node);
                 if super::thought::is_visible_response(message) {
-                    let completed = message.state() == crate::turn::MessageState::Completed;
                     self.content_index.responses.insert(position.clone());
-                    self.content_index
-                        .index_completed_response(turn_id, &position, completed);
                 }
                 self.content_index
                     .index_layout_response(&position, message, displayed);
             }
-            self.content_index.index_node(
-                &position,
-                node,
-                self.follow_up_anchors.contains_key(node.id()),
-            );
+            self.content_index.index_node(&position, node);
         }
         self.content_index.boundaries.clear();
         self.content_index.commentary.clear();
@@ -781,11 +724,7 @@ impl Exchange {
             self.content_index
                 .index_layout_response(&position, message, displayed);
         }
-        self.content_index.index_node(
-            &position,
-            node,
-            self.follow_up_anchors.contains_key(node.id()),
-        );
+        self.content_index.index_node(&position, node);
         if let Some(entry) = entry {
             self.insert_entry(Some(position.order), entry);
         }
@@ -819,8 +758,6 @@ impl Exchange {
                     .remove(&position);
             }
             self.content_index.nodes.remove(previous.id());
-            self.follow_up_anchors.remove(previous.id());
-            self.content_index.native_follow_ups.remove(&position);
             self.node_list[anchor] = node;
             if let Some(before) = before {
                 self.node_list.move_before(anchor, before);
@@ -849,7 +786,7 @@ impl Exchange {
         self.node_list.move_to_tail(rank);
         let position = self.node_list.position(handle);
         let node = &self.node_list[handle];
-        self.content_index.index_node(&position, node, false);
+        self.content_index.index_node(&position, node);
         self.relocate_content_entry(position);
     }
 
@@ -945,12 +882,10 @@ impl Exchange {
         let appended = self.append_agent_task(task)?;
         let result = commit(self);
         if appended && result.is_err() {
-            let position = self.tail_placement();
             let node = self.node_list.pop().expect("staged delegation");
             self.entry.remove(&self.entry.by_id[node.id()].clone());
             self.entry.next = entry_next;
             self.content_index.nodes.remove(node.id());
-            self.content_index.native_follow_ups.remove(&position);
         }
         result
     }
@@ -1021,11 +956,9 @@ impl Exchange {
                 self.relocate_content_entry(self.node_list.position(handle));
             }
             while self.node_list.len() > staged_start {
-                let position = self.tail_placement();
                 let node = self.node_list.pop().expect("staged execution content");
                 self.entry.remove(&self.entry.by_id[node.id()].clone());
                 self.content_index.nodes.remove(node.id());
-                self.content_index.native_follow_ups.remove(&position);
             }
             self.entry.next = entry_next;
         }
@@ -1155,54 +1088,11 @@ impl Exchange {
             })
     }
 
-    pub(super) fn last_response_node(&self) -> Option<&ExchangeNode> {
+    pub(super) fn response_nodes(&self) -> impl DoubleEndedIterator<Item = &ExchangeNode> {
         self.content_index
             .responses
-            .last()
+            .iter()
             .map(|position| &self.node_list[position.handle])
-    }
-
-    /// Select the latest response candidate in the section that belongs to the caller's branch.
-    pub(super) fn section_response_node(
-        &self,
-        section: Range<usize>,
-        mut includes: impl FnMut(&ExchangeNode) -> bool,
-    ) -> Option<&ExchangeNode> {
-        if section.is_empty() {
-            return None;
-        }
-        let start = self
-            .node_list
-            .position(self.node_list.handle_at(section.start)?);
-        let end = self
-            .node_list
-            .handle_at(section.end)
-            .map_or(Bound::Unbounded, |handle| {
-                Bound::Excluded(self.node_list.position(handle))
-            });
-        self.content_index
-            .responses
-            .range((Bound::Included(start), end))
-            .rev()
-            .map(|position| &self.node_list[position.handle])
-            .find(|node| includes(node))
-    }
-
-    pub(super) fn completed_response_before(
-        &self,
-        end: Option<&SourcePosition>,
-        turn: Option<&str>,
-    ) -> Option<&SourcePosition> {
-        let responses = match turn {
-            Some(turn) => self.content_index.completed_responses_by_turn.get(turn)?,
-            None => &self.content_index.completed_responses,
-        };
-        match end {
-            Some(end) => responses
-                .range((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(end)))
-                .next_back(),
-            None => responses.last(),
-        }
     }
 
     pub(crate) fn message_for_node(&self, node: &ExchangeNode) -> Option<&crate::turn::Message> {
@@ -1226,39 +1116,13 @@ impl Exchange {
             .is_some_and(|(result, message)| result.order < self.node_list.position(message).order)
     }
 
-    /// Look up the first complete result in the section's source range before the message.
-    pub(super) fn check_result_in_section(
-        &self,
-        run: &str,
-        section: Range<usize>,
-        node: &ExchangeNode,
-    ) -> bool {
-        let Some(results) = self.content_index.check_results.get(run) else {
-            return false;
-        };
-        let Some(start) = self.node_list.handle_at(section.start) else {
-            return false;
-        };
-        let end = self
-            .content_node_position(node.id())
-            .filter(|position| section.contains(position))
-            .unwrap_or(section.end);
-        results
-            .range((
-                Bound::Included(self.node_list.position(start)),
-                Bound::Unbounded,
-            ))
-            .next()
-            .is_some_and(|result| self.node_list.rank(result.handle) < end)
-    }
-
     /// Report whether a complete result for this run has reached the exchange.
     pub(crate) fn has_complete_check_result(&self, run: &str) -> bool {
         self.content_index.check_results.contains_key(run)
     }
 
     /// Find response candidates affected by this delivery, in source order.
-    /// The caller compares result placement with the candidate's section before selecting an answer.
+    /// The caller compares result placement with the candidate before selecting an answer.
     pub(crate) fn check_result_dependents(&self, delivery: &ExchangeNode) -> Vec<&ExchangeNode> {
         let positions: BTreeSet<_> = delivery
             .complete_check_results()
@@ -1369,15 +1233,12 @@ impl Exchange {
         let source = self.node_list.position(handle);
         let displayed = self.displays_node(&self.node_list[handle]);
         let visible = super::thought::is_visible_response(message);
-        let completed = visible && message.state() == crate::turn::MessageState::Completed;
         if visible {
             self.content_index.responses.insert(source.clone());
         } else {
             self.content_index.responses.remove(&source);
         }
         let role = message.has_visible_text.then(|| message.role()).flatten();
-        self.content_index
-            .index_completed_response(turn.id(), &source, completed);
         self.content_index
             .index_layout_response(&source, message, displayed);
         let existing = self.entry.by_id.get(&id).cloned();

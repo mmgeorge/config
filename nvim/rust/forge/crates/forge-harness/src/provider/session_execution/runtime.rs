@@ -1127,11 +1127,6 @@ enum Command {
         admitted: oneshot::Sender<Result<(), ProviderError>>,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
-    ReconcileInput {
-        submission: Arc<crate::provider::submission::Submission>,
-        observation: Box<crate::provider::submission::SubmissionReconciliation>,
-        reply: oneshot::Sender<anyhow::Result<crate::provider::submission::SubmissionRecord>>,
-    },
     HostEffectsCollected {
         scope: InvocationScope,
         operation_id: forge_provider_api::OperationId,
@@ -1434,8 +1429,8 @@ impl SessionExecution {
         if record.request.owner()? != self.owner
             || !matches!(
                 record.delivery,
-                crate::provider::submission::SubmissionState::Prepared
-                    | crate::provider::submission::SubmissionState::Cancelled
+                crate::provider::submission::SendAttemptState::Prepared
+                    | crate::provider::submission::SendAttemptState::Cancelled
             )
         {
             return Err(ProviderError::Failure(
@@ -1564,25 +1559,6 @@ impl SessionExecution {
             .lock()
             .map(|scope| scope.clone())
             .map_err(|_| protocol("activity snapshot poisoned"))
-    }
-    /// Validate and commit worker evidence on the sole owner before recovery can use it.
-    pub(crate) async fn reconcile_input(
-        &self,
-        submission: Arc<crate::provider::submission::Submission>,
-        observation: crate::provider::submission::SubmissionReconciliation,
-    ) -> anyhow::Result<crate::provider::submission::SubmissionRecord> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::ReconcileInput {
-                submission,
-                observation: Box::new(observation),
-                reply,
-            })
-            .await
-            .map_err(|_| protocol("execution owner closed before reconciliation"))?;
-        response
-            .await
-            .map_err(|_| protocol("execution owner lost reconciliation result"))?
     }
     /// Cancel exact host admission or await its native settlement without selecting a successor.
     #[cfg(test)]
@@ -1921,7 +1897,7 @@ impl SessionExecution {
                     Ok(Ok(())) => {}
                     Ok(Err(
                         ProviderError::Cancelled
-                        | ProviderError::DeliveryUncertain
+                        | ProviderError::MutationUnconfirmed
                         | ProviderError::Observation(
                             ObservationFailure::Disconnected
                             | ObservationFailure::LifecycleUnavailable,
@@ -2219,11 +2195,6 @@ impl SessionExecution {
                 "continuation ticket belongs to another invocation or generation",
             ));
         }
-        let scope = InvocationScope::new(
-            ticket.scope.owner().clone(),
-            ticket.scope.exchange_id.clone(),
-        );
-        let sink = sink.successor_invocation_sink(&scope)?;
         // A successor has a new receipt and scope; the predecessor's handoff cannot authorize it.
         request.dispatch = super::super::DispatchTracker::default();
         let (stale, mut rejected) = oneshot::channel();
@@ -2267,10 +2238,6 @@ impl SessionExecution {
                     .prepare(&request, self.provider.descriptor().kind.clone())
                     .map_err(|_| protocol("submission preparation failed"))?,
             };
-            submission
-                .recover_owned(self.provider.as_ref(), &mut request, self)
-                .await
-                .map_err(|_| protocol("submission recovery failed"))?;
             let id = SubmissionId::try_from(submission.id().to_owned())
                 .map_err(|error| protocol(&error.to_string()))?;
             request.submission = Some(submission);
@@ -2389,11 +2356,11 @@ impl Driver {
             };
         }
         match record.delivery {
-            crate::provider::submission::SubmissionState::Prepared
-            | crate::provider::submission::SubmissionState::Cancelled => {}
-            crate::provider::submission::SubmissionState::Sending { .. }
-            | crate::provider::submission::SubmissionState::Accepted { .. }
-            | crate::provider::submission::SubmissionState::Discarded => {
+            crate::provider::submission::SendAttemptState::Prepared
+            | crate::provider::submission::SendAttemptState::Cancelled => {}
+            crate::provider::submission::SendAttemptState::Sending { .. }
+            | crate::provider::submission::SendAttemptState::Accepted { .. }
+            | crate::provider::submission::SendAttemptState::Discarded => {
                 return Err(invalid());
             }
         }
@@ -2424,7 +2391,7 @@ impl Driver {
         }
         if matches!(
             record.delivery,
-            crate::provider::submission::SubmissionState::Cancelled
+            crate::provider::submission::SendAttemptState::Cancelled
         ) {
             self.prevented_invocations.insert(
                 scope,
@@ -2974,18 +2941,6 @@ impl Driver {
                 }
                 self.settle(&scope.turn_id);
             }
-            Command::ReconcileInput {
-                submission,
-                observation,
-                reply,
-            } => {
-                let result = if self.failed {
-                    Err(protocol("reconciliation has no live owner").into())
-                } else {
-                    submission.apply_reconciliation(*observation)
-                };
-                let _ = reply.send(result);
-            }
             Command::Cancel {
                 scope,
                 input,
@@ -3032,7 +2987,7 @@ impl Driver {
                             ) => {
                                 self.trace_cancellation(&scope, "reservation_in_flight");
                                 self.reservations.insert(scope, reservation);
-                                reply.complete(Err(ProviderError::DeliveryUncertain));
+                                reply.complete(Err(ProviderError::MutationUnconfirmed));
                             }
                             Err(error) => {
                                 self.trace_cancellation(&scope, "reservation_unreadable");
@@ -3101,7 +3056,7 @@ impl Driver {
                                 .await
                                 .map(|receipt| receipt.withdrawn),
                             Ok(_) => Err(protocol("cancellation dispatch identity changed")),
-                            Err(_) => Err(ProviderError::DeliveryUncertain),
+                            Err(_) => Err(ProviderError::MutationUnconfirmed),
                         },
                     };
                     let _ = commands
@@ -3296,7 +3251,7 @@ impl Driver {
                                 .is_some_and(|authority| authority.validate_scope().is_err())
                                 && !matches!(&result, Err(ProviderError::NotConsumed))
                             {
-                                return Err(ProviderError::DeliveryUncertain);
+                                return Err(ProviderError::MutationUnconfirmed);
                             }
                             result
                         }
@@ -3386,6 +3341,72 @@ impl Driver {
                         return;
                     }
                 };
+                let (scope, sink) =
+                    if let Some((previous_scope, revision, effects_revision, nonce)) =
+                        continuation.as_ref()
+                    {
+                        let Some(predecessor) = self
+                            .invocations
+                            .get(&previous_scope.turn_id)
+                            .filter(|invocation| invocation.scope == *previous_scope)
+                        else {
+                            let _ = reply.send(Err(protocol(
+                                "continuation invocation is no longer retained",
+                            )));
+                            return;
+                        };
+                        let effects_current = predecessor
+                            .completion
+                            .provider_completion
+                            .preview()
+                            .map(|preview| preview.revision == *effects_revision);
+                        if scope.owner() != previous_scope.owner()
+                            || scope.exchange_id != previous_scope.exchange_id
+                            || predecessor.revision != *revision
+                            || predecessor.ticket_nonce != *nonce
+                            || !predecessor.ticket_outstanding
+                            || predecessor.pending_controls != 0
+                            || predecessor.reply.is_some()
+                            || !matches!(
+                                self.state.readiness(previous_scope),
+                                Ok(ExecutionReadiness::Complete)
+                            )
+                            || !matches!(effects_current, Ok(true))
+                        {
+                            if let Some(stale) = stale {
+                                let _ = stale.send(request);
+                            }
+                            let _ = reply
+                                .send(Err(protocol("continuation settlement ticket is stale")));
+                            return;
+                        }
+                        if self.cancelled_exchanges.contains_key(&scope.exchange_id) {
+                            let _ = reply.send(Err(ProviderError::Cancelled));
+                            return;
+                        }
+                        let next = match crate::storage::SqliteStore::admit_provider_successor(
+                            self.trace.root(),
+                            request.clone(),
+                            self.provider.descriptor().kind.to_string(),
+                            scope.exchange_id.clone(),
+                            crate::provider::retry::now_ms(),
+                        ) {
+                            Ok(scope) => scope,
+                            Err(error) => {
+                                let _ = reply.send(Err(protocol(&error.to_string())));
+                                return;
+                            }
+                        };
+                        match sink.successor_invocation_sink(&next) {
+                            Ok(sink) => (next, sink),
+                            Err(error) => {
+                                let _ = reply.send(Err(error.into()));
+                                return;
+                            }
+                        }
+                    } else {
+                        (scope, sink)
+                    };
                 if let Some(prevented) = self.prevented_invocations.get(&scope) {
                     let result = if prevented.submission_id == *receipt.receipt_id()
                         && prevented.attempt_id == record.attempt_id
@@ -3442,7 +3463,7 @@ impl Driver {
                 };
                 if matches!(
                     record.delivery,
-                    crate::provider::submission::SubmissionState::Cancelled
+                    crate::provider::submission::SendAttemptState::Cancelled
                 ) {
                     self.prevented_invocations.insert(
                         scope.clone(),
@@ -3456,9 +3477,9 @@ impl Driver {
                 }
                 if !matches!(
                     record.delivery,
-                    crate::provider::submission::SubmissionState::Prepared
+                    crate::provider::submission::SendAttemptState::Prepared
                 ) {
-                    let _ = reply.send(Err(ProviderError::DeliveryUncertain));
+                    let _ = reply.send(Err(ProviderError::MutationUnconfirmed));
                     return;
                 }
                 if self.cancelled_admissions.remove(&scope)
@@ -3478,7 +3499,7 @@ impl Driver {
                             crate::provider::submission::SubmissionRetirement::Sending
                             | crate::provider::submission::SubmissionRetirement::Accepted,
                         ) => {
-                            let _ = reply.send(Err(ProviderError::DeliveryUncertain));
+                            let _ = reply.send(Err(ProviderError::MutationUnconfirmed));
                             return;
                         }
                         Err(error) => {
@@ -3490,16 +3511,7 @@ impl Driver {
                     return;
                 }
                 let is_continuation = continuation.is_some();
-                if let Some((previous_scope, revision, effects_revision, nonce)) = continuation {
-                    if scope.owner() != previous_scope.owner()
-                        || scope.exchange_id != previous_scope.exchange_id
-                        || scope.turn_id == previous_scope.turn_id
-                    {
-                        let _ = reply.send(Err(protocol(
-                            "continuation requires a fresh scope within its exchange",
-                        )));
-                        return;
-                    }
+                if let Some((previous_scope, _, _, _)) = continuation {
                     let Some(invocation) = self
                         .invocations
                         .get_mut(&previous_scope.turn_id)
@@ -3510,29 +3522,6 @@ impl Driver {
                         )));
                         return;
                     };
-                    let effects_current = invocation
-                        .completion
-                        .provider_completion
-                        .preview()
-                        .map(|preview| preview.revision == effects_revision);
-                    if invocation.revision != revision
-                        || invocation.ticket_nonce != nonce
-                        || !invocation.ticket_outstanding
-                        || invocation.pending_controls != 0
-                        || invocation.reply.is_some()
-                        || !matches!(
-                            self.state.readiness(&previous_scope),
-                            Ok(ExecutionReadiness::Complete)
-                        )
-                        || !matches!(effects_current, Ok(true))
-                    {
-                        if let Some(stale) = stale {
-                            let _ = stale.send(request);
-                        }
-                        let _ =
-                            reply.send(Err(protocol("continuation settlement ticket is stale")));
-                        return;
-                    }
                     if let Some(submission) = &submission
                         && let Err(error) = self.state.admit_group(
                             scope.clone(),
@@ -3659,7 +3648,7 @@ impl Driver {
                             record.is_some_and(|record| {
                                 matches!(
                                     record.delivery,
-                                    crate::provider::submission::SubmissionState::Accepted { .. }
+                                    crate::provider::submission::SendAttemptState::Accepted { .. }
                                 )
                             })
                         });
@@ -3835,7 +3824,7 @@ impl Driver {
         };
         let accepted = matches!(
             receipt_state,
-            Some(crate::provider::submission::SubmissionState::Accepted { .. })
+            Some(crate::provider::submission::SendAttemptState::Accepted { .. })
         );
         let delivery = match &result {
             Ok(()) => DeliveryState::Accepted,
@@ -3847,26 +3836,26 @@ impl Driver {
                 if matches!(
                     receipt_state,
                     Some(
-                        crate::provider::submission::SubmissionState::Prepared
-                            | crate::provider::submission::SubmissionState::Cancelled
+                        crate::provider::submission::SendAttemptState::Prepared
+                            | crate::provider::submission::SendAttemptState::Cancelled
                     )
                 ) =>
             {
                 DeliveryState::NotConsumed
             }
             Err(error) => {
-                use crate::provider::submission::SubmissionState;
+                use crate::provider::submission::SendAttemptState;
                 let operation = if control_reply.is_some() {
                     forge_provider_api::ProviderOperation::TurnSteer
                 } else {
                     forge_provider_api::ProviderOperation::TurnStart
                 };
                 let state = receipt_state.as_ref().map(|state| match state {
-                    SubmissionState::Prepared => "prepared",
-                    SubmissionState::Sending { .. } => "sending",
-                    SubmissionState::Accepted { .. } => "accepted",
-                    SubmissionState::Cancelled => "cancelled",
-                    SubmissionState::Discarded => "discarded",
+                    SendAttemptState::Prepared => "prepared",
+                    SendAttemptState::Sending { .. } => "sending",
+                    SendAttemptState::Accepted { .. } => "accepted",
+                    SendAttemptState::Cancelled => "cancelled",
+                    SendAttemptState::Discarded => "discarded",
                 });
                 tracing::dispatcher::with_default(&self.trace.dispatch(), || {
                     tracing::warn!(target: "forge::provider", event_name = "provider.acceptance_uncertain",
@@ -3875,7 +3864,7 @@ impl Driver {
                         provider = %self.provider.descriptor().kind, ?operation, state,
                         kind = ?crate::provider::lifecycle_error::diagnostic(operation, error).kind());
                 });
-                DeliveryState::Uncertain
+                DeliveryState::Failed
             }
         };
         let collected_without_start = not_started.is_some();
@@ -3902,7 +3891,7 @@ impl Driver {
             {
                 self.fail_all(&error.to_string());
             }
-            if delivery == DeliveryState::Uncertain {
+            if delivery == DeliveryState::Failed {
                 self.fail_observation(ObservationFailure::Disconnected);
             }
             if let Some(reply) = control_reply {
@@ -3920,8 +3909,8 @@ impl Driver {
             invocation.terminal = Some(Err(protocol(&error.to_string())));
         }
         if let Some(reply) = control_reply {
-            if delivery == DeliveryState::Uncertain {
-                invocation.terminal = Some(Err(ProviderError::DeliveryUncertain));
+            if delivery == DeliveryState::Failed {
+                invocation.terminal = result.as_ref().err().cloned().map(Err);
             }
             let _ = reply.send(result);
         } else if let Err(error) = result
@@ -4192,7 +4181,7 @@ impl Driver {
         };
         if !matches!(
             record.delivery,
-            crate::provider::submission::SubmissionState::Accepted { .. }
+            crate::provider::submission::SendAttemptState::Accepted { .. }
         ) || record.request.owner().ok().as_ref() != Some(&scope.owner())
             || self
                 .state
@@ -4390,27 +4379,19 @@ impl Driver {
             return;
         }
         let origin = match &ready {
-            Ok(ExecutionReadiness::DeliveryUncertain) => {
-                if let Some(Err(error @ ProviderError::PreparationCleanup { .. })) =
-                    &invocation.terminal
-                {
-                    FailureOrigin::Error(error.clone())
-                } else {
-                    FailureOrigin::Error(ProviderError::DeliveryUncertain)
-                }
-            }
-            Ok(ExecutionReadiness::ObservationLost(ObservationFailure::DeliveryUncertain)) => {
-                FailureOrigin::Error(ProviderError::DeliveryUncertain)
-            }
+            Ok(ExecutionReadiness::InputFailed) => invocation
+                .terminal
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .cloned()
+                .map_or(FailureOrigin::Observation, FailureOrigin::Error),
             _ => FailureOrigin::Observation,
         };
         let failure = match ready {
             Ok(ExecutionReadiness::Waiting) => return,
             Ok(ExecutionReadiness::Complete) => None,
             Ok(ExecutionReadiness::ObservationLost(failure)) => Some(failure),
-            Ok(ExecutionReadiness::DeliveryUncertain) => {
-                Some(ObservationFailure::DeliveryUncertain)
-            }
+            Ok(ExecutionReadiness::InputFailed) => Some(ObservationFailure::LifecycleUnavailable),
             Err(_) => Some(ObservationFailure::Protocol),
         };
         if let Some(failure) = failure {
@@ -4698,13 +4679,7 @@ impl Driver {
     }
 
     fn fail_observation(&mut self, failure: ObservationFailure) {
-        let origin = match &failure {
-            ObservationFailure::DeliveryUncertain => {
-                FailureOrigin::Error(ProviderError::DeliveryUncertain)
-            }
-            _ => FailureOrigin::Observation,
-        };
-        self.fail_observation_with_origin(failure, origin);
+        self.fail_observation_with_origin(failure, FailureOrigin::Observation);
     }
 
     fn fail_observation_with_origin(&mut self, failure: ObservationFailure, origin: FailureOrigin) {

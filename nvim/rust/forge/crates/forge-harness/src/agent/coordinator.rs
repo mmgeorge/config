@@ -467,10 +467,10 @@ impl ReservedAgentWork {
         self.continuation_authorization.as_ref()
     }
 
-    fn committed(&self) -> AgentWork {
+    fn committed(&self, task: AgentTask) -> AgentWork {
         AgentWork {
             agent: self.agent.clone(),
-            task: self.task.clone(),
+            task: task.clone(),
             launch: self.launch,
             execution: AdmittedExecution {
                 owner: ThreadOwner::new(
@@ -479,8 +479,8 @@ impl ReservedAgentWork {
                         .expect("registered agent identity is nonempty"),
                 )
                 .expect("registered session and agent identities are nonempty"),
-                task: self.task.id.clone().into(),
-                exchange: self.task.id.clone().into(),
+                task: task.id.clone().into(),
+                exchange: task.id.into(),
             },
         }
     }
@@ -522,18 +522,27 @@ impl AgentAdmission {
         self
     }
 
-    pub fn commit(mut self) -> Result<AgentCommit> {
+    /// Publish the child assignment returned by its durable admission transaction.
+    pub fn commit(mut self, task: AgentTask) -> Result<AgentCommit> {
         let mut state = self
             .owner
             .lock()
             .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
         let admission = &self.work;
-        if state.task_by_id.contains_key(&admission.task.id) {
-            let mut work = admission.committed();
+        ensure!(
+            task.session_id == admission.task.session_id
+                && task.agent_id == admission.task.agent_id
+                && task.operation_id == admission.task.operation_id
+                && (task.parent_exchange_id == admission.task.parent_exchange_id
+                    || task.source == AgentSource::User),
+            "durable child admission differs from its reservation"
+        );
+        if state.task_by_id.contains_key(&task.id) {
+            let mut work = admission.committed(task);
             work.launch = state
                 .execution_by_agent
                 .get(&admission.agent.id)
-                .is_some_and(|execution| execution.active_task_id == admission.task.id);
+                .is_some_and(|execution| execution.active_task_id == work.task.id);
             return Ok(AgentCommit::Existing(work));
         }
         if let Some(current) = state.agent_by_id.get(&admission.agent.id) {
@@ -573,7 +582,7 @@ impl AgentAdmission {
             state.execution_by_agent.insert(
                 admission.agent.id.clone(),
                 ChildExecution {
-                    active_task_id: admission.task.id.clone(),
+                    active_task_id: task.id.clone(),
                     pending: VecDeque::new(),
                     cancellation,
                     interrupted_by: None,
@@ -582,9 +591,9 @@ impl AgentAdmission {
                 },
             );
         } else if let Some(execution) = state.execution_by_agent.get_mut(&admission.agent.id) {
-            execution.pending.push_back(admission.task.id.clone());
+            execution.pending.push_back(task.id.clone());
         } else {
-            state.pending_launches.push_back(admission.task.id.clone());
+            state.pending_launches.push_back(task.id.clone());
         }
         state
             .agent_by_id
@@ -592,10 +601,10 @@ impl AgentAdmission {
         if let Some(assignment) = self.builtin_assignment.take() {
             state
                 .builtin_assignment_by_task
-                .insert(admission.task.id.clone(), assignment);
+                .insert(task.id.clone(), assignment);
         }
-        state.retain_task(admission.task.clone());
-        let mut work = admission.committed();
+        state.retain_task(task.clone());
+        let mut work = admission.committed(task);
         work.launch = launch;
         Ok(AgentCommit::Admitted(work))
     }
@@ -1152,7 +1161,7 @@ impl AgentCoordinator {
         agent.source = request.source;
         agent.selection = Some(selection);
         let task = AgentTask {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: request.operation_id.clone(),
             session_id: self.session_id.clone(),
             agent_id: agent.id.clone(),
             operation_id: request.operation_id.clone(),
@@ -1284,7 +1293,7 @@ impl AgentCoordinator {
             .unwrap_or(0)
             + 1;
         let task = AgentTask {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: request.operation_id.clone(),
             session_id: self.session_id.clone(),
             agent_id: agent.id.clone(),
             operation_id: request.operation_id.clone(),

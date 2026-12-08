@@ -8,6 +8,42 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["saved_question_set_is_read_only_and_preserves_discussion"] = function()
+  local questions = require("forge.views.harness.questions")
+  local spec
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.views.picker"), "open", function(value)
+    spec = value
+  end)
+  questions.open_saved({}, {
+    {
+      question = { id = "scope", header = "Scope", question = "Which paths?", options = {
+        { label = "Changed", description = "Only changed paths", recommended = true },
+      } },
+      status = "Answered in a later exchange",
+      discussion = { "You asked: Only tracked?", "Explanation: Include untracked.", "Automatic timeout: Changed" },
+    },
+    {
+      question = { id = "notes", header = "Notes", question = "Other constraints?", options = {} },
+      status = "Skipped on automatic timeout",
+      discussion = {},
+    },
+  })
+  eq(spec.owner, "historical_questions")
+  eq(spec.page_list[1].id, "scope")
+  eq(spec.page_list[2].id, "notes")
+  eq(spec.page_list[1].read_only, true)
+  eq(spec.page_list[2].read_only, true)
+  eq(vim.tbl_map(function(line) return line.text end, spec.page_list[1].content_list), {
+    "Which paths?",
+    "Answered in a later exchange",
+    "Recommended. Changed: Only changed paths",
+    "You asked: Only tracked?",
+    "Explanation: Include untracked.",
+    "Automatic timeout: Changed",
+  })
+  eq(spec.on_confirm, nil)
+end
+
 T["questions"] = function()
   vim.o.columns = 120
   vim.o.lines = 45

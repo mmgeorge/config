@@ -110,7 +110,7 @@ impl HarnessBroker {
         );
         self.settle_running_root_compactions()?;
         let patch = match session_owned {
-            Some(record) => self.reconcile_session_compaction(&record.id)?,
+            Some(_) => self.reconcile_session_compaction(thread.as_str(), id)?,
             None => self.reconcile_timeline()?,
         };
         self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))
@@ -243,7 +243,7 @@ impl HarnessBroker {
             json!({
                 "operation_id":compaction.id,
                 "manual":compaction.manual,
-                "background":self.session.background.is_some(),
+                "background":self.session.background,
                 "context_tokens":compaction.result.context_tokens_before,
                 "context_capacity":self.session.context_usage.as_ref().map(|usage| usage.size),
                 "threshold_tokens":self.session.auto_compaction.threshold_tokens,
@@ -388,7 +388,9 @@ impl HarnessBroker {
 
     fn reconcile_owned_compaction(&mut self, state: &OwnedCompaction) -> Result<TimelinePatch> {
         match &state.record {
-            CompactionRecord::Session(record) => self.reconcile_session_compaction(&record.id),
+            CompactionRecord::Session(_) => {
+                self.reconcile_session_compaction(&state.compaction.thread_id, &state.compaction.id)
+            }
             CompactionRecord::Exchange(_) => self.reconcile_timeline(),
         }
     }

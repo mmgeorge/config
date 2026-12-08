@@ -643,7 +643,7 @@ local function indexed_history_fixture()
   MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, state.composer_buf, { force = true }) end)
   session.select_harness(state)
   require("forge.infra.config").setup({})
-  require("forge.views.harness.attachment").attach(state.composer_buf, "recall-session")
+  require("forge.views.harness.attachment").attach(state.composer_buf, function() end)
   local history = require("forge.views.harness.prompt_history")
   history.attach(state.composer_buf)
   local response = { session = { id = "recall-session" }, runtime_epoch = "recall-owner", prompt_recall = true }
@@ -656,8 +656,8 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   local state, history, response = indexed_history_fixture()
   local attachment = require("forge.views.harness.attachment")
   local draft = "Inspect Report"
-  local newer = { id = "current", label = "Report", name = "report.txt", media_type = "text/plain", start = 8, ["end"] = 14 }
-  local older = vim.tbl_extend("force", newer, { id = "earlier" })
+  local newer = "C:/current/report.txt"
+  local older = "C:/earlier/report.txt"
   local newest_cursor = "9007199254740995"
   local next_cursor = "9007199254740994"
   eq(#requests, 0)
@@ -4623,16 +4623,14 @@ local success, failure = xpcall(function()
   assert(origin_state.timeline_tab ~= aside_state.timeline_tab, "the aside replaced its origin's tab")
 
   local fork_state = aside_state.session.provider_fork_state
-  local waits_for_origin = fork_state.state == "waiting_for_turn"
-  if waits_for_origin then
-    eq(fork_state.source_session_id, origin_id)
-    assert(type(fork_state.turn_id) == "string" and fork_state.turn_id ~= "", "the aside did not pin an origin turn")
-    eq(aside_state.session.provider_session_id, nil)
-    assert(not (transcript_text(aside_state) or ""):find(held_prompt, 1, true),
-      "the aside displayed the pinned turn before it finished")
-    -- Releasing a cancelled hold fails, so release proves the fork left the origin running.
-    origin_hold:release()
-  end
+  eq(fork_state.state, "waiting_for_turn")
+  eq(fork_state.source_session_id, origin_id)
+  assert(type(fork_state.turn_id) == "string" and fork_state.turn_id ~= "", "the aside did not pin an origin turn")
+  eq(aside_state.session.provider_session_id, nil)
+  assert(not (transcript_text(aside_state) or ""):find(held_prompt, 1, true),
+    "the aside displayed the pinned turn before it finished")
+  -- Releasing a cancelled hold fails, so release proves the fork left the origin running.
+  origin_hold:release()
 
   -- The question runs in the aside's own provider conversation.
   local aside_pending = aside_hold:wait()
@@ -4643,24 +4641,18 @@ local success, failure = xpcall(function()
 
   local origin_name = assert(origin_state.session).name
   local origin_label = origin_name and origin_name ~= "" and origin_name or origin_id
-  local fork_marker = waits_for_origin and ("Forked from " .. origin_label) or "Forked before the unfinished exchange"
+  local fork_marker = "Forked from " .. origin_label
   wait_until(function()
     local transcript = transcript_text(aside_state) or ""
     return transcript:find(fork_marker, 1, true) and transcript:find(aside_prompt, 1, true)
   end, "the aside did not render its fork marker and question", wait_options)
   local aside_transcript = assert(transcript_text(aside_state))
-  assert(not aside_transcript:find(held_prompt, 1, true), "the aside copied its origin's pinned exchange")
-  if waits_for_origin then
-    local first_line_end = assert(aside_transcript:find("\n", 1, true))
-    eq(aside_transcript:sub(1, first_line_end - 1), "◇ " .. fork_marker)
-    local local_transcript = aside_transcript:sub(first_line_end + 1)
-    assert(local_transcript:find(aside_prompt, 1, true), "the aside's prompt did not follow the fork marker")
-    assert(not local_transcript:find("Describe the fixture", 1, true),
-      "the aside copied its origin's earlier exchange")
-  else
-    assert(aside_transcript:find("Describe the fixture", 1, true), "the aside lost its origin's finished exchange")
-    origin_hold:release()
-  end
+  local first_line_end = assert(aside_transcript:find("\n", 1, true))
+  eq(aside_transcript:sub(1, first_line_end - 1), "◇ " .. fork_marker)
+  local earlier_row = assert(aside_transcript:find("● Describe the fixture", first_line_end, true))
+  local pinned_row = assert(aside_transcript:find("● " .. held_prompt, first_line_end, true))
+  local aside_row = assert(aside_transcript:find("● " .. aside_prompt, first_line_end, true))
+  assert(earlier_row < pinned_row and pinned_row < aside_row, "the aside ordered inherited and local prompts incorrectly")
   aside_hold:release()
   wait_until(function() return not activity.busy(origin_state) and not activity.busy(aside_state) end,
     "the origin and its aside did not settle", wait_options)

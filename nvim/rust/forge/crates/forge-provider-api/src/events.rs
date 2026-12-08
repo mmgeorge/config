@@ -387,7 +387,6 @@ impl ProviderEventSink {
         let kind = match observation {
             crate::ObservationFailure::Disconnected => crate::ProviderFailureKind::Transport,
             crate::ObservationFailure::Overflow => crate::ProviderFailureKind::Runtime,
-            crate::ObservationFailure::DeliveryUncertain => crate::ProviderFailureKind::Unknown,
             crate::ObservationFailure::LifecycleUnavailable
             | crate::ObservationFailure::Protocol
             | crate::ObservationFailure::OwnershipConflict

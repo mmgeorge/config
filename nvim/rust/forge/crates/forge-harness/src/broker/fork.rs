@@ -6,7 +6,8 @@ use crate::provider::{
     ProviderRequest, ProviderTimingRecord,
 };
 use crate::session::{
-    HarnessSession, ProviderForkPoint, ProviderForkState, SessionPurpose, SessionStore,
+    ForkCreation, HarnessSession, ProviderForkPoint, ProviderForkState, SessionPurpose,
+    SessionStore,
 };
 
 use anyhow::{Context, Result};
@@ -65,6 +66,7 @@ fn provider_fork_request(
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -103,6 +105,25 @@ impl HarnessBroker {
         }))
     }
 
+    /// Parse the optional exact historical boundary shared by preflight and admission.
+    pub(crate) fn selected_fork_turn(params: &Value) -> Result<Option<(&str, &str)>> {
+        match (params.get("exchange_id"), params.get("turn_id")) {
+            (None, None) => Ok(None),
+            (Some(exchange), Some(turn)) => {
+                let exchange_id = exchange
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("exchange_id must be a nonempty string")?;
+                let turn_id = turn
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("turn_id must be a nonempty string")?;
+                Ok(Some((exchange_id, turn_id)))
+            }
+            _ => anyhow::bail!("historical fork requires both exchange_id and turn_id"),
+        }
+    }
+
     /// Admit a fork from committed source metadata and indexed boundaries.
     ///
     /// Only a live native head needs the caller's idle reservation. An older inherited
@@ -136,15 +157,42 @@ impl HarnessBroker {
             source.provider == configured_provider,
             "source session uses a different configured provider"
         );
-        let exchange = params
-            .get("retained_exchange_id")
-            .map(|selected| {
-                selected
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .context("retained_exchange_id must be a nonempty string")
-            })
-            .transpose()?;
+        let selected_turn = Self::selected_fork_turn(params)?;
+        if let Some((exchange_id, turn_id)) = selected_turn
+            && capability.conversation_rewind_stops_at_compaction
+        {
+            let exchanges = store.list_exchange_metadata(&source.id)?;
+            let exchange = exchanges
+                .iter()
+                .find(|exchange| exchange.id == exchange_id)
+                .with_context(|| {
+                    format!(
+                        "exchange {exchange_id} is outside session {}'s history",
+                        source.id
+                    )
+                })?;
+            let turn = exchange
+                .turn
+                .iter()
+                .find(|turn| turn.provider().scope.turn_id.as_str() == turn_id)
+                .with_context(|| {
+                    format!(
+                        "turn {turn_id} is outside the visible history of exchange {exchange_id}"
+                    )
+                })?;
+            let provider = crate::exchange::rollback::RewindProvider {
+                label: &source.provider_label,
+                capability,
+                native_history: source.provider_session_id.is_some(),
+                newest_session_compaction_ms: store.newest_session_compaction(&source.id)?,
+            };
+            let has_checkpoint = store.fork_checkpoint_available(exchange_id, turn_id)?;
+            if let Some(reason) =
+                provider.fork_turn_unavailable(&exchanges, exchange, turn, has_checkpoint)
+            {
+                anyhow::bail!(reason);
+            }
+        }
         let (purpose, target_id) = match target {
             ForkTarget::Conversation => (SessionPurpose::Conversation, Uuid::new_v4()),
             ForkTarget::PlanReviewAnswer(id) => {
@@ -160,17 +208,14 @@ impl HarnessBroker {
         child.id = target_id.to_string();
         child.primary_agent_id = HarnessSession::primary_agent_id(&child.id);
         child.purpose = purpose;
-        child.aside = match purpose {
+        let creation = match purpose {
             SessionPurpose::Conversation
                 if params.get("aside").and_then(Value::as_bool) == Some(true) =>
             {
-                Some(crate::session::AsideOrigin {
-                    session_id: source.id.clone(),
-                    session_name: source.name.clone(),
-                })
+                ForkCreation::Aside
             }
-            SessionPurpose::Conversation => source.aside.clone(),
-            SessionPurpose::PlanReviewAnswer => None,
+            SessionPurpose::Conversation => ForkCreation::Fork,
+            SessionPurpose::PlanReviewAnswer => ForkCreation::PlanViewThread,
         };
         child.name = resolve_fork_name(params, &source.name, &names);
         child.access = capability.resolve_access(child.access);
@@ -187,7 +232,14 @@ impl HarnessBroker {
         let child = store.event_session_fork(
             &source.id,
             &child,
-            exchange,
+            creation,
+            selected_turn.map(|(exchange, turn)| {
+                (
+                    exchange,
+                    turn,
+                    capability.conversation_rewind_stops_at_compaction,
+                )
+            }),
             || {
                 let execution = source_execution.context(
                     "the inherited native fork head requires an idle source reservation",
@@ -366,10 +418,24 @@ impl HarnessBroker {
     /// preparation would never appear for a retry, nor leave after a failed attempt.
     pub fn provider_fork_status_events(&mut self) -> Result<Vec<SessionEvent>> {
         let patch = self.reconcile_timeline()?;
-        if patch.is_empty() {
-            return Ok(Vec::new());
+        let mut events = Vec::new();
+        if !patch.is_empty() {
+            events.push(self.event("document_changed", patch.notification())?);
         }
-        Ok(vec![self.event("document_changed", patch.notification())?])
+        if matches!(
+            self.session.provider_fork_state,
+            ProviderForkState::Preparing { .. }
+        ) {
+            let inherited = self
+                .presentation
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .refresh_fork_history(&self.store)?;
+            if !inherited.is_empty() {
+                events.push(self.event("document_changed", inherited.notification())?);
+            }
+        }
+        Ok(events)
     }
 
     /// Commit provider preparation into the durable child before queued work enters the provider.

@@ -8,11 +8,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, Statement};
 
 use crate::{
-    attachment::Attachment,
     checkpoint::{CheckpointRecord, RestorePreview, RestoreProgress, visit_cached_objects},
     checks::{CheckRun, decode_saved_record, read_baseline_checkpoint},
     plan::{PlanExecutionRecord, digest},
-    provider::submission::SubmissionStore,
     storage::{layout, objects, state::IdleVersion},
     task::{Task, WorkflowSnapshot},
 };
@@ -119,7 +117,7 @@ fn reclaim_indexed_objects(
         }
         check()
     };
-    let result = collect(root, &lease, &mut check).and_then(|removed| {
+    let result = collect(&lease, &mut check).and_then(|removed| {
         check()?;
         on_complete()?;
         Ok(removed)
@@ -130,7 +128,7 @@ fn reclaim_indexed_objects(
     result.map(Some)
 }
 
-fn collect(root: &Path, lease: &IdleVersion, check: &mut dyn FnMut() -> Result<()>) -> Result<u64> {
+fn collect(lease: &IdleVersion, check: &mut dyn FnMut() -> Result<()>) -> Result<u64> {
     check()?;
     let directory = lease.directory();
     let object_root = directory.join("objects");
@@ -158,8 +156,6 @@ fn collect(root: &Path, lease: &IdleVersion, check: &mut dyn FnMut() -> Result<(
             insert: transaction.prepare("INSERT OR IGNORE INTO mark (key) VALUES (?1)")?,
         };
         mark_history(directory, &sha, &mut marks, check)?;
-        mark_attachments(directory, &mut marks, check)?;
-        mark_submissions(root, directory, &mut marks, check)?;
         mark_restore(directory, &mut marks, check)?;
         mark_checkpoint_cache(&object_root, &mut marks, check)?;
     }
@@ -176,7 +172,7 @@ fn mark_history(
     marks: &mut Marks<'_>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    let path = directory.join("harness.sqlite3");
+    let path = directory.join(crate::storage::state::HISTORY_DATABASE_NAME);
     ensure!(
         plain_database(&path)?,
         "indexed store has no history database"
@@ -188,12 +184,15 @@ fn mark_history(
     )]
     let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     crate::storage::event_store::validate_current(&connection)?;
-    visit_text(
-        &connection,
-        "SELECT CASE WHEN storage_kind = 'object' THEN object_key END FROM artifact",
-        check,
-        |key, _| marks.add(&key),
-    )?;
+    let mut artifacts = connection.prepare("SELECT storage_kind, object_key FROM artifact")?;
+    let mut rows = artifacts.query([])?;
+    while let Some(row) = rows.next()? {
+        check()?;
+        match artifact::StorageKind::decode(row.get_ref(0)?.as_str()?)? {
+            artifact::StorageKind::Object => marks.add(row.get_ref(1)?.as_str()?)?,
+            artifact::StorageKind::Git => {}
+        }
+    }
     visit_text(
         &connection,
         "SELECT id FROM checkpoint",
@@ -222,7 +221,7 @@ fn mark_history(
     check()?;
     check::visit_record_artifacts(&connection, |id, artifact_id| {
         check()?;
-        let artifact = artifact::artifact_get(&connection, &artifact_id)?
+        let artifact = artifact::record::artifact_get(&connection, artifact_id)?
             .with_context(|| format!("indexed check {id} is missing artifact {artifact_id}"))?;
         let run: CheckRun = crate::codec::from_slice(&read_artifact(sha, &artifact, check)?)?;
         ensure!(
@@ -289,24 +288,25 @@ fn mark_check_files(
 
 fn read_artifact(
     sha: &Path,
-    artifact: &artifact::Artifact,
+    artifact: &artifact::record::Artifact,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
     ensure!(
-        artifact.storage_kind == artifact::StorageKind::Object && hex(&artifact.object_key, 64),
+        artifact.content.storage_kind == artifact::StorageKind::Object
+            && hex(&artifact.content.object_key, 64),
         "artifact {} has an invalid SHA-256 object identity",
         artifact.id,
     );
-    let shard = sha.join(&artifact.object_key[..2]);
-    let path = shard.join(&artifact.object_key[2..]);
+    let shard = sha.join(&artifact.content.object_key[..2]);
+    let path = shard.join(&artifact.content.object_key[2..]);
     ensure!(
         plain_directory(&shard)? && plain_file(&path)?,
         "artifact {} is missing its plain object",
         artifact.id,
     );
-    let bytes = objects::read_immutable_file(&path, &artifact.object_key, check)?;
+    let bytes = objects::read_immutable_file(&path, &artifact.content.object_key, check)?;
     ensure!(
-        u64::try_from(bytes.len())? == artifact.byte_length,
+        u64::try_from(bytes.len())? == artifact.content.byte_length,
         "artifact {} length differs from stored metadata",
         artifact.id,
     );
@@ -327,56 +327,6 @@ fn retained_log_key(path: &Path) -> Option<String> {
         && objects == "objects"
         && version == format!("v{}", crate::storage::state::VERSION).as_str())
     .then(|| format!("{prefix}{suffix}"))
-}
-
-fn mark_attachments(
-    directory: &Path,
-    marks: &mut Marks<'_>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    each_entry(
-        &directory.join("attachments"),
-        check,
-        |identity, directory, check| {
-            if !hex(&identity, 64) || !plain_directory(directory)? {
-                return Ok(());
-            }
-            let path = directory.join("metadata.json");
-            if plain_file(&path)? {
-                let attachment =
-                    Attachment::read_metadata(checked_reader(&path, check)?, &identity)
-                        .with_context(|| format!("read attachment metadata {}", path.display()))?;
-                marks.add(attachment.object_id())?;
-            }
-            Ok(())
-        },
-    )
-}
-
-fn mark_submissions(
-    root: &Path,
-    directory: &Path,
-    marks: &mut Marks<'_>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    let path = directory.join("provider-submissions.sqlite3");
-    if !plain_database(&path)? {
-        return Ok(());
-    }
-    let root = dunce::canonicalize(root)?;
-    check()?;
-    SubmissionStore::visit_stored(&path, |record| {
-        check()?;
-        for input in
-            std::iter::once(&record.request.input).chain(record.request.recovered_input.iter())
-        {
-            for attachment in input.attachments() {
-                check()?;
-                marks.add(attachment.retained_object_id(&root, crate::storage::state::VERSION)?)?;
-            }
-        }
-        Ok(())
-    })
 }
 
 fn mark_restore(

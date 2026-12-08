@@ -210,7 +210,7 @@ impl OwnerShutdown {
             let result = std::panic::AssertUnwindSafe(retained.collect(&services))
                 .catch_unwind()
                 .await
-                .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain));
+                .unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
             (retained, result)
         })
     }
@@ -223,7 +223,9 @@ impl OwnerShutdown {
             let result = std::panic::AssertUnwindSafe(retirement.collect())
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| Err(crate::provider::ProviderError::DeliveryUncertain.into()));
+                .unwrap_or_else(
+                    |_| Err(crate::provider::ProviderError::MutationUnconfirmed.into()),
+                );
             (retirement, result)
         })
     }

@@ -109,15 +109,18 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_child(&transaction, &agent.session_id, &agent.id)?;
-        let assigned: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM delegation AS assignment
-             JOIN exchange AS child ON child.id = assignment.child_exchange_id
-             JOIN exchange AS parent ON parent.id = assignment.parent_exchange_id
-             WHERE child.id = ?1 AND child.session_id = ?2 AND parent.session_id = ?3)",
-            params![task_id, agent.id, agent.session_id],
+        let parent: String = transaction.query_row(
+            "SELECT parent.session_id FROM exchange AS child
+             JOIN exchange AS parent ON parent.id = child.assigning_exchange_id
+             WHERE child.id = ?1 AND child.session_id = ?2",
+            params![task_id, agent.id],
             |row| row.get(0),
         )?;
-        ensure!(assigned, "managed inbox task is outside its child");
+        ensure!(
+            super::super::session::record::subagent_root(&transaction, &parent)?
+                == agent.session_id,
+            "managed inbox task is outside its child"
+        );
         let exchange = super::super::exchange::ExchangeOwner {
             session_id: &agent.id,
             exchange_id: task_id,
@@ -197,7 +200,8 @@ fn require_child(connection: &Connection, root: &str, child: &str) -> Result<()>
     let child =
         session::get(connection, child)?.context("managed inbox has no admitted child identity")?;
     ensure!(
-        matches!(child.purpose, session::Purpose::ManagedChild { root_session_id, .. } if root_session_id == root),
+        matches!(child.parent, session::SessionParent::Subagent(_))
+            && session::record::subagent_root(connection, &child.id)? == root,
         "managed inbox crosses agent tree ownership"
     );
     Ok(())
@@ -224,7 +228,7 @@ pub(in crate::storage::event_store) fn inbox(
 fn message(connection: &Connection, child: &str, id: &str) -> Result<Option<AgentMessage>> {
     let opening = connection
         .query_row(
-            "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms
+            "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms, turn_id
          FROM session_event WHERE session_id = ?1 AND item_id = ?2
            AND kind GLOB 'delivery_*' ORDER BY event_id LIMIT 1",
             params![child, id],

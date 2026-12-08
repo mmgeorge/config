@@ -406,7 +406,7 @@ mod tests {
         std::fs::write(root.join("deleted.txt"), "removed\n").unwrap();
         std::fs::write(root.join(".gitignore"), "git-ignored.txt\n").unwrap();
         stage_all(root);
-        commit_index(root, "initial");
+        let head = commit_index(root, "initial");
         std::fs::write(root.join("tracked.txt"), "staged value\n").unwrap();
         stage(root, &["tracked.txt"]);
         std::fs::write(root.join("tracked.txt"), "worktree value\n").unwrap();
@@ -433,6 +433,10 @@ mod tests {
             .unwrap()
             .prompt
             .unwrap();
+        assert!(prompt.contains(&format!(
+            "Current comparison at HEAD {head} on refs/heads/main"
+        )));
+        assert!(prompt.contains(&format!("Commit {head}\ninitial")));
         assert!(prompt.contains("+ staged value"));
         assert!(
             !prompt.contains("worktree value")

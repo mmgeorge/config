@@ -835,7 +835,7 @@ impl ExchangeDriver {
                                         step,
                                     );
                                 }
-                                OperationFailure::InputReconciliation(error) => {
+                                OperationFailure::InputObservation(error) => {
                                     trace.record(session_id, "exchange.input.reconciliation_failed", serde_json::json!({"command_id":command_id.as_str(),"update_step":step,"reason":error.to_string()}));
                                     self.commands.finish(
                                         queued,

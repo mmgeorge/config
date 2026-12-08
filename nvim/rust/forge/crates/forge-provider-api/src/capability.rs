@@ -41,7 +41,7 @@ pub enum CapabilityRestriction {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityId {
-    /// Journaled model input admission.
+    /// Tracked model input admission.
     Prompt,
     /// Exact invocation cancellation and settlement.
     Cancel,

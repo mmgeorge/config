@@ -59,7 +59,7 @@ impl HarnessBroker {
         input: ProviderInput,
         mode: PromptMode,
     ) -> Result<ProviderRequest> {
-        let input = if self.session.background.is_none() {
+        let input = if !self.session.background {
             input.with_open_questions(self.questions.snapshot()?.prompt_questions())
         } else {
             input
@@ -70,7 +70,7 @@ impl HarnessBroker {
             harness_session_id: self.session.id.clone(),
             workspace: self.session.workspace.clone(),
             input,
-            mode: if self.session.background.is_some() {
+            mode: if self.session.background {
                 PromptMode::Background
             } else {
                 mode
@@ -89,6 +89,7 @@ impl HarnessBroker {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -152,38 +153,33 @@ impl HarnessBroker {
         Ok(super::configuration::PermissionConfigurationResult { delivery, resume })
     }
 
-    /// Build the input of a turn that Harness stopped, for a compaction or a configuration change,
-    /// and now runs again.
-    ///
-    /// The turn runs again with the input it was given, read back from the submission journal by
-    /// the exchange's current input identity, so a revision keeps its review request, comments,
-    /// and edits, a check turn its check results, and every input its notices and attachments.
-    /// `continuation` becomes a notice that says why the turn runs again and how to continue.
-    /// An exchange whose input the journal does not hold continues from its first prompt.
+    /// Build a replacement from its collected live input or the exact admitted history record.
     pub(crate) fn restarted_turn_input(
-        &self,
+        &mut self,
         exchange: &Exchange,
         continuation: String,
         selected: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<ProviderInput> {
-        let recorded = match exchange.input_message_id.as_deref() {
-            Some(input_message_id) => self
-                .submission_store
-                .latest_input(&self.session.id, input_message_id)?,
-            None => None,
-        };
-        let input = match recorded {
-            Some(mut input) => {
-                input.push_notice(forge_provider_api::forge::Notice::TurnRestarted {
-                    reason: continuation,
-                });
-                input
-            }
-            None => ProviderInput::from_user_text(format!(
+        let last_turn = exchange.turn.last().map(|turn| &turn.provider().scope);
+        let collected = self.collected_turn_input.take().filter(|(scope, _)| {
+            scope.exchange_id.as_str() == exchange.id && last_turn.is_none_or(|last| last == scope)
+        });
+        let mut input = if let Some((_, input)) = collected {
+            input
+        } else if let Some(scope) = last_turn {
+            self.store
+                .admitted_turn_input(&exchange.session_id, &exchange.id, scope.turn_id.as_str())?
+                .context("selected turn has no recorded input")?
+        } else {
+            let input = ProviderInput::from_user_text(format!(
                 "{continuation}\n\nOriginal request: {}",
                 exchange.prompt
-            )),
+            ));
+            return self.with_restart_steering(exchange, input, selected);
         };
+        input.push_notice(forge_provider_api::forge::Notice::TurnRestarted {
+            reason: continuation,
+        });
         self.with_restart_steering(exchange, input, selected)
     }
 
@@ -208,11 +204,22 @@ impl HarnessBroker {
             if let Some(adopted) = &prompt.adopted_attachments {
                 return Ok(adopted.clone());
             }
-            Ok(self.submission_store.latest_input(&self.session.id, &prompt.id)?
-                .map(|original| original.attachments().to_vec()).unwrap_or_default())
+            let admission = prompt
+                .submission_id
+                .as_ref()
+                .map(|receipt| self.submission_store.submission(receipt.as_str())?.record())
+                .transpose()?
+                .and_then(|record| record.steering_admission_event_id());
+            self.store.admitted_steer_attachments(
+                &exchange.session_id,
+                &exchange.id,
+                &prompt.id,
+                admission,
+                prompt.steering_observation_event_id,
+            )
         };
-        // A journaled replacement already lists the exact IDs whose attachments
-        // were appended. Strip only that suffix, never equal files in the base.
+        // Strip the attachments of previously carried steers before selecting the
+        // current set. Equal files in the base input still belong to that input.
         let mut previous = Vec::new();
         for id in input.turn().restarted_steering_ids() {
             let row = rows
@@ -232,7 +239,9 @@ impl HarnessBroker {
             rows.sort_by_key(|row| ids.iter().position(|id| id.as_str() == row.id));
         }
         for prompt in rows {
-            if (prompt.submission_id.is_none() && prompt.adopted_attachments.is_none())
+            if (prompt.submission_id.is_none()
+                && prompt.adopted_attachments.is_none()
+                && prompt.steering_observation_event_id.is_none())
                 || prompt.consumption.is_consumed()
                 || !matches!(
                     &prompt.intent,

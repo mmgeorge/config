@@ -27,9 +27,7 @@ fn save_completed(
     exchange: &mut Exchange,
     completed_at_ms: i64,
 ) -> Result<()> {
-    {
-        store.save_event_exchange_opening(exchange)?;
-    }
+    store.save_allocated_exchange_opening(exchange, None, None)?;
     exchange.finish(ExchangeOutcome::Complete, completed_at_ms)?;
     { store.save_event_exchange_close(exchange) }
 }
@@ -102,7 +100,7 @@ fn session_log_filters_before_paging_and_keeps_the_captured_log() -> Result<()> 
     let exchange_id = search["items"][0]["exchange_id"]
         .as_str()
         .context("missing exchange")?;
-    assert_eq!(exchange_id, "exchange");
+    assert_eq!(exchange_id, "1");
     let log = PathBuf::from(fixture.scope.trace.session_status("current").path);
     std::fs::create_dir_all(log.parent().context("missing log directory")?)?;
     let record = |timestamp_ms: i64, event: &str, payload: Value| json!({"timestamp_ms":timestamp_ms,"session_id":"current","event":event,"payload":payload});
@@ -181,7 +179,7 @@ fn session_log_rejects_invalid_filters_and_foreign_exchanges() -> Result<()> {
     for (args, message) in [
         (json!({"from_ms": 5, "to_ms": 2}), "from_ms"),
         (json!({"events": [" "]}), "event name"),
-        (json!({"exchange_id": "other-exchange"}), "selected session"),
+        (json!({"exchange_id": "2"}), "selected session"),
     ] {
         let error = fixture.invoke("harness_session_log", args).unwrap_err();
         assert!(format!("{error:#}").contains(message), "{error:#}");
@@ -251,12 +249,13 @@ fn search_respects_workspace_read_boundary_and_explicit_denials() -> Result<()> 
 /// Report an unfinished exchange's commentary, the only account of a turn that is still running.
 #[test]
 fn unfinished_exchange_reports_its_commentary() -> Result<()> {
-    use crate::turn::test_support::{TestTurn, address, message};
+    use crate::turn::test_support::{TestTurn, message};
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut running = exchange(&fixture.scope.session, "running", "Fix the build");
     running.ordinal = 2;
-    let address = address(&running, "turn");
+    store.save_allocated_exchange_opening(&mut running, None, None)?;
+    let address = persisted_fixture_address(&running, "1")?;
     let commentary_event = message(
         &address,
         "note",
@@ -270,7 +269,6 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
         let HarnessEvent::Native { event, .. } = &commentary_event else {
             anyhow::bail!("fixture commentary must be a native observation");
         };
-        store.save_event_exchange_opening(&running)?;
         crate::storage::test::seed_event_turn_request(&store, &address.scope, 1)?;
         let scope = address.scope.clone().into();
         let start = running
@@ -311,11 +309,11 @@ fn unfinished_exchange_reports_its_commentary() -> Result<()> {
             .collect())
     };
     assert_eq!(
-        commentary("running")?,
+        commentary(&running.id)?,
         [json!({"kind":"commentary","turn_id":turn_id,"text":"Reading the build log"})]
     );
     // A finished exchange is summarized by its final answer instead.
-    assert!(commentary("exchange")?.is_empty());
+    assert!(commentary("1")?.is_empty());
     Ok(())
 }
 
@@ -354,7 +352,7 @@ fn exchange_list_reads_current_history() -> Result<()> {
             .iter()
             .map(|item| item["exchange_id"].clone())
             .collect::<Vec<_>>(),
-        [json!("exchange"), json!("goal")]
+        [json!("1"), json!(goal.id)]
     );
     assert_eq!(
         listed[1]["messages"][0],
@@ -362,7 +360,7 @@ fn exchange_list_reads_current_history() -> Result<()> {
     );
     let direct = fixture.invoke(
         "harness_session_exchange",
-        json!({"exchange_id": "rolled-back"}),
+        json!({"exchange_id": rolled_back.id}),
     )?["items"][0]
         .clone();
     assert_eq!(direct["history"], json!("rolled_back"));
@@ -370,10 +368,10 @@ fn exchange_list_reads_current_history() -> Result<()> {
 }
 
 #[tokio::test]
-async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<()> {
+async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Result<()> {
     use crate::exchange::TaskStart;
     use crate::provider::TurnAddress;
-    use crate::turn::{TurnOutcome, test_support};
+    use crate::turn::TurnOutcome;
     use forge_provider_api::turn::TurnCompletionReason;
     use forge_provider_api::{
         AgentMessageRole, InspectableArguments, ItemEvent, ItemStart, SubmissionId, TextUpdate,
@@ -383,7 +381,6 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
     let fixture = Fixture::new()?;
     let mut store = SqliteStore::open(fixture.root.path())?;
     let mut source = exchange(&fixture.scope.session, "split", "Initial request");
-    let initial = test_support::address(&source, "initial");
 
     source.ordinal = 2;
     source.opening = ExchangeOpening::TaskStarted {
@@ -392,11 +389,10 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
             title: "Initial parity".into(),
         },
     };
-    {
-        store.save_event_exchange_opening(&source)?;
-        crate::storage::test::seed_event_turn_request(&store, &initial.scope, 1)?;
-        start_inspection_turn(&mut store, &mut source, &initial, 2)?;
-    }
+    store.save_allocated_exchange_opening(&mut source, None, None)?;
+    let initial = persisted_fixture_address(&source, "1")?;
+    crate::storage::test::seed_event_turn_request(&store, &initial.scope, 1)?;
+    start_inspection_turn(&mut store, &mut source, &initial, 2)?;
     let record_turn = |store: &mut SqliteStore,
                        source: &mut Exchange,
                        address: &TurnAddress,
@@ -418,13 +414,9 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
         }
     };
     record_turn(&mut store, &mut source, &initial, "First", 5)?;
-    let follow_up = test_support::address(&source, "follow-up");
-    let input_id = {
-        admit_indexed_inspection_follow_up(&fixture, &mut store, &mut source, &follow_up).await?
-    };
+    let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source)?;
     record_turn(&mut store, &mut source, &follow_up, "Second", 15)?;
     source.finish(ExchangeOutcome::Complete, 20)?;
-    let follow_up_id = format!("{}:follow-up:{input_id}", source.id);
     {
         store.save_event_exchange_close(&source)?;
     }
@@ -432,22 +424,23 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
     let list = || fixture.invoke("harness_session_exchange_list", json!({}));
     let listed = list()?;
     let rows = listed["items"].as_array().context("listed rows")?;
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[1]["exchange_id"], "split");
-    assert_eq!(rows[2]["exchange_id"], follow_up_id);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["exchange_id"], source.id);
     assert_eq!(
-        rows[1]["messages"],
-        json!([
-            {"role":"harness","text":"Goal started: Initial parity"},
-            {"role":"assistant","text":"First parity answer"},
-        ])
-    );
-    assert_eq!(
-        rows[2]["messages"],
-        json!([
-            {"role":"user","text":"Next parity prompt"},
-            {"role":"assistant","text":"Second parity answer"},
-        ])
+        rows[1]["messages"]
+            .as_array()
+            .context("conversation messages")?
+            .iter()
+            .map(|message| (
+                message["role"].as_str().unwrap(),
+                message["text"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("harness", "Goal started: Initial parity"),
+            ("user", "Next parity prompt"),
+            ("assistant", "Second parity answer")
+        ]
     );
     for row in &rows[1..] {
         let selected = fixture.invoke(
@@ -472,16 +465,15 @@ async fn inspection_lists_and_searches_borrowed_follow_up_sections() -> Result<(
             .collect::<Vec<_>>(),
         [
             "Goal started: Initial parity",
-            "First parity answer",
-            "First parity output",
             "Next parity prompt",
             "Second parity answer",
+            "First parity output",
             "Second parity output",
         ],
     );
     for (hit, address, exchange_id) in [
-        (&matches[2], &initial, source.id.as_str()),
-        (&matches[5], &follow_up, follow_up_id.as_str()),
+        (&matches[3], &initial, source.id.as_str()),
+        (&matches[4], &follow_up, source.id.as_str()),
     ] {
         let turn = source.turn_by_address(address).context("tool turn")?;
         assert_eq!(hit["exchange_id"], exchange_id);
@@ -526,12 +518,11 @@ fn start_inspection_turn(
     Ok(())
 }
 
-async fn admit_indexed_inspection_follow_up(
+fn admit_indexed_inspection_steer(
     fixture: &Fixture,
     store: &mut SqliteStore,
     source: &mut Exchange,
-    address: &crate::provider::TurnAddress,
-) -> Result<String> {
+) -> Result<crate::provider::TurnAddress> {
     use crate::{
         input::{
             InputAction, InputDraft, InputMessage, InputOperation, InputPurpose, SessionInputQueue,
@@ -573,23 +564,25 @@ async fn admit_indexed_inspection_follow_up(
             access: Default::default(),
             approval_mode: crate::session::ApprovalMode::Ask,
         },
-        ProviderInput::from_user_text(text),
+        ProviderInput::from_message(&admitted.upsert[0]),
         forge_providers::registry::nonselectable_id().context("missing test provider")?,
         Some(id.into()),
     )?;
-    let attempt_id = receipt.record()?.attempt_id;
-    receipt.bind_steering_fallback(attempt_id.clone(), address.scope.clone())?;
-    SqliteStore::persist_provider_turn_request(
-        root,
-        address.scope.clone(),
-        receipt.clone(),
-        attempt_id,
+    let record = receipt.record()?;
+    let mut request = record.request;
+    request.submission = Some(receipt.clone());
+    let scope = store.admit_provider_scope(
+        &request,
+        fixture.scope.session.provider.as_str(),
+        source.id.as_str().into(),
+        None,
         9,
-    )
-    .await?;
+    )?;
+    let address = crate::provider::test_support::address(&scope);
+    receipt.bind_steering_fallback(record.attempt_id, scope)?;
     receipt.sending(None)?;
     receipt.accepted(None)?;
-    start_inspection_turn(store, source, address, 10)?;
+    start_inspection_turn(store, source, &address, 10)?;
     let input = source.prepare_accepted_input(
         &address.scope,
         id.into(),
@@ -611,7 +604,19 @@ async fn admit_indexed_inspection_follow_up(
         10,
     )?;
     source.apply_prepared_input(input);
-    Ok(id.into())
+    Ok(address)
+}
+
+fn persisted_fixture_address(
+    exchange: &Exchange,
+    turn_id: &str,
+) -> Result<crate::provider::TurnAddress> {
+    let scope = forge_provider_api::InvocationScope {
+        thread_id: crate::provider::ThreadOwner::root(&exchange.session_id).thread_id(),
+        exchange_id: exchange.id.as_str().into(),
+        turn_id: forge_provider_api::TurnId::new(turn_id)?,
+    };
+    Ok(crate::provider::test_support::address(&scope))
 }
 
 fn record_indexed_inspection_turn(

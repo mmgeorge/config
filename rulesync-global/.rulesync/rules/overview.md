@@ -46,7 +46,8 @@ globs:
 
 # Validation
 
-- Run targeted tests and type checks during implementation. Run formatters and linters, including their fix modes, only after source edits are settled and all other required checks that can run before the final build have passed. Run them just before the final build or handoff. If a fix changes the source, rerun the affected checks before building or handing off.
+- Run targeted tests and type checks during implementation. When a batch tests fail, apply multiple fixes at the same time before rerunning *only* the failed tests. Only *after* failing tests pass should you rerun the original batch.
+- Run formatters and linters, with their fix modes, only after source edits are settled and all other required checks that can run before the final build have passed. Run them just before the final build or handoff. If a fix changes the source, rerun the affected checks before building or handing off.
 - When the task requires a built executable, run one final build after the last edits and pre-build checks. Reuse that build for tests that launch the executable, manual verification, and handoff. Retry a failed or cancelled build if the executable is still needed. Repeat a successful build only if later changes make the executable stale. Treat line-only and formatting-only fixes as leaving the executable current and never rebuild solely for those fixes.
 - For Forge checks, wait for `check_result`. Use `check_detail` only for a specific missing diagnostic, preferably by test ID. Never loop through check-log pages or fetch the same page twice. If a targeted lookup is inconclusive, report what remains unknown.
 

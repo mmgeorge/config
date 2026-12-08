@@ -418,6 +418,22 @@ impl<'profile> TranscriptRenderer<'profile> {
         }
     }
 
+    /// Apply prompt styling to a saved question answer heading or discussion row.
+    pub(crate) fn question_prompt(block: &mut BufferBlock) {
+        Self::heading_marker(block, "ForgeHarnessPrompt");
+        block.metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition {
+                    row: block.text.row_count(),
+                    column: 0,
+                },
+            },
+            capture: "ForgeHarnessPrompt".into(),
+            priority: 100,
+        });
+    }
+
     /// Assigns a fold affordance while preserving tool dots and diff hunk labels.
     pub(crate) fn fold_marker(block: &mut BufferBlock) {
         let layout = block.metadata.layout.get_or_insert(ContentLayout {

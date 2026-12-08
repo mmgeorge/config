@@ -1,11 +1,15 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{ItemId, ProviderChangeSet, ToolDescriptor, ToolOutcome};
+use forge_provider_api::{
+    ItemId, ProviderChangeSet, ToolDescriptor, ToolOutcome, tool::ToolSemantics,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::turn::ToolKind;
 
 use super::{
+    activity::{self, Activity, StreamRange, write as display_write},
+    admission::{read_id, row_id},
     content,
     turn::{InterruptionCause, TurnOwner},
 };
@@ -46,6 +50,13 @@ pub(super) struct ToolFinish {
     pub(super) outcome: ToolOutcome,
     pub(super) observed_duration_ms: Option<u64>,
     pub(super) cause: Option<InterruptionCause>,
+}
+
+#[derive(Serialize)]
+struct FinishObservation<'finish> {
+    #[serde(flatten)]
+    finish: &'finish ToolFinish,
+    completion_output: Option<&'finish StreamRange>,
 }
 
 /// Find updates through their original tool opening even after its turn settles.
@@ -91,8 +102,8 @@ impl ToolOwner<'_> {
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
+                        read_id(row, 1)?,
+                        read_id(row, 2)?,
                         row.get::<_, String>(3)?,
                     ))
                 },
@@ -109,7 +120,7 @@ impl ToolOwner<'_> {
             return Ok(event_id);
         }
 
-        connection.query_row(
+        let event_id = connection.query_row(
             "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
              SELECT session_id, exchange_id, turn_id, ?4, 'tool_opened', ?5, ?6
              FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
@@ -118,7 +129,27 @@ impl ToolOwner<'_> {
              RETURNING event_id",
             params![self.turn.session_id, self.turn.exchange_id, self.turn.turn_id, self.item_id, occurred_at_ms, details],
             |row| row.get(0),
-        ).optional()?.with_context(|| format!("tool {} has no executing turn", self.item_id))
+        ).optional()?.with_context(|| format!("tool {} has no executing turn", self.item_id))?;
+        display_write::tool(
+            connection,
+            self.display_owner()?,
+            display_write::Introduction {
+                position: super::transcript::SourcePosition::at(event_id),
+                display_at_ms: occurred_at_ms,
+            },
+            &activity::ToolCall {
+                item_id: opening.native_item_id.as_str().to_owned(),
+                kind: opening.kind,
+                title: opening.descriptor.title.clone(),
+                command_shell: descriptor_shell(&opening.descriptor).map(str::to_owned),
+                outcome: None,
+                outcome_diagnostic: None,
+                duration_ms: None,
+                output: None,
+                file_changes: None,
+            },
+        )?;
+        Ok(event_id)
     }
 
     /// Record a revised descriptor without moving the tool or its output.
@@ -249,13 +280,19 @@ impl ToolOwner<'_> {
             );
         }
 
-        let disposition = match change {
+        let (disposition, end_byte) = match change {
             ToolOutput::Append { offset, text } => {
                 ensure!(
                     current.is_none() || !is_new_stream,
                     "append targets an obsolete tool output stream"
                 );
-                content::append(connection, stream_id, offset, text)?
+                let end_byte = offset
+                    .checked_add(text.len())
+                    .context("tool output byte end overflow")?;
+                (
+                    content::append(connection, stream_id, offset, text)?,
+                    end_byte,
+                )
             }
             ToolOutput::Replace {
                 previous_stream_id,
@@ -265,7 +302,7 @@ impl ToolOwner<'_> {
                     is_new_stream && current.as_deref() == previous_stream_id,
                     "replacement targets an obsolete tool output stream"
                 );
-                if text.is_empty() {
+                let disposition = if text.is_empty() {
                     content::AppendDisposition::Written
                 } else {
                     let result = content::append(connection, stream_id, 0, text)?;
@@ -274,7 +311,8 @@ impl ToolOwner<'_> {
                         "replacement stream already has content"
                     );
                     result
-                }
+                };
+                (disposition, text.len())
             }
         };
         if disposition == content::AppendDisposition::Written {
@@ -285,6 +323,16 @@ impl ToolOwner<'_> {
                 "tool_output",
                 details.as_deref(),
                 Some(stream_id),
+            )?;
+            let native_item_id = self.native_item_id(connection)?;
+            display_write::tool_output(
+                connection,
+                self.display_owner()?,
+                &native_item_id,
+                Some(&StreamRange {
+                    stream_id: stream_id.to_owned(),
+                    end_byte,
+                }),
             )?;
         }
         Ok(disposition)
@@ -298,14 +346,6 @@ impl ToolOwner<'_> {
     ) -> Result<i64> {
         self.ensure_write(connection)?;
         self.opening_id(connection)?;
-        let (kind, details) = match update {
-            Update::Metadata(descriptor) => {
-                ("tool_metadata_changed", serde_json::to_string(descriptor)?)
-            }
-            Update::Activity(activity) => ("tool_state_changed", serde_json::to_string(&activity)?),
-            Update::Finish(finish) => ("tool_finished", serde_json::to_string(finish)?),
-        };
-
         if matches!(update, Update::Activity(_) | Update::Finish(_)) {
             let finished: Option<(i64, String)> = connection.query_row(
                 "SELECT event_id, details FROM session_event WHERE session_id = ?1 AND item_id = ?2
@@ -315,14 +355,119 @@ impl ToolOwner<'_> {
             ).optional()?;
             if let Some((event_id, existing)) = finished {
                 ensure!(
-                    matches!(update, Update::Finish(_)) && existing == details,
+                    matches!(update, Update::Finish(finish) if *finish == serde_json::from_str::<ToolFinish>(&existing)?),
                     "tool {} already settled",
                     self.item_id
                 );
                 return Ok(event_id);
             }
         }
-        self.insert(connection, occurred_at_ms, kind, Some(&details), None)
+        let row = self.display_row(connection)?;
+        let Activity::Tool(mut tool) = row.activity else {
+            unreachable!("tool display reader supplies only tools");
+        };
+        let (kind, details) = match update {
+            Update::Metadata(descriptor) => {
+                tool.title.clone_from(&descriptor.title);
+                tool.command_shell = descriptor_shell(descriptor).map(str::to_owned);
+                ("tool_metadata_changed", serde_json::to_string(descriptor)?)
+            }
+            Update::Activity(activity) => {
+                tool.duration_ms = match activity {
+                    ToolActivity::Foreground {
+                        observed_duration_ms,
+                        ..
+                    }
+                    | ToolActivity::Background {
+                        observed_duration_ms,
+                        ..
+                    } => observed_duration_ms,
+                };
+                ("tool_state_changed", serde_json::to_string(&activity)?)
+            }
+            Update::Finish(finish) => {
+                set_display_outcome(&mut tool, finish);
+                if let Some(timeout) = timeout::for_item(
+                    connection,
+                    super::exchange::ExchangeOwner {
+                        session_id: self.turn.session_id,
+                        exchange_id: self.turn.exchange_id,
+                    },
+                    self.item_id,
+                    i64::MAX,
+                )? {
+                    tool.outcome = Some(activity::ToolOutcome::Failed);
+                    tool.outcome_diagnostic =
+                        Some(crate::buffer::tool_outcome::timeout_line(&timeout));
+                }
+                (
+                    "tool_finished",
+                    serde_json::to_string(&FinishObservation {
+                        finish,
+                        completion_output: tool.output.as_ref(),
+                    })?,
+                )
+            }
+        };
+        let event_id = self.insert(connection, occurred_at_ms, kind, Some(&details), None)?;
+        display_write::tool(
+            connection,
+            self.display_owner()?,
+            display_write::Introduction {
+                position: row.position,
+                display_at_ms: row.display_at_ms,
+            },
+            &tool,
+        )?;
+        Ok(event_id)
+    }
+
+    /// Update the saved tool heading for a committed runtime metadata snapshot.
+    fn display_metadata(self, connection: &Connection, descriptor: &ToolDescriptor) -> Result<()> {
+        let row = self.display_row(connection)?;
+        let Activity::Tool(mut tool) = row.activity else {
+            unreachable!("tool display reader supplies only tools");
+        };
+        tool.title.clone_from(&descriptor.title);
+        tool.command_shell = descriptor_shell(descriptor).map(str::to_owned);
+        display_write::tool(
+            connection,
+            self.display_owner()?,
+            display_write::Introduction {
+                position: row.position,
+                display_at_ms: row.display_at_ms,
+            },
+            &tool,
+        )?;
+        Ok(())
+    }
+
+    fn display_owner(self) -> Result<display_write::TurnOwner> {
+        Ok(display_write::TurnOwner {
+            exchange_id: row_id(self.turn.exchange_id)?,
+            turn_id: row_id(self.turn.turn_id)?,
+        })
+    }
+
+    fn native_item_id(self, connection: &Connection) -> Result<String> {
+        Ok(connection.query_row(
+            "SELECT json_extract(details, '$.native_item_id') FROM session_event
+             WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
+               AND item_id = ?4 AND kind = 'tool_opened'",
+            params![
+                self.turn.session_id,
+                self.turn.exchange_id,
+                self.turn.turn_id,
+                self.item_id
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn display_row(self, connection: &Connection) -> Result<activity::ActivityRow> {
+        let native_item_id = self.native_item_id(connection)?;
+        activity::tool(connection, row_id(self.turn.turn_id)?, &native_item_id)?
+            .context("tool has no committed display row")
     }
 
     fn opening_id(self, connection: &Connection) -> Result<i64> {
@@ -372,6 +517,64 @@ impl ToolOwner<'_> {
     }
 }
 
+/// Persist the same host approval and timeout diagnostics that the live tool renderer uses.
+pub(super) fn retain_host_diagnostics(
+    connection: &Connection,
+    exchange: &crate::exchange::Exchange,
+) -> Result<()> {
+    ensure!(
+        !connection.is_autocommit(),
+        "tool diagnostics require an owner transaction"
+    );
+    if exchange.approval_resolution.is_empty() && exchange.tool_timeout.is_empty() {
+        return Ok(());
+    }
+    let exchange_id = row_id(&exchange.id)?;
+    for (turn, tool) in exchange.tools() {
+        let call = crate::exchange::ThoughtCall {
+            id: &tool.id,
+            turn,
+            tool,
+        };
+        let Some(diagnostic) = crate::buffer::tool_outcome::outcome_line(exchange, &call) else {
+            continue;
+        };
+        let turn_id = row_id(turn.provider().scope.turn_id.as_str())?;
+        connection.execute(
+            "UPDATE tool_call SET outcome_diagnostic = ?4,
+                outcome = CASE WHEN ?5 THEN 1 ELSE outcome END
+             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
+            params![
+                exchange_id,
+                turn_id,
+                tool.id,
+                diagnostic,
+                crate::buffer::tool_outcome::timed_out(exchange, &call).is_some(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn descriptor_shell(descriptor: &ToolDescriptor) -> Option<&str> {
+    match &descriptor.semantics {
+        ToolSemantics::Command { shell, .. } => shell.as_deref(),
+        ToolSemantics::Other | ToolSemantics::Read { .. } => None,
+    }
+}
+
+fn set_display_outcome(tool: &mut activity::ToolCall, finish: &ToolFinish) {
+    tool.outcome = Some(match finish.outcome {
+        ToolOutcome::Succeeded => activity::ToolOutcome::Succeeded,
+        ToolOutcome::Failed { .. } => activity::ToolOutcome::Failed,
+        ToolOutcome::Denied { .. } => activity::ToolOutcome::Denied,
+        ToolOutcome::Cancelled => activity::ToolOutcome::Cancelled,
+        ToolOutcome::Interrupted => activity::ToolOutcome::Interrupted,
+    });
+    tool.outcome_diagnostic = crate::buffer::tool_outcome::native_outcome_line(&finish.outcome);
+    tool.duration_ms = finish.observed_duration_ms;
+}
+
 #[cfg(test)]
 mod tests {
     use forge_provider_api::InspectableArguments;
@@ -382,19 +585,22 @@ mod tests {
     #[test]
     fn late_and_replaced_output_keep_the_original_tool_placement() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{\"kind\":\"conversation\"}', 'codex', '{}', 0, 1, 1);
-             INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'source', 'running');",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'source', 1, 1, 0);
+             INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms) VALUES (1, 1, 1, 'codex', 1);
+             INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
+             VALUES ('source', 1, 1, 'turn_requested', 1);",
         )?;
         let turn = TurnOwner {
             session_id: "source",
-            exchange_id: "exchange",
-            turn_id: "turn",
+            exchange_id: "1",
+            turn_id: "1",
         };
-        turn.request(&transaction, 1)?;
         let tool = ToolOwner {
             turn,
             item_id: "tool",
@@ -521,6 +727,32 @@ mod tests {
             content::read_characters(&transaction, "replacement", 0, 1)?.content,
             ""
         );
+        let pin: String = transaction.query_row(
+            "SELECT json_extract(details, '$.completion_output') FROM session_event WHERE event_id = ?1",
+            [finish_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<StreamRange>(&pin)?,
+            StreamRange {
+                stream_id: "initial".to_owned(),
+                end_byte: 3
+            },
+        );
+        let row =
+            activity::tool(&transaction, 1, "native-tool")?.context("saved tool is missing")?;
+        assert_eq!(row.position.event_id, opening_id);
+        let Activity::Tool(saved) = row.activity else {
+            panic!("activity is not a tool");
+        };
+        assert_eq!(
+            saved.output,
+            Some(StreamRange {
+                stream_id: "replacement".to_owned(),
+                end_byte: 0
+            }),
+        );
+        assert_eq!(saved.title, "Read workspace file");
         Ok(())
     }
 }

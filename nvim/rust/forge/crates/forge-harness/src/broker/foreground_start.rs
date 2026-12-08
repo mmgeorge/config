@@ -31,38 +31,46 @@ impl HarnessBroker {
             execution_id: dispatched_execution_id,
             entry_id,
         } = self.prepare_foreground_provider_context(staged)?;
-        let scope = match staged.reservation.as_ref() {
-            Some(reservation) => {
-                anyhow::ensure!(
-                    Arc::ptr_eq(&reservation.engine, &engine),
-                    "prepared continuation execution owner changed"
-                );
-                reservation.scope.clone()
-            }
-            None => {
-                crate::provider::InvocationScope::new(request.owner()?, staged.exchange.id.clone())
-            }
-        };
+        if let Some(prepared_execution) = staged.prepared_execution.as_ref() {
+            anyhow::ensure!(
+                Arc::ptr_eq(prepared_execution, &engine),
+                "prepared continuation execution owner changed"
+            );
+        }
         let (live_host_sender, live_host_receiver) =
             crate::provider::LiveHostEffectSender::channel();
         if let Some(context) = request.control_context.as_mut() {
             context.live_host_effects = Some(live_host_sender);
         }
-        let attached_results = self.deliverable_child_results(&staged.exchange.id)?;
-        if !attached_results.is_empty() {
+        let has_user_input = request.input.turn().user_input().is_some();
+        let attached_results =
+            self.deliverable_child_results(&staged.exchange.id, has_user_input)?;
+        let detached_report_turn = matches!(
+            request.input.turn().kind(),
+            forge_provider_api::forge::TurnKind::ChildResults
+        );
+        if detached_report_turn || !attached_results.is_empty() {
             // Child results travel as `final_answer` `<agent_message>` elements beside the input,
             // never inside the user's text.
             let results = attached_results
                 .iter()
                 .map(|task| self.agent_result(task))
                 .collect::<Result<Vec<_>>>()?;
-            request.input.push_child_results(results);
+            if detached_report_turn {
+                request.input = ProviderInput::new(
+                    forge_provider_api::forge::TurnInput::child_continuation(results)
+                        .context("parked exchange has no ready child report")?,
+                );
+            } else {
+                request.input.push_child_results(results);
+            }
         }
 
         request.acknowledged_child_reports = attached_results
             .iter()
             .filter(|task| {
-                task.source == crate::agent::AgentSource::Model
+                has_user_input
+                    && task.source == crate::agent::AgentSource::Model
                     && task.parent_exchange_id == staged.exchange.id
                     && matches!(
                         task.state,
@@ -73,6 +81,22 @@ impl HarnessBroker {
             })
             .map(|task| task.id.clone().into())
             .collect();
+
+        request.child_report_delivery_ids = self.store.capture_child_report_ids(
+            &staged.exchange.session_id,
+            attached_results.iter().map(|task| task.id.as_str()),
+        )?;
+        let prompt_id = match staged.submission.record()?.input_message_id.as_deref() {
+            Some(input_id) => self.authored_prompt_id(input_id)?,
+            None => None,
+        };
+        let scope = self.store.admit_provider_scope(
+            &request,
+            self.provider.descriptor().kind.as_str(),
+            crate::provider::ExchangeId::from(staged.exchange.id.as_str()),
+            prompt_id,
+            self.clock.now_ms(),
+        )?;
 
         // Every scoped callback must share the same owner-confirmed revision handle,
         // including scopes captured before the provider bridge clones this context.
@@ -257,9 +281,7 @@ impl HarnessBroker {
             pending_execution_phase: None,
             task_authority,
             agent_command_active: false,
-            result_delivery: tokio::task::JoinSet::new(),
             attached_results,
-            attempted_results: std::collections::HashSet::new(),
             pending_agent_launch: std::collections::VecDeque::new(),
             pending_agent_reply: None,
             user_publication: None,

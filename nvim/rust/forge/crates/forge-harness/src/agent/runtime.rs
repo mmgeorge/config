@@ -88,7 +88,6 @@ impl AgentRuntime {
         context.repository_access = Some(repository.scope());
         context.repository_process = Some(repository.process_owner());
         // Subscribe before dispatch so retained child observations keep their original owner.
-        let scope = crate::provider::InvocationScope::new(owner.clone(), self.task_id.clone());
         let physical_changes = self
             .request
             .control_context
@@ -112,16 +111,11 @@ impl AgentRuntime {
                 Err(error) => break 'execution Err(error.into()),
             };
             events.stream = Some(event_stream);
-            let event_sink = match session_sink.invocation_sink(&scope) {
-                Ok(sink) => sink,
-                Err(error) => break 'execution Err(error.into()),
-            };
             let watchdog = match crate::provider::tool_timeout::ToolWatchdog::new(self.tool_timeout)
             {
                 Ok(watchdog) => Arc::new(watchdog),
                 Err(error) => break 'execution Err(error),
             };
-            let event_sink = event_sink.with_observer(watchdog.clone());
             let mut request = self.request.clone();
             let selected_write_scope = request.access.write_access;
             let mut cancelled = *self.cancellation.borrow();
@@ -145,6 +139,32 @@ impl AgentRuntime {
                         },
                     );
                 }
+                let scope = {
+                    let root = self.trace.root().to_owned();
+                    let request = request.clone();
+                    let provider = self.provider.descriptor().kind.to_string();
+                    let exchange_id = crate::provider::ExchangeId::from(self.task_id.as_str());
+                    match tokio::task::spawn_blocking(move || {
+                        crate::storage::SqliteStore::admit_provider_successor(
+                            &root,
+                            request,
+                            provider,
+                            exchange_id,
+                            crate::provider::retry::now_ms(),
+                        )
+                    })
+                    .await
+                    .context("admit child provider turn")
+                    .and_then(|scope| scope)
+                    {
+                        Ok(scope) => scope,
+                        Err(error) => break 'execution Err(error),
+                    }
+                };
+                let event_sink = match session_sink.invocation_sink(&scope) {
+                    Ok(sink) => sink.with_observer(watchdog.clone()),
+                    Err(error) => break 'execution Err(error.into()),
+                };
                 let result = async {
             let prompt = crate::provider::retry::execute_cancellable(engine.as_ref(), request.clone(), event_sink.clone(), &self.trace, &self.submission_store, retry_admission.clone());
             tokio::pin!(prompt);

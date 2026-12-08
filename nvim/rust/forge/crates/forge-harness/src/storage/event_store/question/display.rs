@@ -1,0 +1,918 @@
+//! Save historical question wording, choices, resolution, and discussion.
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, Row, named_params, params};
+use serde::{Deserialize, Serialize};
+
+use crate::question::{
+    QuestionContent, QuestionId, QuestionMessageKind, QuestionOption, QuestionRequirement,
+};
+pub(in crate::storage::event_store) use crate::session::ResolutionSource;
+
+use super::super::{
+    content,
+    state_code::{StateCode, StoredState, UnknownStateCode},
+    transcript::SourcePosition,
+};
+
+/// Reference the exact UTF-8 prefix retained for wording or discussion.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::storage::event_store) struct QuestionText {
+    pub(in crate::storage::event_store) stream_id: String,
+    pub(in crate::storage::event_store) byte_end: usize,
+}
+
+impl QuestionText {
+    /// Write new immutable text or reuse its exact byte prefix on an identical replay.
+    pub(in crate::storage::event_store) fn write(
+        transaction: &Connection,
+        stream_id: String,
+        text: &str,
+    ) -> Result<Self> {
+        if !text.is_empty() {
+            content::append(transaction, &stream_id, 0, text)?;
+        }
+        Ok(Self {
+            stream_id,
+            byte_end: text.len(),
+        })
+    }
+
+    /// Read the saved prefix without consuming later appended bytes.
+    pub(in crate::storage::event_store) fn read(&self, connection: &Connection) -> Result<String> {
+        if self.byte_end == 0 {
+            return Ok(String::new());
+        }
+        let page = content::read_bytes(connection, &self.stream_id, 0, self.byte_end)?;
+        ensure!(
+            page.content.len() == self.byte_end,
+            "question text prefix is incomplete"
+        );
+        Ok(String::from_utf8(page.content)?)
+    }
+}
+
+/// Read a question's lifecycle and only the payload relevant to its variant.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::storage::event_store) enum Resolution {
+    Pending,
+    Answered {
+        source: ResolutionSource,
+        selected_option_id: Option<String>,
+        answer_message_id: String,
+        opening_exchange_id: Option<i64>,
+    },
+    Dismissed(ResolutionSource),
+    Withdrawn(String),
+    Retired(String),
+    Skipped(ResolutionSource),
+}
+
+/// Locate a question in a saved timeline or immutable fork snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::storage::event_store) struct SavedQuestion {
+    key: String,
+    pub(in crate::storage::event_store) id: QuestionId,
+    pub(in crate::storage::event_store) exchange_id: i64,
+    pub(in crate::storage::event_store) asking_tool_call_id: Option<i64>,
+    pub(in crate::storage::event_store) question_set_id: String,
+    pub(in crate::storage::event_store) ordinal: usize,
+    pub(in crate::storage::event_store) display_at_ms: i64,
+    pub(in crate::storage::event_store) position: SourcePosition,
+    pub(in crate::storage::event_store) revision: u64,
+    pub(in crate::storage::event_store) header: String,
+    pub(in crate::storage::event_store) wording: QuestionText,
+    pub(in crate::storage::event_store) requirement: QuestionRequirement,
+    pub(in crate::storage::event_store) allow_freeform: bool,
+    pub(in crate::storage::event_store) resolution: Resolution,
+}
+
+/// Preserve one attributed discussion entry without copying a referenced opening or response.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::storage::event_store) struct SavedQuestionMessage {
+    pub(in crate::storage::event_store) id: String,
+    pub(in crate::storage::event_store) exchange_id: Option<i64>,
+    pub(in crate::storage::event_store) display_at_ms: i64,
+    pub(in crate::storage::event_store) kind: QuestionMessageKind,
+    pub(in crate::storage::event_store) text: QuestionText,
+    pub(in crate::storage::event_store) reply_to_id: Option<String>,
+}
+
+/// Capture question content for expansion and fork snapshots.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::storage::event_store) struct SavedQuestionDetails {
+    pub(in crate::storage::event_store) options: Vec<QuestionOption>,
+    pub(in crate::storage::event_store) messages: Vec<SavedQuestionMessage>,
+}
+
+impl SavedQuestion {
+    /// Materialize an addressed question for an expanded branch or historical action.
+    pub(in crate::storage::event_store) fn question(
+        &self,
+        connection: &Connection,
+        details: &SavedQuestionDetails,
+    ) -> Result<crate::plan::PlanQuestion> {
+        Ok(crate::plan::PlanQuestion {
+            id: self.id.as_str().to_owned(),
+            header: self.header.clone(),
+            question: self.wording.read(connection)?,
+            options: details
+                .options
+                .iter()
+                .map(|option| crate::plan::PlanQuestionOption {
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                    recommended: option.recommended,
+                })
+                .collect(),
+            allow_freeform: self.allow_freeform,
+        })
+    }
+
+    /// Get the label for the observed resolution of this question.
+    pub(in crate::storage::event_store) fn status(&self) -> &str {
+        match &self.resolution {
+            Resolution::Pending => "Awaiting answer",
+            Resolution::Answered {
+                opening_exchange_id: Some(_),
+                ..
+            } => "Answered in a later exchange",
+            Resolution::Answered {
+                opening_exchange_id: None,
+                ..
+            } => "Answered",
+            Resolution::Dismissed(_) => "Dismissed",
+            Resolution::Withdrawn(reason) | Resolution::Retired(reason) => reason,
+            Resolution::Skipped(ResolutionSource::Timeout) => "Skipped on automatic timeout",
+            Resolution::Skipped(ResolutionSource::User) => "Skipped",
+        }
+    }
+
+    /// Label an attributed discussion message at its saved resolution.
+    pub(in crate::storage::event_store) fn discussion_label(
+        &self,
+        message: &SavedQuestionMessage,
+    ) -> &str {
+        match (&self.resolution, message.kind) {
+            (
+                Resolution::Answered {
+                    source: ResolutionSource::Timeout,
+                    answer_message_id,
+                    ..
+                },
+                QuestionMessageKind::Answer,
+            ) if answer_message_id == &message.id => "Automatic timeout",
+            (_, QuestionMessageKind::Answer) => "You answered",
+            (_, QuestionMessageKind::Clarification) => "You asked",
+            (_, QuestionMessageKind::Reply) => "Explanation",
+            (_, QuestionMessageKind::Correction) => "You corrected",
+        }
+    }
+
+    /// Materialize read-only picker content and its exact saved discussion.
+    pub(in crate::storage::event_store) fn historical(
+        &self,
+        connection: &Connection,
+        details: &SavedQuestionDetails,
+    ) -> Result<crate::buffer::projection::HistoricalQuestion> {
+        let discussion = details
+            .messages
+            .iter()
+            .map(|message| {
+                Ok(format!(
+                    "{}: {}",
+                    self.discussion_label(message),
+                    message.text.read(connection)?
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(crate::buffer::projection::HistoricalQuestion {
+            question: self.question(connection, details)?,
+            status: self.status().to_owned(),
+            discussion,
+        })
+    }
+}
+
+/// Describe the original owner and immutable placement of a question introduction.
+pub(in crate::storage::event_store) struct QuestionOpening<'opening> {
+    pub(in crate::storage::event_store) session_id: &'opening str,
+    pub(in crate::storage::event_store) exchange_id: i64,
+    pub(in crate::storage::event_store) id: &'opening QuestionId,
+    pub(in crate::storage::event_store) question_set_id: &'opening str,
+    pub(in crate::storage::event_store) ordinal: usize,
+    pub(in crate::storage::event_store) display_at_ms: i64,
+    pub(in crate::storage::event_store) position: SourcePosition,
+    pub(in crate::storage::event_store) requirement: QuestionRequirement,
+    pub(in crate::storage::event_store) allow_freeform: bool,
+    pub(in crate::storage::event_store) content: &'opening QuestionContent,
+}
+
+/// Qualify a workflow question identity by the session that emitted it.
+pub(in crate::storage::event_store) fn stored_id(session_id: &str, id: &QuestionId) -> String {
+    format!("{}:{session_id}{}", session_id.len(), id.as_str())
+}
+
+/// Scope an interaction's question ID to its particular opening.
+pub(super) fn interaction_id(opening_event: i64, question_id: &str) -> Result<QuestionId> {
+    QuestionId::try_from(format!("interaction-item:{opening_event}:{question_id}"))
+}
+
+/// Replace a workflow question set while preserving sealed versions and their streams.
+pub(super) fn remove_set(
+    transaction: &Connection,
+    session_id: &str,
+    exchange_id: i64,
+    question_set_id: &str,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let interaction_prefix = format!("{}:{session_id}interaction-item:", session_id.len());
+    let foreign_question = transaction.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
+              AND substr(id, 1, length(?3)) <> ?3
+         )",
+        params![exchange_id, question_set_id, interaction_prefix],
+        |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(
+        !foreign_question,
+        "interaction set collides with another question owner"
+    );
+    transaction.execute(
+        "DELETE FROM question_message WHERE question_id IN (
+             SELECT id FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
+         )",
+        params![exchange_id, question_set_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM question_option WHERE question_id IN (
+             SELECT id FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
+         )",
+        params![exchange_id, question_set_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM question WHERE exchange_id = ?1 AND question_set_id = ?2",
+        params![exchange_id, question_set_id],
+    )?;
+    Ok(())
+}
+
+/// Commit a new question, its wording, and its ordered choices in the owner's transaction.
+pub(in crate::storage::event_store) fn open(
+    transaction: &Connection,
+    opening: QuestionOpening<'_>,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let key = stored_id(opening.session_id, opening.id);
+    let content = opening.content;
+    let wording = QuestionText::write(
+        transaction,
+        format!("question:{key}:wording:{}", content.revision),
+        &content.question,
+    )?;
+    let inserted = transaction.execute(
+        "INSERT INTO question
+            (id, exchange_id, question_set_id, ordinal, display_at_ms, revision, header,
+             stream_id, text_end_byte, requirement, allow_freeform, state, source_event_id,
+             source_relative_position, introduction_event_id)
+         SELECT :id, id, :question_set_id, :ordinal, :display_at_ms, :revision, :header,
+                :stream_id, :text_end_byte, :requirement, :allow_freeform, 0, :source_event_id,
+                :source_relative_position, :introduction_event_id
+         FROM exchange WHERE id = :exchange_id AND session_id = :session_id",
+        named_params! {
+            ":id": key,
+            ":exchange_id": opening.exchange_id,
+            ":session_id": opening.session_id,
+            ":question_set_id": opening.question_set_id,
+            ":ordinal": i64::try_from(opening.ordinal)?,
+            ":display_at_ms": opening.display_at_ms,
+            ":revision": i64::try_from(content.revision)?,
+            ":header": content.header,
+            ":stream_id": wording.stream_id,
+            ":text_end_byte": i64::try_from(wording.byte_end)?,
+            ":requirement": StateCode(opening.requirement),
+            ":allow_freeform": opening.allow_freeform,
+            ":source_event_id": opening.position.event_id,
+            ":source_relative_position": opening.position.relative,
+            ":introduction_event_id": opening.position.introduction_id(),
+        },
+    )?;
+    ensure!(
+        inserted == 1,
+        "question opening has no exchange in its session"
+    );
+    insert_options(transaction, &key, &content.options)?;
+    Ok(())
+}
+
+/// Publish a newer revision while retaining earlier wording streams for sealed forks.
+pub(in crate::storage::event_store) fn revise(
+    transaction: &Connection,
+    session_id: &str,
+    id: &QuestionId,
+    content: &QuestionContent,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let key = stored_id(session_id, id);
+    let wording = QuestionText::write(
+        transaction,
+        format!("question:{key}:wording:{}", content.revision),
+        &content.question,
+    )?;
+    let updated = transaction.execute(
+        "UPDATE question SET revision = ?2, header = ?3, stream_id = ?4, text_end_byte = ?5
+         WHERE id = ?1 AND state = 0 AND revision = ?2 - 1",
+        params![
+            key,
+            i64::try_from(content.revision)?,
+            content.header,
+            wording.stream_id,
+            i64::try_from(wording.byte_end)?
+        ],
+    )?;
+    ensure!(updated == 1, "question revision has no pending predecessor");
+    transaction.execute("DELETE FROM question_option WHERE question_id = ?1", [&key])?;
+    insert_options(transaction, &key, &content.options)?;
+    Ok(())
+}
+
+/// Anchor a question to its original asking tool when both have been saved.
+pub(in crate::storage::event_store) fn position_for_tool(
+    transaction: &Connection,
+    session_id: &str,
+    question_id: &QuestionId,
+    tool_call_id: i64,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let key = stored_id(session_id, question_id);
+    let updated = transaction.execute(
+        "UPDATE question SET asking_tool_call_id = ?2
+         WHERE id = ?1 AND (asking_tool_call_id IS NULL OR asking_tool_call_id = ?2)",
+        params![key, tool_call_id],
+    )?;
+    ensure!(
+        updated == 1,
+        "question cannot change its original asking tool"
+    );
+    Ok(())
+}
+
+/// Append an addressed discussion message and its pinned text in the owner's transaction.
+pub(in crate::storage::event_store) fn discuss(
+    transaction: &Connection,
+    session_id: &str,
+    question_id: &QuestionId,
+    message: &SavedQuestionMessage,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    if let Some(exchange_id) = message.exchange_id {
+        let same_session = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2)",
+            params![exchange_id, session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(
+            same_session,
+            "question message exchange belongs to another session"
+        );
+    }
+    message.text.read(transaction)?;
+    let key = stored_id(session_id, question_id);
+    transaction.execute(
+        "INSERT INTO question_message
+            (question_id, id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            key, message.id, message.exchange_id, message.display_at_ms, StateCode(message.kind),
+            message.text.stream_id, i64::try_from(message.text.byte_end)?, message.reply_to_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Settle the exact pending revision. The transaction must also save its answer message.
+pub(in crate::storage::event_store) fn resolve(
+    transaction: &Connection,
+    session_id: &str,
+    question_id: &QuestionId,
+    revision: u64,
+    resolution: &Resolution,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let (state, source, option_id, message_id, reason) = match resolution {
+        Resolution::Pending => anyhow::bail!("question settlement requires a terminal state"),
+        Resolution::Answered {
+            source,
+            selected_option_id,
+            answer_message_id,
+            ..
+        } => (
+            QuestionState::Answered,
+            Some(*source),
+            selected_option_id.as_deref(),
+            Some(answer_message_id.as_str()),
+            None,
+        ),
+        Resolution::Dismissed(source) => {
+            (QuestionState::Dismissed, Some(*source), None, None, None)
+        }
+        Resolution::Withdrawn(reason) => (QuestionState::Withdrawn, None, None, None, Some(reason)),
+        Resolution::Retired(reason) => (QuestionState::Retired, None, None, None, Some(reason)),
+        Resolution::Skipped(source) => (QuestionState::Skipped, Some(*source), None, None, None),
+    };
+    let updated = transaction.execute(
+        "UPDATE question SET state = ?3, resolution_source = ?4,
+                selected_option_id = ?5, answer_message_id = ?6, resolution_reason = ?7
+         WHERE id = ?1 AND revision = ?2 AND state = 0",
+        params![
+            stored_id(session_id, question_id),
+            i64::try_from(revision)?,
+            StateCode(state),
+            source.map(StateCode),
+            option_id,
+            message_id,
+            reason,
+        ],
+    )?;
+    ensure!(updated == 1, "question settlement has no pending revision");
+    Ok(())
+}
+
+/// Associate one delivered answer with the later exchange that displays its opening.
+pub(in crate::storage::event_store) fn bind_answer_opening(
+    transaction: &Connection,
+    session_id: &str,
+    question_id: &QuestionId,
+    message_id: &str,
+    opening_exchange_id: i64,
+) -> Result<()> {
+    super::require_transaction(transaction)?;
+    let key = stored_id(session_id, question_id);
+    let updated = transaction.execute(
+        "UPDATE question_message SET exchange_id = ?3
+         WHERE question_id = ?1 AND id = ?2 AND (exchange_id IS NULL OR exchange_id = ?3)
+           AND EXISTS (
+             SELECT 1 FROM question AS answered
+             JOIN exchange AS owner ON owner.id = answered.exchange_id AND owner.session_id = ?4
+             JOIN exchange AS opening ON opening.id = ?3 AND opening.session_id = ?4
+             JOIN question AS target ON target.id = opening.opening_question_id
+             WHERE answered.id = ?1 AND answered.answer_message_id = ?2
+               AND owner.id <> opening.id
+           )",
+        params![key, message_id, opening_exchange_id, session_id],
+    )?;
+    ensure!(
+        updated == 1,
+        "opening is not an admitted delivery of this question answer"
+    );
+    Ok(())
+}
+
+/// Read all question headings introduced by the selected exchanges or addressed by their openings.
+pub(in crate::storage::event_store) fn list(
+    connection: &Connection,
+    owners: &[i64],
+) -> Result<Vec<SavedQuestion>> {
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "{SELECT_QUESTION}
+         WHERE question.exchange_id IN (SELECT value FROM json_each(?1))
+            OR (question.exchange_id, question.question_set_id) IN (
+                SELECT target.exchange_id, target.question_set_id
+                FROM exchange AS opening
+                JOIN question AS target ON target.id = opening.opening_question_id
+                WHERE opening.id IN (SELECT value FROM json_each(?1))
+                UNION
+                SELECT answered.exchange_id, answered.question_set_id
+                FROM question_message AS message
+                JOIN question AS answered ON answered.id = message.question_id
+                  AND answered.answer_message_id = message.id
+                WHERE message.exchange_id IN (SELECT value FROM json_each(?1))
+            )
+         {ORDER_QUESTION}",
+    );
+    let mut statement = connection.prepare_cached(&sql)?;
+    let mut rows = statement.query([serde_json::to_string(owners)?])?;
+    let mut questions = Vec::new();
+    while let Some(row) = rows.next()? {
+        questions.push(decode_question(row)?);
+    }
+    Ok(questions)
+}
+
+/// Resolve the exact set selected by a historical row, scoped to its original session and exchange.
+pub(in crate::storage::event_store) fn set(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: i64,
+    question_set_id: &str,
+) -> Result<Vec<SavedQuestion>> {
+    let sql = format!(
+        "{SELECT_QUESTION}
+         WHERE owner.session_id = ?1 AND question.exchange_id = ?2 AND question.question_set_id = ?3
+         {ORDER_QUESTION}"
+    );
+    let mut statement = connection.prepare_cached(&sql)?;
+    let mut rows = statement.query(params![session_id, exchange_id, question_set_id])?;
+    let mut questions = Vec::new();
+    while let Some(row) = rows.next()? {
+        questions.push(decode_question(row)?);
+    }
+    Ok(questions)
+}
+
+/// Read saved choices and discussion addresses independently of the operational ledger.
+pub(in crate::storage::event_store) fn details(
+    connection: &Connection,
+    question: &SavedQuestion,
+) -> Result<SavedQuestionDetails> {
+    let mut options = connection.prepare_cached(
+        "SELECT id, label, description, recommended
+         FROM question_option WHERE question_id = ?1 ORDER BY ordinal",
+    )?;
+    let options = options
+        .query_map([&question.key], |row| {
+            Ok(QuestionOption {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                description: row.get(2)?,
+                recommended: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut messages = connection.prepare_cached(
+        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id
+         FROM question_message WHERE question_id = ?1 ORDER BY display_at_ms, id",
+    )?;
+    let messages = messages
+        .query_map([&question.key], |row| {
+            let StateCode(kind) = row.get(3)?;
+            Ok(SavedQuestionMessage {
+                id: row.get(0)?,
+                exchange_id: row.get(1)?,
+                display_at_ms: row.get(2)?,
+                kind,
+                text: QuestionText {
+                    stream_id: row.get(4)?,
+                    byte_end: row.get(5)?,
+                },
+                reply_to_id: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(SavedQuestionDetails { options, messages })
+}
+
+const SELECT_QUESTION: &str = "SELECT question.*, owner.session_id,
+        CASE WHEN target.id IS NOT NULL
+                  AND opening.session_id = owner.session_id AND opening.id <> owner.id
+                  AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL
+             THEN opening.id END AS answer_opening,
+        COALESCE(tool_call.source_event_id, question.source_event_id) AS anchor_event_id,
+        COALESCE(tool_call.source_relative_position, question.source_relative_position) AS anchor_relative
+     FROM question
+     JOIN exchange AS owner ON owner.id = question.exchange_id
+     LEFT JOIN tool_call ON tool_call.id = question.asking_tool_call_id
+     LEFT JOIN question_message AS answer
+       ON answer.question_id = question.id AND answer.id = question.answer_message_id
+     LEFT JOIN exchange AS opening ON opening.id = answer.exchange_id
+     LEFT JOIN question AS target ON target.id = opening.opening_question_id";
+
+const ORDER_QUESTION: &str = "ORDER BY anchor_event_id, anchor_relative,
+    question.question_set_id, question.ordinal, question.introduction_event_id";
+
+fn decode_question(row: &Row<'_>) -> Result<SavedQuestion> {
+    let key: String = row.get("id")?;
+    let session: String = row.get("session_id")?;
+    let prefix = format!("{}:{session}", session.len());
+    let id = key
+        .strip_prefix(&prefix)
+        .context("question ID does not belong to its exchange session")?;
+    let id = id
+        .strip_prefix("interaction-item:")
+        .and_then(|item| item.split_once(':'))
+        .map_or(id, |(_, id)| id);
+    let id = QuestionId::try_from(id.to_owned())?;
+    let StateCode(state) = row.get::<_, StateCode<QuestionState>>("state")?;
+    let source = row
+        .get::<_, Option<StateCode<ResolutionSource>>>("resolution_source")?
+        .map(|code| code.0);
+    let option_id = row.get("selected_option_id")?;
+    let message_id = row.get("answer_message_id")?;
+    let reason = row.get("resolution_reason")?;
+    let resolution = match (state, source, option_id, message_id, reason) {
+        (QuestionState::Pending, None, None, None, None) => Resolution::Pending,
+        (
+            QuestionState::Answered,
+            Some(source),
+            selected_option_id,
+            Some(answer_message_id),
+            None,
+        ) => Resolution::Answered {
+            source,
+            selected_option_id,
+            answer_message_id,
+            opening_exchange_id: row.get("answer_opening")?,
+        },
+        (QuestionState::Dismissed, Some(source), None, None, None) => Resolution::Dismissed(source),
+        (QuestionState::Withdrawn, None, None, None, Some(reason)) => Resolution::Withdrawn(reason),
+        (QuestionState::Retired, None, None, None, Some(reason)) => Resolution::Retired(reason),
+        (QuestionState::Skipped, Some(source), None, None, None) => Resolution::Skipped(source),
+        (
+            QuestionState::Pending
+            | QuestionState::Answered
+            | QuestionState::Dismissed
+            | QuestionState::Withdrawn
+            | QuestionState::Retired
+            | QuestionState::Skipped,
+            _,
+            _,
+            _,
+            _,
+        ) => {
+            anyhow::bail!("invalid resolution payload for question {key}")
+        }
+    };
+    let StateCode(requirement) = row.get("requirement")?;
+    Ok(SavedQuestion {
+        key,
+        id,
+        exchange_id: row.get("exchange_id")?,
+        asking_tool_call_id: row.get("asking_tool_call_id")?,
+        question_set_id: row.get("question_set_id")?,
+        ordinal: row.get("ordinal")?,
+        display_at_ms: row.get("display_at_ms")?,
+        position: SourcePosition::from_display_parts(
+            row.get("anchor_event_id")?,
+            row.get("anchor_relative")?,
+            row.get("introduction_event_id")?,
+        )?,
+        revision: row.get("revision")?,
+        header: row.get("header")?,
+        wording: QuestionText {
+            stream_id: row.get("stream_id")?,
+            byte_end: row.get("text_end_byte")?,
+        },
+        requirement,
+        allow_freeform: row.get("allow_freeform")?,
+        resolution,
+    })
+}
+
+fn insert_options(transaction: &Connection, key: &str, choices: &[QuestionOption]) -> Result<()> {
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO question_option (question_id, id, ordinal, label, description, recommended)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (ordinal, choice) in choices.iter().enumerate() {
+        insert.execute(params![
+            key,
+            choice.id,
+            i64::try_from(ordinal)?,
+            choice.label,
+            choice.description,
+            choice.recommended
+        ])?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum QuestionState {
+    Pending,
+    Answered,
+    Dismissed,
+    Withdrawn,
+    Retired,
+    Skipped,
+}
+
+macro_rules! question_codes {
+    ($domain:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
+        impl StoredState for $domain {
+            fn storage_code(self) -> i64 {
+                match self { $(Self::$variant => $code,)+ }
+            }
+
+            fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+                match code {
+                    $($code => Ok(Self::$variant),)+
+                    _ => Err(UnknownStateCode::new(stringify!($domain), code)),
+                }
+            }
+        }
+    };
+}
+
+question_codes!(QuestionState {
+    Pending = 0,
+    Answered = 1,
+    Dismissed = 2,
+    Withdrawn = 3,
+    Retired = 4,
+    Skipped = 5,
+});
+question_codes!(ResolutionSource { User = 0, Timeout = 1 });
+question_codes!(QuestionRequirement { Optional = 0, Required = 1 });
+question_codes!(QuestionMessageKind { Clarification = 0, Reply = 1, Answer = 2, Correction = 3 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_question_keeps_group_order_and_reuses_answer_opening() -> Result<()> {
+        #[expect(clippy::disallowed_methods, reason = "load a disposable v108 schema")]
+        let mut connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.execute_batch(include_str!("../schema_v108.sql"))?;
+        connection.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider,
+                                  settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 0, 0);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
+                                   opening_source_event_id)
+             VALUES (1, 'source', 1, 1, 0, 10), (2, 'source', 1, 30, 0, 30);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+             VALUES (1, 1, 'mock', 1, 2);
+             INSERT INTO tool_call (id, exchange_id, turn_id, item_id, display_at_ms, kind,
+                                    title, source_event_id, source_relative_position, introduction_event_id)
+             VALUES (1, 1, 1, 'asking', 10, 2, 'Question', 12, 1, 12);",
+        )?;
+        let transaction = connection.transaction()?;
+        let primary = QuestionId::try_from("first".to_owned())?;
+        let secondary = QuestionId::try_from("second".to_owned())?;
+        let other_set = QuestionId::try_from("other".to_owned())?;
+        let mut wording = QuestionContent {
+            revision: 1,
+            header: "Scope".into(),
+            question: "Which files?".into(),
+            options: vec![QuestionOption {
+                id: "all".into(),
+                label: "All".into(),
+                description: "Every file".into(),
+                recommended: true,
+            }],
+        };
+        for (ordinal, id) in [&primary, &secondary].into_iter().enumerate().rev() {
+            let source_event_id = 20 + i64::try_from(ordinal)?;
+            open(
+                &transaction,
+                QuestionOpening {
+                    session_id: "source",
+                    exchange_id: 1,
+                    id,
+                    question_set_id: "set",
+                    ordinal,
+                    display_at_ms: 10,
+                    position: SourcePosition::at(source_event_id),
+                    requirement: QuestionRequirement::Required,
+                    allow_freeform: false,
+                    content: &wording,
+                },
+            )?;
+            position_for_tool(&transaction, "source", id, 1)?;
+        }
+        open(
+            &transaction,
+            QuestionOpening {
+                session_id: "source",
+                exchange_id: 1,
+                id: &other_set,
+                question_set_id: "independent-set",
+                ordinal: 0,
+                display_at_ms: 11,
+                position: SourcePosition::at(24),
+                requirement: QuestionRequirement::Optional,
+                allow_freeform: true,
+                content: &wording,
+            },
+        )?;
+        let first_wording = list(&transaction, &[1])?.remove(0).wording;
+        wording.revision = 2;
+        wording.question = "Which changed files?".into();
+        revise(&transaction, "source", &primary, &wording)?;
+        let clarification =
+            QuestionText::write(&transaction, "clarification".into(), "Only touched files?")?;
+        discuss(
+            &transaction,
+            "source",
+            &primary,
+            &SavedQuestionMessage {
+                id: "clarification".into(),
+                exchange_id: None,
+                display_at_ms: 22,
+                kind: QuestionMessageKind::Clarification,
+                text: clarification,
+                reply_to_id: None,
+            },
+        )?;
+        let answer = QuestionText::write(&transaction, "opening:2".into(), "All changed files")?;
+        discuss(
+            &transaction,
+            "source",
+            &primary,
+            &SavedQuestionMessage {
+                id: "answer".into(),
+                exchange_id: None,
+                display_at_ms: 26,
+                kind: QuestionMessageKind::Answer,
+                text: answer.clone(),
+                reply_to_id: Some("clarification".into()),
+            },
+        )?;
+        resolve(
+            &transaction,
+            "source",
+            &primary,
+            2,
+            &Resolution::Answered {
+                source: ResolutionSource::Timeout,
+                selected_option_id: Some("all".into()),
+                answer_message_id: "answer".into(),
+                opening_exchange_id: None,
+            },
+        )?;
+        let other_answer =
+            QuestionText::write(&transaction, "opening:2:other".into(), "Focus on tests")?;
+        discuss(
+            &transaction,
+            "source",
+            &other_set,
+            &SavedQuestionMessage {
+                id: "other-answer".into(),
+                exchange_id: None,
+                display_at_ms: 26,
+                kind: QuestionMessageKind::Answer,
+                text: other_answer,
+                reply_to_id: None,
+            },
+        )?;
+        resolve(
+            &transaction,
+            "source",
+            &other_set,
+            1,
+            &Resolution::Answered {
+                source: ResolutionSource::User,
+                selected_option_id: None,
+                answer_message_id: "other-answer".into(),
+                opening_exchange_id: None,
+            },
+        )?;
+        transaction.execute(
+            "UPDATE exchange SET opening_stream_id = ?1, opening_question_id = ?2 WHERE id = 2",
+            params![answer.stream_id, stored_id("source", &primary)],
+        )?;
+        bind_answer_opening(&transaction, "source", &primary, "answer", 2)?;
+        bind_answer_opening(&transaction, "source", &other_set, "other-answer", 2)?;
+        transaction.commit()?;
+
+        connection.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "session_event",
+                    ..
+                }
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+        let questions = list(&connection, &[2])?;
+        assert_eq!(
+            questions
+                .iter()
+                .map(|question| question.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "other"]
+        );
+        let first = &questions[0];
+        assert_eq!(first.position.event_id, 12);
+        assert_eq!(first.asking_tool_call_id, Some(1));
+        assert_eq!(first_wording.read(&connection)?, "Which files?");
+        assert_eq!(first.wording.read(&connection)?, "Which changed files?");
+        assert!(matches!(
+            first.resolution,
+            Resolution::Answered {
+                source: ResolutionSource::Timeout,
+                opening_exchange_id: Some(2),
+                ..
+            }
+        ));
+        let detail = details(&connection, first)?;
+        assert!(detail.options[0].recommended);
+        assert_eq!(detail.messages[1].text, answer);
+        assert_eq!(
+            detail.messages[1].reply_to_id.as_deref(),
+            Some("clarification")
+        );
+        Ok(())
+    }
+}

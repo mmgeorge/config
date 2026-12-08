@@ -33,7 +33,7 @@ async fn a_stop_whose_interrupt_never_returns_reports_the_timeout() -> Result<()
         unavailable,
         followed,
         timeline: _,
-        resend_rows: _,
+        returned_opening_drafts: _,
     } = stopped;
     anyhow::ensure!(
         followed == Some(crate::exchange::ExchangeState::Complete),
@@ -111,25 +111,18 @@ async fn a_prompt_submitted_behind_a_stop_runs_without_a_resume() -> Result<()> 
         .ensure_interrupted()
 }
 
-/// A Stop of a running turn whose start the provider has not answered interrupts it.
+/// Stop keeps the provider and exchange after the opening crossed the dispatch boundary.
 ///
-/// The turn reports its native start and runs while its start request stays open, as an ACP
-/// prompt does for the whole turn. The Stop discards the send, the provider acknowledges it
-/// afterwards, and the interrupt ends the turn that acknowledgment started. The provider
-/// keeps its process, and the copy the Stop queued for resend is withdrawn.
-///
-/// The editor never draws that copy. The Stop cannot know yet whether the provider took the
-/// prompt, so it publishes the copy as unsettled, and the acknowledgment withdraws it before
-/// any publication calls it final. Published as final at the Stop, the copy showed as a
-/// `delivery unknown` queue row until the acknowledgment removed it a moment later.
+/// The mock reports a native start before answering its prompt request. An acknowledgment
+/// arriving during the interrupt must leave the stopped opening out of the live queue.
 #[tokio::test(start_paused = true)]
 async fn a_stop_with_an_unanswered_start_keeps_the_provider() -> Result<()> {
     let stopped = stop_held_turn(HeldTurn::StartUnanswered).await?;
     stopped.ensure_interrupted()?;
     anyhow::ensure!(
-        stopped.resend_rows.is_empty(),
-        "the editor drew a resend copy of a prompt the provider acknowledged: {:?}",
-        stopped.resend_rows
+        stopped.returned_opening_drafts.is_empty(),
+        "the editor received a draft of the stopped opening: {:?}",
+        stopped.returned_opening_drafts
     );
     Ok(())
 }
@@ -281,24 +274,21 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
         Vec::<(String, tokio::time::Instant)>::new(),
     ));
     let published = timeline.clone();
-    let resend_rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let drawn = resend_rows.clone();
+    let returned_opening_drafts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let drawn = returned_opening_drafts.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = output.recv().await? {
             let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
             if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
                 reported.lock().unwrap().push(event["payload"].clone());
             }
-            // Every resend copy the editor is told to draw, from a queue snapshot or an upsert.
+            // An opening returned to the editor is a failed draft until actively resubmitted.
             for messages in [
                 &event["payload"]["snapshot"]["messages"],
                 &event["payload"]["upsert"],
             ] {
                 for message in messages.as_array().into_iter().flatten() {
-                    if message["resend_of"].is_string()
-                        && message["delivery"] == "queued"
-                        && message["resend_unsettled"] != true
-                    {
+                    if message["text"] == "Held" && message["delivery"] == "failed" {
                         drawn
                             .lock()
                             .unwrap()
@@ -611,7 +601,7 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
             unavailable,
             followed,
             timeline: timeline.lock().unwrap().clone(),
-            resend_rows: resend_rows.lock().unwrap().clone(),
+            returned_opening_drafts: returned_opening_drafts.lock().unwrap().clone(),
         })
     }
     .await;
@@ -635,8 +625,8 @@ struct StoppedTurn {
     /// Each change of the status kind the editor was told and when, with [`STOP_REQUESTED`]
     /// and [`PROMPT_SUBMITTED`] marking where the Stop and the prompt after it entered.
     timeline: Vec<(String, tokio::time::Instant)>,
-    /// The text of each resend copy the editor was told to draw, once per publication.
-    resend_rows: Vec<String>,
+    /// Stopped opening drafts published to the editor.
+    returned_opening_drafts: Vec<String>,
 }
 
 impl StoppedTurn {
@@ -683,7 +673,7 @@ impl StoppedTurn {
             unavailable,
             followed,
             timeline,
-            resend_rows: _,
+            returned_opening_drafts: _,
         } = self;
         anyhow::ensure!(
             timeline.iter().all(|(kind, _)| kind != "stopping"),

@@ -1381,7 +1381,6 @@ impl TimelineStream {
                     if stop_reason != forge_provider_api::turn::TurnCompletionReason::Normal
             );
         let heading_changed = previous_usage != heading_usage(exchange)
-            || exchange.has_follow_up()
             || !terminal.tool_blockers.is_empty()
             || !terminal.tool_finishes.is_empty();
         if response_changed {
@@ -1547,7 +1546,7 @@ impl TimelineStream {
         if !exchange.project_usage(mutation, elapsed_ms) {
             return Ok(None);
         }
-        let changed = previous != heading(exchange) || exchange.has_follow_up();
+        let changed = previous != heading(exchange);
         let base_revision = self.revision;
         let operation = if changed {
             let entry = self.entry_change(index);
@@ -3119,7 +3118,7 @@ impl TimelineStream {
         let visible = message.submission_id().is_none()
             && match receipt.source {
                 ObservedUserSource::Absent => false,
-                ObservedUserSource::Append { .. } => true,
+                ObservedUserSource::Append => true,
                 ObservedUserSource::Retained => previous.is_some_and(|previous| {
                     (previous.has_visible_text || message.has_visible_text)
                         && (receipt.update.append().is_some() || previous.text() != message.text())
@@ -3137,10 +3136,7 @@ impl TimelineStream {
         if !exchange.project_message(&receipt.update, message) {
             return Ok(None);
         }
-        if let ObservedUserSource::Append { follow_up_at_ms } = receipt.source {
-            if let Some(at) = follow_up_at_ms {
-                exchange.follow_up_anchors.insert(block_id.clone(), at);
-            }
+        if let ObservedUserSource::Append = receipt.source {
             exchange.append_content_node(ExchangeNode::TurnContent {
                 id: block_id.clone(),
                 turn_id,
@@ -5247,7 +5243,7 @@ mod test {
     }
 
     #[test]
-    fn early_echo_acknowledgement_reclassifies_the_retained_follow_up() -> anyhow::Result<()> {
+    fn early_echo_acknowledgement_confirms_the_retained_steer() -> anyhow::Result<()> {
         use crate::exchange::InputIntent;
         use crate::provider::session_execution::AcceptedInputDelivery;
         use crate::session::state_machine::SessionPhase;
@@ -5303,7 +5299,6 @@ mod test {
             Ok((exchange, address, anchor))
         };
         let (mut source, address, anchor) = fixture()?;
-        assert_eq!(source.follow_up_anchors.get(&anchor), Some(&33));
         let (projected, _, _) = fixture()?;
         let retained = projected.id.as_ptr();
         let later = projected.node_list.last().unwrap().id().as_ptr();
@@ -5340,7 +5335,6 @@ mod test {
             .committed();
         let prepared_text = prepared.prompt(&source).text.as_ptr();
         let prompt = source.apply_prepared_input(prepared);
-        assert_eq!(prompt.follow_up_at_ms, Some(33));
         assert_eq!(prompt.text.as_ptr(), prepared_text);
         let prompt_id = prompt.id.clone();
         let replay = source.prepare_accepted_input(
@@ -5389,14 +5383,12 @@ mod test {
         assert_eq!(target.id.as_ptr(), retained);
         assert_eq!(target.node_list.last().unwrap().id().as_ptr(), later);
         assert!(!target.has_content_node(&anchor));
-        assert!(!target.follow_up_anchors.contains_key(&anchor));
         assert!(
             target
-                .conversation_sections()
+                .input_node(&prompt_id)
                 .unwrap()
-                .next_back()
-                .unwrap()
-                .starts_with_input(&prompt_id)
+                .consumption
+                .is_consumed()
         );
         assert_eq!(
             crate::codec::to_value(&source)?,
@@ -5577,7 +5569,7 @@ mod test {
     }
 
     #[test]
-    fn native_input_projection_retains_follow_up_and_restart_order() -> anyhow::Result<()> {
+    fn native_input_projection_retains_consumption_and_restart_order() -> anyhow::Result<()> {
         use crate::exchange::InputIntent;
         use crate::session::state_machine::SessionPhase;
         use crate::turn::test_support;
@@ -5674,11 +5666,10 @@ mod test {
         assert_eq!(target.node_list.last().unwrap().id(), "moved");
         assert!(
             target
-                .conversation_sections()
+                .input_node("moved")
                 .unwrap()
-                .next_back()
-                .unwrap()
-                .starts_with_input("moved")
+                .consumption
+                .is_consumed()
         );
         assert_eq!(
             crate::codec::to_value(&source)?,

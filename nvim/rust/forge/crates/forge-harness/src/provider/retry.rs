@@ -127,6 +127,7 @@ pub(crate) async fn execute_cancellable(
         request,
         event_sink,
         trace,
+        engine.provider_id(),
         Some(admission),
         |mut request, sink, initial| async move {
             if !initial {
@@ -153,10 +154,12 @@ pub(crate) async fn execute(
     trace: &TraceStore,
     submission_store: &std::sync::Arc<super::submission::SubmissionStore>,
 ) -> Result<ProviderCompletion> {
-    run_policy(
+    run_policy_guarded(
         request,
         event_sink,
         trace,
+        engine.provider_id(),
+        None,
         |mut request, sink, initial| async move {
             if !initial {
                 request.submission = Some(
@@ -302,24 +305,11 @@ pub(crate) async fn execute_until_ready(
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn run_policy<F, Fut>(
-    request: ProviderRequest,
-    event_sink: HarnessEventSink,
-    trace: &TraceStore,
-    attempt: F,
-) -> Result<ProviderCompletion>
-where
-    F: FnMut(ProviderRequest, HarnessEventSink, bool) -> Fut,
-    Fut: std::future::Future<Output = Result<ProviderCompletion, super::ProviderError>>,
-{
-    run_policy_guarded(request, event_sink, trace, None, attempt).await
-}
-
 async fn run_policy_guarded<F, Fut>(
     mut request: ProviderRequest,
     mut event_sink: HarnessEventSink,
     trace: &TraceStore,
+    provider: forge_provider_api::ProviderId,
     mut admission: Option<RetryAdmission>,
     mut attempt: F,
 ) -> Result<ProviderCompletion>
@@ -377,12 +367,6 @@ where
         };
         address = Some(failure.address().clone());
         author_continuation(&mut request);
-        let previous_scope = event_sink.invocation_scope()?;
-        let scope = super::InvocationScope::new(
-            previous_scope.owner().clone(),
-            previous_scope.exchange_id.clone(),
-        );
-        let successor_sink = event_sink.successor_invocation_sink(&scope)?;
         progress.attempt += 1;
         progress.pending = true;
         let retry_at_ms =
@@ -410,6 +394,18 @@ where
         } else {
             tokio::time::sleep(delay).await;
         }
+        if admission.as_ref().is_some_and(RetryAdmission::is_closed) {
+            return Err(crate::broker::TurnCancelled.into());
+        }
+        let previous = event_sink.invocation_scope()?;
+        let scope = crate::storage::SqliteStore::admit_provider_successor(
+            trace.root(),
+            request.clone(),
+            provider.as_str().to_owned(),
+            previous.exchange_id.clone(),
+            now_ms(),
+        )?;
+        let successor_sink = event_sink.successor_invocation_sink(&scope)?;
         progress.record("started", Value::Null);
         publish(
             &event_sink,
@@ -505,7 +501,7 @@ mod tests {
     use crate::provider::session_execution::OwnerObservation;
     use crate::provider::test_support::retry_prompt as prompt;
     use crate::provider::{HarnessEvent, HostEvent, RetryEvent};
-    use crate::provider::{InvocationScope, PromptMode, ProviderInput, ThreadOwner};
+    use crate::provider::{InvocationScope, PromptMode, ProviderInput};
     use forge_provider_api::ProviderError;
     use std::sync::{
         Arc, Mutex,
@@ -620,14 +616,6 @@ mod tests {
         (provider, log)
     }
 
-    fn scope() -> InvocationScope {
-        InvocationScope {
-            thread_id: forge_provider_api::ThreadId::from(ThreadOwner::root("retry-fixture")),
-            exchange_id: "exchange".into(),
-            turn_id: forge_provider_api::TurnId::new("invocation").unwrap(),
-        }
-    }
-
     fn request() -> ProviderRequest {
         ProviderRequest {
             dispatch: forge_provider_api::submission::DispatchTracker::default(),
@@ -645,6 +633,7 @@ mod tests {
             provider_session_id: None,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -654,25 +643,38 @@ mod tests {
     fn fixture_session(
         native: Arc<crate::provider::test_support::EventFixtureProvider>,
         directory: Arc<tempfile::TempDir>,
-    ) -> Result<crate::provider::test_support::ProviderTestSession> {
+    ) -> Result<(
+        crate::provider::test_support::ProviderTestSession,
+        InvocationScope,
+    )> {
         use crate::session::SessionStore;
         use crate::storage::{SqliteStore, test};
 
-        {
-            let invocation = scope();
-            let owner = invocation.owner();
+        let scope = {
             let request = request();
+            let owner = request.owner()?;
             let mut store = SqliteStore::open(directory.path())?;
             store.save_session(&test::session(
                 owner.session_id().as_str(),
                 &request.workspace,
             ))?;
-            let mut exchange = test::running_exchange(invocation.exchange_id.as_str());
+            let mut exchange = test::running_exchange("retry request");
             exchange.session_id = owner.session_id().as_str().to_owned();
             exchange.agent_id = owner.agent_id().as_str().to_owned();
-            store.save_event_exchange_opening(&exchange)?;
-        }
-        crate::provider::test_support::ProviderTestSession::from_native_in(native, directory)
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+            store.admit_provider_scope(
+                &request,
+                forge_providers::registry::nonselectable_id()
+                    .expect("fixture provider is available")
+                    .as_str(),
+                exchange.id.into(),
+                None,
+                now_ms(),
+            )?
+        };
+        let provider =
+            crate::provider::test_support::ProviderTestSession::from_native_in(native, directory)?;
+        Ok((provider, scope))
     }
 
     #[test]
@@ -701,8 +703,8 @@ mod tests {
             let submission_store =
                 super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
             let (native, log) = provider(failure_count, Ending::Cancelled);
-            let provider = fixture_session(native, directory)?;
-            let (sink, mut stream) = crate::provider::events::channel(scope());
+            let (provider, scope) = fixture_session(native, directory)?;
+            let (sink, mut stream) = crate::provider::events::channel(scope.clone());
             let error = prompt(&provider, request(), Some(sink), &trace, &submission_store)
                 .await
                 .unwrap_err();
@@ -742,11 +744,11 @@ mod tests {
                 assert!(retry_updates[0].as_ref().unwrap().retry_at_ms.is_some());
                 assert!(retry_updates[1].as_ref().unwrap().retry_at_ms.is_none());
                 assert!(retry_updates[2].is_none());
-                assert_eq!(retry_scopes[0], scope());
-                assert_eq!(retry_scopes[1], scope());
-                assert_ne!(retry_scopes[2].turn_id, scope().turn_id);
-                assert_eq!(retry_scopes[2].owner(), scope().owner());
-                assert_eq!(retry_scopes[2].exchange_id, scope().exchange_id);
+                assert_eq!(retry_scopes[0], scope);
+                assert_eq!(retry_scopes[1], scope);
+                assert_ne!(retry_scopes[2].turn_id, scope.turn_id);
+                assert_eq!(retry_scopes[2].owner(), scope.owner());
+                assert_eq!(retry_scopes[2].exchange_id, scope.exchange_id);
             }
         }
         Ok(())
@@ -760,8 +762,8 @@ mod tests {
             super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
         trace.configure(crate::trace::LogLevel::Trace)?;
         let (native, log) = provider(6, Ending::Completed);
-        let provider = fixture_session(native, directory)?;
-        let (sink, mut stream) = crate::provider::events::channel(scope());
+        let (provider, scope) = fixture_session(native, directory)?;
+        let (sink, mut stream) = crate::provider::events::channel(scope);
         {
             let pending = prompt(&provider, request(), Some(sink), &trace, &submission_store);
             tokio::pin!(pending);

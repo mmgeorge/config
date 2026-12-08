@@ -177,7 +177,7 @@ impl FailureBaselineJob {
                     Ok(
                         if record.attempt_id == attempt
                             && record.delivery
-                                == crate::provider::submission::SubmissionState::Cancelled
+                                == crate::provider::submission::SendAttemptState::Cancelled
                         {
                             BaselineDisposition::Retracted
                         } else {
@@ -194,7 +194,7 @@ impl FailureBaselineJob {
                         if record.attempt_id == attempt
                             && matches!(
                                 record.delivery,
-                                crate::provider::submission::SubmissionState::Accepted { .. }
+                                crate::provider::submission::SendAttemptState::Accepted { .. }
                             )
                         {
                             BaselineDisposition::Retracted
@@ -880,7 +880,7 @@ impl HarnessBroker {
             && staged.exchange.execution_started_at_ms().is_none()
             && matches!(
                 staged.submission.record()?.delivery,
-                crate::provider::submission::SubmissionState::Prepared
+                crate::provider::submission::SendAttemptState::Prepared
             )
         {
             staged.submission.cancel()?;
@@ -1131,7 +1131,7 @@ impl HarnessBroker {
         exchange: &Exchange,
         request: &ProviderRequest,
     ) -> Result<Option<crate::input::InputUpdate>> {
-        use crate::provider::submission::SubmissionState;
+        use crate::provider::submission::SendAttemptState;
 
         let Some(receipt) = &request.submission else {
             return Ok(None);
@@ -1151,7 +1151,7 @@ impl HarnessBroker {
             return Ok(None);
         }
         let reason = match receipt.record()?.delivery {
-            SubmissionState::Prepared | SubmissionState::Cancelled => {
+            SendAttemptState::Prepared | SendAttemptState::Cancelled => {
                 "Replacement failed before it started. Retry to send this steer."
             }
             _ => "Replacement delivery unconfirmed. Retrying may send this steer again.",
@@ -1663,7 +1663,7 @@ impl HarnessBroker {
                         .push(format!("drain stale checkpoint observations: {error:#}")),
                 }
                 match self.store.load_exchange(&transaction.state.interaction.id) {
-                    Ok(Some(exchange)) => transaction.state.interaction = exchange,
+                    Ok(Some(exchange)) => *transaction.state.interaction = exchange,
                     Ok(None) => {
                         failure
                             .secondary
@@ -2224,7 +2224,9 @@ mod tests {
         let (mut exchange, _, _, _) =
             broker.stage_interaction_for_turn("prompt", "prompt", true, 100, None)?;
         {
-            broker.store.save_event_exchange_opening(&exchange)?;
+            broker
+                .store
+                .save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         let exchange_id = exchange.id.clone();
         exchange.begin_finalization(crate::exchange::ExchangeOutcome::Failed, 100)?;
@@ -2352,7 +2354,7 @@ mod tests {
             first,
             SessionUpdate::Submission {
                 transition: publication::SubmissionUpdate {
-                    state: publication::SubmissionState::Rejected,
+                    state: publication::SendAttemptState::Rejected,
                     ..
                 }
             }
@@ -2361,7 +2363,7 @@ mod tests {
             second,
             SessionUpdate::Submission {
                 transition: publication::SubmissionUpdate {
-                    state: publication::SubmissionState::Retracted,
+                    state: publication::SendAttemptState::Retracted,
                     ..
                 }
             }
@@ -2400,7 +2402,7 @@ mod tests {
     async fn assert_undispatched_cancellation_boundary(
         boundary: UndispatchedBoundary,
     ) -> Result<()> {
-        use crate::provider::submission::SubmissionState;
+        use crate::provider::submission::SendAttemptState;
         use UndispatchedBoundary as Boundary;
         {
             let workspace = super::super::test::repository();
@@ -2502,7 +2504,7 @@ mod tests {
                             .prompt,
                         prompt
                     );
-                    assert_eq!(submission.record()?.delivery, SubmissionState::Cancelled);
+                    assert_eq!(submission.record()?.delivery, SendAttemptState::Cancelled);
                 }
             }
             engine.close().await?;

@@ -326,8 +326,6 @@ struct Operations {
         (BindingId, forge_provider_api::SteeringRequestIdentity),
         forge_provider_api::SteeringAcceptance,
     >,
-    reconcile:
-        Store<forge_provider_api::InputReconcileRequest, forge_provider_api::SubmissionEvidence>,
     retract: Store<
         (BindingId, forge_provider_api::InputRetractRequest),
         forge_provider_api::InputRetractOutcome,
@@ -361,7 +359,6 @@ impl Operations {
             cancel: Store::registered(identities.clone()),
             submit: Store::registered(identities.clone()),
             steer: Store::registered(identities.clone()),
-            reconcile: Store::registered(identities.clone()),
             retract: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
             usage: Store::registered(identities.clone()),
@@ -390,7 +387,6 @@ impl Operations {
             self.cancel.join_all_except(id).await,
             self.submit.join_all_except(id).await,
             self.steer.join_all_except(id).await,
-            self.reconcile.join_all_except(id).await,
             self.retract.join_all_except(id).await,
             self.usage.join_all_except(id).await,
             self.models.join_all_except(id).await,
@@ -1613,7 +1609,7 @@ impl ClaudeProvider {
                 return Err(cause);
             }
         };
-        // Context-only steering has no submission for Harness to match, so only journaled
+        // Context-only steering has no submission for Harness to match, so only tracked
         // steering waits for the CLI's `started` report.
         if let Some(submission_id) = &submission_id {
             session.state.record_steering(
@@ -1654,7 +1650,7 @@ impl ClaudeProvider {
         }
         Ok(match submission_id {
             Some(submission_id) => {
-                forge_provider_api::session::SteeringAcceptance::Journaled { submission_id }
+                forge_provider_api::session::SteeringAcceptance::Tracked { submission_id }
             }
             None => forge_provider_api::session::SteeringAcceptance::Context,
         })
@@ -1778,46 +1774,6 @@ impl ClaudeProvider {
                 Err(unanswered_interrupt())
             }
         }
-    }
-
-    async fn reconcile_input(
-        &self,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let Some(token) = request.token.as_ref() else {
-            return Ok(forge_provider_api::SubmissionEvidence::Unknown);
-        };
-        let checkpoint = parse_checkpoint(token)?;
-        if checkpoint.submission_id != request.submission_id.as_str()
-            || checkpoint.attempt_id != request.attempt_id.as_str()
-            || request
-                .provider_session_id
-                .as_ref()
-                .is_some_and(|session| session.as_str() != checkpoint.session_id)
-        {
-            return Err(failure(
-                ProviderOperation::InputReconcile,
-                ProviderFailureKind::HistoryConflict,
-            ));
-        }
-        if checkpoint.accepted
-            && request
-                .accepted_receipts
-                .iter()
-                .any(|receipt| receipt.as_bytes() == token.as_bytes())
-        {
-            let provider_session_id = Some(checkpoint.session_id.try_into().map_err(|_| {
-                failure(
-                    ProviderOperation::InputReconcile,
-                    ProviderFailureKind::Protocol,
-                )
-            })?);
-            return Ok(forge_provider_api::SubmissionEvidence::Accepted {
-                receipt: Some(token.clone()),
-                provider_session_id,
-            });
-        }
-        Ok(forge_provider_api::SubmissionEvidence::Unknown)
     }
 
     async fn retract_input(
@@ -2444,7 +2400,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
     fn recovered_image_attachment_delivery(
         &self,
     ) -> forge_provider_api::input::ImageAttachmentDelivery {
-        forge_provider_api::input::ImageAttachmentDelivery::RetainedPath
+        forge_provider_api::input::ImageAttachmentDelivery::SourcePath
     }
 
     async fn thread_open(
@@ -2860,34 +2816,6 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
             .await
     }
 
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: forge_provider_api::InputReconcileRequest,
-    ) -> Result<forge_provider_api::SubmissionEvidence, ProviderError> {
-        let provider = self.clone();
-        let payload = request.clone();
-        self.operations
-            .reconcile
-            .observe(
-                context,
-                ProviderOperation::InputReconcile,
-                payload,
-                async move { provider.reconcile_input(request).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::InputReconcile,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
-            )
-            .await
-    }
-
     async fn input_retract(
         &self,
         context: OperationContext,
@@ -3171,7 +3099,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
     }
 }
 
-/// Get all journaled input identities accepted under the exact retained invocation.
+/// Get all tracked input identities accepted under the exact retained invocation.
 fn covered_inputs(
     session: &ClaudeBinding,
     scope: &forge_provider_api::InvocationScope,
@@ -3828,14 +3756,6 @@ async fn reject_before_dispatch(
     }
 }
 
-/// Recovery evidence for one exact delivery attempt.
-struct DeliveryCheckpoint {
-    accepted: bool,
-    session_id: String,
-    submission_id: String,
-    attempt_id: String,
-}
-
 /// Encode recovery evidence naming the input's session, uuid, and journal attempt.
 fn checkpoint_token(
     accepted: bool,
@@ -3851,34 +3771,6 @@ fn checkpoint_token(
     }))
     .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
     forge_provider_api::RecoveryToken::new(bytes).map_err(Into::into)
-}
-
-fn parse_checkpoint(
-    token: &forge_provider_api::RecoveryToken,
-) -> Result<DeliveryCheckpoint, ProviderError> {
-    let protocol = || {
-        failure(
-            ProviderOperation::InputReconcile,
-            ProviderFailureKind::Protocol,
-        )
-    };
-    let value: Value = serde_json::from_slice(token.as_bytes()).map_err(|_| protocol())?;
-    if value["version"] != 1 || value["provider"] != "claude" {
-        return Err(protocol());
-    }
-    let field = |name: &str| {
-        value[name]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(protocol)
-    };
-    Ok(DeliveryCheckpoint {
-        accepted: value["accepted"].as_bool().ok_or_else(protocol)?,
-        session_id: field("session")?,
-        submission_id: field("submission")?,
-        attempt_id: field("attempt")?,
-    })
 }
 
 fn prompt_input(input: &forge_provider_api::PromptInput) -> String {

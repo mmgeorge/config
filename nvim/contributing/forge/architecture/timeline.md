@@ -4,6 +4,18 @@ A transcript that Lua assembles from provider events can disagree with durable h
 
 ## Timeline stream
 
+### Saved timeline hydration in v108
+
+The saved timeline reader hydrates completed transcripts, previews, fold bodies, and historical row targets with zero reads from `session_event`. Local history uses exchange summaries and display rows under one SQLite snapshot. The reader opens the referenced byte ranges and artifacts on demand. It compares saved source positions directly to preserve the order of rows that share a display timestamp or receive a late placement.
+
+A fork reads inherited history from the immutable timeline manifest sealed for its selected turn. The manifest reaches the display versions and content ranges visible at that boundary, including the captured portion of an exchange that continued later. Later writes to the source session affect its own timeline. Local history in the fork uses the fork's own display rows.
+
+Writers commit the display facts a historical row, fold, or target requires with the observation or workflow transition that changes them. The hydration regression runs the transcript, preview, and historical detail readers with event-table reads denied.
+
+Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions by their source positions. A tool keeps its original place as its heading and output change. The finish observation pins the output stream and byte end at completion. The ordinary saved row points to the latest output while a fork retains the range recorded in its manifest. Both the inline fold and the output viewer resolve the range selected by their timeline. A provider file change keeps its own operation stream and heading measurements alongside the tool.
+
+Saved question headings resolve their set through the exchange shown in the transcript. An answered opening addresses its original set through the saved opening relationship. Activation presents the saved wording, choices, and discussion in a read-only picker. Live question actions continue through the session's question workflow.
+
 The exchange indexes steering rows in source order and tracks waiting inputs
 separately for status and settlement. Native echoes resolve through submission
 and invocation identity. Indexed history retains the echo's native item, text,
@@ -263,20 +275,12 @@ Instruction reads and confirmed skill reads append their committed source rows
 to the retained root or managed child. The replacement notification keeps its
 wire shape and carries an internal owner for transcript projection. An open
 child transcript updates only when it contains the addressed exchange.
-Usage reports carry the prepared accounting edits to the matching projected
-ledger. A change to the displayed totals refreshes the existing heading when
-the exchange has one conversation section. Split exchanges still recalculate
-their section headings during reprojection. Each conversation section borrows
-its source range, turn and tool records, and anchored commentary and checks.
-A tool inside a section retains its canonical execution address even when
-its commentary anchor falls before the section. In that case the section
-projects an initial commentary group without taking the earlier commentary
-or check results. Section clocks stop at the next prompt boundary. Sections
-do not divide native token accounting or checkpoint comparisons across prompts.
-Answer selection finds the latest eligible role in the section's indexed source
-range, applying the question-branch filter where needed. A response waiting on
-checks appears only when each named complete result precedes it within that
-section.
+Usage reports carry accounting edits to the owning exchange. A change to the
+displayed totals refreshes its heading and updates its saved summary. A tool
+keeps its original turn and item address even when commentary anchors it in
+the display. Answer selection finds the latest eligible answer in exchange
+source order, applying the question-branch filter where needed. A response
+waiting on checks appears after the named results complete.
 Active managed children use their exchange identities for usage and tool
 lifecycle updates. The parent transcript and a scoped child view resolve the
 same exchange through their own entry positions. A tool change also updates
@@ -418,11 +422,10 @@ For indexed history, the initialize and resume responses return current
 session state before the editor requests its transcript document. The owner
 builds its live reconciliation state independently of that response.
 
-Indexed exchange headings read the latest admitted phase change and clock
-observation through the visible cutoff. The session picker previews
-unowned local work as interrupted when no pending check or required
-question keeps the exchange open. A saved cancellation keeps its cancelled
-outcome. Preview leaves history untouched.
+Settled exchange headings read the committed outcome and scalar measurements
+from the exchange summary. The session preview and the reopened transcript use
+the same heading renderer, fold rules, and token visibility preference.
+Inherited headings use the facts in the selected turn's sealed manifest.
 
 Indexed compaction rows keep their original position and show the latest saved
 metadata. The collapsed row leaves its generated summary in the content stream.
@@ -452,19 +455,15 @@ A steering interrupt appends a turn to the original exchange. After collecting
 the native interrupt, the owner applies pending submissions in command order
 before building the replacement. This lets steers submitted during collection
 join the same request with their attachments. Queued follow-ups keep their
-place for a later exchange. The replacement request carries the restart
-instruction and the steer group. The host binds each original steer row to
-the request's receipt before dispatch. It confirms the group in the same
-transaction as the matching provider start, which gives each steer a durable
-confirmation even when the adapter omits an opening prompt echo. Reopening
-restores each original row. Indexed history applies the confirmation through
-the viewer's fork cutoff.
+place for a later exchange. The replacement's admitted input names the
+original steers by logical ID. The same transaction that accepts the matching
+provider start confirms the saved steer rows, including when the adapter
+omits an opening prompt echo. Reopening keeps those rows under their original
+exchange and turn. A fork reads the version captured at its source turn.
 
-If dispatching the replacement fails before native start, Harness retains each
-still-bound steer and its attachments as a recoverable draft. The replacement receipt
-identifies the group and the original prompt records supply the separate
-drafts. Retrying is explicit because the provider may have accepted an input
-without reporting a start.
+The live owner holds any editable draft returned after failure. A retry sends
+a new attempt under explicit user authority. After a host restart, the user
+can recall authored text and paths to make a new submission.
 
 Each conversation exchange has one opening prompt, a Thinking section that owns
 its commentary, and one optional response. Only the response slot emits an answer
@@ -478,15 +477,14 @@ This also handles a provider that streams its reply before Harness records
 acceptance of the turn's prompt. A provisional response keeps subsequent
 steering in the same conversation section.
 
-An exchange remains open while its checks run and their results reach the
-provider. A result received between turns starts a follow-up under that same
-exchange. A steer sent between those turns can also start a follow-up. The
-native start commits that steer as a consumed input in the original exchange,
-so the live timeline and reopened history each show it once. An ordinary
-queued prompt waits for the check delivery and any
-result-triggered turns to settle before opening its own exchange. A partial
-result leaves the complete delivery outstanding. An explicit Stop retires
-pending delivery and preserves the collected check evidence.
+An exchange remains open while required questions, assigned children, or
+check deliveries hold work. A ready result received between turns can start
+a continuation in that exchange while other work remains. When the last
+continuation ends, the owner rechecks those obligations and closes the exchange
+once they settle. An ordinary queued prompt waits for that boundary before
+opening its own exchange. A partial check result leaves the complete delivery
+outstanding. An explicit Stop retires pending delivery and preserves collected
+check evidence.
 
 Provider compaction tied to a native turn appears in that exchange's Thinking
 section, even if the notification arrives after the turn settles.
@@ -495,23 +493,19 @@ records the cancellation and omits the unconfirmed row from the transcript.
 A later completion for the same compaction can still make the original row
 visible.
 
-A confirmed user steer opens a new conversation exchange when the provider reads
-it after a completed answer. For native steering, the input echo marks the read.
-For a deferred prompt, acceptance marks the read at the start of the receiving
-turn, even if that turn has already streamed output. The renderer and session
-inspection use the same indexed boundary. Rendering, exchange lists, and
-search borrow each section's source range. A direct historical read can
-materialize the selected section. Tool results stay with the section containing
-the request, even when they settle after the split. Search obtains tool output
-from its original execution and turn address. Confirmed steers read before the
-answer stay inside Thought. Unconfirmed input does not start an exchange.
+A steer consumed within a native turn keeps that turn's exchange, including
+when the provider reads it after an answer. The provider echo places the input
+at its saved source position. A deferred prompt admitted as a new opening gets
+its own exchange and turn. The renderer, exchange list, and session inspection
+use that stored exchange identity. Late tool results update the original
+exchange and turn. Unconfirmed steering remains visible under its owning
+exchange until the owner settles its marker.
 
 In indexed history, the tool opening records its original commentary and group position. Later native metadata, lifecycle, and output events keep that same owner, including callbacks from a certified background tool after its turn settles. Each output event records the selected stream and its committed extent. Range reads use that extent and stream from one database snapshot.
 
-The split does not submit another request or create a checkpoint. The original
-execution record still owns provider callbacks and recovery. `/undo` shows an
-internal boundary as unavailable when the execution record has no provider
-checkpoint there, and does not offer a file checkpoint from a different boundary.
+`/undo` uses the durable exchange boundary. `/fork-at` selects a specific
+settled turn and requires both a sealed display manifest and usable native
+checkpoint for that turn.
 
 The Thinking and Thought headings place the workspace file tally after elapsed
 time, then show tool and token usage. The edit tally counts distinct workspace
@@ -882,11 +876,11 @@ to the same spot. The original transcript keeps its window, buffer, and scroll
 position. If another selection arrives during snapshot preparation, the
 preview only applies the latest selection.
 
-`/undo` and `/fork-at` share exchange rows and preview behavior. The list follows
-transcript order and navigation stops at either end. `/undo` starts at the newest
-exchange and presents rollback scopes on confirmation. `/fork-at` starts at
-the newest available checkpoint and sends the selected exchange directly to
-`session.fork`. The presentation resolves the opening by block identity, marks
+`/undo` and `/fork-at` share transcript preview behavior. Both lists follow
+transcript order and navigation stops at either end. `/undo` lists exchanges and
+presents rollback scopes on confirmation. `/fork-at` lists settled turns within
+their exchanges and initially selects the newest available boundary. Confirmation
+sends the selected exchange and turn to `session.fork`. The presentation resolves the opening by block identity, marks
 its first row, and uses the picker's uncovered height when scrolling and
 clamping the window. It opens folded top-level responses in that exchange
 through the normal section expansion request. The picker retains focus, and

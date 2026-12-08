@@ -15,13 +15,11 @@ use crate::{
             SettledToolAppend, SettledToolReplacement, SettledToolUpdate, ToolOutputPage,
         },
     },
-    turn::{
-        ToolAddress, ToolCall, ToolExecution, ToolKind, ToolMetadataChange, ToolOutputText,
-        ToolState,
-    },
+    turn::{ToolAddress, ToolCall, ToolExecution, ToolKind, ToolMetadataChange, ToolOutputText},
 };
 
 use super::super::{
+    admission::read_id,
     content,
     exchange::{
         ExchangeOwner,
@@ -198,7 +196,9 @@ impl SqliteStore {
             );
         }
         let current = output_state(&transaction, owner)?;
-        if current.extent.digest != tool.output.digest() {
+        if current.extent.digest != tool.output.digest()
+            || (current.stream_id.is_none() && execution.has_output_snapshot())
+        {
             ensure!(
                 metadata.is_none() && execution.has_output_snapshot(),
                 "tool update changed its committed output prefix"
@@ -244,7 +244,8 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = snapshot(&transaction, owner, call)?;
         let current = output_state(&transaction, owner)?;
-        if current.extent.digest != tool.output.digest()
+        if current.stream_id.is_none()
+            || current.extent.digest != tool.output.digest()
             || current.extent.bytes != tool.output.len()
         {
             ensure!(
@@ -396,7 +397,9 @@ impl SqliteStore {
             return Ok(SettledToolUpdate::Ignored);
         }
         let current = output_state(&transaction, owner)?;
-        if completion_replaces_output(event) && current.extent.digest != next.tool.output.digest() {
+        if completion_replaces_output(event)
+            && (current.stream_id.is_none() || current.extent.digest != next.tool.output.digest())
+        {
             replace_output(&transaction, owner, &current, now, &next.tool.output)?;
         }
         let elapsed_ms = next.clock.elapsed(now);
@@ -505,7 +508,10 @@ impl SqliteStore {
         ensure_appendable(&transaction, owner, &previous)?;
         let current = output_state(&transaction, owner)?;
         let output = ToolOutputText::from(text);
-        if current.extent.bytes == output.len() && current.extent.digest == output.digest() {
+        if current.stream_id.is_some()
+            && current.extent.bytes == output.len()
+            && current.extent.digest == output.digest()
+        {
             return Ok(SettledToolReplacement::Ignored);
         }
         replace_output(
@@ -741,6 +747,7 @@ fn save_snapshot(
         Some(&details),
         None,
     )?;
+    owner.display_metadata(connection, descriptor)?;
     if old.tool.change != new.tool.change {
         owner.changes(connection, now, &new.tool.change)?;
     }
@@ -838,6 +845,11 @@ fn persist_checklist(
                 "tool_checklist_attributed",
                 Some(&details),
                 None,
+            )?;
+            super::super::checklist::record::write(
+                connection,
+                super::super::admission::row_id(owner.turn.exchange_id)?,
+                &attribution.snapshot,
             )?;
         }
     }
@@ -980,7 +992,7 @@ fn output_by_native_address(
          WHERE exchange_id = ?1 AND kind = 'tool_opened' AND turn_id = ?2
            AND json_extract(details, '$.native_item_id') = ?3 AND event_id <= ?4",
             params![exchange, turn, item, cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, read_id(row, 1)?, row.get(2)?)),
         )
         .optional()?;
     owner
@@ -1031,7 +1043,7 @@ fn replace_output(
     output: &ToolOutputText,
 ) -> Result<()> {
     let extent = Extent::from_output(output);
-    if current.extent == extent {
+    if current.stream_id.is_some() && current.extent == extent {
         return Ok(());
     }
     owner.output_with_extent(

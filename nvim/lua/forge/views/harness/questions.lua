@@ -261,6 +261,55 @@ function M.open(state, host, question_id)
   picker.open(spec)
 end
 
+---@class ForgeHistoricalQuestion
+---@field question {id: string, header: string, question: string, options: {label: string, description: string, recommended: boolean}[]}
+---@field status string
+---@field discussion string[]
+
+---Inspect the decision set captured by a saved transcript row.
+---@param host table
+---@param saved ForgeHistoricalQuestion[]
+function M.open_saved(host, saved)
+  local pages = {}
+  for _, entry in ipairs(saved) do
+    local question = entry.question
+    local content = {
+      { text = question.question, group = "ForgePickerText" },
+      { text = entry.status, group = "ForgePickerHint" },
+    }
+    for _, option in ipairs(question.options) do
+      local label = option.recommended and ("Recommended. " .. option.label) or option.label
+      content[#content + 1] = { text = label .. ": " .. option.description, group = "ForgePickerText" }
+    end
+    for _, message in ipairs(entry.discussion) do
+      content[#content + 1] = { text = message, group = "ForgePickerText" }
+    end
+    pages[#pages + 1] = {
+      id = question.id,
+      title = question.header,
+      header_title = "Question · " .. question.header,
+      content_list = content,
+      read_only = true,
+    }
+  end
+  if #pages == 0 then return end
+  picker.open({
+    owner = "historical_questions",
+    title = "Questions",
+    host = vim.tbl_extend("force", host, { action_list = {} }),
+    page_list = pages,
+    page_navigation = "tabs",
+    show_page_counter = true,
+    show_close_hint = true,
+    wrap_pages = true,
+    keymaps = {
+      page_next = { "<Tab>", "<Right>", "]" },
+      page_previous = { "<S-Tab>", "<Left>", "[" },
+      close = { "<Esc>", "q" },
+    },
+  })
+end
+
 ---@param state ForgeHarnessPresentationState
 ---@param snapshot ForgeQuestionView
 ---@return boolean content_changed

@@ -52,6 +52,16 @@ function M.open(options, callback)
   end
   local response_reveal = require("forge.views.harness.response_reveal").new(options.composer_window)
   local exchange_preview_update
+  local function exchange_row(exchange_id)
+    local transcript = owner.transcript
+    for index = 0, transcript.sequence:count() - 1 do
+      local block = transcript.sequence:at(index)
+      if block.entry.metadata.transcript_exchange == exchange_id and not block.id:match(":separator$") then
+        local _, start = transcript.sequence:position(block.id)
+        return replica.physical_row(transcript, start) + 1
+      end
+    end
+  end
   ---Callers of `owner.when_rendered` waiting for the first rendered transcript, and whether the
   ---transcript opened (`true`) or can no longer open (`false`) once that is known.
   local rendered_waiter_list, rendered_outcome = {}, nil
@@ -553,7 +563,7 @@ function M.open(options, callback)
     owner.pending = true
     if owner.syncing or owner.selecting then return end
     if owner.next_timeline and not owner.restore_timeline then
-      owner.select_agent(owner.next_timeline, nil, owner.next_timeline_navigation)
+      owner.select_agent(owner.next_timeline, nil, owner.next_timeline_navigation, owner.next_timeline_exchange)
       return
     end
     if owner.displayed() then
@@ -612,12 +622,28 @@ function M.open(options, callback)
           end
           owner.restore_timeline = nil
         end
+        local focused_exchange = owner.focused_exchange
+        owner.focused_exchange = nil
+        if focused_exchange and not owner.next_timeline then
+          local row = exchange_row(focused_exchange)
+          local window = options.transcript_window
+          if not row then
+            notice("The selected child exchange is unavailable")
+          elseif window and vim.api.nvim_win_is_valid(window)
+            and vim.api.nvim_win_get_buf(window) == owner.transcript.buffer then
+            local topline = layout.maximum_content_topline(owner.transcript.buffer, window)
+            vim.api.nvim_win_call(window, function()
+              vim.fn.winrestview({ lnum = row, col = 0, topline = math.min(row, topline),
+                leftcol = 0, skipcol = 0, topfill = 0 })
+            end)
+          end
+        end
         if exchange_preview_update then exchange_preview_update() end
         clamp_preview()
         owner.observe_sections()
         if options.on_update then options.on_update(speed_changed) end
         response_reveal:publish(owner.transcript, owner.views,
-          exchange_preview_update ~= nil or switched_timeline or not status_applied,
+          exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil or not status_applied,
           owner.status_view:handoff())
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
@@ -1099,7 +1125,8 @@ function M.open(options, callback)
   ---@param run_id string?
   ---@param on_settled? fun(failure?: string, superseded?: boolean)
   ---@param navigation? HarnessTimelineNavigation
-  function owner.select_agent(run_id, on_settled, navigation)
+  ---@param exchange_id? string Exact exchange to reveal after applying the selected history.
+  function owner.select_agent(run_id, on_settled, navigation, exchange_id)
     if not alive() or not owner.ready or owner.failure then
       if on_settled then pcall(on_settled, owner.failure or "Harness documents are not ready") end
       return
@@ -1109,8 +1136,10 @@ function M.open(options, callback)
     if waiter and (on_settled or waiter.target ~= target) then owner.settle_selection(nil, true) end
     if on_settled then owner.selection_waiter = { target = target, settled = on_settled } end
     owner.next_timeline, owner.next_timeline_navigation, owner.pending = target, navigation, true
+    owner.next_timeline_exchange = exchange_id
     if owner.syncing or owner.selecting or owner.applying then return end
     owner.next_timeline, owner.next_timeline_navigation = nil, nil
+    owner.next_timeline_exchange = nil
     waiter = owner.selection_waiter
     owner.selection_waiter = nil
     local function settle(failure)
@@ -1119,7 +1148,7 @@ function M.open(options, callback)
       waiter = nil
       pcall(settled, failure)
     end
-    if target == owner.timeline_key then owner.sync() settle(nil) return end
+    if target == owner.timeline_key and not exchange_id then owner.sync() settle(nil) return end
     owner.epoch = owner.epoch + 1
     owner.section_inflight, owner.section_request, owner.section_intent = {}, {}, {}
     owner.section_failure, owner.section_page = {}, {}
@@ -1129,13 +1158,16 @@ function M.open(options, callback)
     owner.selecting = true
     owner.selection_sequence = (owner.selection_sequence or 0) + 1
     request({ operation = "select_agent", document = identity, sequence = owner.selection_sequence,
-      run_id = target ~= "main" and target or vim.NIL }, function(_, failure)
+      run_id = target ~= "main" and target or vim.NIL, exchange_id = exchange_id }, function(_, failure)
       owner.selecting = false
       if not alive() then settle("Harness presentation closed") return end
       if failure then notice(failure) settle(failure) return end
-      owner.save_timeline = owner.timeline_key
-      owner.timeline_navigation = navigation
-      owner.timeline_key, owner.restore_timeline = target, target
+      if target ~= owner.timeline_key then
+        owner.save_timeline = owner.timeline_key
+        owner.timeline_navigation = navigation
+        owner.timeline_key, owner.restore_timeline = target, target
+      end
+      owner.focused_exchange = exchange_id
       owner.sync()
       settle(nil)
     end, nil, function()

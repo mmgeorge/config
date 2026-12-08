@@ -127,7 +127,7 @@ impl ExchangeDriver {
                         }),
                     );
                     if let ForegroundSignal::LiveHost(request) = *signal {
-                        request.reject(crate::provider::ProviderError::DeliveryUncertain);
+                        request.reject(crate::provider::ProviderError::MutationUnconfirmed);
                     }
                     return WakeEnd::Finished;
                 };
@@ -168,7 +168,7 @@ impl ExchangeDriver {
                         self.commands.retention_failed(trace, session_id, step);
                         match *signal {
                             ForegroundSignal::LiveHost(request) => {
-                                request.reject(crate::provider::ProviderError::DeliveryUncertain);
+                                request.reject(crate::provider::ProviderError::MutationUnconfirmed);
                             }
                             signal => runtime.uncommitted_signals.push(signal),
                         }
@@ -294,7 +294,6 @@ impl ExchangeDriver {
                     stop,
                     stop_failure,
                     stopped_settlement,
-                    stop_drafts,
                     collected_children,
                 } = collected;
                 if let Some(settlement) = stopped_settlement
@@ -353,42 +352,21 @@ impl ExchangeDriver {
                         tracing::error!(session_id, %error, "could not publish stop cleanup result");
                     }
                 }
-                if let (Some(drafts), Some(runtime)) = (&stop_drafts, &mut runtime) {
-                    let recovered = broker.lock().await.return_stopped_steers(
-                        &mut runtime.transaction,
-                        drafts,
-                        stop == Some(StopCollection::Interrupted),
-                    );
+                if stop.is_some()
+                    && let Some(runtime) = &mut runtime
+                {
+                    let recovered = broker
+                        .lock()
+                        .await
+                        .observe_stopped_steers(&mut runtime.transaction);
                     match recovered {
-                        Ok((events, rewind)) => {
+                        Ok(events) => {
                             if let Err(error) = services.publications.publish_batch(events) {
-                                tracing::error!(session_id, %error, "could not publish returned Stop drafts");
-                            }
-                            if let Some(mut rewind) = rewind {
-                                match rewind.run().await {
-                                    Ok(()) => {
-                                        let updates =
-                                            broker.lock().await.commit_stopped_opening_rewind(
-                                                rewind,
-                                                drafts.operation(),
-                                            );
-                                        match updates.and_then(|events| {
-                                            Ok(services.publications.publish_batch(events)?)
-                                        }) {
-                                            Ok(()) => {}
-                                            Err(error) => {
-                                                tracing::error!(session_id, %error, "could not commit early Stop rewind")
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(session_id, %error, "early Stop kept the cancelled exchange")
-                                    }
-                                }
+                                tracing::error!(session_id, %error, "could not publish stopped steering observations");
                             }
                         }
                         Err(error) => {
-                            tracing::error!(session_id, %error, "could not return stopped steers")
+                            tracing::error!(session_id, %error, "could not retain stopped steering observations")
                         }
                     }
                 }
@@ -404,40 +382,6 @@ impl ExchangeDriver {
                 } else {
                     FailedWork::Unknown
                 };
-                // A send the Stop met in flight was queued for resend and marked unsettled,
-                // because the Stop could not know whether the provider took it. The
-                // collection is over, so the copy is decided here on every path: a send the
-                // interrupted provider acknowledged withdraws its copy, and any other copy
-                // stays as a prompt of unknown delivery.
-                let acknowledged = match &failed {
-                    FailedWork::Turn(runtime) if stop == Some(StopCollection::Interrupted) => {
-                        runtime.transaction.acknowledged_send()
-                    }
-                    FailedWork::Turn(_) | FailedWork::Unknown => Ok(None),
-                };
-                if stop_drafts.is_some()
-                    && let FailedWork::Turn(runtime) = &failed
-                {
-                    let held = (|| -> anyhow::Result<_> {
-                        if let Some(receipt) = runtime.transaction.unconfirmed_opening_send()?
-                            && let Some(update) = services.input.hold_stopped_opening(&receipt)?
-                        {
-                            services.publications.publish(
-                                forge_protocol::message::SessionEvent {
-                                    session_id: session_id.clone(),
-                                    event: "input_changed".into(),
-                                    payload: serde_json::to_value(update)?,
-                                },
-                                None,
-                            )?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = held {
-                        tracing::error!(session_id, %error, "could not hold the stopped opening draft");
-                    }
-                }
-                settle_stop_resend(env, step, acknowledged);
                 if stop == Some(StopCollection::Interrupted) {
                     // The Stop sent the provider's own interrupt, and nothing is restarted
                     // whatever the provider answered. Releasing the stopped turn lets
@@ -492,7 +436,6 @@ impl ExchangeDriver {
             }
             // The collection task ended without its result, so the provider state is unknown.
             Some(Err(_)) => {
-                settle_stop_resend(env, step, Ok(None));
                 self.restart_after_failure(env, state, step, FailedWork::Unknown, "turn_lost");
             }
             None => {}
@@ -581,62 +524,5 @@ impl ExchangeDriver {
             None => *closed = true,
         }
         WakeEnd::Finished
-    }
-}
-
-/// Decide the resend copy a Stop queued for its turn's send, and publish the decision.
-///
-/// `acknowledged` names the stopped send when the interrupted provider acknowledged it. Its
-/// copy leaves the queue, recorded as `exchange.stop.resend_withdrawn`. A copy that stays
-/// loses its unsettled mark, so the editor draws it from this publication on. A failure to
-/// read the acknowledgment keeps the copy, because a prompt sent twice costs less than one
-/// that never ran.
-fn settle_stop_resend(
-    env: &DriverEnv,
-    step: u64,
-    acknowledged: anyhow::Result<Option<forge_provider_api::SubmissionId>>,
-) {
-    let DriverEnv {
-        trace,
-        session_id,
-        services,
-        ..
-    } = env;
-    let acknowledged = acknowledged.unwrap_or_else(|error| {
-        tracing::error!(session_id, %error, "could not read whether the stopped send was acknowledged");
-        None
-    });
-    let update = match services.input.settle_stop_resend(acknowledged.as_ref()) {
-        Ok(Some(update)) => update,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::error!(session_id, %error, "could not settle the resend of a stopped send");
-            return;
-        }
-    };
-    if !update.removed.is_empty() {
-        trace.record(
-            session_id,
-            "exchange.stop.resend_withdrawn",
-            serde_json::json!({"update_step":step}),
-        );
-    }
-    let published = serde_json::to_value(&update)
-        .map_err(anyhow::Error::from)
-        .and_then(|payload| {
-            services
-                .publications
-                .publish(
-                    forge_protocol::message::SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "input_changed".into(),
-                        payload,
-                    },
-                    None,
-                )
-                .map_err(anyhow::Error::from)
-        });
-    if let Err(error) = published {
-        tracing::error!(session_id, %error, "could not publish the settled resend");
     }
 }

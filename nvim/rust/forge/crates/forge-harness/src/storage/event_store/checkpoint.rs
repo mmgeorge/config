@@ -34,8 +34,16 @@ pub(crate) enum EditsSummary {
         deletions: usize,
     },
     Unavailable {
+        kind: EditsUnavailableReason,
         reason: String,
     },
+}
+
+/// Distinguish parsing a stored patch from preparing its display.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum EditsUnavailableReason {
+    InvalidPatch,
+    InvalidDisplaySource,
 }
 
 impl EditsSummary {
@@ -43,10 +51,16 @@ impl EditsSummary {
     pub(in crate::storage) fn from_patch(text: &str) -> Self {
         use forge_diff::patch::UnifiedPatch;
 
-        let displayed = UnifiedPatch::parse(text)
-            .map_err(anyhow::Error::from)
-            .and_then(|patch| Ok(patch.display()?));
-        match displayed {
+        let patch = match UnifiedPatch::parse(text) {
+            Ok(patch) => patch,
+            Err(error) => {
+                return Self::Unavailable {
+                    kind: EditsUnavailableReason::InvalidPatch,
+                    reason: error.to_string(),
+                };
+            }
+        };
+        match patch.display() {
             Ok(patch) => {
                 let stats = patch.stats();
                 Self::Compared {
@@ -56,6 +70,7 @@ impl EditsSummary {
                 }
             }
             Err(error) => Self::Unavailable {
+                kind: EditsUnavailableReason::InvalidDisplaySource,
                 reason: error.to_string(),
             },
         }
@@ -66,12 +81,25 @@ impl EditsSummary {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexedCheckpointDiff {
     session_id: String,
-    exchange_id: String,
-    closing_event_id: i64,
+    pub(super) before: String,
+    pub(super) after: String,
 }
 
 impl IndexedCheckpointDiff {
-    /// Load the saved roles inside the same original closing boundary.
+    /// Address the two exact file snapshots selected by the saved display record.
+    pub(in crate::storage::event_store) fn new(
+        session_id: &str,
+        before: String,
+        after: String,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            before,
+            after,
+        }
+    }
+
+    /// Load both file snapshots by their saved IDs in one read transaction.
     pub(crate) fn load(
         &self,
         root: &std::path::Path,
@@ -79,23 +107,8 @@ impl IndexedCheckpointDiff {
         let history = crate::storage::database::HistoryConnection::read_only(root)?;
         let objects = ObjectStore::open(root)?;
         let snapshot = history.unchecked_transaction()?;
-        let owner = ExchangeOwner {
-            session_id: &self.session_id,
-            exchange_id: &self.exchange_id,
-        };
-        let initial = load(
-            &snapshot,
-            &objects,
-            owner,
-            Role::Initial,
-            self.closing_event_id,
-        )?
-        .context("saved comparison has no original baseline")?;
-        let close = find(&snapshot, owner, Role::Closing, self.closing_event_id)?
-            .filter(|capture| capture.event_id == self.closing_event_id)
-            .context("saved comparison lost its closing checkpoint")?;
-        let closing = load(&snapshot, &objects, owner, Role::Closing, close.event_id)?
-            .context("saved comparison has no original closing capture")?;
+        let initial = load_manifest(&snapshot, &objects, &self.session_id, &self.before)?;
+        let closing = load_manifest(&snapshot, &objects, &self.session_id, &self.after)?;
         snapshot.commit()?;
         Ok((initial, closing, objects))
     }
@@ -110,16 +123,19 @@ pub(super) fn visible_edits(
     let Some(capture) = closing_in_cycle(connection, owner, cutoff)? else {
         return Ok(None);
     };
-    Ok(capture.edits.map(|summary| {
-        (
-            summary,
-            IndexedCheckpointDiff {
-                session_id: owner.session_id.to_owned(),
-                exchange_id: owner.exchange_id.to_owned(),
-                closing_event_id: capture.event_id,
-            },
-        )
-    }))
+    let Some(summary) = capture.edits else {
+        return Ok(None);
+    };
+    let before = find(connection, owner, Role::Initial, capture.event_id)?
+        .context("saved comparison has no original baseline")?;
+    Ok(Some((
+        summary,
+        IndexedCheckpointDiff::new(
+            owner.session_id,
+            before.checkpoint_id,
+            capture.checkpoint_id,
+        ),
+    )))
 }
 
 /// Give the consumer the retained manifest identity and the event that pins it.
@@ -447,25 +463,35 @@ pub(super) fn load(
     let Some(capture) = find(connection, owner, role, through_event_id)? else {
         return Ok(None);
     };
-    let mut manifest = artifact::checkpoint_get(connection, objects, &capture.checkpoint_id)?
-        .with_context(|| {
-            format!(
-                "checkpoint {} has no retained manifest",
-                capture.checkpoint_id
-            )
-        })?;
+    load_manifest(
+        connection,
+        objects,
+        owner.session_id,
+        &capture.checkpoint_id,
+    )
+    .map(Some)
+}
+
+fn load_manifest(
+    connection: &Connection,
+    objects: &ObjectStore,
+    session_id: &str,
+    checkpoint_id: &str,
+) -> Result<CheckpointRecord> {
+    let mut manifest = artifact::checkpoint_get(connection, objects, checkpoint_id)?
+        .with_context(|| format!("checkpoint {checkpoint_id} has no retained manifest"))?;
     let workspace: String = connection.query_row(
         "SELECT workspace_path FROM session WHERE id = ?1",
-        [owner.session_id],
+        [session_id],
         |row| row.get(0),
     )?;
     ensure!(
         crate::workspace::same(&manifest.workspace, &workspace),
         "checkpoint crossed a worktree boundary"
     );
-    manifest.session_id = owner.session_id.to_owned();
-    manifest.id = capture.checkpoint_id;
-    Ok(Some(manifest))
+    manifest.session_id = session_id.to_owned();
+    manifest.id = checkpoint_id.to_owned();
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -498,8 +524,8 @@ mod tests {
             *active = Some(task);
             Ok(())
         })?;
-        let exchange = running_exchange("goal");
-        store.save_event_exchange_opening(&exchange)?;
+        let mut exchange = running_exchange("1");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         let owner = ExchangeOwner {
             session_id: &session.id,
             exchange_id: &exchange.id,
@@ -515,8 +541,8 @@ mod tests {
                 .and_then(|turn| turn.continuation.clone());
             Ok::<_, anyhow::Error>((goal.continuation.turn_count, continuation))
         };
-        let first_turn = "goal-first";
-        let second_turn = "goal-second";
+        let first_turn = "1";
+        let second_turn = "2";
         let finish_turn = |store: &mut SqliteStore, turn_id, now_ms| -> Result<_> {
             let turn = TurnOwner {
                 session_id: &session.id,
@@ -647,11 +673,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = SqliteStore::open(directory.path())?;
         store.save_session(&session("session", "/workspace"))?;
-        let mut exchange = running_exchange("review");
-        store.save_event_exchange_opening(&exchange)?;
+        let mut exchange = running_exchange("1");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        let exchange_id = exchange.id.clone();
         let owner = ExchangeOwner {
             session_id: "session",
-            exchange_id: "review",
+            exchange_id: &exchange_id,
         };
         let checkpoint = |head: &str, created_at_ms| CheckpointRecord {
             id: head.into(),
@@ -679,9 +706,13 @@ mod tests {
         store.save_event_final_checkpoint(&original, &exchange, Some(&initial_id), None)?;
         let first_close = super::super::exchange::latest_local_close(&store.connection, "session")?
             .context("missing original close")?;
-        let original_summary = exchange_summary::read_one(&store.connection, "session", "review")?
-            .context("missing original exchange summary")?;
-        assert_eq!(original_summary.closing_event_id, first_close.event_id);
+        let original_summary =
+            exchange_summary::read_one(&store.connection, "session", &exchange.id)?
+                .context("missing original exchange summary")?;
+        assert_eq!(
+            original_summary.file_checkpoint_after_id.as_deref(),
+            Some(original_id.as_str())
+        );
         let (_, original_comparison) =
             visible_edits(&store.connection, owner, first_close.event_id)?
                 .context("missing original comparison")?;
@@ -697,8 +728,8 @@ mod tests {
         )?;
         let turn = TurnOwner {
             session_id: "session",
-            exchange_id: "review",
-            turn_id: "resumed-turn",
+            exchange_id: &exchange.id,
+            turn_id: "1",
         };
         turn.request(&transaction, 6)?;
         turn.observe_timing(
@@ -711,7 +742,7 @@ mod tests {
             },
         )?;
         transaction.commit()?;
-        assert!(!store.has_exchange_summary("session", "review")?);
+        assert!(!store.has_exchange_summary("session", &exchange.id)?);
         let reopened = store
             .load_exchange(&exchange.id)?
             .context("missing resumed exchange")?;
@@ -745,14 +776,14 @@ mod tests {
         store.save_event_final_checkpoint(&final_capture, &resumed, Some(&initial_id), None)?;
         let summaries = exchange_summary::read_local(&store.connection, "session")?;
         assert_eq!(summaries.len(), 1);
-        assert_eq!(
-            summaries[0].opening_event_id,
-            original_summary.opening_event_id
-        );
+        assert_eq!(summaries[0].exchange_id, original_summary.exchange_id);
         let final_close = super::super::exchange::latest_local_close(&store.connection, "session")?
             .context("missing final close")?;
         assert!(final_close.event_id > first_close.event_id);
-        assert_eq!(summaries[0].closing_event_id, final_close.event_id);
+        assert_eq!(
+            summaries[0].file_checkpoint_after_id.as_deref(),
+            Some(final_id.as_str())
+        );
         let current = store
             .load_exchange(&exchange.id)?
             .context("missing final exchange")?;
@@ -809,8 +840,8 @@ mod tests {
             created_at_ms: 31,
         };
         let original_id = store.save_checkpoint(&checkpoint)?;
-        let mut exchange = running_exchange("exchange");
-        store.save_event_exchange_opening(&exchange)?;
+        let mut exchange = running_exchange("1");
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         checkpoint.id = "initial-capture".into();
         checkpoint.session_id.clone_from(&exchange.session_id);
         checkpoint.created_at_ms = 32;
@@ -849,7 +880,7 @@ mod tests {
             store
                 .exchange_id_in_state("session", ExchangeState::Finalizing)?
                 .as_deref(),
-            Some("exchange")
+            Some(exchange.id.as_str())
         );
 
         exchange.checkpoint_after = Some(initial.clone());
@@ -861,7 +892,7 @@ mod tests {
             store
                 .exchange_id_in_state("session", ExchangeState::Failed)?
                 .as_deref(),
-            Some("exchange")
+            Some(exchange.id.as_str())
         );
         let owner = ExchangeOwner {
             session_id: &exchange.session_id,
@@ -907,17 +938,17 @@ mod tests {
     #[test]
     fn checkpoint_roles_share_manifest_and_obey_event_visibility() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        super::super::schema::initialize(&mut connection, 107)?;
+        super::super::schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', '{}', 'codex', '{}', 0, 1, 1);
-             INSERT INTO artifact VALUES ('manifest', 'object', 'capture', 3);
-             INSERT INTO checkpoint VALUES ('checkpoint', 'manifest');",
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
+             INSERT INTO artifact VALUES (1, 'object', 'capture', 3);
+             INSERT INTO checkpoint VALUES ('checkpoint', 1);",
         )?;
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "exchange",
+            exchange_id: "1",
         };
         owner.open(&transaction, 1, ExchangeState::Running)?;
         let initial = capture(&transaction, owner, Role::Initial, "checkpoint", 2)?;

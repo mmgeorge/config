@@ -879,7 +879,8 @@ mod tests {
         )?)?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
         let thread = crate::provider::ThreadOwner::root(&owner.runner.session_id);
-        let scope = InvocationScope::new(thread.clone(), "exchange");
+        let exchange_id = admit_fixture_exchange(&owner)?;
+        let scope = InvocationScope::new(thread.clone(), exchange_id.as_str());
         let call = ToolCallId::new("call")?;
         retain_fixture_receipt(
             &owner,
@@ -897,7 +898,7 @@ mod tests {
             .insert("run".into(), (scope.clone(), CheckPurpose::Verify));
         assert_eq!(
             owner.result_sources()?,
-            vec![("run".into(), "exchange".into())]
+            vec![("run".into(), exchange_id.clone())]
         );
         assert!(!owner.is_collected("run"));
         owner.settle(&CheckOwnerCompletion {
@@ -908,9 +909,10 @@ mod tests {
         assert!(owner.is_collected("run"));
         assert_eq!(
             owner.result_sources()?,
-            vec![("run".into(), "exchange".into())]
+            vec![("run".into(), exchange_id.clone())]
         );
-        let other = InvocationScope::new(thread, "other");
+        let other_id = admit_fixture_exchange(&owner)?;
+        let other = InvocationScope::new(thread, other_id.as_str());
         let other_call = ToolCallId::new("other-call")?;
         let receipt = CheckToolReceipt {
             scope: other.clone(),
@@ -930,7 +932,10 @@ mod tests {
             std::fs::write(&unreadable, b"invalid receipt")?;
         }
         let store = crate::storage::HistoryReader::current(&owner.runner.data_root)?;
-        for (exchange, expected) in [("exchange", "run"), ("other", "other-run")] {
+        for (exchange, expected) in [
+            (exchange_id.as_str(), "run"),
+            (other_id.as_str(), "other-run"),
+        ] {
             let mut exchange = crate::storage::test::running_exchange(exchange);
             exchange.session_id.clone_from(&owner.runner.session_id);
             assert_eq!(
@@ -941,8 +946,8 @@ mod tests {
         assert_eq!(
             owner.result_sources()?,
             [
-                ("run".to_owned(), "exchange".to_owned()),
-                ("other-run".to_owned(), "other".to_owned()),
+                ("run".to_owned(), exchange_id.clone()),
+                ("other-run".to_owned(), other_id.clone()),
             ]
         );
         if unreadable.is_file() {
@@ -951,7 +956,7 @@ mod tests {
         assert!(owner.runner.retired_runs()?.is_empty());
         {
             let mut writer = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
-            for exchange in ["exchange", "other"] {
+            for exchange in [&exchange_id, &other_id] {
                 let mut exchange = store.load_exchange(exchange)?.context("check owner")?;
                 exchange.cancellation_requested = true;
                 exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, 5)?;
@@ -963,6 +968,17 @@ mod tests {
         Ok(())
     }
 
+    fn admit_fixture_exchange(owner: &CheckOwnerRuns) -> anyhow::Result<String> {
+        let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
+        let session = &owner.runner.session_id;
+        let mut exchange = crate::storage::test::running_exchange("check-owner");
+        exchange.session_id.clone_from(session);
+        exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+        exchange.ordinal = store.next_exchange_ordinal(session)?;
+        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        Ok(exchange.id)
+    }
+
     /// Commit an admission through the active backend without starting a check process.
     fn retain_fixture_receipt(
         owner: &CheckOwnerRuns,
@@ -971,11 +987,6 @@ mod tests {
         let mut store = crate::storage::SqliteStore::open(&owner.runner.data_root)?;
         let session = &owner.runner.session_id;
         let exchange_id = receipt.scope.exchange_id.as_str();
-        let mut exchange = crate::storage::test::running_exchange(exchange_id);
-        exchange.session_id.clone_from(session);
-        exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
-        exchange.ordinal = store.next_exchange_ordinal(session)?;
-        store.save_event_exchange_opening(&exchange)?;
         let run: super::super::CheckRun = serde_json::from_value(serde_json::json!({
             "id": receipt.run_id,
             "owner": {"kind": "exchange", "session_id": session, "exchange_id": exchange_id, "node_count": 0},

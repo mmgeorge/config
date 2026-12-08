@@ -314,15 +314,14 @@ T["question_staging_preserves_typed_responses"] = function()
   eq(staged[2].content, { kind = "message" })
 end
 
--- A Stop that met a send the provider never answered queues a copy of the prompt, because
--- nothing proves the provider took it. The row says so until the copy is sent or removed.
-T["a_queued_resend_says_its_delivery_is_unknown"] = function()
+T["failed_send_displays_the_provider_diagnostic"] = function()
   local editor = require("forge.views.harness.queue_editor")
   local staged = editor.staging({}, nil, {
-    { id = "resend", text = "Send it again", delivery = "queued", resend_of = "submission-1" },
+    { id = "failed", text = "Try this", delivery = "failed", error = "Provider send timed out" },
     { id = "queued", text = "Then summarize it", delivery = "queued" },
   })
-  eq(staged[1].text, "[delivery unknown · queued for resend] Send it again")
+  eq(staged[1].failed, true)
+  eq(staged[1].failure_notice:find("Provider send timed out", 1, true) ~= nil, true)
   eq(staged[2].text, "Then summarize it")
 end
 

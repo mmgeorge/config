@@ -87,13 +87,6 @@ pub(super) async fn apply(
         .await;
     let response = match result {
         Ok(result) => {
-            if input == CancelledInputPolicy::RestoreIfUnconsumed {
-                controller
-                    .coordinator
-                    .submissions
-                    .wait_for_stop_drafts(result.id.as_str())
-                    .await;
-            }
             let input = controller.coordinator.submissions.snapshot()?;
             let restored_drafts = input
                 .restored_stop_drafts(result.id.as_str())

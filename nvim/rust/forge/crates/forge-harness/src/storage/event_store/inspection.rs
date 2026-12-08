@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 
 use crate::exchange::Exchange;
 
-use super::{exchange::hydrate, lineage, tool};
+use super::{admission::read_id, exchange::hydrate, lineage, tool};
 
 /// Visit each visible exchange in chronological order in the reader's snapshot.
 pub(in crate::storage) fn exchanges(
@@ -26,7 +26,7 @@ pub(in crate::storage) fn exchanges(
     for range in ranges.iter().rev() {
         let ids = statement
             .query_map(params![range.session_id, range.through_event_id], |row| {
-                row.get::<_, String>(0)
+                read_id(row, 0)
             })?;
         for id in ids {
             let exchange =
@@ -89,18 +89,18 @@ mod tests {
     #[test]
     fn fork_inspection_keeps_its_turn_cutoff_and_reads_late_tool_output() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, 107)?;
+        schema::initialize_current(&mut connection)?;
         let transaction = connection.transaction()?;
         for session in ["source", "child", "unrelated"] {
             transaction.execute(
-                "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted, created_at_ms, updated_at_ms)
-                 VALUES (?1, '/workspace', 'Session', '{}', 'codex', '{}', 0, 1, 1)",
+                "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+                 VALUES (?1, '/workspace', 'Session', 0, 'codex', '{}', 0, 1, 1)",
                 [session],
             )?;
         }
         let owner = ExchangeOwner {
             session_id: "source",
-            exchange_id: "work",
+            exchange_id: "1",
         };
         owner.open_with_prompt(
             &transaction,
@@ -115,7 +115,7 @@ mod tests {
             },
             Some(OpeningText::Dispatched("Inspect the saved work")),
         )?;
-        let first = started_turn(&transaction, "first", 2)?;
+        let first = started_turn(&transaction, "1", 2)?;
         let response = MessageOwner {
             turn: first,
             item_id: "first-message",
@@ -154,7 +154,7 @@ mod tests {
                 observed_duration_ms: None,
             },
         )?;
-        let cutoff = first.finish(
+        first.finish(
             &transaction,
             7,
             &TurnFinish {
@@ -168,10 +168,14 @@ mod tests {
             },
         )?;
         transaction.execute(
-            "UPDATE session SET parent_id = 'source', fork_event_id = ?1 WHERE id = 'child'",
-            [cutoff],
+            "UPDATE session SET parent_id = 'source', session_type = 5 WHERE id = 'child'",
+            [],
         )?;
-        let later = started_turn(&transaction, "later", 8)?;
+        transaction.execute(
+            "INSERT INTO fork (session_id, state, source_turn_id) VALUES ('child', 0, 1)",
+            [],
+        )?;
+        let later = started_turn(&transaction, "2", 8)?;
         open_tool(&transaction, later, "hidden-tool", 9)?;
         let late_output = "café";
         inherited_tool.output(
@@ -208,7 +212,7 @@ mod tests {
 
         let root = Path::new(".");
         let exchange =
-            exchange(&transaction, root, "child", "work")?.context("missing inherited exchange")?;
+            exchange(&transaction, root, "child", "1")?.context("missing inherited exchange")?;
         assert_eq!(exchange.prompt, "Inspect the saved work");
         assert_eq!(exchange.turn.len(), 1);
         assert_eq!(
@@ -218,24 +222,17 @@ mod tests {
         let turn = exchange.turn[0].id();
         assert_eq!(exchange.tools_for_turn(turn).count(), 1);
         let mut visited = String::new();
-        output(
-            &transaction,
-            "child",
-            "work",
-            turn,
-            "visible-tool",
-            |text| {
-                visited.push_str(text);
-                Ok(())
-            },
-        )?;
+        output(&transaction, "child", "1", turn, "visible-tool", |text| {
+            visited.push_str(text);
+            Ok(())
+        })?;
         assert_eq!(visited, late_output);
         assert!(
             output(
                 &transaction,
                 "child",
-                "work",
-                "later",
+                "1",
+                "1:turn:2",
                 "hidden-tool",
                 |_| Ok(())
             )
@@ -245,7 +242,7 @@ mod tests {
             output(
                 &transaction,
                 "unrelated",
-                "work",
+                "1",
                 turn,
                 "visible-tool",
                 |_| Ok(())
@@ -257,7 +254,7 @@ mod tests {
             exchange_ids.push(exchange.id.clone());
             Ok(())
         })?;
-        assert_eq!(exchange_ids, ["work"]);
+        assert_eq!(exchange_ids, ["1"]);
         Ok(())
     }
 
@@ -268,7 +265,7 @@ mod tests {
     ) -> Result<TurnOwner<'turn>> {
         let turn = TurnOwner {
             session_id: "source",
-            exchange_id: "work",
+            exchange_id: "1",
             turn_id: id,
         };
         turn.request(connection, started_at)?;

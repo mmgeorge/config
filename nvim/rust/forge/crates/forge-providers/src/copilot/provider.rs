@@ -11,19 +11,17 @@ use forge_provider_api::events::{self, ProviderEventSink, ProviderEventStream};
 use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::session::{
-    BindingId, InputAcceptance, ModelSelection, PromptRequest, RecoveryToken, ResourceLease,
-    SessionBinding, SessionRequest, SteeringAcceptance, SteeringRequest,
+    BindingId, InputAcceptance, ModelSelection, PromptRequest, ResourceLease, SessionBinding,
+    SessionRequest, SteeringAcceptance, SteeringRequest,
 };
 use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
 use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
 use forge_provider_api::{
-    CancelRequest, CompactionResult, ConfiguredSession, ForkSource, InputReconcileRequest,
-    InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
-    SessionConfiguration, SessionForkRequest, SessionHistory, TurnInterruptResult,
+    CancelRequest, CompactionResult, ConfiguredSession, ForkSource, InputRetractOutcome,
+    InputRetractRequest, OpenedSession, OperationContext, SessionConfiguration, SessionForkRequest,
+    SessionHistory, TurnInterruptResult,
 };
-use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SubmissionEvidence,
-};
+use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,8 +30,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::{Mutex, RwLock};
-
-use super::prompt::NativeRecoveryEvidence;
 
 /// Keep every operation payload and result typed while enforcing one provider-wide identity space.
 struct Operations {
@@ -67,8 +63,6 @@ struct Operations {
         (BindingId, forge_provider_api::SteeringRequestIdentity),
         SteeringAcceptance,
     >,
-    reconcile:
-        forge_provider_api::retained_operation::Store<InputReconcileRequest, SubmissionEvidence>,
     retract: forge_provider_api::retained_operation::Store<
         (BindingId, InputRetractRequest),
         InputRetractOutcome,
@@ -124,9 +118,6 @@ impl Operations {
             cancel: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             submit: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             steer: forge_provider_api::retained_operation::Store::registered(identities.clone()),
-            reconcile: forge_provider_api::retained_operation::Store::registered(
-                identities.clone(),
-            ),
             retract: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             rewind: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             shutdown: forge_provider_api::retained_operation::Store::registered(identities.clone()),
@@ -175,9 +166,6 @@ impl Operations {
             failures.push(error);
         }
         if let Err(error) = self.steer.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.reconcile.join_all_except(excluded).await {
             failures.push(error);
         }
         if let Err(error) = self.retract.join_all_except(excluded).await {
@@ -1963,25 +1951,6 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         .await
     }
 
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        let resource = InterruptedResource::Observe;
-        let payload = request.clone();
-        let provider = self.clone();
-        self.observe(
-            &self.operations.reconcile,
-            context,
-            ProviderOperation::InputReconcile,
-            payload,
-            resource,
-            async move { provider.reconcile_input(request).await },
-        )
-        .await
-    }
-
     async fn input_retract(
         &self,
         context: OperationContext,
@@ -2310,7 +2279,6 @@ impl CopilotProvider {
                         | ProviderOperation::ThreadCompact
                         | ProviderOperation::TurnStart
                         | ProviderOperation::TurnSteer
-                        | ProviderOperation::InputReconcile
                         | ProviderOperation::InputRetract
                         | ProviderOperation::ThreadRewind
                         | ProviderOperation::Inspect
@@ -2408,114 +2376,6 @@ impl CopilotProvider {
                 Ok(())
             }
         }
-    }
-
-    async fn reconcile_input(
-        &self,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        super::operation::check()?;
-        let submission_id = &request.submission_id;
-        let token = request.token.as_ref();
-        let accepted_receipts = &request.accepted_receipts;
-        let Some(token) = token else {
-            return Ok(SubmissionEvidence::Unknown);
-        };
-        if let NativeRecoveryEvidence::Accepted {
-            version: 2,
-            submission_id: accepted_submission,
-            attempt_id,
-            owner: _,
-            session_id,
-            message_id: _,
-        } = super::prompt::decode_recovery_token(token)?
-        {
-            if accepted_submission == *submission_id
-                && attempt_id == request.attempt_id
-                && request
-                    .provider_session_id
-                    .as_ref()
-                    .is_none_or(|expected| expected.as_str() == session_id)
-            {
-                return Ok(SubmissionEvidence::Accepted {
-                    receipt: Some(token.clone()),
-                    provider_session_id: Some(session_id.try_into().map_err(|_| {
-                        failure(
-                            ProviderOperation::InputReconcile,
-                            ProviderFailureKind::Protocol,
-                        )
-                    })?),
-                });
-            }
-            return Ok(SubmissionEvidence::Unknown);
-        }
-        let NativeRecoveryEvidence::Sending {
-            version,
-            submission_id: token_submission,
-            attempt_id: token_attempt,
-            owner,
-            workspace,
-            session_id,
-            cursor: _,
-            anchor,
-            content_digest,
-        } = super::prompt::decode_recovery_token(token)?
-        else {
-            return Ok(SubmissionEvidence::Unknown);
-        };
-        if version != 2
-            || token_submission != *submission_id
-            || token_attempt != request.attempt_id
-            || request
-                .provider_session_id
-                .as_ref()
-                .is_some_and(|expected| expected.as_str() != session_id)
-        {
-            return Ok(SubmissionEvidence::Unknown);
-        }
-        let known_receipts = accepted_message_ids(
-            submission_id,
-            &request.attempt_id,
-            &owner,
-            &session_id,
-            accepted_receipts,
-        )?;
-        let client = self.runtime.client(&workspace).await?;
-        let receipt = CopilotSession::find_unclaimed_submission_in(
-            &client.inner,
-            &session_id,
-            anchor.as_deref(),
-            &known_receipts,
-            Some(&content_digest),
-        )
-        .await?;
-        let message_id = match receipt {
-            super::handle::SubmissionReconciliation::Found(message_id) => message_id,
-            super::handle::SubmissionReconciliation::NotFound => {
-                return Ok(SubmissionEvidence::Unknown);
-            }
-            super::handle::SubmissionReconciliation::Ambiguous
-            | super::handle::SubmissionReconciliation::ContentMismatch => {
-                return Ok(SubmissionEvidence::Unknown);
-            }
-        };
-        let recovered_receipt = super::prompt::accepted_recovery_token(
-            submission_id.clone(),
-            request.attempt_id,
-            owner,
-            session_id.clone(),
-            message_id,
-        )?;
-        let provider_session_id = session_id.try_into().map_err(|_| {
-            failure(
-                ProviderOperation::InputReconcile,
-                ProviderFailureKind::Protocol,
-            )
-        })?;
-        Ok(SubmissionEvidence::Accepted {
-            receipt: Some(recovered_receipt),
-            provider_session_id: Some(provider_session_id),
-        })
     }
 
     async fn shutdown_native(&self) -> Result<(), ProviderError> {
@@ -3691,10 +3551,12 @@ impl CopilotProvider {
                 error
                     .downcast_ref::<ProviderError>()
                     .cloned()
-                    .unwrap_or(ProviderError::DeliveryUncertain)
+                    .unwrap_or_else(|| {
+                        failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
+                    })
             })?;
         Ok(match submission_id {
-            Some(submission_id) => SteeringAcceptance::Journaled { submission_id },
+            Some(submission_id) => SteeringAcceptance::Tracked { submission_id },
             None => SteeringAcceptance::Context,
         })
     }
@@ -4930,7 +4792,9 @@ impl CopilotProvider {
                     .join()
                     .await
                     .err()
-                    .unwrap_or(ProviderError::DeliveryUncertain));
+                    .unwrap_or(ProviderError::Observation(
+                        forge_provider_api::ObservationFailure::Disconnected,
+                    )));
             }
         }
         retained.started().await?;
@@ -5164,35 +5028,6 @@ pub(super) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -
     ProviderError::Failure(ProviderFailure::new(operation, kind))
 }
 
-/// Collect prior native message receipts without consuming the currently reconciled submission.
-fn accepted_message_ids(
-    submission_id: &forge_provider_api::SubmissionId,
-    attempt_id: &forge_provider_api::DeliveryAttemptId,
-    owner: &forge_provider_api::ThreadId,
-    session_id: &str,
-    accepted_receipts: &[RecoveryToken],
-) -> Result<std::collections::HashSet<String>, ProviderError> {
-    let mut known_receipts = std::collections::HashSet::new();
-    for accepted in accepted_receipts {
-        if let super::prompt::NativeRecoveryEvidence::Accepted {
-            version,
-            attempt_id: accepted_attempt,
-            submission_id: accepted_submission,
-            owner: accepted_owner,
-            session_id: accepted_session,
-            message_id,
-        } = super::prompt::decode_recovery_token(accepted)?
-            && version == 2
-            && (accepted_submission != *submission_id || accepted_attempt != *attempt_id)
-            && accepted_owner == *owner
-            && accepted_session == session_id
-        {
-            known_receipts.insert(message_id);
-        }
-    }
-    Ok(known_receipts)
-}
-
 #[cfg(test)]
 mod callback_tests {
     use super::*;
@@ -5368,7 +5203,6 @@ mod retained_recovery_tests {
     use anyhow::Result;
     use forge_provider_api::ProviderEvent;
     use forge_provider_api::provider::Provider;
-    use sha2::Digest;
 
     /// Allocate explicit bounded operation authority for one deterministic fixture command.
     fn context(id: &str) -> OperationContext {
@@ -5409,13 +5243,13 @@ mod retained_recovery_tests {
         }
         async fn record_sending(
             self: Arc<Self>,
-            _: Option<RecoveryToken>,
+            _: Option<forge_provider_api::RecoveryToken>,
         ) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn record_accepted(
             self: Arc<Self>,
-            _: Option<RecoveryToken>,
+            _: Option<forge_provider_api::RecoveryToken>,
         ) -> Result<(), ProviderError> {
             self.accepted.fetch_add(1, Ordering::AcqRel);
             Ok(())
@@ -7082,49 +6916,5 @@ mod retained_recovery_tests {
         assert!(sibling_runtime.failed_generation().await.is_none());
         provider.shutdown(context("shutdown")).await.unwrap();
         drop(peers);
-    }
-
-    /// Recovery reads a pinned journal after process loss and never resumes or certifies absence.
-    #[tokio::test]
-    async fn persisted_recovery_is_observation_only_and_absence_stays_unknown() {
-        async {
-            for accepted in [false, true] {
-                let (reader, writer, peer) = super::super::test_peer::streams(move |request| {
-                    let result = match request["method"].as_str().unwrap() {
-                        "status.get" => json!({"version":"1.0.103"}),
-                        "sessions.readPersistedEvents" => {
-                            let mut events = vec![json!({"id":"before", "type":"assistant.message", "timestamp":"2026-11-04T00:00:00Z", "data":{}})];
-                            if accepted { events.push(json!({"id":"input", "type":"user.message", "timestamp":"2026-11-04T00:00:01Z", "data":{"messageId":"message", "content":"recovered request"}})); }
-                            json!({"cursor":"snapshot-end", "cursorStatus":"ok", "hasMore":false, "events":events})
-                        }
-                        method => panic!("recovery mutated native state through {method}"),
-                    };
-                    vec![super::super::test_peer::response(request, result)]
-                });
-                let root = tempfile::tempdir().unwrap();
-                let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
-                provider.runtime.attach_streams(reader, writer, root.path().to_owned(), None).await.unwrap();
-                let submission = forge_provider_api::SubmissionId::try_from("submission").unwrap();
-                let attempt = forge_provider_api::DeliveryAttemptId::new("attempt").unwrap();
-                let token = super::super::prompt::sending_recovery_token(
-                    forge_provider_api::testing::root_thread("owner"), submission.clone(), attempt.clone(),
-                    super::super::prompt::NativeDeliveryBoundary {
-                        session_id: "native-session".into(), cursor: "old-process-cursor".into(), anchor: Some("before".into()),
-                    },
-                    root.path().to_string_lossy().into_owned(), hex::encode(sha2::Sha256::digest(b"recovered request")),
-                ).unwrap();
-                let request = InputReconcileRequest { submission_id: submission, attempt_id: attempt, provider_session_id: Some("native-session".to_owned().try_into().unwrap()), token: Some(token), accepted_receipts: Vec::new() };
-                let evidence = provider.input_reconcile(context("reconcile"), request.clone()).await.unwrap();
-                assert_eq!(matches!(evidence, SubmissionEvidence::Accepted { .. }), accepted);
-                if !accepted { assert_eq!(evidence, SubmissionEvidence::Unknown); }
-                let mut wrong_attempt = request;
-                wrong_attempt.attempt_id = forge_provider_api::DeliveryAttemptId::new("another-attempt").unwrap();
-                assert_eq!(provider.input_reconcile(context("wrong-attempt"), wrong_attempt).await.unwrap(), SubmissionEvidence::Unknown);
-                provider.shutdown(context("shutdown")).await.unwrap();
-                let requests = peer.collected().await;
-                assert_eq!(requests.iter().filter(|request| request["method"] == "sessions.readPersistedEvents").count(), 1);
-                assert!(requests.iter().all(|request| matches!(request["method"].as_str(), Some("status.get" | "sessions.readPersistedEvents"))));
-            }
-        }.await;
     }
 }

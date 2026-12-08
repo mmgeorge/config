@@ -10,7 +10,8 @@ pub mod database;
 mod event_store;
 pub use event_store::IndexedFileChanges;
 pub(crate) use event_store::InheritedForkCheckpoint;
-pub(crate) use event_store::TerminalExchangeDecision;
+pub(crate) use event_store::authored_prompt::PromptId;
+pub(crate) use event_store::authored_prompt::{RecallEligibility, insert as authored_insert};
 pub(crate) use event_store::checkpoint::EditsSummary;
 pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
@@ -34,8 +35,8 @@ mod history_turn_metadata;
 mod history_turn_start;
 pub(crate) use history_turn_metadata::SettledTurnMetadata;
 mod history_usage;
-pub(crate) use history_usage::{ReportedTokenAmount, TokenAmount};
 pub(crate) use history_usage::SettledUsage;
+pub(crate) use history_usage::{ReportedTokenAmount, TokenAmount};
 pub(crate) mod inspection;
 pub(crate) mod layout;
 pub(crate) mod lifecycle;
@@ -86,7 +87,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-const SESSION_FORMAT_VERSION: u32 = state::VERSION;
 const PREFERENCE_FORMAT_VERSION: u32 = 44;
 const OBJECT_RECLAMATION_PENDING: &str = "object-reclamation.pending";
 
@@ -155,13 +155,6 @@ pub fn distinct_cause_message(error: &anyhow::Error) -> String {
         message.push_str(&text);
     }
     message
-}
-
-/// Stores one session with the exact durable format that produced it.
-#[derive(Deserialize, Serialize)]
-struct SessionEnvelope<Session> {
-    format_version: u32,
-    session: Session,
 }
 
 /// Saved conversation and its picker metadata.
@@ -403,15 +396,6 @@ impl SqliteStore {
         return self.publish_admission(&session.id);
     }
 
-    /// Publish revision admission only after the new exchange and its opening event both exist.
-    pub(crate) fn save_revision_exchange(
-        &mut self,
-        interaction: &Exchange,
-        decision: &str,
-    ) -> Result<()> {
-        return self.save_event_exchange_admission(interaction, Some(decision));
-    }
-
     /// Get the failure that ended this session's saved prefix, if a queued save failed.
     pub(crate) fn write_behind_failure(
         &self,
@@ -463,21 +447,18 @@ impl SqliteStore {
         self.connection.unordered_mut()
     }
 
-    /// Resolve queued file selections in this store's retained attachment directory.
+    /// Resolve queued file selections against their owning workspace.
     pub(crate) fn resolve_steering_attachments(
         &self,
+        session_id: &str,
         selections: Vec<crate::attachment::AttachmentSelection>,
     ) -> Result<Vec<crate::attachment::InputAttachment>> {
-        crate::attachment::resolve_selections_in(
-            &self.data_root,
-            crate::storage::state::VERSION,
-            selections,
-        )
-    }
-
-    /// Get the state version that owns attachment metadata and retained objects.
-    pub(crate) fn attachment_state_version(&self) -> u32 {
-        crate::storage::state::VERSION
+        let workspace: String = self.connection.query_row(
+            "SELECT workspace_path FROM session WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        crate::attachment::resolve_selections(Path::new(&workspace), selections)
     }
 
     /// Check the retained parked owner using its source tail, clock, and last turn.
@@ -510,7 +491,7 @@ impl SqliteStore {
         task: &crate::agent::AgentTask,
         parent: &Exchange,
         authorization: Option<&forge_provider_api::ExchangeId>,
-    ) -> Result<()> {
+    ) -> Result<crate::agent::AgentTask> {
         self.verify_agent_admission(agent, task, parent)?;
         {
             return self.event_admit_agent_task(agent, task, parent, authorization);
@@ -985,19 +966,21 @@ impl SqliteStore {
     /// Load exchanges in admission order for one child agent.
     pub fn list_agent_exchange(&self, run_id: &str) -> Result<Vec<Exchange>> {
         return self.read_snapshot(|| {
-                let mut query = self.connection.prepare_cached(
-                    "SELECT exchange_id FROM session_event AS opened WHERE session_id = ?1
-                     AND kind = 'exchange_opened'
-                     AND NOT EXISTS (SELECT 1 FROM session_event AS retracted
-                         WHERE retracted.exchange_id = opened.exchange_id AND retracted.kind = 'exchange_retracted')
-                     ORDER BY event_id",
-                )?;
-                let ids = query.query_map([run_id], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                ids.into_iter().map(|id| {
-                    self.load_event_exchange(&id)?.context("managed exchange opening is unavailable")
-                }).collect()
-            });
+            let mut query = self.connection.prepare_cached(
+                "SELECT id FROM exchange WHERE session_id = ?1
+                     AND assigning_exchange_id IS NOT NULL AND retracted_at_ms IS NULL
+                     ORDER BY opened_at_ms, id",
+            )?;
+            let ids = query
+                .query_map([run_id], |row| event_store::admission::read_id(row, 0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    self.load_event_exchange(&id)?
+                        .context("managed exchange opening is unavailable")
+                })
+                .collect()
+        });
     }
 
     fn load_payload<T: DeserializeOwned, P: rusqlite::Params>(
@@ -1050,13 +1033,6 @@ fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
     crate::codec::from_str(value).context("decode Harness storage payload")
 }
 
-fn encode_session(session: &HarnessSession) -> Result<String> {
-    encode(&SessionEnvelope {
-        format_version: SESSION_FORMAT_VERSION,
-        session,
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
@@ -1092,23 +1068,53 @@ pub(crate) mod test {
         })
     }
 
+    /// Build a normalized fixture address for the requested SQLite row ID.
+    pub(crate) fn indexed_turn_address(
+        exchange: &Exchange,
+        id: &str,
+    ) -> crate::provider::TurnAddress {
+        let mut address = crate::turn::test_support::address(exchange, id);
+        let turn_id = forge_provider_api::TurnId::new(id).expect("fixture turn ID");
+        address.scope.turn_id = turn_id.clone();
+        address.turn_id = turn_id;
+        address
+    }
+
+    /// Select the next SQLite turn ID before testing its request or start.
+    pub(crate) fn next_indexed_turn_address(
+        store: &SqliteStore,
+        exchange: &Exchange,
+    ) -> Result<crate::provider::TurnAddress> {
+        let next: i64 = store.connection.query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'turn'), 0) + 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(indexed_turn_address(exchange, &next.to_string()))
+    }
+
     /// Seed a dispatched turn in a fixture whose provider runtime uses the active schema.
     pub(crate) fn seed_event_turn_request(
         store: &SqliteStore,
         scope: &crate::provider::InvocationScope,
         now: i64,
     ) -> Result<()> {
-        store.connection.execute(
-            "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms)
-             VALUES (?1, ?2, ?3, 'turn_requested', ?4)",
-            params![
-                scope.owner().session_id().as_str(),
-                scope.exchange_id.as_str(),
-                scope.turn_id.as_str(),
-                now
-            ],
-        )?;
+        let transaction = store.connection.unchecked_transaction()?;
+        event_store::admission::seed_turn_request(&transaction, scope, now)?;
+        transaction.commit()?;
         Ok(())
+    }
+
+    /// Admit and address a fixture turn using the same row allocator as native dispatch.
+    pub(crate) fn allocate_fixture_turn(
+        store: &SqliteStore,
+        exchange: &Exchange,
+        now_ms: i64,
+    ) -> Result<crate::provider::TurnAddress> {
+        let transaction = store.connection.unchecked_transaction()?;
+        let scope = event_store::admission::allocate_fixture_turn(&transaction, exchange, now_ms)?;
+        transaction.commit()?;
+        Ok(crate::provider::test_support::address(&scope))
     }
 
     /// Register a real indexed native start for a previously admitted fixture exchange.
@@ -1145,7 +1151,7 @@ pub(crate) mod test {
         let mut store = SqliteStore::open(directory.path())?;
 
         {
-            for version in [SESSION_FORMAT_VERSION - 1, 0] {
+            for version in [state::VERSION - 1, 0] {
                 let incompatible = tempfile::tempdir()?;
                 let mut old = SqliteStore::open(incompatible.path())?;
                 old.save_session(&session("incompatible", "D:/work"))?;
@@ -1196,25 +1202,29 @@ pub(crate) mod test {
         newer.created_at_ms = 20;
         newer.updated_at_ms = 30;
         let mut answer = session("answer", "D:/work");
-        answer.purpose = crate::session::SessionPurpose::PlanReviewAnswer;
         answer.created_at_ms = 40;
         answer.updated_at_ms = 50;
         for session in [&older, &newer, &answer] {
             store.save_session(session)?;
         }
 
+        store.connection.execute_batch(
+            "UPDATE session SET session_type = 3, parent_id = 'older' WHERE id = 'answer';
+             INSERT INTO fork (session_id, state) VALUES ('answer', 0);",
+        )?;
+
         for (id, session_id, state) in [
-            ("accepted", "older", "accepted"),
-            ("review", "older", "awaiting_review"),
-            ("cancelled", "older", "cancelled"),
-            ("rejected", "older", "rejected"),
-            ("draft", "older", "generating"),
-            ("answer-plan", "answer", "accepted"),
+            ("accepted", "older", crate::plan::PlanState::Accepted),
+            ("review", "older", crate::plan::PlanState::AwaitingReview),
+            ("cancelled", "older", crate::plan::PlanState::Cancelled),
+            ("rejected", "older", crate::plan::PlanState::Rejected),
+            ("draft", "older", crate::plan::PlanState::Generating),
+            ("answer-plan", "answer", crate::plan::PlanState::Accepted),
         ] {
             store.connection.execute(
                 "INSERT INTO plan (id, session_id, title, state, draft_revision)
                  VALUES (?1, ?2, ?1, ?3, 1)",
-                params![id, session_id, state],
+                params![id, session_id, event_store::state_code::StateCode(state)],
             )?;
         }
         let listed = store
@@ -1239,18 +1249,17 @@ pub(crate) mod test {
             }
             {
                 store.connection.execute_batch(
-                    "INSERT INTO exchange (id, session_id, state) VALUES
-                        ('closed', 'session', 'complete'), ('exchange', 'session', 'running');
-                     INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms) VALUES
-                        ('session', 'closed', 'exchange_opened', 10),
-                        ('session', 'closed', 'exchange_closed', 50);
-                     INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-                        VALUES ('session', 'exchange', 'exchange_opened', 60);
-                     UPDATE session SET parent_id = 'session', fork_event_id = last_insert_rowid()
-                        WHERE id = 'inherited';
-                     INSERT INTO prompt (id, session_id, body_stream_id, state) VALUES
-                        ('pending', 'queued', 'pending-body', 'queued'),
-                        ('removed', 'drained', 'removed-body', 'removed');",
+                    "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_source_event_id)
+                        VALUES (1, 'session', 3, 10, 50, 0, 1),
+                               (2, 'session', 1, 60, NULL, 0, 2);
+                     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+                        VALUES (1, 2, 'mock', 2, 60, 70);
+                     INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
+                        VALUES ('session', 2, 1, 'turn_finished', 70, json_object('outcome', 'interrupted'));
+                     UPDATE session SET session_type = 5, parent_id = 'session' WHERE id = 'inherited';
+                     INSERT INTO fork (session_id, state, source_turn_id) VALUES ('inherited', 0, 1);
+                     INSERT INTO prompt (id, session_id, recall_eligible) VALUES
+                        (1, 'queued', 1), (2, 'drained', 1);",
                 )?;
             }
             let listed: std::collections::BTreeMap<_, _> = store
@@ -1269,7 +1278,7 @@ pub(crate) mod test {
                     ("drained".to_owned(), (false, 1)),
                     ("empty".to_owned(), (false, 1)),
                     ("inherited".to_owned(), (true, 1)),
-                    ("queued".to_owned(), (true, 1)),
+                    ("queued".to_owned(), (false, 1)),
                     ("session".to_owned(), (true, 50)),
                 ])
             );
@@ -1320,7 +1329,7 @@ pub(crate) mod test {
             native_fork: false,
             native_compact: false,
             context_usage: None,
-            background: None,
+            background: false,
             auto_compaction: Default::default(),
             last_compaction_turn: None,
         }
@@ -1332,8 +1341,8 @@ pub(crate) mod test {
         let mut store = SqliteStore::open(root.path())?;
 
         store.save_session(&session("session", "D:/work"))?;
-        let mut exchange = running_exchange("baseline-owner");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         let message = crate::turn::test_support::message(&address, "prior", None, "durable text");
         {
             store.save_event_exchange_opening(&exchange)?;
@@ -1451,7 +1460,6 @@ pub(crate) mod test {
             comment: Vec::new(),
             checklist: None,
             closed_input_consumption: Vec::new(),
-            follow_up_anchors: Default::default(),
 
             question: crate::exchange::ExchangeQuestion::None,
             clock: crate::exchange::ExchangeClock::Running {
@@ -1477,12 +1485,12 @@ pub(crate) mod test {
         use crate::question::{QuestionContent, QuestionDelivery, QuestionId, QuestionRequirement};
 
         store.lock_session("session", "replacement")?;
-        let mut active = running_exchange("active");
+        let mut active = running_exchange("1");
         active.observe_blocker("approval:recovery".into(), true, 70);
         store.save_event_exchange_opening(&active)?;
-        let address = crate::turn::test_support::address(&active, "recovered");
+        let address = crate::storage::test::indexed_turn_address(&active, "1");
         seed_event_turn_request(store, &address.scope, 30)?;
-        let mut waiting = running_exchange("waiting");
+        let mut waiting = running_exchange("2");
         waiting.ordinal = 2;
         waiting.pause(30);
         store.save_event_exchange_opening(&waiting)?;
@@ -1517,7 +1525,7 @@ pub(crate) mod test {
         };
         store.connection.execute_batch(
             "CREATE TEMP TRIGGER fail_recovery BEFORE UPDATE ON exchange
-             WHEN NEW.id = 'active' AND NEW.state = 'finalizing'
+             WHEN NEW.id = 1 AND NEW.state = 2
              BEGIN SELECT RAISE(ABORT, 'mock recovery commit failure'); END;",
         )?;
         let error = store.interrupt_detached_execution("session").unwrap_err();
@@ -1591,7 +1599,7 @@ pub(crate) mod test {
 
         store.save_session(&session("session", "D:/work"))?;
         store.lock_session("session", "replacement")?;
-        let mut exchange = running_exchange("baselined");
+        let mut exchange = running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
         let baseline = CheckpointRecord {
             id: "baseline".into(),
@@ -1608,11 +1616,11 @@ pub(crate) mod test {
         };
         let baseline_id =
             store.save_initial_checkpoint(&baseline, &exchange, "checkpoint-recovery")?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         seed_checkpoint_turn_start(store, &mut exchange, &address, 30)?;
         store.recover_event_work("session", 90_000)?;
         let recovered = store
-            .load_exchange("baselined")?
+            .load_exchange(&exchange.id)?
             .context("missing recovered exchange")?;
         assert_eq!(recovered.state(), ExchangeState::Finalizing);
         assert_eq!(
@@ -1638,7 +1646,7 @@ pub(crate) mod test {
         assert_eq!(
             serde_json::to_value(
                 store
-                    .load_exchange("baselined")?
+                    .load_exchange(&exchange.id)?
                     .context("lost recovered exchange")?
             )?,
             snapshot,

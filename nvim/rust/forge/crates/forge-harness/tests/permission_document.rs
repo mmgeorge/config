@@ -15,7 +15,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
     .unwrap();
     forge_git::test_support::init_repository(&workspace);
     let broker = HarnessBroker::initialize(InitializeRequest {
-        background: None,
+        background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
         data_root: temporary.path().join("data").to_string_lossy().into_owned(),

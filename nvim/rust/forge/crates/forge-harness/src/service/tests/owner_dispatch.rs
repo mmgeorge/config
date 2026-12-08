@@ -147,7 +147,7 @@ impl HeldDispatch {
                 match end {
                     Ok(HeldSendEnd::Confirm) => Ok(()),
                     Ok(HeldSendEnd::Fail) | Err(_) => {
-                        Err(forge_provider_api::ProviderError::DeliveryUncertain)
+                        Err(forge_provider_api::ProviderError::MutationUnconfirmed)
                     }
                 }
             }
@@ -378,7 +378,7 @@ async fn model_change_during_dispatch_waits_and_applies() -> Result<()> {
     scenario
 }
 
-/// Stop acknowledges during a held send and retains the uncertain draft for explicit retry.
+/// Stop acknowledges during a held send and keeps the opening in the cancelled exchange.
 #[tokio::test]
 async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<()> {
     let mut fixture = HeldDispatch::start(HoldPoint::DuringSend).await?;
@@ -389,13 +389,7 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
             .context("Stop waited for the in-flight send")???;
         let stopped = fixture.controller.coordinator.submissions.snapshot()?;
         assert!(stopped.suspended);
-        assert_eq!(stopped.messages.len(), 1);
-        let resend = &stopped.messages[0];
-        assert_eq!(resend.text, "First prompt");
-        assert_eq!(resend.delivery(), crate::input::InputDelivery::Queued);
-        assert!(serde_json::to_value(resend)?["resend_of"].is_string());
-        // The provider can still acknowledge the held send, so the copy is not final yet.
-        assert_eq!(serde_json::to_value(resend)?["resend_unsettled"], true);
+        assert!(stopped.messages.is_empty());
 
         fixture.end_send(HeldSendEnd::Fail);
         fixture.submit(801, "after-cancel", "Second prompt").await?;
@@ -405,17 +399,12 @@ async fn stop_during_dispatch_acknowledges_before_the_send_releases() -> Result<
         );
         // The next turn starts once Stop settles, without automatically replaying the draft.
         let snapshot = fixture.controller.coordinator.submissions.snapshot()?;
-        let draft = snapshot
-            .messages
-            .iter()
-            .find(|message| message.text == "First prompt")
-            .context("Stop lost the opening draft of unknown delivery")?;
-        assert_eq!(draft.delivery(), crate::input::InputDelivery::Failed);
         assert!(
-            draft.resend_receipt().is_some(),
-            "unknown delivery lost its receipt"
+            snapshot
+                .messages
+                .iter()
+                .all(|message| message.text != "First prompt")
         );
-        assert!(serde_json::to_value(draft)?["resend_unsettled"].is_null());
         assert!(
             fixture.dispatches.try_recv().is_err(),
             "Stop automatically replayed the draft"
@@ -487,7 +476,7 @@ async fn failed_send_keeps_cancel_available_and_never_resends() -> Result<()> {
         assert!(
             error.chain().any(|cause| matches!(
                 cause.downcast_ref::<forge_provider_api::ProviderError>(),
-                Some(forge_provider_api::ProviderError::DeliveryUncertain)
+                Some(forge_provider_api::ProviderError::MutationUnconfirmed)
             )),
             "unexpected observation collector failure: {error:#}"
         );

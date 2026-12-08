@@ -107,6 +107,8 @@ struct ProviderInputContent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Files explicitly admitted with this input, never discovered from its contents.
     attachments: Vec<crate::attachment::InputAttachment>,
+    #[serde(skip)]
+    authored_prompt_id: Option<crate::storage::PromptId>,
 }
 
 impl ProviderInput {
@@ -115,6 +117,7 @@ impl ProviderInput {
         Self(Arc::new(ProviderInputContent {
             turn,
             attachments: Vec::new(),
+            authored_prompt_id: None,
         }))
     }
 
@@ -132,10 +135,25 @@ impl ProviderInput {
 
     /// Build input for one queued message: its typed Harness input, or the user's text.
     pub(crate) fn from_message(message: &crate::input::InputMessage) -> Self {
-        match message.turn() {
+        let input = match message.turn() {
             Some(turn) => Self::new(turn.clone()),
             None => Self::from_user_text(message.text.clone()),
-        }
+        };
+        input.with_authored_prompt_id(message.prompt_id())
+    }
+
+    /// Attach the saved authored prompt without changing the effective model input.
+    pub(crate) fn with_authored_prompt_id(
+        mut self,
+        prompt_id: Option<crate::storage::PromptId>,
+    ) -> Self {
+        Arc::make_mut(&mut self.0).authored_prompt_id = prompt_id;
+        self
+    }
+
+    /// Get the original immutable authored prompt carried by the live input.
+    pub(crate) fn authored_prompt_id(&self) -> Option<crate::storage::PromptId> {
+        self.0.authored_prompt_id
     }
 
     /// Build a structured response to one of the model's questions.
@@ -201,7 +219,11 @@ impl ProviderInput {
         self,
         review: Option<forge_provider_api::forge::PendingPlanReview>,
     ) -> Self {
-        let ProviderInputContent { turn, attachments } = Arc::unwrap_or_clone(self.0);
+        let ProviderInputContent {
+            turn,
+            attachments,
+            authored_prompt_id,
+        } = Arc::unwrap_or_clone(self.0);
         Self(Arc::new(ProviderInputContent {
             turn: turn
                 .retype_user_message(
@@ -209,6 +231,7 @@ impl ProviderInput {
                 )
                 .with_pending_review(review),
             attachments,
+            authored_prompt_id,
         }))
     }
 

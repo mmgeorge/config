@@ -108,7 +108,7 @@ impl ContextCompactionRun {
         if matches!(event, CompactionEvent::Deadline) {
             return Err(OperationFailure::Compaction {
                 failure: ContextCompactionFailure::TimedOut,
-                cause: crate::provider::ProviderError::DeliveryUncertain,
+                cause: crate::provider::ProviderError::MutationUnconfirmed,
             });
         }
         let stage = std::mem::replace(&mut self.stage, CompactionStage::Consumed);

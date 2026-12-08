@@ -6,28 +6,26 @@ use super::*;
 use crate::storage::event_store::{schema, turn::TurnFinish};
 
 #[test]
-fn implementation_report_position_and_body_follow_the_fork_cutoff() -> Result<()> {
+fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = ObjectStore::open(directory.path())?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "exercise report writes in disposable history"
+    )]
     let mut connection = Connection::open_in_memory()?;
-    schema::initialize(&mut connection, 107)?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    schema::initialize_current(&mut connection)?;
     let transaction = connection.transaction()?;
     transaction.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
                               created_at_ms, updated_at_ms)
-         VALUES ('source', '.', '', '{}', 'codex', '{}', 0, 0, 0);
-         INSERT INTO exchange (id, session_id, state) VALUES ('exchange', 'source', 'running');",
+         VALUES ('source', '.', '', 0, 'codex', '{}', 0, 0, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_source_event_id)
+         VALUES (1, 'source', 1, 0, 0, 1);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         VALUES (1, 1, 'codex', 2, 1, 2), (2, 1, 'codex', 2, 3, 4);",
     )?;
-    let opening = transaction.query_row(
-        "INSERT INTO session_event (session_id, exchange_id, kind, occurred_at_ms)
-         VALUES ('source', 'exchange', 'exchange_opened', 0) RETURNING event_id",
-        [],
-        |row| row.get(0),
-    )?;
-    let owner = ExchangeOwner {
-        session_id: "source",
-        exchange_id: "exchange",
-    };
     let finish = TurnFinish {
         outcome: TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::Normal,
@@ -37,16 +35,13 @@ fn implementation_report_position_and_body_follow_the_fork_cutoff() -> Result<()
         reported_duration_ms: None,
         cause: None,
     };
-    let mut cutoff = Vec::new();
-    let mut report_position = Vec::new();
-    for (turn_id, revision) in [("first-turn", 1), ("closing-turn", 2)] {
-        let turn = TurnOwner {
-            session_id: "source",
-            exchange_id: "exchange",
-            turn_id,
-        };
-        turn.request(&transaction, i64::from(revision))?;
-        cutoff.push(turn.finish(&transaction, i64::from(revision), &finish)?);
+    let mut artifacts = Vec::new();
+    for (turn_id, revision) in [("1", 1), ("2", 2)] {
+        transaction.execute(
+            "INSERT INTO session_event (session_id, exchange_id, turn_id, kind, occurred_at_ms, details)
+             VALUES ('source', 1, ?1, 'turn_finished', ?2, ?3)",
+            params![turn_id, i64::from(revision), serde_json::to_string(&finish)?],
+        )?;
         let report = ImplementationReport {
             original_revision: 1,
             accepted_revision: revision,
@@ -55,12 +50,12 @@ fn implementation_report_position_and_body_follow_the_fork_cutoff() -> Result<()
             unavailable: Vec::new(),
         };
         let node = ExchangeNode::ImplementationReport {
-            id: "exchange:implementation-report".to_owned(),
+            id: "1:implementation-report".into(),
             reference: report.save(&objects, false)?,
             report: Some(Arc::new(report)),
         };
         let history = ImplementationReportHistory {
-            exchange_id: "exchange",
+            exchange_id: "1",
             turn_id,
             node: &node,
         };
@@ -71,12 +66,14 @@ fn implementation_report_position_and_body_follow_the_fork_cutoff() -> Result<()
             &history,
             i64::from(revision),
         )?;
-        let (position, hydrated) = visible(&transaction, owner, i64::MAX)?.unwrap();
-        assert!(matches!(
-            hydrated,
-            ExchangeNode::ImplementationReport { report: None, .. }
-        ));
-        report_position.push(position);
+        let notices = notice::current_for_exchanges(&transaction, &[1])?;
+        let [saved] = notices.as_slice() else {
+            anyhow::bail!("missing report notice");
+        };
+        let NoticeKind::ImplementationReport(artifact_id) = saved.kind else {
+            anyhow::bail!("expected implementation report");
+        };
+        artifacts.push(artifact_id);
         record(
             &transaction,
             &objects,
@@ -84,45 +81,16 @@ fn implementation_report_position_and_body_follow_the_fork_cutoff() -> Result<()
             &history,
             i64::from(revision),
         )?;
-        assert_eq!(visible(&transaction, owner, i64::MAX)?.unwrap().0, position);
-    }
-
-    for (child, event_id) in [("before", cutoff[0]), ("between", cutoff[1])] {
-        transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, purpose, provider, settings, deleted,
-                                  created_at_ms, updated_at_ms, parent_id, fork_event_id)
-             VALUES (?1, '.', '', '{}', 'codex', '{}', 0, 0, 0, 'source', ?2)",
-            params![child, event_id],
-        )?;
+        assert_eq!(notice::current_for_exchanges(&transaction, &[1])?, notices);
     }
     transaction.commit()?;
-
-    for (session, expected) in [
-        ("before", None),
-        ("between", Some(report_position[0])),
-        ("source", Some(report_position[1])),
-    ] {
-        let page = transcript::exchange_page(&connection, session, opening, None, 10)?;
-        let visible_reports = page
-            .display
-            .entries
-            .iter()
-            .map(|entry| entry.introduction.event_id)
-            .collect::<Vec<_>>();
-        assert_eq!(visible_reports.as_slice(), expected.as_slice());
-    }
-    assert!(body(&connection, &objects, "before", report_position[0])?.is_none());
-    assert!(body(&connection, &objects, "between", report_position[1])?.is_none());
+    assert_ne!(artifacts[0], artifacts[1]);
     assert_eq!(
-        body(&connection, &objects, "between", report_position[0])?
-            .unwrap()
-            .accepted_revision,
+        read_saved(&connection, &objects, artifacts[0])?.accepted_revision,
         1
     );
     assert_eq!(
-        body(&connection, &objects, "source", report_position[1])?
-            .unwrap()
-            .accepted_revision,
+        read_saved(&connection, &objects, artifacts[1])?.accepted_revision,
         2
     );
     Ok(())

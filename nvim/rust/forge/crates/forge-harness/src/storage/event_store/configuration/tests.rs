@@ -60,7 +60,7 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
     assert!(pending_effect(&connection, &source.id)?.is_none());
 
     let row = session::get(&connection, &source.id)?.context("source row should exist")?;
-    let saved = row.into_session(session::SessionObservations::default());
+    let saved = row.into_session(session::SessionObservations::default(), Default::default());
     assert_eq!(saved.model, "new-provider-model");
     assert_eq!(saved.provider_session_id.as_deref(), Some("native"));
     assert_eq!(

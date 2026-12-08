@@ -162,7 +162,8 @@ impl<'exchange> ExchangeLayout<'exchange> {
         // position in the provider's activity, so settling still exposes its text separately.
         let steering = if section.is_finished() {
             let (steering, remaining) = activity.into_iter().partition(|node| {
-                matches!(node, ExchangeNode::ExchangeInput { prompt } if (prompt.submission_id.is_none()
+                matches!(node, ExchangeNode::ExchangeInput { prompt } if ((prompt.submission_id.is_none()
+                    && prompt.steering_observation_event_id.is_none())
                     || !prompt.consumption.is_consumed()) && matches!(
                     &prompt.intent,
                     crate::exchange::InputIntent::User {
@@ -520,8 +521,8 @@ mod test {
     }
 
     #[test]
-    fn borrowed_conversation_layout_matches_retained_sections() -> anyhow::Result<()> {
-        use crate::exchange::{ConversationSection, EntryPart, ExchangeNode, ExchangeOpening};
+    fn continuation_layout_matches_reopened_exchange() -> anyhow::Result<()> {
+        use crate::exchange::{ConversationSection, EntryPart, Exchange, ExchangeNode};
         use forge_provider_api::{InspectableArguments, ToolDescriptor, ToolItemEvent};
 
         let mut exchange = running_exchange()?;
@@ -596,30 +597,23 @@ mod test {
                 }
             }).collect::<Vec<_>>()
         };
-        for section in exchange
-            .conversation_sections()
-            .expect("dispatched follow-up splits the exchange")
-        {
-            let retained = section.snapshot();
-            let borrowed = super::ExchangeLayout::scoped(section)?;
-            let rebuilt = super::ExchangeLayout::scoped(ConversationSection::whole(&retained))?;
-            assert_eq!(shape(&borrowed), shape(&rebuilt));
-            assert_eq!(
-                borrowed.response.map(|(node, _)| node.id()),
-                rebuilt.response.map(|(node, _)| node.id())
-            );
-            assert_eq!(
-                borrowed.questions.group.len(),
-                rebuilt.questions.group.len()
-            );
-            assert_eq!(
-                section.user_opening().map(|content| content.label()),
-                match &retained.opening {
-                    ExchangeOpening::User { content } => Some(content.label()),
-                    _ => None,
-                }
-            );
-        }
+        let retained: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+        let borrowed = super::ExchangeLayout::scoped(ConversationSection::whole(&exchange))?;
+        let rebuilt = super::ExchangeLayout::scoped(ConversationSection::whole(&retained))?;
+        assert_eq!(shape(&borrowed), shape(&rebuilt));
+        assert_eq!(
+            borrowed.response.map(|(_, message)| message.text()),
+            Some("Initial answer")
+        );
+        assert_eq!(
+            borrowed.response.map(|(node, _)| node.id()),
+            rebuilt.response.map(|(node, _)| node.id())
+        );
+        assert_eq!(
+            borrowed.questions.group.len(),
+            rebuilt.questions.group.len()
+        );
+        assert_eq!(retained.id, exchange.id);
         Ok(())
     }
 }

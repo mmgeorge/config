@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::PathBuf;
 
 use crate::{
     checks::{CheckRun, CheckState},
@@ -8,16 +9,19 @@ use crate::{
 
 use super::super::{
     artifact::{
-        Artifact, ArtifactReference, ReferenceScope, StorageKind, artifact_insert, artifact_put,
-        reference_insert, reference_list,
+        ReferenceScope, StorageKind,
+        record::{
+            ArtifactContent, ArtifactId, artifact_get, artifact_replace, reference_list,
+            reference_put, reference_record,
+        },
     },
     exchange::ExchangeOwner,
+    state_code::StateCode,
 };
-use super::{CheckFinish, CheckOwner, CheckRunState};
+use super::{
+    CheckFinish, CheckFinishOrigin, CheckOwner, CheckRunState, INVOCATION, PROGRESS, record,
+};
 
-const INVOCATION: &str = "invocation";
-const PROGRESS: &str = "progress";
-const RESULT: &str = "result";
 const TOOL_RECEIPT: &str = "tool_receipt";
 const OUTPUT: &str = "output";
 const STDOUT: &str = "stdout";
@@ -27,13 +31,14 @@ const STRUCTURED_LOG: &str = "structured_log";
 /// Visit artifact identities whose payloads contain complete indexed check evidence.
 pub(in crate::storage::event_store) fn visit_record_artifacts(
     connection: &Connection,
-    mut visit: impl FnMut(String, String) -> Result<()>,
+    mut visit: impl FnMut(String, ArtifactId) -> Result<()>,
 ) -> Result<()> {
     let mut query = connection.prepare(
         "SELECT owner_id, artifact_id FROM artifact_reference
-         WHERE owner_kind = 'check' AND role IN (?1, ?2, ?3)",
+         WHERE owner_kind = 'check' AND role IN (?1, ?2)
+         UNION ALL SELECT id, result_artifact_id FROM \"check\" WHERE result_artifact_id IS NOT NULL",
     )?;
-    let mut rows = query.query([INVOCATION, PROGRESS, RESULT])?;
+    let mut rows = query.query([INVOCATION, PROGRESS])?;
     while let Some(row) = rows.next()? {
         visit(row.get(0)?, row.get(1)?)?;
     }
@@ -41,6 +46,83 @@ pub(in crate::storage::event_store) fn visit_record_artifacts(
 }
 
 impl SqliteStore {
+    /// Get the collected results of an unfinished exchange that still own delivery authority.
+    pub(crate) fn collected_check_results(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Result<Vec<String>> {
+        record::replayable_results(
+            &self.connection,
+            ExchangeOwner {
+                session_id,
+                exchange_id,
+            },
+        )
+    }
+
+    /// Check whether the original visible exchange can receive internal check results.
+    pub(crate) fn event_accepts_check_result(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Result<bool> {
+        use crate::exchange::{ExchangeState, HistoryDisposition};
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM exchange
+                 WHERE id = ?1 AND session_id = ?2 AND state = ?3
+                   AND history_disposition = ?4 AND retracted_at_ms IS NULL
+             )",
+            params![
+                exchange_id,
+                session_id,
+                StateCode(ExchangeState::Running),
+                StateCode(HistoryDisposition::Current),
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Resolve the retained log selected by an activated historical check row.
+    pub(crate) fn saved_check_log(
+        &self,
+        run_id: &str,
+        ordinal: usize,
+        structured: bool,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        let ordinal = u64::try_from(ordinal)?;
+        self.read_snapshot(|| {
+            let id = self
+                .connection
+                .query_row(
+                    "SELECT artifact_id FROM artifact_reference
+                 WHERE owner_kind = 'check' AND owner_id = ?1 AND ordinal = ?2
+                   AND role IN (?3, ?4)
+                 ORDER BY role = ?4 DESC LIMIT 1",
+                    params![
+                        run_id,
+                        ordinal,
+                        OUTPUT,
+                        structured.then_some(STRUCTURED_LOG)
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else { return Ok(None) };
+            let artifact = artifact_get(&self.connection, id)?
+                .context("check log reference points to a missing artifact")?;
+            ensure!(
+                artifact.content.storage_kind == StorageKind::Object,
+                "check log is not in the object store"
+            );
+            Ok(Some((
+                self.objects.path(&artifact.content.object_key)?,
+                artifact.content.byte_length,
+            )))
+        })
+    }
+
     /// Get the exact exchange's original tool checks that still require delivery.
     pub(crate) fn pending_event_check_results(
         &self,
@@ -87,15 +169,13 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write(&transaction, &self.objects, run)?;
         if let Some(receipt) = tool_receipt {
-            let artifact = artifact_put(&transaction, &self.objects, receipt)?;
-            reference_insert(
+            reference_put(
                 &transaction,
+                &self.objects,
                 scope(&run.id, TOOL_RECEIPT),
-                &ArtifactReference {
-                    ordinal: 0,
-                    artifact,
-                    details: None,
-                },
+                0,
+                None,
+                receipt,
             )?;
         }
         let exchange_id = run
@@ -210,11 +290,17 @@ pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckR
             _ => None,
         };
         if existing
+            .as_ref()
             .is_some_and(|record| record.state == CheckRunState::Command(CheckState::Running))
         {
             owner.collect(connection, completed_at, exit_code)?;
         }
-        write_record(connection, objects, run, RESULT)?;
+        let previous = existing
+            .as_ref()
+            .and_then(|record| record.result.as_ref())
+            .map(|result| result.artifact_id);
+        let artifact =
+            artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
         write_logs(connection, objects, run)?;
         owner.finish(
             connection,
@@ -223,7 +309,10 @@ pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckR
                 outcome: run.state,
                 exit_code,
                 diagnostic: None,
+                facts: Some(crate::buffer::projection::CheckRunFacts::capture(run)),
+                origin: CheckFinishOrigin::Collected,
             },
+            artifact.id,
         )?;
         connection.execute(
             "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
@@ -236,7 +325,10 @@ pub(super) fn write(connection: &Connection, objects: &ObjectStore, run: &CheckR
                 | CheckRunState::Collecting
         )
     }) {
-        let artifact = artifact_put(connection, objects, &crate::codec::to_vec(run)?)?;
+        let references = reference_list(connection, scope(&run.id, PROGRESS))?;
+        let previous = references.first().map(|reference| reference.artifact.id);
+        let artifact =
+            artifact_replace(connection, objects, previous, &crate::codec::to_vec(run)?)?;
         let details =
             crate::codec::to_string(&crate::buffer::projection::CheckRunFacts::capture(run))?;
         connection.execute(
@@ -257,8 +349,9 @@ pub(super) fn history(
     session_id: &str,
 ) -> Result<Vec<CheckRun>> {
     let mut query = connection.prepare(
-        "SELECT exchange_id, item_id FROM session_event
-         WHERE session_id = ?1 AND kind = 'check_admitted' ORDER BY event_id",
+        "SELECT CAST(run.exchange_id AS TEXT), run.id FROM \"check\" AS run
+         JOIN exchange ON exchange.id = run.exchange_id
+         WHERE exchange.session_id = ?1 ORDER BY run.admitted_at_ms, run.id",
     )?;
     let identities = query.query_map([session_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -285,42 +378,13 @@ pub(in crate::storage::event_store) fn retained_run(
     owner: CheckOwner<'_>,
 ) -> Result<CheckRun> {
     let id = owner.check_id;
-    ensure!(
-        owner.current(connection)?.is_some(),
-        "check {id} does not belong to the selected exchange"
-    );
-    let mut run = if let Some(run) = read_record(connection, objects, id, RESULT)? {
+    let saved = owner
+        .current(connection)?
+        .context("check does not belong to the selected exchange")?;
+    let mut run = if let Some(run) = saved.load_result(connection, objects, owner.exchange)? {
         run
     } else {
-        let progress = read_record(connection, objects, id, PROGRESS)?;
-        let mut run = match progress {
-            Some(progress) => progress,
-            None => read_record(connection, objects, id, INVOCATION)?
-                .context("check execution has no retained invocation")?,
-        };
-        if let Some(finish) = owner
-            .history(connection)?
-            .into_iter()
-            .find(|entry| matches!(entry.event, super::CheckEvent::Finished(_)))
-            && let super::CheckEvent::Finished(evidence) = finish.event
-        {
-            ensure!(
-                evidence.outcome == CheckState::Interrupted,
-                "terminal check has no result artifact"
-            );
-            run.interrupt();
-            run.completed_at_ms = Some(finish.occurred_at_ms);
-            if let Some(event) = run.lifecycle.last_mut() {
-                event.created_at_ms = finish.occurred_at_ms;
-            }
-            for command in &mut run.commands {
-                if command.state == CheckState::Running {
-                    command.state = CheckState::Interrupted;
-                    command.completed_at_ms = run.completed_at_ms;
-                }
-            }
-        }
-        run
+        record::stored_run(connection, objects, id)?
     };
     ensure!(
         run.id == id
@@ -346,17 +410,16 @@ fn write_record(
     run: &CheckRun,
     role: &'static str,
 ) -> Result<()> {
-    let artifact = artifact_put(connection, objects, &crate::codec::to_vec(run)?)?;
     let details = crate::codec::to_value(&crate::buffer::projection::CheckRunFacts::capture(run))?;
-    reference_insert(
+    reference_put(
         connection,
+        objects,
         scope(&run.id, role),
-        &ArtifactReference {
-            ordinal: 0,
-            artifact,
-            details: Some(details),
-        },
-    )
+        0,
+        Some(&details),
+        &crate::codec::to_vec(run)?,
+    )?;
+    Ok(())
 }
 
 fn read_record(
@@ -406,20 +469,15 @@ fn write_logs(connection: &Connection, objects: &ObjectStore, run: &CheckRun) ->
                 Err(error) => return Err(error.into()),
             };
             let object_key = objects.put_file(path)?;
-            let artifact = Artifact {
-                id: object_key.clone(),
-                storage_kind: StorageKind::Object,
-                byte_length: metadata.len(),
-                object_key,
-            };
-            artifact_insert(connection, &artifact)?;
-            reference_insert(
+            reference_record(
                 connection,
                 scope(&run.id, role),
-                &ArtifactReference {
-                    ordinal: u64::try_from(ordinal)?,
-                    artifact,
-                    details: None,
+                u64::try_from(ordinal)?,
+                None,
+                ArtifactContent {
+                    storage_kind: StorageKind::Object,
+                    byte_length: metadata.len(),
+                    object_key,
                 },
             )?;
         }
@@ -439,16 +497,16 @@ fn restore_log_paths(
                 .get_mut(usize::try_from(reference.ordinal)?)
                 .context("retained check log has no command")?;
             ensure!(
-                reference.artifact.storage_kind == StorageKind::Object,
+                reference.artifact.content.storage_kind == StorageKind::Object,
                 "check log is not in the object store"
             );
-            let path = objects.path(&reference.artifact.object_key)?;
+            let path = objects.path(&reference.artifact.content.object_key)?;
             match role {
                 OUTPUT => command.output = path,
                 STDOUT => command.stdout = path,
                 STDERR => command.stderr = path,
                 STRUCTURED_LOG => {
-                    command.structured_log = Some((path, reference.artifact.byte_length))
+                    command.structured_log = Some((path, reference.artifact.content.byte_length))
                 }
                 _ => unreachable!("check log roles are exhaustive"),
             }

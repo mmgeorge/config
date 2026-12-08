@@ -139,11 +139,8 @@ T["stopped_session_releases_its_tab_and_keeps_its_draft_for_resume"] = function(
   local other = fixture.create_session("other")
   local tab, composer = stopped.timeline_tab, stopped.composer_buf
   local presentation, other_presentation = stopped.presentation, other.presentation
-  local label = "[Image #1]"
-  buffer.set(composer, { label, "Unsent draft" })
-  attachment.restore(composer, { {
-    id = string.rep("a", 64), label = label, name = "screen.png", media_type = "image/png", start = 0, ["end"] = #label,
-  } })
+  buffer.set(composer, { "Unsent draft" })
+  attachment.restore(composer, { "C:/screen.png" })
   local draft = attachment.capture(composer)
   eq(#draft.attachments, 1)
   local dismissed = {}

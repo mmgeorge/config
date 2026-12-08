@@ -708,7 +708,7 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
 }
 
 #[tokio::test]
-async fn stop_rewinds_an_opening_exchange_that_only_produced_reasoning() -> Result<()> {
+async fn stop_keeps_an_opening_exchange_that_only_produced_reasoning() -> Result<()> {
     stop_during_opening(OpeningActivity::Reasoning).await
 }
 
@@ -718,21 +718,15 @@ async fn stop_keeps_an_opening_exchange_that_produced_commentary() -> Result<()>
 }
 
 #[tokio::test]
-async fn early_stop_returns_the_steer_its_rewind_removed() -> Result<()> {
-    stop_during_opening(OpeningActivity::ReasoningWithSteer).await
-}
-
-#[tokio::test]
-async fn early_stop_keeps_the_exchange_when_the_native_rewind_fails() -> Result<()> {
-    stop_during_opening(OpeningActivity::RewindRejected).await
+async fn stop_keeps_the_opening_and_its_dispatched_steer() -> Result<()> {
+    stop_during_opening(OpeningActivity::HeldWithSteer).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpeningActivity {
     Reasoning,
     Commentary,
-    ReasoningWithSteer,
-    RewindRejected,
+    HeldWithSteer,
 }
 
 async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
@@ -742,16 +736,13 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
         TestPromptTerminal,
     };
 
-    let fixture = MockOwnerFixture::start("stop-rewind").await?;
+    let fixture = MockOwnerFixture::start("stop-opening").await?;
     let reasoning_only = activity != OpeningActivity::Commentary;
     fixture.submit("Keep this exchange")?;
     super::owner_transition::settle_exchanges(&fixture.controller, &fixture.session, 1).await?;
     let control = fixture.control()?;
-    let previous = control
-        .dispatch(&fixture.session, MockResponseCommand::History)
-        .await?;
-    let hold = if activity == OpeningActivity::ReasoningWithSteer {
-        let armed = control
+    let boundary = if activity == OpeningActivity::HeldWithSteer {
+        let held = control
             .dispatch(
                 &fixture.session,
                 MockResponseCommand::Hold {
@@ -760,42 +751,37 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
                 },
             )
             .await?;
-        Some(
-            armed["id"]
-                .as_str()
-                .context("missing opening hold")?
-                .to_owned(),
-        )
+        held["id"].as_str().context("opening hold")?.to_owned()
     } else {
-        None
-    };
-    let boundary = TestHoldId::new("after-reasoning")?;
-    control
-        .dispatch(
-            &fixture.session,
-            MockResponseCommand::Script {
-                script: TestPromptScript {
-                    acceptance: TestInputAcceptance::BeforeResponse,
-                    steps: vec![
-                        TestPromptStep::Message {
-                            content: if reasoning_only {
-                                TestMessageContent::Reasoning(
-                                    forge_provider_api::ReasoningKind::Summary,
-                                )
-                            } else {
-                                TestMessageContent::Commentary
+        let boundary = TestHoldId::new("after-reasoning")?;
+        control
+            .dispatch(
+                &fixture.session,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: TestInputAcceptance::BeforeResponse,
+                        steps: vec![
+                            TestPromptStep::Message {
+                                content: if reasoning_only {
+                                    TestMessageContent::Reasoning(
+                                        forge_provider_api::ReasoningKind::Summary,
+                                    )
+                                } else {
+                                    TestMessageContent::Commentary
+                                },
+                                text: "Thinking through the request".into(),
                             },
-                            text: "Thinking through the request".into(),
-                        },
-                        TestPromptStep::Barrier {
-                            id: boundary.clone(),
-                        },
-                    ],
-                    terminal: TestPromptTerminal::Completed,
+                            TestPromptStep::Barrier {
+                                id: boundary.clone(),
+                            },
+                        ],
+                        terminal: TestPromptTerminal::Completed,
+                    },
                 },
-            },
-        )
-        .await?;
+            )
+            .await?;
+        boundary.as_str().to_owned()
+    };
     let revision = fixture
         .controller
         .coordinator
@@ -809,10 +795,10 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
                 id: 801,
                 method: "session.input.apply".into(),
                 params: json!({
-                    "id": "rewound-opening",
+                    "id": "stopped-opening",
                     "control_revision": revision,
                     "action": {"kind": "submit", "message": {
-                        "id": "rewound-opening", "text": "Return this draft", "intent": "auto"
+                        "id": "stopped-opening", "text": "Keep the stopped opening", "intent": "auto"
                     }}
                 }),
             },
@@ -820,22 +806,18 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             &fixture.sink,
         )
         .await?;
-    let mut drafts = vec![json!({"text": "Return this draft", "attachments": []})];
-    if let Some(hold) = hold {
-        control
-            .dispatch(
-                &fixture.session,
-                MockResponseCommand::Wait { id: hold.clone() },
-            )
-            .await?;
+    control
+        .dispatch(&fixture.session, MockResponseCommand::Wait { id: boundary })
+        .await?;
+    if activity == OpeningActivity::HeldWithSteer {
+        while !fixture.controller.parent_input.is_active() {
+            tokio::task::yield_now().await;
+        }
         let file = fixture.root.path().join("opening-steer.txt");
         std::fs::write(&file, "Remember this file")?;
         let text = "Open [File #0]";
-        let mut attachment =
-            crate::attachment::Attachment::import(&fixture.controller.data_root, &file)?
-                .selection(0)?;
-        attachment.start = "Open ".len();
-        attachment.end += attachment.start;
+        let attachment = file.clone();
+
         let revision = fixture
             .controller
             .coordinator
@@ -853,76 +835,52 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             crate::protocol::RuntimeMethod::SessionInputApply,
             &fixture.sink,
         ).await?;
-        while !fixture.exchanges()?.iter().any(|exchange| {
-            exchange
-                .awaiting_inputs()
-                .any(|input| input.id == "opening-steer")
-        }) {
-            tokio::task::yield_now().await;
-        }
-        control
-            .dispatch(&fixture.session, MockResponseCommand::Release { id: hold })
-            .await?;
-        drafts.push(json!({"text": text, "attachments": [attachment]}));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !fixture.exchanges()?.iter().any(|exchange| {
+                exchange
+                    .awaiting_inputs()
+                    .any(|input| input.id == "opening-steer")
+            }) {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("the active hold never acknowledged its steer")??;
     }
-    control
-        .dispatch(
-            &fixture.session,
-            MockResponseCommand::Wait {
-                id: boundary.into(),
-            },
-        )
-        .await?;
-    let target = loop {
-        if let Some(exchange) = fixture.exchanges()?.into_iter().nth(1)
-            && exchange
-                .turn
-                .iter()
-                .flat_map(|turn| turn.messages())
-                .any(|message| {
-                    message.kind()
-                        == if reasoning_only {
-                            crate::turn::MessageKind::ReasoningSummary
-                        } else {
-                            crate::turn::MessageKind::Assistant
-                        }
-                })
-        {
-            break exchange.id;
-        }
-        tokio::task::yield_now().await;
-    };
+    let target =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(exchange) = fixture.exchanges()?.into_iter().find(|exchange| {
+                    exchange.input_message_id.as_deref() == Some("stopped-opening")
+                }) && (activity == OpeningActivity::HeldWithSteer
+                    || exchange
+                        .turn
+                        .iter()
+                        .flat_map(|turn| turn.messages())
+                        .any(|message| {
+                            message.kind()
+                                == if reasoning_only {
+                                    crate::turn::MessageKind::ReasoningSummary
+                                } else {
+                                    crate::turn::MessageKind::Assistant
+                                }
+                        }))
+                {
+                    return Ok::<_, anyhow::Error>(exchange.id);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the barrier did not retain its opening activity")??;
     let (sink, mut frames) = forge_protocol::outbound::channel();
     let request = Request {
         id: 802,
         method: "session.turn.cancel".into(),
-        params: json!({"operation_id":"rewind-stop", "restore_prompt_if_no_output":true}),
+        params: json!({"operation_id":"opening-stop", "restore_prompt_if_no_output":true}),
     };
-    let stop = super::super::cancellation::apply(&fixture.controller, &request, &sink);
-    if activity == OpeningActivity::RewindRejected {
-        let held = control
-            .dispatch(&fixture.session, MockResponseCommand::HoldRewind)
-            .await?;
-        let id = held["id"]
-            .as_str()
-            .context("missing native rewind hold")?
-            .to_owned();
-        let (stopped, refused) = tokio::join!(stop, async {
-            control
-                .dispatch(
-                    &fixture.session,
-                    MockResponseCommand::Wait { id: id.clone() },
-                )
-                .await?;
-            control
-                .dispatch(&fixture.session, MockResponseCommand::Cancel { id })
-                .await
-        });
-        refused?;
-        stopped?;
-    } else {
-        stop.await?;
-    }
+    super::super::cancellation::apply(&fixture.controller, &request, &sink).await?;
     let response = loop {
         let frame = frames.recv().await?.context("Stop response missing")?;
         let value: serde_json::Value = serde_json::from_slice(frame.bytes())?;
@@ -930,32 +888,21 @@ async fn stop_during_opening(activity: OpeningActivity) -> Result<()> {
             break value;
         }
     };
+    assert!(response["error"].is_null(), "{response}");
     let exchange = fixture
         .exchanges()?
         .into_iter()
         .find(|exchange| exchange.id == target)
         .context("Stop lost the stopped exchange record")?;
-    if matches!(
-        activity,
-        OpeningActivity::Reasoning | OpeningActivity::ReasoningWithSteer
-    ) {
-        assert_eq!(response["result"]["restored_drafts"], json!(drafts));
-        assert_eq!(
-            exchange.disposition(),
-            crate::exchange::HistoryDisposition::RolledBack
-        );
-        let native = control
-            .dispatch(&fixture.session, MockResponseCommand::History)
-            .await?;
-        assert_eq!(native["checkpoints"], previous["checkpoints"]);
-    } else {
-        assert_eq!(exchange.state(), crate::exchange::ExchangeState::Cancelled);
-        assert_eq!(
-            exchange.disposition(),
-            crate::exchange::HistoryDisposition::Current
-        );
-        assert!(response["result"]["restored_drafts"].is_null());
+    assert_eq!(exchange.state(), crate::exchange::ExchangeState::Cancelled);
+    assert_eq!(
+        exchange.disposition(),
+        crate::exchange::HistoryDisposition::Current
+    );
+    if activity == OpeningActivity::HeldWithSteer {
+        assert!(exchange.input_node("opening-steer").is_some());
     }
+    assert!(response["result"]["restored_drafts"].is_null());
     fixture.finish().await
 }
 
@@ -1931,9 +1878,7 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         .await?;
     let attachment = fixture.root.path().join("input.txt");
     std::fs::write(&attachment, "attached evidence")?;
-    let attachment =
-        crate::attachment::Attachment::import(&fixture.controller.data_root, &attachment)?
-            .selection(1)?;
+    let attachment = attachment.clone();
     let retained = crate::attachment::resolve_selections(
         &fixture.controller.data_root,
         vec![attachment.clone()],
@@ -1942,8 +1887,8 @@ async fn active_write_scope_preserves_tools_and_replays_on_the_same_binding() ->
         anyhow::bail!("the original prompt must resolve one retained attachment");
     };
     let expected_attachment =
-        retained.prepare(forge_provider_api::input::ImageAttachmentDelivery::RetainedPath)?;
-    let original = format!("{} Keep my original request", attachment.label);
+        retained.prepare(forge_provider_api::input::ImageAttachmentDelivery::SourcePath)?;
+    let original = "Keep my original request".to_owned();
     fixture.submit_with_attachments(&original, vec![attachment])?;
     control
         .dispatch(
@@ -2185,6 +2130,10 @@ async fn queued_input_records_write_scope_at_dispatch() -> Result<()> {
 #[tokio::test]
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
+    fixture
+        .controller
+        .trace
+        .configure_default(crate::trace::LogLevel::Trace)?;
     {
         let broker = fixture.controller.broker.lock().await;
         crate::broker::test::execute_owner_fixture_sql(
@@ -2195,14 +2144,35 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         )?;
     }
     fixture.hold_running_turn().await?;
-    let result = fixture
-        .controller
-        .exchange_owner
-        .execute_identified(
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if fixture
+                .exchanges()?
+                .first()
+                .is_some_and(|exchange| exchange.turn.len() == 1)
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("mock did not commit the held native start")??;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.controller.exchange_owner.execute_identified(
             write_scope_command("reject-write-scope")?,
             fixture.sink.clone(),
+        ),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "write-scope acknowledgement was lost
+{}",
+            fixture.trace().unwrap_or_default()
         )
-        .await;
+    })?;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(
         fixture
@@ -2215,7 +2185,15 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         crate::session::WriteScope::Workspace
     );
     assert_eq!(fixture.exchanges()?[0].turn.len(), 1);
-    fixture.finish().await
+    // A rolled-back owner command fences normal intake. Use the replacement owner's cleanup
+    // path, which releases that failed generation without another domain commit.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        fixture.control()?.cancel_session(&fixture.session).await?;
+        fixture.controller.stop_failed_owner().await?;
+        fixture.finish().await
+    })
+    .await
+    .context("could not retire the failed write-scope owner")?
 }
 
 /// Changing models interrupts native compaction and removes it from the transcript.

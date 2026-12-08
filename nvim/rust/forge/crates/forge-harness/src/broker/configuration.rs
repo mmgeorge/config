@@ -385,7 +385,7 @@ impl ConfigurationReconcileJob {
             | ProviderError::RuntimeLaunch { .. }
             | ProviderError::PreparationCleanup { .. }
             | ProviderError::NotConsumed
-            | ProviderError::DeliveryUncertain
+            | ProviderError::MutationUnconfirmed
             | ProviderError::Cancelled
             | ProviderError::Interrupted
             | ProviderError::Retryable(_)
@@ -426,7 +426,7 @@ impl ConfigurationReconcileJob {
                 // Keep it outside the cleanup ledger so it cannot poison later commands.
                 *retained_receipt.lock().map_err(|_| {
                     crate::provider::session_execution::CleanupWorkFailure::Provider(
-                        crate::provider::ProviderError::DeliveryUncertain,
+                        crate::provider::ProviderError::MutationUnconfirmed,
                     )
                 })? = Some(configured);
                 Ok(())
@@ -435,13 +435,15 @@ impl ConfigurationReconcileJob {
         worker
             .await
             .map_err(|error| {
-                anyhow::Error::new(error).context(crate::provider::ProviderError::DeliveryUncertain)
+                anyhow::Error::new(error)
+                    .context(crate::provider::ProviderError::MutationUnconfirmed)
             })?
             .map_err(|error| {
-                anyhow::Error::new(error).context(crate::provider::ProviderError::DeliveryUncertain)
+                anyhow::Error::new(error)
+                    .context(crate::provider::ProviderError::MutationUnconfirmed)
             })?;
         guard.registry.collect_cleanup().await.map_err(|error| {
-            anyhow::Error::new(error).context(crate::provider::ProviderError::DeliveryUncertain)
+            anyhow::Error::new(error).context(crate::provider::ProviderError::MutationUnconfirmed)
         })?;
         let receipt = receipt
             .lock()
@@ -508,7 +510,7 @@ impl HarnessBroker {
         config: &crate::service::TextGenerationConfig,
     ) -> Result<crate::settings::ValidatedModelSelection> {
         anyhow::ensure!(
-            self.session.background.is_some(),
+            self.session.background,
             "Background request requires a Background session"
         );
         let context = self
@@ -1226,7 +1228,7 @@ impl HarnessBroker {
             harness_session_id: configured.id.clone(),
             workspace: configured.workspace.clone(),
             input: ProviderInput::from_user_text(""),
-            mode: if configured.background.is_some() {
+            mode: if configured.background {
                 PromptMode::Background
             } else {
                 PromptMode::Chat
@@ -1244,6 +1246,7 @@ impl HarnessBroker {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: None,
@@ -1309,7 +1312,7 @@ impl HarnessBroker {
         );
         if let Err(error) = self.validate_configuration_authority(&candidate.authority) {
             if candidate.uncertainty.is_some() {
-                return Err(error.context(crate::provider::ProviderError::DeliveryUncertain));
+                return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
             }
             return Err(error);
         }
@@ -1499,7 +1502,7 @@ impl HarnessBroker {
             session.acquire_lease(&self.client_id)?;
             session.updated_at_ms = self.clock.now_ms();
             let prior_preference = self.store.load_preference(&session.workspace, &session.provider)?;
-            let preference = if session.background.is_some() {
+            let preference = if session.background {
                 None
             } else {
                 let mut preference = preference_for_session(
@@ -1567,7 +1570,7 @@ impl HarnessBroker {
                     ) {
                         self.execution_registry.record_cleanup_failure(cleanup);
                     }
-                    return Err(error.context(crate::provider::ProviderError::DeliveryUncertain));
+                    return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
                 }
                 return Err(error);
             }
@@ -1587,7 +1590,7 @@ impl HarnessBroker {
             ) {
                 self.execution_registry.record_cleanup_failure(cleanup);
             }
-            return Err(error.context(crate::provider::ProviderError::DeliveryUncertain));
+            return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
         }
         if refresh_check_policy
             && !settings
@@ -1695,10 +1698,10 @@ impl HarnessBroker {
         if let Err(error) =
             self.validate_reconciled_configuration_authority(&result.authority, &result.receipt)
         {
-            return Err(error.context(crate::provider::ProviderError::DeliveryUncertain));
+            return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
         }
         self.validate_reconciled_configuration_authority(&candidate.authority, &result.receipt)
-            .map_err(|error| error.context(crate::provider::ProviderError::DeliveryUncertain))?;
+            .map_err(|error| error.context(crate::provider::ProviderError::MutationUnconfirmed))?;
         anyhow::ensure!(
             result.uncertainty.is_some(),
             "configuration reconciliation has no write guard"
@@ -2111,7 +2114,7 @@ mod owned_tests {
     async fn restart_carries_only_outstanding_user_steers_once_per_request() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let broker =
+        let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
         let mut exchange = crate::storage::test::running_exchange("original");
         for (id, consumption) in [
@@ -2122,7 +2125,7 @@ mod owned_tests {
             exchange.node_list.push(serde_json::from_value(json!({
                 "kind":"exchange_input","prompt":{"id":id,"text":"same text","created_at_ms":1,
                 "intent":{"user":{"content":{"kind":"user_text","text":"same text"}}},
-                "submission_id":id,"consumption":consumption}
+                "adopted_attachments":[],"consumption":consumption}
             }))?);
         }
         for _ in 0..2 {
@@ -2149,8 +2152,7 @@ mod owned_tests {
         );
         let source = workspace.path().join("steering.txt");
         std::fs::write(&source, "selected file")?;
-        let selection =
-            crate::attachment::Attachment::import(data.path(), &source)?.selection(1)?;
+        let selection = source.clone();
         let files = crate::attachment::resolve_selections(data.path(), vec![selection])?;
         let ExchangeNode::ExchangeInput { prompt } = &mut exchange.node_list[1] else {
             unreachable!()
@@ -2164,6 +2166,33 @@ mod owned_tests {
         assert_eq!(repeated.attachments().len(), 2);
         let consumed = broker.with_restart_steering(&exchange, repeated, Some(&[]))?;
         assert_eq!(consumed.attachments(), files.as_slice());
+
+        let scope = crate::provider::InvocationScope::new(
+            crate::provider::ThreadOwner::root(&exchange.session_id),
+            exchange.id.clone(),
+        );
+        exchange.turn.push(crate::turn::Turn::new(
+            scope.turn_id.to_string(),
+            forge_provider_api::TurnAddress {
+                thread_id: scope.thread_id.clone(),
+                turn_id: scope.turn_id.clone(),
+                scope: scope.clone(),
+            },
+            1,
+        ));
+        let typed = ProviderInput::kind(forge_provider_api::forge::TurnKind::PlanDiscussion {
+            input: forge_provider_api::PromptInput::Text("Review the implementation".into()),
+        })
+        .with_attachments(files);
+        broker.collected_turn_input = Some((scope, typed.clone()));
+        let restarted =
+            broker.restarted_turn_input(&exchange, "Continue.".into(), Some(&selected))?;
+        let mut expected = typed;
+        expected.push_notice(forge_provider_api::forge::Notice::TurnRestarted {
+            reason: "Continue.".into(),
+        });
+        let expected = broker.with_restart_steering(&exchange, expected, Some(&selected))?;
+        assert_eq!(restarted, expected);
         Ok(())
     }
 

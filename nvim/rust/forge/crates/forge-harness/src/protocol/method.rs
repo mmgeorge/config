@@ -11,8 +11,6 @@ pub enum RuntimeMethod {
     SessionInputGet,
     #[serde(rename = "session.input.operation.get")]
     SessionInputOperationGet,
-    #[serde(rename = "session.attachment.import")]
-    SessionAttachmentImport,
     #[serde(rename = "session.lsp.authorize")]
     SessionLspAuthorize,
     #[serde(rename = "session.lsp.respond")]

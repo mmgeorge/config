@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+pub(super) mod child_report;
 pub(super) mod managed;
 pub(super) mod stopped_child;
 
@@ -11,12 +12,20 @@ pub(super) mod stopped_child;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Source {
-    ChildMessage { sender_session_id: String },
+    ChildMessage {
+        sender_session_id: String,
+    },
     ChildCancellation,
-    ChildReport,
-    CheckResult { check_ids: Vec<String> },
+    ChildReport {
+        child_exchange_id: forge_provider_api::ExchangeId,
+    },
+    CheckResult {
+        check_ids: Vec<String>,
+    },
     Continuation,
-    QuestionAnswer { question_ids: Vec<String> },
+    QuestionAnswer {
+        question_ids: Vec<String>,
+    },
 }
 
 /// Immutable operation identity and source facts stored on the opening.
@@ -30,6 +39,10 @@ pub(super) struct Opening {
 #[derive(Debug)]
 pub(super) enum Transition<'exchange> {
     Attach(&'exchange str),
+    AttachToTurn {
+        exchange_id: &'exchange str,
+        turn_id: i64,
+    },
     Return,
     Acknowledge,
     Retire,
@@ -118,6 +131,7 @@ struct Event {
     details: String,
     stream_id: Option<String>,
     occurred_at_ms: i64,
+    turn_id: Option<i64>,
 }
 
 impl RecipientDelivery<'_> {
@@ -147,7 +161,7 @@ impl RecipientDelivery<'_> {
         );
         let previous = connection
             .prepare_cached(
-                "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
+                "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms, turn_id FROM session_event
                  WHERE session_id = ?1 AND item_id = ?2 AND kind GLOB 'delivery_*'
                  ORDER BY event_id LIMIT 1",
             )?
@@ -168,6 +182,7 @@ impl RecipientDelivery<'_> {
             connection,
             occurred_at_ms,
             exchange_id,
+            None,
             Kind::Opened,
             &serde_json::to_string(opening)?,
             stream_id,
@@ -196,11 +211,20 @@ impl RecipientDelivery<'_> {
         } else {
             previous.exchange_id.as_deref()
         };
-        let (kind, exchange_id) = match transition {
-            Transition::Attach(exchange_id) => (Kind::Attached, Some(exchange_id)),
-            Transition::Return => (Kind::Returned, previous.exchange_id.as_deref()),
-            Transition::Acknowledge => (Kind::Acknowledged, active_exchange),
-            Transition::Retire => (Kind::Retired, active_exchange),
+        let active_turn = active_exchange.and(previous.turn_id);
+        let (kind, exchange_id, turn_id) = match transition {
+            Transition::Attach(exchange_id) => (Kind::Attached, Some(exchange_id), None),
+            Transition::AttachToTurn {
+                exchange_id,
+                turn_id,
+            } => (Kind::Attached, Some(exchange_id), Some(turn_id)),
+            Transition::Return => (
+                Kind::Returned,
+                previous.exchange_id.as_deref(),
+                previous.turn_id,
+            ),
+            Transition::Acknowledge => (Kind::Acknowledged, active_exchange, active_turn),
+            Transition::Retire => (Kind::Retired, active_exchange, active_turn),
         };
         let predecessor = Predecessor {
             event_id: previous_event_id,
@@ -209,6 +233,7 @@ impl RecipientDelivery<'_> {
             ensure!(
                 previous_kind == kind
                     && previous.exchange_id.as_deref() == exchange_id
+                    && previous.turn_id == turn_id
                     && serde_json::from_str::<Predecessor>(&previous.details)? == predecessor,
                 "stale revision for delivery {}",
                 self.delivery_id,
@@ -221,6 +246,7 @@ impl RecipientDelivery<'_> {
             connection,
             occurred_at_ms,
             exchange_id,
+            turn_id,
             kind,
             &serde_json::to_string(&predecessor)?,
             None,
@@ -235,7 +261,7 @@ impl RecipientDelivery<'_> {
     fn latest_optional(self, connection: &Connection, through: i64) -> Result<Option<Event>> {
         Ok(connection
             .prepare_cached(
-                "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
+                "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms, turn_id FROM session_event
                  WHERE session_id = ?1 AND item_id = ?2 AND kind GLOB 'delivery_*' AND event_id <= ?3
                  ORDER BY event_id DESC LIMIT 1",
             )?
@@ -248,6 +274,7 @@ impl RecipientDelivery<'_> {
         connection: &Connection,
         occurred_at_ms: i64,
         exchange_id: Option<&str>,
+        turn_id: Option<i64>,
         kind: Kind,
         details: &str,
         stream_id: Option<&str>,
@@ -255,9 +282,9 @@ impl RecipientDelivery<'_> {
         connection
             .query_row(
                 "INSERT INTO session_event (
-                 session_id, item_id, exchange_id, kind, occurred_at_ms, details, stream_id
+                 session_id, item_id, exchange_id, turn_id, kind, occurred_at_ms, details, stream_id
              )
-             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM session
+             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM session
              WHERE id = ?1 AND deleted = 0 AND (
                  ?3 IS NULL OR EXISTS (SELECT 1 FROM exchange WHERE id = ?3 AND session_id = ?1)
              )
@@ -266,6 +293,7 @@ impl RecipientDelivery<'_> {
                     self.session_id,
                     self.delivery_id,
                     exchange_id,
+                    turn_id,
                     kind.key(),
                     occurred_at_ms,
                     details,
@@ -338,7 +366,7 @@ pub(super) fn recover(
     };
 
     let mut statement = connection.prepare_cached(
-        "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
+        "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms, turn_id FROM session_event
          WHERE session_id = ?1 AND kind GLOB 'delivery_*' AND event_id > ?2
          ORDER BY event_id",
     )?;
@@ -391,7 +419,7 @@ fn seed_pending(
         "delivery recovery boundary is outside recipient {session_id}"
     );
     let mut opening = connection.prepare_cached(
-        "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms FROM session_event
+        "SELECT event_id, item_id, exchange_id, kind, details, stream_id, occurred_at_ms, turn_id FROM session_event
          WHERE event_id = ?1 AND session_id = ?2 AND item_id = ?3 AND kind = 'delivery_opened'",
     )?;
     for identity in boundary.pending {
@@ -459,11 +487,12 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
         event_id: row.get(0)?,
         delivery_id: row.get(1)?,
-        exchange_id: row.get(2)?,
+        exchange_id: super::admission::read_optional_id(row, 2)?,
         kind: row.get(3)?,
         details: row.get(4)?,
         stream_id: row.get(5)?,
         occurred_at_ms: row.get(6)?,
+        turn_id: row.get(7)?,
     })
 }
 

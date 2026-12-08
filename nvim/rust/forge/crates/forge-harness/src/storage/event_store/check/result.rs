@@ -1,10 +1,9 @@
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde_json::json;
 
 use super::ExchangeOwner;
 
-#[derive(Serialize)]
 pub(in crate::storage::event_store) struct DeliveryPosition {
     pub(in crate::storage::event_store) source_event_id: i64,
     pub(in crate::storage::event_store) acknowledgement_event_id: i64,
@@ -22,13 +21,15 @@ pub(in crate::storage::event_store) fn record(
         !connection.is_autocommit(),
         "check result evidence requires a write transaction"
     );
-    let details = serde_json::to_string(position)?;
+    let details = serde_json::to_string(&json!({
+        "acknowledgement_event_id": position.acknowledgement_event_id,
+    }))?;
     connection.prepare_cached(
-        "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details)
-         SELECT ?1, ?2, ?3, 'check_result_delivered', ?4, ?5
+        "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms, details, source_event_id)
+         SELECT ?1, ?2, ?3, 'check_result_delivered', ?4, ?5, ?6
          WHERE NOT EXISTS (SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
              AND item_id = ?3 AND kind = 'check_result_delivered'
-             AND CAST(json_extract(details, '$.source_event_id') AS INTEGER) = ?6
+             AND source_event_id = ?6
              AND CAST(json_extract(details, '$.acknowledgement_event_id') AS INTEGER) = ?7)",
     )?.execute(params![owner.session_id, owner.exchange_id, run_id, occurred_at_ms, details,
         position.source_event_id, position.acknowledgement_event_id])?;
@@ -50,8 +51,8 @@ pub(in crate::storage::event_store) fn precedes_response(
          WHERE exchange_id = (SELECT exchange_id FROM session_event WHERE event_id = ?1)
            AND session_id = (SELECT session_id FROM session_event WHERE event_id = ?1)
            AND item_id = ?2 AND kind = 'check_result_delivered'
-           AND CAST(json_extract(details, '$.source_event_id') AS INTEGER) > ?3
-           AND CAST(json_extract(details, '$.source_event_id') AS INTEGER) < ?4
+           AND source_event_id > ?3
+           AND source_event_id < ?4
            AND CAST(json_extract(details, '$.acknowledgement_event_id') AS INTEGER) <= ?5)",
         )?
         .query_row(

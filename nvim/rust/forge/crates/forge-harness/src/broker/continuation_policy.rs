@@ -15,30 +15,64 @@ struct ContinuationHistory<'a> {
 }
 
 impl HarnessBroker {
+    /// Offer the original parked exchange its ready child reports after owner recovery.
+    pub(crate) fn pending_child_result_input(
+        &self,
+        exchange_id: &str,
+    ) -> Result<Option<crate::input::InputMessage>> {
+        use crate::input::{InputDraft, InputIntent, InputMessage, InputPurpose};
+        let reports = self.deliverable_child_results(exchange_id, false)?;
+        let Some(first) = reports.first() else {
+            return Ok(None);
+        };
+        let Some(exchange) = self.store.load_exchange(exchange_id)? else {
+            return Ok(None);
+        };
+        if exchange.session_id != self.session.id
+            || !exchange.is_parked()
+            || exchange.awaiting_input()
+            || exchange.cancellation_requested
+            || exchange.collection.is_some()
+            || self.requires_explicit_continuation(&exchange)?
+        {
+            return Ok(None);
+        }
+        let results = reports
+            .iter()
+            .map(|report| self.agent_result(report))
+            .collect::<Result<Vec<_>>>()?;
+        let turn = forge_provider_api::forge::TurnInput::child_continuation(results)
+            .ok_or_else(|| anyhow::anyhow!("the recipient inbox selected no child report"))?;
+        Ok(Some(
+            InputMessage::queued(InputDraft {
+                id: format!("child-continuation:{exchange_id}:{}", first.id),
+                text: turn.label(),
+                purpose: InputPurpose::ChildResults {
+                    exchange_id: exchange_id.to_owned(),
+                },
+                attachments: Vec::new(),
+                config: None,
+                intent: InputIntent::Auto,
+            })
+            .with_turn(turn),
+        ))
+    }
+
     /// Acknowledge only stopped reports actually included in a durably accepted original user input.
     pub(super) fn acknowledge_user_child_reports(
         &mut self,
         scope: &crate::provider::InvocationScope,
-        receipt: &std::sync::Arc<crate::provider::submission::Submission>,
     ) -> Result<()> {
-        let record = receipt.record()?;
-        if !record.is_user_input()
-            || !matches!(
-                record.delivery,
-                crate::provider::submission::SubmissionState::Accepted { .. }
-            )
-            || record.request.acknowledged_child_reports.is_empty()
-        {
+        let ids = self.store.accepted_child_authorizations(scope)?;
+        if ids.is_empty() {
             return Ok(());
         }
         anyhow::ensure!(
-            record.request.owner()? == scope.owner() && scope.owner().is_root(),
-            "user child report receipt crosses original owner"
+            scope.owner().is_root() && scope.owner().session_id().as_str() == self.session.id,
+            "user child report acceptance crosses original owner"
         );
         let tasks = self.store.list_agent_task(&self.session.id)?;
-        let captured = record
-            .request
-            .acknowledged_child_reports
+        let captured = ids
             .iter()
             .map(|id| {
                 tasks
@@ -60,10 +94,25 @@ impl HarnessBroker {
     pub(super) fn deliverable_child_results(
         &self,
         exchange_id: &str,
+        has_user_input: bool,
     ) -> Result<Vec<Arc<AgentTask>>> {
-        let mut deliverable = Vec::new();
+        let mut deliverable = self
+            .store
+            .ready_child_reports(&self.session.id, exchange_id)?
+            .into_iter()
+            .map(|(child_exchange_id, _)| {
+                self.agent_coordinator
+                    .task_handle(child_exchange_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("ready child report has no restored assignment"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !has_user_input {
+            return Ok(deliverable);
+        }
         for task in self.agent_coordinator.unreported_results(|_| true) {
-            if self.child_result_is_deliverable(exchange_id, &task)? {
+            if !deliverable.iter().any(|selected| selected.id == task.id)
+                && self.child_result_is_deliverable(exchange_id, &task)?
+            {
                 deliverable.push(task);
             }
         }
@@ -83,13 +132,13 @@ impl HarnessBroker {
         exchange_id: &str,
         task: &AgentTask,
     ) -> Result<bool> {
-        if task.source != AgentSource::Model
-            || task.parent_exchange_id == exchange_id
-            || task.state == ExchangeState::Cancelled
-        {
-            return Ok(true);
+        if task.source == AgentSource::Model && task.parent_exchange_id != exchange_id {
+            return self
+                .store
+                .carried_child_report_is_pending(&self.session.id, &task.id);
         }
-        Ok(!self.child_result_parent_stopped(task)?)
+        self.store
+            .child_report_is_pending(&self.session.id, &task.id)
     }
 
     /// Read the original parent's terminal state without hydrating its exchange.
@@ -153,10 +202,9 @@ impl ContinuationHistory<'_> {
                 .store
                 .continuation_tasks(self.session_id, exchange_id)?
             {
-                if matches!(
-                    task.state,
-                    ExchangeState::Interrupted | ExchangeState::Failed
-                ) {
+                if task.state == ExchangeState::Failed
+                    || task.state == ExchangeState::Interrupted && task.requires_authorization
+                {
                     return Ok(true);
                 }
                 if let Some(child) = self
@@ -201,15 +249,19 @@ mod tests {
         use rusqlite::params;
 
         let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Inspect".into(), 1);
-        let sibling = Exchange::agent_admission(&broker.session.id, 2, "Other work".into(), 2);
-        broker.store.save_event_exchange_opening(&parent)?;
-        broker.store.save_event_exchange_opening(&sibling)?;
+        let mut sibling = Exchange::agent_admission(&broker.session.id, 2, "Other work".into(), 2);
+        broker
+            .store
+            .save_allocated_exchange_opening(&mut parent, None, None)?;
+        broker
+            .store
+            .save_allocated_exchange_opening(&mut sibling, None, None)?;
         let mut agent = Agent::pending(&broker.session.id, "review", "Inspect", 3);
         agent.selection = Some(test::managed_child_selection(
             &broker.session,
             &agent.definition,
         )?);
-        let mut task = AgentTask {
+        let task = AgentTask {
             id: "managed-child-exchange".into(),
             session_id: broker.session.id.clone(),
             agent_id: agent.id.clone(),
@@ -227,17 +279,16 @@ mod tests {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        parent.append_agent_task(&task)?;
-        broker
+        let mut task = broker
             .store
             .admit_agent_task(&agent, &task, &parent, None)?;
+        parent.append_agent_task(&task)?;
         broker.store.start_agent_inbox_task(&agent, &task.id, &[])?;
         let mut child = broker
             .store
             .load_exchange(&task.id)?
             .context("missing indexed assignment")?;
-        let address = crate::turn::test_support::address(&child, "token-limited-turn");
-        test::seed_event_turn_request(&broker.store, &address.scope, 4)?;
+        let address = test::allocate_fixture_turn(&broker.store, &child, 4)?;
         let start = child
             .observe_provider_evidence(
                 &address.scope.clone().into(),

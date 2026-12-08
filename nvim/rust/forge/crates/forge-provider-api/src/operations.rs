@@ -1,9 +1,6 @@
 //! Scoped lifecycle and history-operation evidence shared by adapters and the host owner.
 
-use crate::{
-    CheckpointId, InvocationScope, ProviderSessionId, RecoveryToken, SessionBinding,
-    SessionConfiguration, SubmissionId,
-};
+use crate::{CheckpointId, InvocationScope, SessionBinding, SessionConfiguration, SubmissionId};
 use serde::{Deserialize, Serialize};
 
 macro_rules! operation_identity {
@@ -142,23 +139,6 @@ pub struct CompactionResult {
     pub compaction: crate::compaction::Compaction,
     /// Consume through this boundary before treating the history operation as complete.
     pub watermark: EventSequence,
-}
-
-/// Own the exact durable delivery query, independent of any surviving live binding.
-/// Submission and attempt IDs originate in Harness; tokens and receipts originate in the
-/// adapter. These values authorize observation only and cannot authorize resending input.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InputReconcileRequest {
-    /// Identify the original logical journal entry.
-    pub submission_id: SubmissionId,
-    /// Identify the original delivery attempt, never a new resend.
-    pub attempt_id: DeliveryAttemptId,
-    /// Scope recovery evidence to the originally retained durable history when known.
-    pub provider_session_id: Option<ProviderSessionId>,
-    /// Supply adapter-issued sending evidence without interpreting its bytes.
-    pub token: Option<RecoveryToken>,
-    /// Supply already accepted receipts to avoid ambiguous repeated-input matches.
-    pub accepted_receipts: Vec<RecoveryToken>,
 }
 
 /// Authorize history-only retraction after the host checks absence of replay-sensitive output.

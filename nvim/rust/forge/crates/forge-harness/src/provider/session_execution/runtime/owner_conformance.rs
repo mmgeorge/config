@@ -1,6 +1,6 @@
 //! Exercise real host intake with independently controlled native start, delivery, and completion.
 use super::*;
-use crate::provider::submission::{SubmissionState, SubmissionStore};
+use crate::provider::submission::{SendAttemptState, SubmissionStore};
 use crate::provider::test_support::{EventFixtureProvider, ProviderTestSession};
 use crate::provider::{PromptMode, ProviderInput, SteeringInput};
 use crate::session::SessionStore;
@@ -179,11 +179,8 @@ impl Fixture {
     )> {
         let exchange = format!("{}:{exchange}", owner.agent_id().as_str());
         let request = request(owner, self.directory.path());
-        {
-            self.admit_indexed_exchange(owner, &exchange, &request)?;
-        }
+        let scope = self.admit_indexed_exchange(owner, &exchange, &request)?;
         let engine = self.registry.owner(owner.clone()).await?;
-        let scope = InvocationScope::new(owner.clone(), exchange);
         let (sink, stream) = crate::provider::events::channel(scope.clone());
         let running = engine.clone();
         let store = self.store.clone();
@@ -197,27 +194,38 @@ impl Fixture {
         owner: &ThreadOwner,
         exchange: &str,
         request: &ProviderRequest,
-    ) -> Result<()> {
+    ) -> Result<InvocationScope> {
         let mut history = SqliteStore::open(self.directory.path())?;
         let session_id = owner.session_id().as_str();
-        if session_id == CHILD_SESSION {
-            return Self::admit_indexed_assignment(&mut history, exchange, request);
-        }
-        if history.load_session(session_id)?.is_none() {
-            history.save_session(&storage::test::session(session_id, &request.workspace))?;
-        }
-        let mut opened = storage::test::running_exchange(exchange);
-        opened.session_id = session_id.into();
-        opened.agent_id = owner.agent_id().as_str().into();
-        opened.ordinal = history.next_exchange_ordinal(session_id)?;
-        history.save_event_exchange_opening(&opened)
+        let exchange_id = if session_id == CHILD_SESSION {
+            Self::admit_indexed_assignment(&mut history, exchange, request)?
+        } else {
+            if history.load_session(session_id)?.is_none() {
+                history.save_session(&storage::test::session(session_id, &request.workspace))?;
+            }
+            let mut opened = storage::test::running_exchange(exchange);
+            opened.session_id = session_id.into();
+            opened.agent_id = owner.agent_id().as_str().into();
+            opened.ordinal = history.next_exchange_ordinal(session_id)?;
+            history.save_allocated_exchange_opening(&mut opened, None, None)?;
+            opened.id
+        };
+        history.admit_provider_scope(
+            request,
+            forge_providers::registry::nonselectable_id()
+                .context("fixture provider is unavailable")?
+                .as_str(),
+            exchange_id.into(),
+            None,
+            crate::provider::retry::now_ms(),
+        )
     }
 
     fn admit_indexed_assignment(
         history: &mut SqliteStore,
         exchange: &str,
         request: &ProviderRequest,
-    ) -> Result<()> {
+    ) -> Result<String> {
         use crate::{
             agent::{Agent, AgentSelection, AgentSource, AgentTask},
             exchange::{Exchange, ExchangeState},
@@ -243,12 +251,13 @@ impl Fixture {
             access: request.access.clone(),
             approval_mode: request.approval_mode,
         });
-        let parent = Exchange::agent_admission(
+        let mut parent = Exchange::agent_admission(
             ROOT_SESSION,
             history.next_exchange_ordinal(ROOT_SESSION)?,
             "Assign inspection".into(),
             1,
         );
+        history.save_allocated_exchange_opening(&mut parent, None, None)?;
         let assignment = AgentTask {
             id: exchange.into(),
             session_id: ROOT_SESSION.into(),
@@ -267,8 +276,9 @@ impl Fixture {
             last_activity_at_ms: None,
             completed_at_ms: None,
         };
-        history.admit_manual_agent_task(&child, &assignment, &parent, None)?;
-        history.start_agent_inbox_task(&child, exchange, &[])
+        let admitted = history.admit_agent_task(&child, &assignment, &parent, None)?;
+        history.start_agent_inbox_task(&child, &admitted.id, &[])?;
+        Ok(admitted.id)
     }
 
     /// Collect original owners through the same shutdown sequence used by production callers.
@@ -311,6 +321,7 @@ fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest 
         provider_session_id: None,
         submission: None,
         acknowledged_child_reports: Vec::new(),
+        child_report_delivery_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
         child_agent: None,
@@ -507,7 +518,7 @@ async fn intentional_retirement_rejects_accepted_input_without_terminal_proof() 
         assert!(result.await?.is_err());
         assert!(matches!(
             journal.record()?.delivery,
-            SubmissionState::Accepted { .. }
+            SendAttemptState::Accepted { .. }
         ));
         assert_eq!(fixture.dispatch_count.load(Ordering::SeqCst), 1);
         drop(call);
@@ -563,7 +574,7 @@ async fn completion_racing_steering_preserves_proven_rejection_and_delivery_unce
                 let ready = result.await??;
                 ready.outcome?;
                 ready.ticket.commit().await?;
-                assert_eq!(receipt.record()?.delivery, SubmissionState::Prepared);
+                assert_eq!(receipt.record()?.delivery, SendAttemptState::Prepared);
             }
         }
         fixture.close().await?;

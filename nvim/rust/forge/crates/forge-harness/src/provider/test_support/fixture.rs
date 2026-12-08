@@ -32,9 +32,6 @@ type SteeringHandler =
     dyn Fn(SteeringRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
 type AdmissionHandler =
     dyn Fn(&PromptRequest) -> Result<Option<RecoveryToken>, ProviderError> + Send + Sync;
-type ReconcileHandler = dyn Fn(&SubmissionId, Option<&RecoveryToken>, &[RecoveryToken]) -> SubmissionEvidence
-    + Send
-    + Sync;
 type PreDispatchHandler =
     dyn Fn(PromptRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
 type SendingHandler = dyn Fn(PromptRequest, watch::Receiver<bool>) -> BoxFuture<'static, Result<(), ProviderError>>
@@ -65,7 +62,6 @@ struct FixtureOperations {
     cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
     submit: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
     steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
-    reconcile: Store<InputReconcileRequest, SubmissionEvidence>,
     retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
     shutdown: Store<(), ()>,
     models: Store<QueryContext, Vec<ProviderModel>>,
@@ -89,7 +85,6 @@ impl Default for FixtureOperations {
             cancel: Store::registered(identities.clone()),
             submit: Store::registered(identities.clone()),
             steer: Store::registered(identities.clone()),
-            reconcile: Store::registered(identities.clone()),
             retract: Store::registered(identities.clone()),
             shutdown: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
@@ -111,7 +106,6 @@ impl FixtureOperations {
         self.compact.close_admission();
         self.submit.close_admission();
         self.steer.close_admission();
-        self.reconcile.close_admission();
         self.retract.close_admission();
         self.models.close_admission();
         self.skills.close_admission();
@@ -131,7 +125,6 @@ impl FixtureOperations {
             self.cancel.join_all().await,
             self.submit.join_all().await,
             self.steer.join_all().await,
-            self.reconcile.join_all().await,
             self.retract.join_all().await,
             self.models.join_all().await,
             self.skills.join_all().await,
@@ -260,14 +253,14 @@ impl forge_providers::testing::NativeTurnDriver for FixtureDriver {
             if let Some(hook) = &self.sending
                 && hook(request.clone(), cancelled.clone()).await.is_err()
             {
-                request.receipt.clone().record_failure(ProviderError::DeliveryUncertain).await?;
-                return Err(ProviderError::DeliveryUncertain);
+                request.receipt.clone().record_failure(ProviderError::MutationUnconfirmed).await?;
+                return Err(ProviderError::MutationUnconfirmed);
             }
             request.dispatch.confirm();
             let receipt = match self.admission.as_ref().map_or(Ok(None), |hook| hook(&request)) {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    if matches!(error, ProviderError::DeliveryUncertain) { request.receipt.clone().record_failure(error.clone()).await?; }
+                    if matches!(error, ProviderError::MutationUnconfirmed) { request.receipt.clone().record_failure(error.clone()).await?; }
                     else { request.receipt.clone().record_rejected(error.clone()).await?; }
                     return Err(error);
                 }
@@ -327,7 +320,6 @@ pub struct EventFixtureProvider {
     models: std::sync::RwLock<Option<Vec<ProviderModel>>>,
     model_list_answer: std::sync::RwLock<Option<Arc<ModelListHandler>>>,
     admission: std::sync::RwLock<Option<Arc<AdmissionHandler>>>,
-    reconcile: std::sync::RwLock<Option<Arc<ReconcileHandler>>>,
     pre_dispatch: std::sync::RwLock<Option<Arc<PreDispatchHandler>>>,
     sending: std::sync::RwLock<Option<Arc<SendingHandler>>>,
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
@@ -368,7 +360,6 @@ impl EventFixtureProvider {
             models: Default::default(),
             model_list_answer: Default::default(),
             admission: Default::default(),
-            reconcile: Default::default(),
             pre_dispatch: Default::default(),
             sending: Default::default(),
             thread_open: Default::default(),
@@ -472,21 +463,6 @@ impl EventFixtureProvider {
             .write()
             .expect("fixture model list hook lock is not poisoned") =
             Some(Arc::new(move || Box::pin(answer())));
-        self.clone()
-    }
-
-    /// Supply deterministic native delivery evidence without resending input.
-    pub fn with_reconcile<F>(self: &Arc<Self>, handler: F) -> Arc<Self>
-    where
-        F: Fn(&SubmissionId, Option<&RecoveryToken>, &[RecoveryToken]) -> SubmissionEvidence
-            + Send
-            + Sync
-            + 'static,
-    {
-        *self
-            .reconcile
-            .write()
-            .expect("fixture reconciliation lock is not poisoned") = Some(Arc::new(handler));
         self.clone()
     }
 
@@ -1155,7 +1131,7 @@ impl EventFixtureProvider {
                         | ProviderError::Contract(_)
                         | ProviderError::Observation(_)
                         | ProviderError::Cleanup(_)
-                        | ProviderError::DeliveryUncertain
+                        | ProviderError::MutationUnconfirmed
                         | ProviderError::Retryable(_)
                         | ProviderError::Combined { .. }
                         | ProviderError::PreparationCleanup { .. }
@@ -1300,29 +1276,9 @@ impl EventFixtureProvider {
         if let Some(receipt) = receipt {
             let id = receipt.id().clone();
             receipt.record_accepted(None).await?;
-            return Ok(SteeringAcceptance::Journaled { submission_id: id });
+            return Ok(SteeringAcceptance::Tracked { submission_id: id });
         }
         Ok(SteeringAcceptance::Context)
-    }
-
-    async fn reconcile_inner(
-        &self,
-        context: OperationContext,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        context.check_admission(ProviderOperation::InputReconcile)?;
-        let hook = self
-            .reconcile
-            .read()
-            .expect("fixture reconciliation lock is not poisoned")
-            .clone();
-        Ok(hook.map_or(SubmissionEvidence::Unknown, |hook| {
-            hook(
-                &request.submission_id,
-                request.token.as_ref(),
-                &request.accepted_receipts,
-            )
-        }))
     }
 
     /// Retract only the exact cancelled input proven by the latest retained native boundary.
@@ -1811,38 +1767,6 @@ impl Provider for EventFixtureProvider {
                             ProviderOperation::TurnSteer,
                             ProviderPhase::Observation,
                             FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
-            )
-            .await
-    }
-
-    async fn input_reconcile(
-        &self,
-        context: OperationContext,
-        request: InputReconcileRequest,
-    ) -> Result<SubmissionEvidence, ProviderError> {
-        let owner = self
-            .myself
-            .upgrade()
-            .expect("fixture operation starts through its live Arc owner");
-        let work_context = context.clone();
-        let payload = request.clone();
-        self.operations
-            .reconcile
-            .observe(
-                context,
-                ProviderOperation::InputReconcile,
-                payload,
-                async move { owner.reconcile_inner(work_context, request).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::InputReconcile,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
                         ),
                         async { Ok(()) },
                     )

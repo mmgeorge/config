@@ -28,20 +28,20 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     let mut store = SqliteStore::open(root)?;
     store.save_session(&fixture_session("session", "/workspace"))?;
     store.lock_session("session", "owner")?;
-    let mut exchange = crate::storage::test::running_exchange("exchange");
+    let mut exchange = crate::storage::test::running_exchange("1");
     store.save_event_exchange_opening(&exchange)?;
     assert!(store.has_current_root_exchange("session")?);
     assert_eq!(
         store
             .exchange_id_in_state("session", ExchangeState::Running)?
             .as_deref(),
-        Some("exchange")
+        Some("1")
     );
 
-    let address = test_support::address(&exchange, "turn");
+    let address = first_turn_address(&exchange)?;
     let owner = TurnOwner {
         session_id: "session",
-        exchange_id: "exchange",
+        exchange_id: "1",
         turn_id: address.scope.turn_id.as_str(),
     };
     let transaction = store.connection_mut().transaction()?;
@@ -167,7 +167,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         store
             .exchange_id_in_state("session", ExchangeState::Finalizing)?
             .as_deref(),
-        Some("exchange")
+        Some("1")
     );
     exchange.commit_finish(ExchangeOutcome::Complete, 21, |exchange, _| {
         store.save_event_exchange_close(exchange)
@@ -176,7 +176,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         store
             .exchange_id_in_state("session", ExchangeState::Complete)?
             .as_deref(),
-        Some("exchange")
+        Some("1")
     );
     let recovered = store
         .load_exchange(&exchange.id)?
@@ -190,7 +190,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     assert!(store.provider_turn_settled("session", &address)?);
     assert_eq!(
         store.settled_turn_owner("session", &address)?.as_deref(),
-        Some("exchange")
+        Some("1")
     );
     assert!(store.load_provider_exchange("session", &address)?.is_some());
     let late_failure = forge_provider_api::ProviderFailure::new(
@@ -203,7 +203,7 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     assert!(matches!(
         store.save_settled_turn_metadata("session", &address, &event, 22)?,
         crate::storage::SettledTurnMetadata::Committed { exchange_id, turn_id, .. }
-            if exchange_id == "exchange" && turn_id == recovered_turn.id()
+            if exchange_id == "1" && turn_id == recovered_turn.id()
     ));
     assert!(matches!(
         store.save_settled_turn_metadata("session", &address, &event, 23)?,
@@ -231,17 +231,22 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
                 .then_some(block.id.0.as_str())
         })
         .collect();
-    assert_eq!(
-        notice_ids,
-        [
-            "exchange:turn:exchange:turn:1:error:0",
-            "exchange:turn:exchange:turn:1:error:1",
-        ]
-    );
+    let mut notices = store.connection().prepare(
+        "SELECT 'notice:' || id FROM notice WHERE exchange_id = ?1 AND kind = 5
+         ORDER BY source_event_id, source_relative_position, introduction_event_id",
+    )?;
+    let stored_ids = notices
+        .query_map([super::super::admission::row_id(&exchange.id)?], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(stored_ids.len(), 2);
+    assert_eq!(notice_ids, stored_ids);
+    drop(notices);
     let usage = TurnUsageReport::timing(UsageReportId::new("late-native-usage")?, 23, 3);
     assert!(matches!(
         store.save_settled_usage("session", &address, &usage, 23, None)?,
-        crate::storage::SettledUsage::Committed { exchange_id, turn_count: 1, .. } if exchange_id == "exchange"
+        crate::storage::SettledUsage::Committed { exchange_id, turn_count: 1, .. } if exchange_id == "1"
     ));
     assert!(matches!(
         store.save_settled_usage("session", &address, &usage, 24, None)?,
@@ -267,9 +272,9 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
-    let mut exchange = crate::storage::test::running_exchange("exchange");
+    let mut exchange = crate::storage::test::running_exchange("1");
     store.save_event_exchange_opening(&exchange)?;
-    let address = test_support::address(&exchange, "turn");
+    let address = first_turn_address(&exchange)?;
     let scope = address.scope.clone().into();
     let start = exchange
         .observe_provider_evidence(
@@ -286,7 +291,7 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
         .context("missing native start")?;
     let owner = TurnOwner {
         session_id: "session",
-        exchange_id: "exchange",
+        exchange_id: "1",
         turn_id: address.turn_id.as_str(),
     };
     let transaction = store.connection_mut().transaction()?;
@@ -325,7 +330,7 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
         lineage::turn_finish(store.connection(), owner.turn_id)?.context("turn finish was lost")?;
     assert_eq!(retained.event_id, cutoff);
     let recovered = store
-        .load_exchange_metadata("exchange")?
+        .load_exchange_metadata("1")?
         .context("exchange was lost")?;
     let turn = recovered
         .turn_by_address(&address)
@@ -337,10 +342,12 @@ fn late_native_collection_keeps_the_fork_cutoff() -> Result<()> {
 
 #[test]
 fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let objects = crate::storage::objects::ObjectStore::open(directory.path())?;
     let mut connection = Connection::open_in_memory()?;
-    schema::initialize(&mut connection, 107)?;
-    let mut exchange = crate::storage::test::running_exchange("exchange");
-    let address = test_support::address(&exchange, "native-turn");
+    schema::initialize_current(&mut connection)?;
+    let mut exchange = crate::storage::test::running_exchange("1");
+    let address = first_turn_address(&exchange)?;
     let native_turn_id = TurnId::new("provider-turn-id")?;
     let start = exchange
         .observe_provider_evidence(
@@ -367,7 +374,7 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
     };
     let owner = TurnOwner {
         session_id: "session",
-        exchange_id: "exchange",
+        exchange_id: "1",
         turn_id: address.scope.turn_id.as_str(),
     };
 
@@ -401,9 +408,11 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
         .message
         .context("missing accepted message opening")?;
     commit_message(&transaction, &exchange, 11, &opening)?;
-    let child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
+    let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
+    child.parent = session::SessionParent::Fork(owner.session_id.to_owned());
     let admitted = fork::admit(
         &transaction,
+        &objects,
         owner.session_id,
         child,
         Boundary::Latest,
@@ -468,6 +477,14 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
         commit_terminal(&transaction, owner.session_id, &terminal)?,
         cutoff
     );
+    super::super::timeline_manifest::seal(
+        &transaction,
+        &objects,
+        1,
+        &super::super::timeline_manifest::TimelineManifest {
+            entries: Vec::new(),
+        },
+    )?;
     transaction.commit()?;
     let retained = lineage::turn_finish(&connection, owner.turn_id)?.context("missing finish")?;
     assert_eq!(retained.event_id, cutoff);
@@ -481,11 +498,20 @@ fn terminal_cutoff_commits_with_item_and_usage_evidence() -> Result<()> {
     assert_eq!(usage::reports(&connection, owner, cutoff)?.len(), 1);
     assert!(message.verify_streaming(&connection, edit).is_err());
     let transaction = connection.transaction()?;
-    let child = fork::advance_waiting(&transaction, "child", 21)?;
+    let child = fork::advance_waiting(&transaction, &objects, "child", 21)?;
     let fork = child.fork.context("child lost its durable pin")?;
     assert_eq!(fork.event_id, Some(cutoff));
     assert!(matches!(fork.state, Some(ForkState::Preparing { point })
         if point.checkpoint_id.as_deref() == Some(checkpoint_id.as_str())));
     transaction.commit()?;
     Ok(())
+}
+
+fn first_turn_address(
+    exchange: &crate::exchange::Exchange,
+) -> Result<forge_provider_api::TurnAddress> {
+    let mut address = test_support::address(exchange, "turn");
+    address.scope.turn_id = TurnId::new("1")?;
+    address.turn_id = address.scope.turn_id()?;
+    Ok(address)
 }

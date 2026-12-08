@@ -363,7 +363,7 @@ impl BoundarySteeringProvider {
     }
 }
 #[tokio::test]
-async fn deferred_steering_acknowledges_only_after_provider_acceptance() -> Result<()> {
+async fn deferred_user_steer_opens_its_own_exchange_on_admission() -> Result<()> {
     assert_deferred_steering_delivery(ProviderInput::from_user_text("boundary correction")).await
 }
 
@@ -454,7 +454,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     );
     assert_eq!(
         submission.record()?.delivery,
-        crate::provider::submission::SubmissionState::Cancelled
+        crate::provider::submission::SendAttemptState::Cancelled
     );
     assert_eq!(
         provider.input.lock().unwrap().as_slice(),
@@ -514,6 +514,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         }
         let label = input.text();
         let wire_input = crate::provider::test_support::input_text(input.turn());
+        let ordinary = matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::UserMessage { .. });
         let submission = journal.prepare_input(&catalog, input, provider_id, Some("boundary-message".into()))?;
         let mut steering = Box::pin(lane.steer(crate::provider::SteeringInput::User {
             text: label.clone(), attachments: Vec::new(), submission: Some(submission.clone()),
@@ -524,6 +525,28 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             settled = &mut steering => anyhow::bail!("steering settled before native deferral: {settled:?}"),
         }
         provider.initial_release.add_permits(1);
+        if ordinary {
+            let (mut broker, result) = running.await?;
+            result?;
+            let error = steering.await.expect_err("ordinary steer was dispatched in the closing exchange");
+            assert!(matches!(error.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::NotConsumed)));
+            assert_eq!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Prepared);
+            assert_eq!(*provider.input.lock().unwrap(), ["initial request"]);
+            provider.continuation_accept.add_permits(1);
+            provider.continuation_release.add_permits(1);
+            broker.run_interaction(ProviderInput::from_user_text(label.clone()), PromptMode::Chat, Some(ExchangeAdmission::chat(label.clone()))).await?;
+            let exchanges = broker.store.list_exchange(&broker.session.id)?;
+            let [original, follow_up] = exchanges.as_slice() else {
+                panic!("expected separate original and follow-up exchanges");
+            };
+            assert_ne!(original.id, follow_up.id);
+            assert_eq!(original.turn.len(), 1);
+            assert_eq!(follow_up.turn.len(), 1);
+            assert_eq!(original.prompt, "initial request");
+            assert_eq!(follow_up.prompt, label);
+            assert_eq!(follow_up.response().unwrap().1.text(), format!("handled {wire_input}"));
+            return Ok(());
+        }
         tokio::select! {
             prepared = await_boundary_barrier(&provider.continuation_started) => prepared?,
             finished = &mut running => {
@@ -531,12 +554,12 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                 anyhow::bail!("foreground ended before continuation preparation: {result:?}");
             }
         }
-        assert!(matches!(submission.record()?.delivery, crate::provider::submission::SubmissionState::Prepared));
+        assert!(matches!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Prepared));
         assert!(futures_util::poll!(steering.as_mut()).is_pending(),
             "a continuation was acknowledged while its journal still allowed requeueing");
         provider.continuation_accept.add_permits(1);
         steering.await?;
-        assert!(matches!(submission.record()?.delivery, crate::provider::submission::SubmissionState::Accepted { .. }));
+        assert!(matches!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Accepted { .. }));
         assert!(!running.is_finished(), "steering acknowledgement waited for the full provider response");
         provider.continuation_release.add_permits(1);
         let (broker, result) = running.await?;
@@ -572,18 +595,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
                 .any(|message| message.id() == id && message.text() == "handled initial request")
         }).expect("the original turn answered before continuation");
         assert!(original_position < input_position, "continuation input moved before the original answer");
-        let sections: Vec<_> = exchange[0].conversation_sections()
-            .into_iter().flatten().map(|section| section.snapshot()).collect();
-        if matches!(&prompt.intent, crate::exchange::InputIntent::User {
-            content: crate::input::UserInputContent::UserText { .. }
-        }) {
-            assert_eq!(sections.len(), 2);
-            assert_eq!(sections[0].response().unwrap().1.text(), "handled initial request");
-            assert_eq!(sections[1].prompt, label);
-        } else {
-            assert!(sections.is_empty(), "a check result opened a conversation exchange");
-        }
-        assert_eq!(sections.last().unwrap_or(&exchange[0]).response().unwrap().1.text(), answer);
+        assert_eq!(exchange[0].response().unwrap().1.text(), answer);
         Ok::<(), anyhow::Error>(())
     }.await
 }
@@ -950,6 +962,7 @@ async fn steered_publications(
     }
     let submission =
         journal.prepare_input(&catalog, input, provider_id, Some("steer-message".into()))?;
+    let native_receipt = submission.receipt_id().as_str().to_owned();
     lane.steer(crate::provider::SteeringInput::User {
         text: "prefer the short form".into(),
         attachments: Vec::new(),
@@ -960,6 +973,17 @@ async fn steered_publications(
     let (broker, result) = running.await?;
     result?;
     if report == ConsumptionReport::AfterAnswer {
+        let connection = crate::storage::test::raw_connection(data.path())?;
+        let retained_receipt: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1
+               AND (item_id = ?2 OR instr(details, ?2) > 0 OR instr(stream_id, ?2) > 0))",
+            rusqlite::params![broker.session.id, native_receipt],
+            |row| row.get(0),
+        )?;
+        assert!(
+            !retained_receipt,
+            "steering retained its live provider receipt"
+        );
         let reader = crate::storage::inspection::SessionReader::open(data.path())?;
         let mut history = Vec::new();
         reader.exchanges(&broker.session, |section| {
@@ -971,28 +995,21 @@ async fn steered_publications(
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>(),
-            ["initial request", "prefer the short form"]
+            ["initial request"]
         );
-        assert_ne!(history[0].0, history[1].0);
-        for ((id, prompt), answer) in history.iter().zip(["Original answer", "Short form"]) {
-            let exchange = reader.exchange(&broker.session.id, id)?;
-            assert_eq!(&exchange.prompt, prompt);
-            assert_eq!(
-                exchange
-                    .turn
-                    .iter()
-                    .flat_map(|turn| turn.messages())
-                    .map(|message| message.text())
-                    .collect::<Vec<_>>(),
-                [answer]
-            );
-        }
-        assert!(
-            reader
-                .exchange(&broker.session.id, &history[1].0)?
-                .checkpoint_before
-                .is_none()
+        let exchange = reader.exchange(&broker.session.id, &history[0].0)?;
+        assert_eq!(&exchange.prompt, &history[0].1);
+        assert_eq!(
+            exchange
+                .turn
+                .iter()
+                .flat_map(|turn| turn.messages())
+                .filter(|message| message.kind() == crate::turn::MessageKind::Assistant)
+                .map(|message| message.text())
+                .collect::<Vec<_>>(),
+            ["Original answer", "Short form"]
         );
+        assert_eq!(exchange.response().unwrap().1.text(), "Short form");
     }
     let exchange = broker
         .store
@@ -1040,12 +1057,13 @@ async fn steering_consumption_publishes_its_prompt_once() -> Result<()> {
     Ok(())
 }
 
-/// Open a distinct history exchange when the same native turn reads a steer after its answer.
+/// Keep a steer consumed after an answer in the exchange that owns its turn.
 #[tokio::test]
-async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<()> {
+async fn steering_consumed_after_an_answer_keeps_its_exchange() -> Result<()> {
     let (prompts, _, exchange) = steered_publications(ConsumptionReport::AfterAnswer).await?;
     assert_eq!(prompts.len(), 1);
     assert_eq!(exchange.turn.len(), 1);
+    assert_eq!(exchange.response().unwrap().1.text(), "Short form");
     let projected = crate::buffer::projection::project(
         crate::buffer::projection::ProjectionSource::Exchange(&exchange),
         &forge_buffer::width::WidthProfile::default(),
@@ -1061,13 +1079,14 @@ async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<
         .iter()
         .map(|block| block.id.0.as_str())
         .collect::<Vec<_>>();
-    for suffix in [":prompt", ":summary"] {
-        assert_eq!(
-            ids.iter().filter(|id| id.ends_with(suffix)).count(),
-            2,
-            "{ids:?}"
-        );
-    }
+    assert_eq!(
+        ids.iter().filter(|id| id.ends_with(":summary")).count(),
+        1,
+        "{ids:?}"
+    );
+    let opening_id = format!("{}:prompt", exchange.id);
+    assert!(ids.contains(&opening_id.as_str()));
+    assert!(ids.iter().all(|id| !id.contains(":follow-up:")));
     let prompt_owners = projected
         .entry
         .block
@@ -1075,15 +1094,11 @@ async fn steering_consumed_after_an_answer_opens_a_history_exchange() -> Result<
         .filter(|block| block.id.0.ends_with(":prompt"))
         .map(|block| block.metadata.transcript_exchange.as_deref())
         .collect::<Vec<_>>();
-    let follow_up = exchange
-        .conversation_sections()
-        .unwrap()
-        .next_back()
-        .unwrap()
-        .snapshot();
-    assert_eq!(
-        prompt_owners,
-        [Some(exchange.id.as_str()), Some(follow_up.id.as_str())]
+    assert!(!prompt_owners.is_empty());
+    assert!(
+        prompt_owners
+            .iter()
+            .all(|owner| *owner == Some(exchange.id.as_str()))
     );
     Ok(())
 }

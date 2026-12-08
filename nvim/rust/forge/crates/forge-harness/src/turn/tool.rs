@@ -497,8 +497,31 @@ pub struct ToolExecution {
     pub outcome: Option<ToolOutcome>,
     kind: ToolKind,
     initial_descriptor: Arc<ToolDescriptor>,
-    final_snapshot: Option<Arc<ToolCompletion>>,
+    final_snapshot: Option<Arc<ToolCompletionEvidence>>,
     lifetime: ToolExecutionLifetime,
+}
+
+/// Preserve exact native completion identity without duplicating its saved output bytes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct ToolCompletionEvidence {
+    outcome: ToolOutcome,
+    descriptor: Option<ToolDescriptor>,
+    output_digest: Option<String>,
+    changes: ProviderChangeSet,
+}
+
+impl From<&ToolCompletion> for ToolCompletionEvidence {
+    fn from(completion: &ToolCompletion) -> Self {
+        Self {
+            outcome: completion.outcome.clone(),
+            descriptor: completion.descriptor.clone(),
+            output_digest: completion
+                .output
+                .as_ref()
+                .map(|output| crate::plan::digest(output.as_bytes())),
+            changes: completion.changes.clone(),
+        }
+    }
 }
 
 /// Certify the indexed tool fields consumed or replaced by a native transition.
@@ -671,7 +694,7 @@ struct ToolExecutionWire {
     outcome: Option<ToolOutcome>,
     kind: ToolKind,
     initial_descriptor: Arc<ToolDescriptor>,
-    final_snapshot: Option<Arc<ToolCompletion>>,
+    final_snapshot: Option<Arc<ToolCompletionEvidence>>,
     lifetime: ToolExecutionLifetime,
 }
 
@@ -906,7 +929,7 @@ impl ToolStore {
                     tool.title.clone_from(&next.title);
                     tool.command_shell.clone_from(&next.command_shell);
                 }
-                if completion.output.is_some() && !defer_output {
+                if completion.output_digest.is_some() && !defer_output {
                     tool.output.clone_from(&next.output);
                 }
                 if !completion.changes.is_empty() {
@@ -1323,8 +1346,9 @@ impl ToolExecution {
         if kind != self.kind {
             return Err(protocol());
         }
+        let evidence = ToolCompletionEvidence::from(completion);
         if let Some(previous) = &self.final_snapshot {
-            if previous.as_ref() != completion {
+            if previous.as_ref() != &evidence {
                 return Err(protocol());
             }
             return Ok(false);
@@ -1348,7 +1372,7 @@ impl ToolExecution {
             tool.change.clone_from(&completion.changes);
         }
         settle(tool, self, completion.outcome.clone(), now);
-        self.final_snapshot = Some(Arc::new(completion.clone()));
+        self.final_snapshot = Some(Arc::new(evidence));
         Ok(true)
     }
 
@@ -1366,7 +1390,7 @@ impl ToolExecution {
     pub(crate) fn has_output_snapshot(&self) -> bool {
         self.final_snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.output.is_some())
+            .is_some_and(|snapshot| snapshot.output_digest.is_some())
     }
 
     /// Check that the provider certified this command and that it has no terminal state.

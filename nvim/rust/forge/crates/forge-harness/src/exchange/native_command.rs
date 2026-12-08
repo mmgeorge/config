@@ -261,7 +261,7 @@ impl NativeCommandRun {
                 NativeCommandEvent::ReplacementAuthorized {
                     result: task
                         .await
-                        .unwrap_or(Err(crate::provider::ProviderError::DeliveryUncertain)),
+                        .unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed)),
                     prompt: prompt.clone(),
                 }
             }
@@ -905,21 +905,21 @@ impl NativeCommandRun {
                 transition.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }))
             }
             NativeCommandStage::AcquiringObservation(task) => {
                 transition.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }))
             }
             NativeCommandStage::AcquiringExecution(task) => {
                 transition.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }))
             }
             NativeCommandStage::AuthorizingReplacement { task, .. } => {

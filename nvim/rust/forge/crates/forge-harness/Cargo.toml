@@ -24,7 +24,7 @@ nextest-metadata = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true, features = ["blob", "bundled"] }
+rusqlite = { workspace = true, features = ["blob", "bundled", "fallible_uint"] }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -55,6 +55,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-recorded-fixtures = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
 

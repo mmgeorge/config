@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
-    exchange::{InputConsumption, command::InputId},
+    exchange::InputConsumption,
     provider::{
-        ProviderCatalogRequest, ProviderInput, ScopeOwner, ThreadOwner, TurnAddress,
+        ProviderCatalogRequest, ProviderInput, ThreadOwner, TurnAddress,
         session_execution::AcceptedInputDelivery, submission::SubmissionStore,
     },
     session::SessionStore,
@@ -16,6 +16,8 @@ use forge_provider_api::{
 };
 
 use super::super::super::{
+    admission,
+    admitted_input::AdmittedTurnInput,
     steering::AcceptedPrompt,
     turn::{TurnFinish, TurnTiming},
 };
@@ -30,18 +32,13 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&session("session", "workspace"))?;
-    let exchange = running_exchange("adoption");
-    store.save_event_exchange_opening(&exchange)?;
-    let scope = InvocationScope::new(
-        ThreadOwner::root(&exchange.session_id),
-        exchange.id.as_str(),
-    );
+    let mut exchange = running_exchange("adoption");
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let file = directory.path().join("settings.txt");
     std::fs::write(&file, "keep this setting")?;
-    let selection =
-        crate::attachment::Attachment::import_in(&store.objects, &file)?.selection(0)?;
-    let text = format!("{} Use these settings", selection.label);
-    let message = InputMessage::queued(InputDraft {
+    let selection = file.clone();
+    let text = "Use these settings".to_owned();
+    let mut message = InputMessage::queued(InputDraft {
         id: "queued-steering".into(),
         text: text.clone(),
         purpose: InputPurpose::User,
@@ -49,18 +46,28 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
         config: None,
         intent: InputIntent::Auto,
     });
-    let snapshot = InputSnapshot {
-        messages: vec![message.clone()],
-        ..Default::default()
-    };
+    let snapshot = InputSnapshot::default();
+    let prompt_id;
     {
         let transaction = store.connection.transaction()?;
+        let turn_id = admission::allocate_turn(
+            &transaction,
+            &exchange.session_id,
+            &exchange.id.as_str().into(),
+            "mock",
+            None,
+            30,
+            &AdmittedTurnInput::new(
+                ProviderInput::from_user_text(&exchange.prompt),
+                Vec::new(),
+                Vec::new(),
+            ),
+        )?;
         let turn = TurnOwner {
             session_id: &exchange.session_id,
             exchange_id: &exchange.id,
-            turn_id: scope.turn_id.as_str(),
+            turn_id: turn_id.as_str(),
         };
-        turn.request(&transaction, 30)?;
         turn.observe_timing(
             &transaction,
             30,
@@ -70,17 +77,19 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
                 access_label: None,
             },
         )?;
-        SqliteStore::save_event_prompt_queue(
+        prompt_id = crate::storage::authored_insert(
             &transaction,
+            &crate::provider::SessionId::from(exchange.session_id.as_str()),
             directory.path(),
-            &exchange.session_id,
-            &snapshot,
-            &Default::default(),
-            None,
-            &Default::default(),
+            &crate::attachment::PromptDraft {
+                text: text.clone(),
+                attachments: vec![selection.clone()],
+            },
+            crate::storage::RecallEligibility::Submitted,
         )?;
         transaction.commit()?;
     }
+    message.bind_prompt(prompt_id);
     let mut exchange = store
         .load_exchange(&exchange.id)?
         .context("running exchange")?;
@@ -89,7 +98,7 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
     store.save_event_restart_pause(&exchange, previous_clock, 35)?;
 
     assert!(store.parked_steering_predecessor_matches(&exchange)?);
-    let rows = store.resolve_steering_attachments(vec![selection])?;
+    let rows = store.resolve_steering_attachments(&exchange.session_id, vec![selection])?;
     let adopted = exchange.prepare_unsent_steer(&message, rows.clone(), 36)?;
     let source_start = exchange.source_node_count();
     let removed = [(0, message)];
@@ -113,12 +122,10 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
         .expect_err("trigger must reject event adoption");
     assert!(format!("{failed:#}").contains("adoption refused"));
     assert!(exchange.input_node("queued-steering").is_none());
-    let state: String = store.connection.query_row(
-        "SELECT state FROM prompt WHERE id = 'queued-steering'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(state, "queued");
+    assert_eq!(
+        store.recall_event_prompt(None)?.map(|(id, _)| id),
+        Some(prompt_id.get())
+    );
     store
         .connection
         .execute_batch("DROP TRIGGER refuse_adoption")?;
@@ -143,12 +150,10 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
     );
     assert_eq!(adopted.submission_id, None);
     assert_eq!(adopted.consumption, InputConsumption::Unconfirmed);
-    let state: String = store.connection.query_row(
-        "SELECT state FROM prompt WHERE id = 'queued-steering' AND exchange_id = 'adoption'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(state, "removed");
+    assert_eq!(
+        store.recall_event_prompt(None)?.map(|(id, _)| id),
+        Some(prompt_id.get())
+    );
 
     let introduction: i64 = store.connection.query_row(
         "SELECT event_id FROM session_event WHERE kind = 'steering_adopted'",
@@ -191,15 +196,23 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
     reopened.bind_restarted_steering("queued-steering", replacement.receipt_id().clone())?;
     reopened.resume(38)?;
     store.save_resumed_exchange(&reopened, &previous)?;
-    let address = crate::turn::test_support::address(&reopened, "replacement");
-    let turn = TurnOwner {
-        session_id: &reopened.session_id,
-        exchange_id: &reopened.id,
-        turn_id: address.scope.turn_id.as_str(),
-    };
-    {
+    let address = {
         let transaction = store.connection.transaction()?;
-        turn.request(&transaction, 39)?;
+        let input = replacement.record()?.request.input;
+        let turn_id = admission::allocate_turn(
+            &transaction,
+            &reopened.session_id,
+            &reopened.id.as_str().into(),
+            "mock",
+            None,
+            39,
+            &AdmittedTurnInput::new(input, Vec::new(), Vec::new()),
+        )?;
+        let turn = TurnOwner {
+            session_id: &reopened.session_id,
+            exchange_id: &reopened.id,
+            turn_id: turn_id.as_str(),
+        };
         turn.observe_timing(
             &transaction,
             39,
@@ -209,9 +222,12 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
                 access_label: None,
             },
         )?;
-        bind_dispatch(&transaction, turn, &replacement.record()?, 39)?;
         transaction.commit()?;
-    }
+        let mut address = crate::turn::test_support::address(&reopened, "replacement");
+        address.scope.turn_id = turn_id.clone();
+        address.turn_id = turn_id;
+        address
+    };
     replacement.sending(None)?;
     reopened.start_turn(address.clone(), 39)?;
     let observed = reopened.observe_provider_evidence(
@@ -249,20 +265,18 @@ fn parked_exchange_adopts_the_unsent_prompt_and_its_attachment() -> Result<()> {
         Some(rows.as_slice())
     );
     assert!(adopted.submission_id.is_none());
-    let display = super::super::super::transcript::entry(
+    let rows = super::super::super::activity::exchange(
         &store.connection,
-        &reopened.session_id,
-        introduction,
-    )?
-    .context("original adopted row")?;
-    assert_eq!(
-        display.introduction.kind,
-        super::super::super::transcript::EventKind::SteeringAdopted
-    );
-    assert_eq!(
-        display.revision.map(|revision| revision.kind),
-        Some(super::super::super::transcript::EventKind::SteeringRestartConsumed)
-    );
+        admission::row_id(&exchange.id)?,
+    )?;
+    let row = rows
+        .iter()
+        .find(|row| row.position.introduction_id() == introduction)
+        .context("original adopted steer display row")?;
+    let super::super::super::activity::Activity::Steer(steer) = &row.activity else {
+        anyhow::bail!("adopted input has the wrong display row kind");
+    };
+    assert!(!steer.unconfirmed);
     Ok(())
 }
 
@@ -281,12 +295,16 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session("session", "workspace"))?;
     let mut exchange = running_exchange("restart");
-    store.save_event_exchange_opening(&exchange)?;
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let owner = ExchangeOwner {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
-    let scope = InvocationScope::new(ThreadOwner::root(owner.session_id), owner.exchange_id);
+    let scope = InvocationScope {
+        thread_id: ThreadOwner::root(owner.session_id).thread_id(),
+        exchange_id: owner.exchange_id.into(),
+        turn_id: forge_provider_api::TurnId::new("1")?,
+    };
     let turn = TurnOwner {
         session_id: owner.session_id,
         exchange_id: owner.exchange_id,
@@ -316,23 +334,23 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
                 access_label: None,
             },
         )?;
-        for (ordinal, (id, receipt, text)) in steers.into_iter().enumerate() {
-            let prompt_id = InputId::new(id)?;
-            let receipt = forge_provider_api::SubmissionId::try_from(receipt)?;
-            let stream = format!("prompt:{id}");
-            transaction.execute(
-                "INSERT INTO prompt (id, session_id, body_stream_id, intent, state, ordinal)
-                 VALUES (?1, ?2, ?3, 'auto', 'accepted', ?4)",
-                params![id, owner.session_id, stream, i64::try_from(ordinal + 1)?],
+        for (id, _, text) in steers {
+            let admission = crate::storage::event_store::admitted_input::admit_steering(
+                &transaction,
+                &scope,
+                id,
+                3,
+                &ProviderInput::from_user_text(text),
             )?;
             AcceptedPrompt {
-                turn,
-                prompt_id: &prompt_id,
-                receipt: &receipt,
+                input: crate::storage::event_store::steering::InputObservation {
+                    turn,
+                    input_id: id,
+                    steer_admission_event_id: Some(admission),
+                },
                 delivery: AcceptedInputDelivery::Steering,
-                authored_stream: &stream,
             }
-            .retain(&transaction, 3, text)?;
+            .retain(&transaction, 3)?;
         }
         let active = hydrate::load(&transaction, owner.exchange_id, None, true)?
             .context("active exchange disappeared")?;
@@ -398,17 +416,14 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
     }
     exchange.resume(5)?;
     store.connection().execute_batch(
-        "CREATE TEMP TRIGGER refuse_second_restart_binding BEFORE INSERT ON session_event
-         WHEN NEW.kind = 'steering_restart_bound' AND EXISTS (
-            SELECT 1 FROM session_event WHERE session_id = NEW.session_id
-              AND exchange_id = NEW.exchange_id AND kind = NEW.kind AND details = NEW.details
-         )
-         BEGIN SELECT RAISE(ABORT, 'second restart binding refused'); END;",
+        "CREATE TEMP TRIGGER refuse_restart BEFORE INSERT ON session_event
+         WHEN NEW.kind = 'exchange_resumed'
+         BEGIN SELECT RAISE(ABORT, 'restart refused'); END;",
     )?;
     let error = store
         .save_resumed_exchange(&exchange, &previous)
-        .expect_err("a refused carried steer binding must roll back the resume");
-    assert!(format!("{error:#}").contains("second restart binding refused"));
+        .expect_err("a refused durable restart must roll back the resume");
+    assert!(format!("{error:#}").contains("restart refused"));
     let unchanged = store
         .load_exchange(&exchange.id)?
         .context("original exchange disappeared")?;
@@ -421,35 +436,40 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
     }
     store
         .connection()
-        .execute_batch("DROP TRIGGER refuse_second_restart_binding")?;
+        .execute_batch("DROP TRIGGER refuse_restart")?;
     store.save_resumed_exchange(&exchange, &previous)?;
 
-    let mut recovered = store
+    let retained = store
         .load_exchange(&exchange.id)?
         .context("resumed exchange disappeared")?;
-    assert_eq!(recovered.approval_mode, exchange.approval_mode);
+    assert_eq!(retained.approval_mode, exchange.approval_mode);
     for (id, _, _) in steers {
-        let carried = recovered
+        let carried = retained
             .input_node(id)
             .context("carried steer disappeared")?;
-        assert_eq!(
-            carried.restarted_submission.as_ref(),
-            Some(replacement.receipt_id())
-        );
+        assert!(carried.restarted_submission.is_none());
         assert_eq!(carried.consumption, InputConsumption::Unconfirmed);
     }
+    let exchange_id = exchange.id.clone();
+    let session_id = exchange.session_id.clone();
+    let mut recovered = exchange;
 
-    let resumed = InvocationScope::new(
-        ThreadOwner::root(&exchange.session_id),
-        exchange.id.as_str(),
-    );
+    let mut request = replacement.record()?.request;
+    request.submission = Some(replacement.clone());
+    let provider = forge_providers::registry::nonselectable_id().context("test provider")?;
+    let resumed = store.admit_provider_scope(
+        &request,
+        provider.as_str(),
+        exchange_id.as_str().into(),
+        None,
+        6,
+    )?;
     let resumed_turn = TurnOwner {
-        session_id: &exchange.session_id,
-        exchange_id: &exchange.id,
+        session_id: &session_id,
+        exchange_id: &exchange_id,
         turn_id: resumed.turn_id.as_str(),
     };
     let transaction = store.connection.transaction()?;
-    resumed_turn.request(&transaction, 6)?;
     if !confirm_on_start {
         resumed_turn.observe_timing(
             &transaction,
@@ -461,7 +481,6 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
             },
         )?;
     }
-    bind_dispatch(&transaction, resumed_turn, &replacement.record()?, 6)?;
     transaction.commit()?;
     replacement.sending(None)?;
     let record = replacement.record()?;
@@ -489,7 +508,7 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
             (true, true)
         );
         let saved = store
-            .load_exchange(&exchange.id)?
+            .load_exchange(&exchange_id)?
             .context("replacement exchange disappeared")?;
         for retained in [&recovered, &saved] {
             assert!(retained.turn_by_address(&address).is_some());
@@ -558,7 +577,7 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
         .expect_err("a refused carried steer must roll back the whole native echo");
     assert!(format!("{error:#}").contains("second restart consumption refused"));
     let unchanged = store
-        .load_exchange(&exchange.id)?
+        .load_exchange(&exchange_id)?
         .context("original carried steers disappeared")?;
     assert!(
         unchanged
@@ -571,10 +590,7 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
         let steer = unchanged
             .input_node(id)
             .context("carried steer disappeared")?;
-        assert_eq!(
-            steer.restarted_submission.as_ref(),
-            Some(replacement.receipt_id())
-        );
+        assert!(steer.restarted_submission.is_none());
         assert_eq!(steer.consumption, InputConsumption::Unconfirmed);
     }
     store
@@ -582,7 +598,7 @@ fn verify_restarted_steering_confirmation(confirm_on_start: bool) -> Result<()> 
         .execute_batch("DROP TRIGGER refuse_second_restart_consumption")?;
     assert!(store.save_addressed_native_input(&recovered, echo)?);
     let recovered = store
-        .load_exchange(&exchange.id)?
+        .load_exchange(&exchange_id)?
         .context("settled exchange disappeared")?;
     for (id, _, _) in steers {
         let steer = recovered

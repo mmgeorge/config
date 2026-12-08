@@ -1,5 +1,5 @@
 use anyhow::Result;
-use forge_provider_api::ProviderEventSink;
+use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
 use github_copilot_sdk::SessionEvent;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -170,7 +170,7 @@ impl CopilotTurnEvent {
                 {
                     pending.reject();
                 } else {
-                    pending.failed();
+                    pending.failed(&error);
                 }
                 Err(error)
             }
@@ -236,7 +236,7 @@ impl CopilotTurnEvent {
             && state.abort_event.is_some()
             && state.terminal_event.is_none()
             && state.pending_sends == 0
-            && !state.uncertain_send
+            && state.send_failure.is_none()
             && state
                 .root_turns
                 .iter()
@@ -473,8 +473,8 @@ impl CopilotTurnEvent {
                     .state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
-                if state.uncertain_send {
-                    return Err(forge_provider_api::ProviderError::DeliveryUncertain.into());
+                if let Some(failure) = &state.send_failure {
+                    return Err(failure.clone().into());
                 }
                 if state.pending_sends == 0
                     && state
@@ -642,11 +642,7 @@ impl CopilotTurnEvent {
                     )
                 })?;
                 if state.pending_sends == 0 {
-                    return if state.uncertain_send {
-                        Err(forge_provider_api::ProviderError::DeliveryUncertain)
-                    } else {
-                        Ok(())
-                    };
+                    return state.send_failure.clone().map_or(Ok(()), Err);
                 }
             }
             changed.await;
@@ -674,7 +670,7 @@ impl CopilotTurnEvent {
                 };
                 let awaiting_start = matches!(state.delivery, TurnDelivery::Active(_))
                     && state.terminal_event.is_none()
-                    && !state.uncertain_send
+                    && state.send_failure.is_none()
                     && state.root_turns.is_empty()
                     && (state.pending_sends != 0 || !state.accepted_inputs.is_empty());
                 if !awaiting_start {
@@ -893,7 +889,7 @@ impl CopilotTurnEvent {
             .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
         if state.produced_output
             || state.pending_sends != 0
-            || state.uncertain_send
+            || state.send_failure.is_some()
             || state.accepted_inputs.len() != 1
             || state.input_attempts.len() != 1
         {
@@ -963,7 +959,7 @@ impl CopilotTurnEvent {
             .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
         if matches!(state.delivery, TurnDelivery::Active(_))
             || state.pending_sends != 0
-            || state.uncertain_send
+            || state.send_failure.is_some()
             || !state.cancelled
         {
             return Ok(None);
@@ -1027,7 +1023,7 @@ struct CopilotTurnState {
     terminal_inputs: Option<HashSet<String>>,
     /// The live root `abort`, after which Copilot never delivers still-queued input.
     abort_event: Option<String>,
-    uncertain_send: bool,
+    send_failure: Option<ProviderError>,
 }
 
 /// Close admission and freeze one terminal boundary with the inputs it covers.
@@ -1172,7 +1168,7 @@ impl CopilotTurnEventGuard<'_> {
                 {
                     pending.reject();
                 } else {
-                    pending.failed();
+                    pending.failed(&error);
                 }
                 Err(error)
             }
@@ -1218,7 +1214,9 @@ struct PendingSend<'a> {
 impl PendingSend<'_> {
     fn complete(mut self, message_id: Option<String>) -> Result<()> {
         if message_id.as_ref().is_some_and(String::is_empty) {
-            return Err(forge_provider_api::ProviderError::DeliveryUncertain.into());
+            let failure = ProviderError::Observation(ObservationFailure::Protocol);
+            self.release(failure.clone());
+            return Err(failure.into());
         }
         let mut state = self
             .owner
@@ -1253,11 +1251,15 @@ impl PendingSend<'_> {
         self.owner.sends_changed.notify_waiters();
     }
 
-    fn failed(mut self) {
-        self.release();
+    fn failed(mut self, error: &anyhow::Error) {
+        let failure = error
+            .downcast_ref::<ProviderError>()
+            .cloned()
+            .unwrap_or(ProviderError::Observation(ObservationFailure::Protocol));
+        self.release(failure);
     }
 
-    fn release(&mut self) {
+    fn release(&mut self, failure: ProviderError) {
         if self.completed {
             return;
         }
@@ -1267,7 +1269,7 @@ impl PendingSend<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending_sends -= 1;
-        state.uncertain_send = true;
+        state.send_failure.get_or_insert(failure);
         self.completed = true;
         drop(state);
         self.owner.sends_changed.notify_waiters();
@@ -1276,7 +1278,7 @@ impl PendingSend<'_> {
 
 impl Drop for PendingSend<'_> {
     fn drop(&mut self) {
-        self.release();
+        self.release(ProviderError::Observation(ObservationFailure::Disconnected));
     }
 }
 
@@ -1360,7 +1362,7 @@ fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api:
         .ok_or_else(|| anyhow::anyhow!("Copilot idle lacks input coverage"))?;
     anyhow::ensure!(
         state.pending_sends == 0
-            && !state.uncertain_send
+            && state.send_failure.is_none()
             && state.accepted_inputs.is_subset(covered),
         "Copilot terminal boundary has unresolved delivery"
     );

@@ -1,26 +1,32 @@
 use anyhow::{Context, Result, ensure};
-use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId, TurnId};
+use forge_provider_api::{InvocationScope, SubmissionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use crate::broker::{Clock, SystemClock};
 use crate::exchange::InputConsumption;
-use crate::input::{InputDelivery, InputMessage, InputPurpose, InputRoute, UserInputContent};
+use crate::input::{
+    InputDelivery, InputDraft, InputIntent, InputMessage, InputPurpose, InputRoute,
+    UserInputContent,
+};
 use crate::provider::{
-    ScopeOwner, ThreadOwner,
+    ScopeOwner,
     session_execution::AcceptedInputDelivery,
-    submission::{SubmissionRecord, SubmissionState, SubmissionStore},
+    submission::{SendAttemptState, SubmissionRecord, SubmissionStore},
 };
 use crate::storage::{
     SqliteStore,
     event_store::{
+        admission::row_id,
+        check::{CheckOwner, record as check_record},
         content,
         delivery::{
             self, Delivery, Opening, RecipientDelivery, RecoveryBoundary, Source, Transition,
         },
         exchange,
     },
+    objects::ObjectStore,
 };
 
 const STREAM_PREFIX: &str = "queued-input:";
@@ -32,28 +38,91 @@ pub(crate) type GeneratedInputAdmissions = Vec<(String, InputMessage)>;
 pub(in crate::storage::event_store) struct AcceptedCheckInput {
     pub(in crate::storage::event_store) position: i64,
     pub(in crate::storage::event_store) id: String,
-    pub(in crate::storage::event_store) receipt: SubmissionId,
     pub(in crate::storage::event_store) content: UserInputContent,
     pub(in crate::storage::event_store) consumption: InputConsumption,
     pub(in crate::storage::event_store) accepted_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct Phase {
-    delivery: InputDelivery,
-    route: Option<InputRoute>,
-    receipt: Option<SubmissionId>,
-    error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct DispatchBinding<'receipt> {
-    receipt: &'receipt SubmissionId,
-    attempt: &'receipt DeliveryAttemptId,
+#[derive(Serialize, Deserialize)]
+struct DispatchBinding {
     route: InputRoute,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Acceptance {
+    source_position: i64,
+    consumed: bool,
+}
+
 impl SqliteStore {
+    /// Rebuild a fresh internal check inbox from collected results under unfinished exchanges.
+    pub(crate) fn restore_collected_check_queue(
+        connection: &Connection,
+        root: &Path,
+        session: &str,
+        revision: u64,
+    ) -> Result<Vec<InputMessage>> {
+        for delivery in pending_inputs(connection, session)? {
+            if matches!(delivery.opening.source, Source::CheckResult { .. }) {
+                settle(connection, session, &delivery, Transition::Retire)?;
+            }
+        }
+        let mut messages = Vec::new();
+        let objects = ObjectStore::open_version(root, crate::storage::state::VERSION)?;
+        for exchange in exchange::unfinished_exchanges(connection, session)? {
+            let owner = exchange::ExchangeOwner {
+                session_id: session,
+                exchange_id: &exchange.exchange_id,
+            };
+            for run_id in check_record::replayable_results(connection, owner)? {
+                let saved = check_record::current(
+                    connection,
+                    CheckOwner {
+                        exchange: owner,
+                        check_id: &run_id,
+                    },
+                )?
+                .context("collected replay check has no saved row")?;
+                let run = saved
+                    .load_result(connection, &objects, owner)?
+                    .context("collected replay check has no saved result")?;
+                let turn = forge_provider_api::forge::TurnInput::new(
+                    forge_provider_api::forge::TurnKind::CheckResult {
+                        result: crate::checks::completion::result(&run, owner.exchange_id),
+                    },
+                );
+                let id = format!("check-replay:{}", uuid::Uuid::new_v4());
+                let message = InputMessage::restore_prompt(
+                    InputDraft {
+                        id,
+                        text: turn.label(),
+                        purpose: InputPurpose::CheckResult {
+                            exchange_id: owner.exchange_id.to_owned(),
+                            run_id: run_id.clone(),
+                        },
+                        attachments: Vec::new(),
+                        config: None,
+                        intent: InputIntent::Auto,
+                    },
+                    revision,
+                    Some(Box::new(turn)),
+                    InputDelivery::Queued,
+                    None,
+                    None,
+                    None,
+                )?;
+                connection.execute(
+                    "INSERT INTO session_event (session_id, exchange_id, item_id, kind, occurred_at_ms)
+                     VALUES (?1, ?2, ?3, 'check_replay_requested', ?4)",
+                    params![session, owner.exchange_id, run_id, SystemClock.now_ms()],
+                )?;
+                admit(connection, session, &message.id, &message)?;
+                messages.push(message);
+            }
+        }
+        Ok(messages)
+    }
+
     /// Persist one channel's generated queue changes without recording an editor notification.
     pub(crate) fn save_event_generated_queue(
         connection: &Connection,
@@ -74,43 +143,33 @@ impl SqliteStore {
             let existing = pending
                 .iter()
                 .find(|delivery| delivery.identity.delivery_id == message.id);
-            let Some(existing) = existing else {
-                if message.delivery() == InputDelivery::Accepted {
-                    let receipt = Phase::of(message)?
-                        .receipt
-                        .context("accepted delivery has no receipt")?;
+            if message.delivery() == InputDelivery::Accepted {
+                let receipt = message
+                    .submission_id()
+                    .map(SubmissionId::try_from)
+                    .transpose()?
+                    .context("accepted delivery has no receipt")?;
+                let record = Self::event_prompt_receipt(root, &receipt)?;
+                verify_receipt(&record, session, &message.id)?;
+                ensure!(
+                    matches!(record.delivery, SendAttemptState::Accepted { .. }),
+                    "generated input has no acceptance"
+                );
+                let scope =
+                    delivery_scope(&record).context("generated input has no admitted dispatch")?;
+                if let Some(existing) = existing {
+                    acknowledge(connection, session, existing, &record, scope, false)?;
+                } else {
                     ensure!(
-                        Self::has_event_generated_acceptance(
-                            connection,
-                            session,
-                            &message.id,
-                            &receipt
-                        )?,
-                        "accepted delivery has no durable receipt",
+                        generated_acceptance(connection, session, &message.id, scope)?,
+                        "accepted generated input has no durable evidence"
                     );
-                    continue;
                 }
+            } else if existing.is_none() {
                 let operation = admission
                     .filter(|(_, input)| *input == message.id.as_str())
                     .map_or(message.id.as_str(), |(operation, _)| operation);
                 admit(connection, session, operation, message)?;
-                continue;
-            };
-            let phase = Phase::of(message)?;
-            if phase.delivery == InputDelivery::Accepted {
-                let receipt = phase
-                    .receipt
-                    .as_ref()
-                    .context("accepted delivery has no receipt")?;
-                let record = Self::event_prompt_receipt(root, receipt)?;
-                verify_receipt(&record, session, &message.id)?;
-                ensure!(
-                    matches!(record.delivery, SubmissionState::Accepted { .. }),
-                    "generated input has no acceptance"
-                );
-                acknowledge(connection, session, existing, phase, &record, None)?;
-            } else {
-                save_phase(connection, session, existing, &phase)?;
             }
         }
         for existing in &pending {
@@ -128,16 +187,6 @@ impl SqliteStore {
             {
                 continue;
             }
-            if let Some(phase) = latest_phase(connection, session, existing)?
-                && let Some(receipt) = &phase.receipt
-            {
-                let record = Self::event_prompt_receipt(root, receipt)?;
-                verify_receipt(&record, session, id)?;
-                if matches!(record.delivery, SubmissionState::Accepted { .. }) {
-                    acknowledge(connection, session, existing, phase, &record, None)?;
-                    continue;
-                }
-            }
             settle(connection, session, existing, Transition::Retire)?;
         }
         Ok(())
@@ -146,7 +195,7 @@ impl SqliteStore {
     /// End only the stopped exchange's pending check deliveries inside its close transaction.
     pub(in crate::storage::event_store) fn retire_stopped_check_deliveries(
         connection: &Connection,
-        root: &Path,
+        _root: &Path,
         owner: exchange::ExchangeOwner<'_>,
         stopped_at: i64,
     ) -> Result<()> {
@@ -157,16 +206,6 @@ impl SqliteStore {
                     && matches!(delivery.opening.source, Source::CheckResult { .. })
             })
         {
-            if let Some(phase) = latest_phase(connection, owner.session_id, delivery)?
-                && let Some(receipt) = &phase.receipt
-            {
-                let record = Self::event_prompt_receipt(root, receipt)?;
-                verify_receipt(&record, owner.session_id, &delivery.identity.delivery_id)?;
-                if matches!(record.delivery, SubmissionState::Accepted { .. }) {
-                    acknowledge(connection, owner.session_id, delivery, phase, &record, None)?;
-                    continue;
-                }
-            }
             RecipientDelivery {
                 session_id: owner.session_id,
                 delivery_id: &delivery.identity.delivery_id,
@@ -181,13 +220,13 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Restore pending generated input and settle native acceptances that survived the old owner.
+    /// Restore pending workflow work with a fresh live send attempt.
     pub(crate) fn restore_event_generated_queue(
         connection: &Connection,
         session: &str,
         checks: bool,
         revision: u64,
-        submissions: &Arc<SubmissionStore>,
+        _submissions: &Arc<SubmissionStore>,
     ) -> Result<Vec<InputMessage>> {
         let mut messages = Vec::new();
         for delivery in pending_inputs(connection, session)? {
@@ -195,44 +234,15 @@ impl SqliteStore {
             if !belongs_to_channel(&message, checks) {
                 continue;
             }
-            let mut phase =
-                latest_phase(connection, session, &delivery)?.unwrap_or_else(Phase::queued);
-            if let Some(receipt) = &phase.receipt {
-                let record = submissions.submission(receipt.as_str())?.record()?;
-                verify_receipt(&record, session, &message.id)?;
-                match record.delivery {
-                    SubmissionState::Accepted { .. } => {
-                        acknowledge(connection, session, &delivery, phase, &record, None)?;
-                        continue;
-                    }
-                    SubmissionState::Discarded => {
-                        settle(connection, session, &delivery, Transition::Retire)?;
-                        continue;
-                    }
-                    SubmissionState::Sending { .. } => {
-                        phase.delivery = InputDelivery::Unknown;
-                        phase.error = Some("Delivery requires reconciliation before retry".into());
-                    }
-                    SubmissionState::Prepared | SubmissionState::Cancelled
-                        if phase.delivery != InputDelivery::Failed =>
-                    {
-                        phase = Phase::queued();
-                    }
-                    SubmissionState::Prepared | SubmissionState::Cancelled => {}
-                }
-            } else if phase.delivery == InputDelivery::Delivering {
-                phase = Phase::queued();
-            }
-            save_phase(connection, session, &delivery, &phase)?;
             let turn = message.turn().cloned().map(Box::new);
             messages.push(InputMessage::restore_prompt(
                 message.into_draft(),
                 revision,
                 turn,
-                phase.delivery,
-                phase.route,
-                phase.receipt,
-                phase.error,
+                InputDelivery::Queued,
+                None,
+                None,
+                None,
             )?);
         }
         Ok(messages)
@@ -261,27 +271,19 @@ impl SqliteStore {
         Ok(admissions)
     }
 
-    /// Recognize a settled generated delivery from its exact provider receipt.
+    /// Recognize settled generated input addressed to the originating exchange.
     pub(crate) fn has_event_generated_acceptance(
         connection: &Connection,
         session: &str,
+        scope: &InvocationScope,
         id: &str,
-        receipt: &SubmissionId,
+        record: &SubmissionRecord,
     ) -> Result<bool> {
-        let phase: Option<String> = connection
-            .query_row(
-                "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2
-             AND kind = 'queued_input_phase' ORDER BY event_id DESC LIMIT 1",
-                params![session, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let phase = phase
-            .map(|phase| serde_json::from_str::<Phase>(&phase))
-            .transpose()?;
-        Ok(phase.is_some_and(|phase| {
-            phase.delivery == InputDelivery::Accepted && phase.receipt.as_ref() == Some(receipt)
-        }))
+        if delivery_scope(record) != Some(scope) {
+            return Ok(false);
+        }
+        verify_receipt(record, session, id)?;
+        generated_acceptance(connection, session, id, scope)
     }
 
     /// Bind a claimed generated delivery to its exact invocation before dispatch.
@@ -307,56 +309,33 @@ impl SqliteStore {
         verify_receipt(record, session, id)?;
         ensure!(
             record.request.owner()? == owner
-                && matches!(record.delivery, SubmissionState::Prepared),
+                && matches!(record.delivery, SendAttemptState::Prepared),
             "generated input does not own a prepared attempt",
         );
-        let mut phase = latest_phase(connection, session, delivery)?
-            .context("generated input has no claimed delivery")?;
-        let claim = phase
-            .route
-            .context("generated input has no claimed route")?;
-        let receipt = SubmissionId::try_from(record.id.as_str())?;
-        ensure!(
-            phase.delivery == InputDelivery::Delivering
-                && phase.receipt.as_ref().is_none_or(|bound| bound == &receipt),
-            "generated input changed its pending claim",
-        );
-        ensure!(
-            owns_destination(connection, delivery, scope, claim)?,
-            "generated input targets another invocation",
-        );
-        let route = invocation_route(claim, scope, record)
+        let route = invocation_route(scope, record)
             .context("generated input targets another invocation")?;
-        let previous: Option<bool> = connection.query_row(
-            "SELECT exchange_id = ?4 AND turn_id = ?5 AND json_extract(details, '$.route') = ?6
-             FROM session_event WHERE session_id = ?1 AND item_id = ?2 AND kind = 'queued_input_bound'
-               AND json_extract(details, '$.receipt') = ?3 AND json_extract(details, '$.attempt') = ?7
-             ORDER BY event_id DESC LIMIT 1",
-            params![session, id, receipt.as_str(), scope.exchange_id.as_str(), scope.turn_id.as_str(),
-                match route { InputRoute::Turn => "turn", InputRoute::Steering => "steering" }, record.attempt_id.as_str()],
-            |row| row.get(0),
-        ).optional()?;
         ensure!(
-            previous != Some(false),
-            "generated input attempt is bound to another invocation"
+            owns_destination(connection, delivery, scope, route)?,
+            "generated input targets another exchange"
         );
-        if previous.is_none() {
-            let details = serde_json::to_string(&DispatchBinding {
-                receipt: &receipt,
-                attempt: &record.attempt_id,
-                route,
-            })?;
-            let written = connection.execute(
-                "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
-                 SELECT session_id, exchange_id, turn_id, ?4, 'queued_input_bound', ?5, ?6
-                 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3
-                   AND kind = 'turn_requested'",
-                params![session, scope.exchange_id.as_str(), scope.turn_id.as_str(), id, SystemClock.now_ms(), details],
-            )?;
-            ensure!(written == 1, "generated input has no admitted turn");
-        }
-        phase.receipt = Some(receipt);
-        save_phase(connection, session, delivery, &phase)?;
+        let details = serde_json::to_string(&DispatchBinding { route })?;
+        let written = connection.execute(
+            "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details)
+             SELECT session_id, exchange_id, turn_id, ?4, 'generated_input_dispatched', ?5, ?6
+             FROM session_event AS requested
+             WHERE session_id = ?1 AND exchange_id = ?2 AND turn_id = ?3 AND kind = 'turn_requested'
+               AND NOT EXISTS (
+                 SELECT 1 FROM session_event AS dispatched
+                 WHERE dispatched.session_id = ?1 AND dispatched.exchange_id = ?2
+                   AND dispatched.turn_id = ?3 AND dispatched.item_id = ?4
+                   AND dispatched.kind = 'generated_input_dispatched' AND dispatched.details = ?6
+               )",
+            params![session, scope.exchange_id.as_str(), scope.turn_id.as_str(), id, SystemClock.now_ms(), details],
+        )?;
+        ensure!(
+            written == 1 || generated_route(connection, session, id, scope)?.is_some(),
+            "generated input has no admitted turn"
+        );
         Ok(true)
     }
 
@@ -370,31 +349,49 @@ impl SqliteStore {
     ) -> Result<bool> {
         let owner = scope.owner();
         let session = owner.session_id().as_str();
-        let receipt = SubmissionId::try_from(record.id.as_str())?;
         let pending = pending_inputs(connection, session)?;
         let Some(delivery) = pending
             .iter()
             .find(|delivery| delivery.identity.delivery_id == id)
         else {
-            return Self::has_event_generated_acceptance(connection, session, id, &receipt);
+            let accepted = generated_acceptance(connection, session, id, scope)?;
+            if accepted {
+                verify_receipt(record, session, id)?;
+                ensure!(
+                    record.request.owner()? == owner && delivery_scope(record) == Some(scope),
+                    "generated acceptance belongs to another invocation"
+                );
+            }
+            if accepted && consumed {
+                let exchange_id = scope.exchange_id.as_str();
+                let turn_id = scope.turn_id.as_str();
+                connection.execute(
+                    "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms)
+                     SELECT ?1, ?2, ?3, ?4, 'generated_check_input_consumed', ?5
+                     WHERE EXISTS (
+                       SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+                         AND turn_id = ?3 AND item_id = ?4 AND kind = 'generated_check_input_accepted'
+                         AND json_extract(details, '$.consumed') = 0
+                     ) AND NOT EXISTS (
+                       SELECT 1 FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+                         AND turn_id = ?3 AND item_id = ?4 AND kind = 'generated_check_input_consumed'
+                     )",
+                    params![session, exchange_id, turn_id, id, SystemClock.now_ms()],
+                )?;
+            }
+            return Ok(accepted);
         };
         verify_receipt(record, session, id)?;
         ensure!(
             record.request.owner()? == owner,
             "generated receipt has another owner"
         );
-        let phase = latest_phase(connection, session, delivery)?
-            .context("generated input has no claimed route")?;
         ensure!(
-            phase.receipt.as_ref() == Some(&receipt),
-            "generated input acceptance does not match its active receipt",
-        );
-        ensure!(
-            matches!(record.delivery, SubmissionState::Accepted { .. })
-                || consumed && matches!(record.delivery, SubmissionState::Sending { .. }),
+            matches!(record.delivery, SendAttemptState::Accepted { .. })
+                || consumed && matches!(record.delivery, SendAttemptState::Sending { .. }),
             "generated receipt has no provider acceptance",
         );
-        acknowledge(connection, session, delivery, phase, record, Some(scope))?;
+        acknowledge(connection, session, delivery, record, scope, consumed)?;
         Ok(true)
     }
 }
@@ -405,70 +402,24 @@ pub(in crate::storage::event_store) fn accepted_check_inputs(
     session: &str,
     exchange: &str,
     cutoff: i64,
-    read_messages: bool,
 ) -> Result<Vec<AcceptedCheckInput>> {
     let mut statement = connection.prepare_cached(
-        "SELECT acknowledgement.event_id, acknowledgement.occurred_at_ms, acknowledgement.item_id,
-                opening.stream_id, phase.details, request.event_id, slot.turn_id
-         FROM session_event AS acknowledgement
-         JOIN session_event AS opening ON opening.event_id = (
-             SELECT event_id FROM session_event
-             WHERE session_id = ?1 AND item_id = acknowledgement.item_id
-               AND kind GLOB 'delivery_*' AND kind = 'delivery_opened'
-               AND event_id < acknowledgement.event_id
-             ORDER BY event_id LIMIT 1
-         )
-         LEFT JOIN session_event AS phase ON phase.event_id = (
-             SELECT event_id FROM session_event
-             WHERE session_id = ?1 AND item_id = acknowledgement.item_id
-               AND kind = 'queued_input_phase' AND event_id < acknowledgement.event_id
-             ORDER BY event_id DESC LIMIT 1
-         )
-         LEFT JOIN session_event AS binding ON binding.event_id = (
-             SELECT event_id FROM session_event
-             WHERE session_id = ?1 AND item_id = acknowledgement.item_id
-               AND kind = 'queued_input_bound' AND exchange_id = ?2
-               AND json_extract(details, '$.receipt') = json_extract(phase.details, '$.receipt')
-               AND json_extract(details, '$.route') = json_extract(phase.details, '$.route')
-               AND event_id < acknowledgement.event_id
-             ORDER BY event_id DESC LIMIT 1
-         )
-         LEFT JOIN session_event AS request ON request.turn_id = coalesce(phase.turn_id, binding.turn_id)
-               AND request.session_id = ?1 AND request.exchange_id = ?2
-               AND request.kind IN ('turn_requested', 'turn_resolved', 'turn_finished')
-               AND request.kind = 'turn_requested' AND request.event_id < acknowledgement.event_id
-         LEFT JOIN session_event AS slot ON slot.kind = 'steering_source_slot'
-               AND slot.item_id = json_extract(phase.details, '$.receipt')
-               AND slot.session_id = ?1 AND slot.exchange_id = ?2 AND slot.turn_id = request.turn_id
-               AND slot.event_id <= ?3 AND ?4
-         WHERE acknowledgement.session_id = ?1 AND acknowledgement.exchange_id = ?2
-           AND acknowledgement.kind = 'delivery_acknowledged' AND acknowledgement.event_id <= ?3
-           AND opening.exchange_id = ?2 AND opening.stream_id GLOB 'queued-input:*'
-           AND json_extract(opening.details, '$.source.kind') = 'check_result'
-         ORDER BY acknowledgement.event_id",
+        "SELECT accepted.occurred_at_ms, accepted.item_id, accepted.stream_id, accepted.details,
+                EXISTS (SELECT 1 FROM session_event AS consumed WHERE consumed.session_id = accepted.session_id
+                    AND consumed.exchange_id = accepted.exchange_id AND consumed.turn_id = accepted.turn_id
+                    AND consumed.item_id = accepted.item_id AND consumed.kind = 'generated_check_input_consumed'
+                    AND consumed.event_id <= ?3)
+         FROM session_event AS accepted
+         WHERE accepted.session_id = ?1 AND accepted.exchange_id = ?2
+           AND accepted.kind = 'generated_check_input_accepted' AND accepted.event_id <= ?3
+         ORDER BY accepted.event_id",
     )?;
-    let mut rows = statement.query(params![session, exchange, cutoff, read_messages])?;
+    let mut rows = statement.query(params![session, exchange, cutoff])?;
     let mut inputs = Vec::new();
     while let Some(row) = rows.next()? {
-        let acknowledgement: i64 = row.get(0)?;
-        let id: String = row.get(2)?;
-        let stream: String = row.get(3)?;
-        let details: Option<String> = row.get(4)?;
-        let phase: Phase = serde_json::from_str(
-            &details.context("acknowledged check result has no delivery phase")?,
-        )?;
-        ensure!(
-            phase.delivery == InputDelivery::Accepted,
-            "check acknowledgement has no acceptance"
-        );
-        let route = phase
-            .route
-            .context("accepted check result has no delivery route")?;
-        let receipt = phase
-            .receipt
-            .context("accepted check result has no provider receipt")?;
-        let request: Option<i64> = row.get(5)?;
-        let echo_turn: Option<String> = row.get(6)?;
+        let id: String = row.get(1)?;
+        let stream: String = row.get(2)?;
+        let acceptance: Acceptance = serde_json::from_str(&row.get::<_, String>(3)?)?;
         let message = read_stream(connection, &stream)?;
         let InputPurpose::CheckResult {
             exchange_id,
@@ -498,29 +449,18 @@ pub(in crate::storage::event_store) fn accepted_check_inputs(
             "check delivery contains results for another exchange",
         );
         inputs.push(AcceptedCheckInput {
-            position: match route {
-                InputRoute::Turn => request.unwrap_or(acknowledgement),
-                InputRoute::Steering => acknowledgement,
-            },
+            position: acceptance.source_position,
             id,
-            receipt,
             content: UserInputContent::CheckResult {
                 result: Box::new(result.clone()),
                 additional_results,
             },
-            // Replay the matching native echo before applying its retained source marker.
-            consumption: match (route, echo_turn) {
-                (InputRoute::Turn, _) => InputConsumption::Consumed,
-                (InputRoute::Steering, Some(turn_id)) => InputConsumption::AwaitingConsumption {
-                    invocation: InvocationScope {
-                        thread_id: ThreadOwner::root(session).thread_id(),
-                        exchange_id: exchange.into(),
-                        turn_id: TurnId::new(turn_id)?,
-                    },
-                },
-                (InputRoute::Steering, None) => InputConsumption::Unconfirmed,
+            consumption: if acceptance.consumed || row.get::<_, bool>(4)? {
+                InputConsumption::Consumed
+            } else {
+                InputConsumption::Unconfirmed
             },
-            accepted_at_ms: row.get(1)?,
+            accepted_at_ms: row.get(0)?,
         });
     }
     inputs.sort_by_key(|input| input.position);
@@ -560,6 +500,9 @@ fn admit(
     );
     let (source, exchange) = match &message.purpose {
         InputPurpose::User => anyhow::bail!("user prompt requires its canonical prompt row"),
+        InputPurpose::ChildResults { .. } => {
+            anyhow::bail!("child results require their recipient inbox")
+        }
         InputPurpose::CheckResult { exchange_id, .. } => {
             let input = message
                 .turn()
@@ -666,24 +609,71 @@ fn verify_receipt(
     Ok(())
 }
 
-fn invocation_route(
-    claim: InputRoute,
-    scope: &InvocationScope,
-    record: &SubmissionRecord,
-) -> Option<InputRoute> {
+fn invocation_route(scope: &InvocationScope, record: &SubmissionRecord) -> Option<InputRoute> {
     match record.steering_target() {
-        None if claim == InputRoute::Turn => Some(InputRoute::Turn),
-        // A rejected steer rotates its attempt and authenticates the successor as a TurnPrompt.
-        Some((target, AcceptedInputDelivery::TurnPrompt)) if target == scope => {
-            Some(InputRoute::Turn)
-        }
-        Some((target, AcceptedInputDelivery::Steering))
-            if target == scope && claim == InputRoute::Steering =>
-        {
-            Some(InputRoute::Steering)
-        }
+        None => Some(InputRoute::Turn),
+        Some((target, delivery)) if target == scope => Some(match delivery {
+            AcceptedInputDelivery::TurnPrompt => InputRoute::Turn,
+            AcceptedInputDelivery::Steering => InputRoute::Steering,
+        }),
         _ => None,
     }
+}
+
+fn delivery_scope(record: &SubmissionRecord) -> Option<&InvocationScope> {
+    record
+        .steering_target()
+        .map(|(scope, _)| scope)
+        .or_else(|| record.turn_scope())
+}
+
+fn generated_route(
+    connection: &Connection,
+    session: &str,
+    id: &str,
+    scope: &InvocationScope,
+) -> Result<Option<InputRoute>> {
+    let details = connection
+        .query_row(
+            "SELECT details FROM session_event
+         WHERE session_id = ?1 AND item_id = ?2 AND kind = 'generated_input_dispatched'
+           AND exchange_id = ?3 AND turn_id = ?4
+         ORDER BY event_id DESC LIMIT 1",
+            params![
+                session,
+                id,
+                row_id(scope.exchange_id.as_str())?,
+                row_id(scope.turn_id.as_str())?
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    details
+        .map(|details| {
+            let binding: DispatchBinding = serde_json::from_str(&details)?;
+            Ok(binding.route)
+        })
+        .transpose()
+}
+
+fn generated_acceptance(
+    connection: &Connection,
+    session: &str,
+    id: &str,
+    scope: &InvocationScope,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_event WHERE session_id = ?1 AND item_id = ?2
+           AND kind IN ('generated_input_accepted', 'generated_check_input_accepted')
+           AND exchange_id = ?3 AND turn_id = ?4)",
+        params![
+            session,
+            id,
+            row_id(scope.exchange_id.as_str())?,
+            row_id(scope.turn_id.as_str())?
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn owns_destination(
@@ -726,83 +716,16 @@ fn settle(
     delivery: &Delivery,
     transition: Transition<'_>,
 ) -> Result<()> {
-    let check_acknowledgement = matches!(transition, Transition::Acknowledge)
-        && matches!(delivery.opening.source, Source::CheckResult { .. });
-    let now = SystemClock.now_ms();
-    let acknowledgement = RecipientDelivery {
+    RecipientDelivery {
         session_id: session,
         delivery_id: &delivery.identity.delivery_id,
     }
-    .transition(connection, now, delivery.latest_event_id, transition)?;
-    if check_acknowledgement {
-        record_delivered_check_results(connection, session, delivery, acknowledgement, now)?;
-    }
-    Ok(())
-}
-
-fn record_delivered_check_results(
-    connection: &Connection,
-    session: &str,
-    delivery: &Delivery,
-    acknowledgement: i64,
-    now: i64,
-) -> Result<()> {
-    use super::super::check::result::{self, DeliveryPosition};
-
-    let exchange_id = delivery
-        .original_exchange_id
-        .as_deref()
-        .context("check result has no owning exchange")?;
-    let message = read_message(connection, delivery)?;
-    let typed = message
-        .turn()
-        .context("check delivery has no typed result")?;
-    let phase = latest_phase(connection, session, delivery)?
-        .context("check result has no accepted phase")?;
-    ensure!(
-        phase.delivery == InputDelivery::Accepted,
-        "check result lacks delivery acceptance"
-    );
-    let route = phase
-        .route
-        .context("accepted check result has no delivery route")?;
-    let receipt = phase
-        .receipt
-        .context("check result has no accepted receipt")?;
-    let source = if route == InputRoute::Turn {
-        connection.prepare_cached(
-            "SELECT request.event_id FROM session_event AS request
-             WHERE request.session_id = ?1 AND request.exchange_id = ?2 AND request.kind = 'turn_requested'
-               AND request.event_id < ?5 AND request.turn_id = coalesce((
-                 SELECT phase.turn_id FROM session_event AS phase WHERE phase.session_id = ?1
-                   AND phase.item_id = ?3 AND phase.kind = 'queued_input_phase' AND phase.event_id < ?5
-                 ORDER BY phase.event_id DESC LIMIT 1
-               ), (
-                 SELECT binding.turn_id FROM session_event AS binding WHERE binding.session_id = ?1
-                   AND binding.exchange_id = ?2 AND binding.item_id = ?3 AND binding.kind = 'queued_input_bound'
-                   AND json_extract(binding.details, '$.receipt') = ?4 AND json_extract(binding.details, '$.route') = 'turn'
-                   AND binding.event_id < ?5 ORDER BY binding.event_id DESC LIMIT 1
-               ))",
-        )?.query_row(params![session, exchange_id, delivery.identity.delivery_id, receipt.as_str(), acknowledgement],
-            |row| row.get(0)).optional()?.unwrap_or(acknowledgement)
-    } else {
-        acknowledgement
-    };
-    let owner = exchange::ExchangeOwner {
-        session_id: session,
-        exchange_id,
-    };
-    let position = DeliveryPosition {
-        source_event_id: source,
-        acknowledgement_event_id: acknowledgement,
-    };
-    for run in typed.check_results().filter(|run| run.complete) {
-        ensure!(
-            run.exchange_id == exchange_id,
-            "delivered check result crossed its exchange"
-        );
-        result::record(connection, owner, &run.run_id, &position, now)?;
-    }
+    .transition(
+        connection,
+        SystemClock.now_ms(),
+        delivery.latest_event_id,
+        transition,
+    )?;
     Ok(())
 }
 
@@ -810,100 +733,116 @@ fn acknowledge(
     connection: &Connection,
     session: &str,
     delivery: &Delivery,
-    mut phase: Phase,
     record: &SubmissionRecord,
-    scope: Option<&InvocationScope>,
+    scope: &InvocationScope,
+    consumed: bool,
 ) -> Result<()> {
-    let scope = scope.or_else(|| record.steering_target().map(|(scope, _)| scope));
-    if let Some(scope) = scope {
-        let claim = phase
-            .route
-            .context("generated input has no claimed route")?;
-        ensure!(
-            record.request.owner()? == scope.owner()
-                && owns_destination(connection, delivery, scope, claim)?,
-            "generated receipt belongs to another invocation",
-        );
-        phase.route = Some(
-            invocation_route(claim, scope, record)
-                .context("generated receipt belongs to another invocation")?,
-        );
-    }
-    phase.delivery = InputDelivery::Accepted;
-    phase.error = None;
-    save_phase_with_scope(connection, session, delivery, &phase, scope)?;
-    settle(connection, session, delivery, Transition::Acknowledge)
+    let id = &delivery.identity.delivery_id;
+    let exchange_id = scope.exchange_id.as_str();
+    let turn_id = scope.turn_id.as_str();
+    let route = match generated_route(connection, session, id, scope)? {
+        Some(route) => route,
+        None => {
+            let admission =
+                super::super::admitted_input::read(connection, session, exchange_id, turn_id)?
+                    .context("generated input has no admitted turn")?;
+            ensure!(
+                admission.input_id() == Some(id.as_str()),
+                "generated input has no matching admission"
+            );
+            InputRoute::Turn
+        }
+    };
+    ensure!(
+        delivery_scope(record) == Some(scope)
+            && invocation_route(scope, record) == Some(route)
+            && owns_destination(connection, delivery, scope, route)?,
+        "generated acceptance belongs to another invocation"
+    );
+    record_generated_input_acceptance(
+        connection,
+        session,
+        delivery,
+        exchange_id,
+        turn_id,
+        route,
+        consumed,
+        SystemClock.now_ms(),
+    )
 }
 
-impl Phase {
-    fn queued() -> Self {
-        Self {
-            delivery: InputDelivery::Queued,
-            route: None,
-            receipt: None,
-            error: None,
+/// Commit an addressed generated-input acknowledgement and check dependency evidence together.
+pub(in crate::storage::event_store) fn record_generated_input_acceptance(
+    connection: &Connection,
+    session: &str,
+    delivery: &Delivery,
+    exchange_id: &str,
+    turn_id: &str,
+    route: InputRoute,
+    consumed: bool,
+    now: i64,
+) -> Result<()> {
+    use super::super::check::result::{self, DeliveryPosition};
+
+    let acknowledgement = RecipientDelivery {
+        session_id: session,
+        delivery_id: &delivery.identity.delivery_id,
+    }
+    .transition(
+        connection,
+        now,
+        delivery.latest_event_id,
+        Transition::Acknowledge,
+    )?;
+    let source_position = match route {
+        InputRoute::Steering => acknowledgement,
+        InputRoute::Turn => connection.query_row(
+            "SELECT event_id FROM session_event WHERE session_id = ?1 AND exchange_id = ?2
+               AND turn_id = ?3 AND kind = 'turn_requested'",
+            params![session, exchange_id, turn_id],
+            |row| row.get(0),
+        )?,
+    };
+    let is_check = matches!(delivery.opening.source, Source::CheckResult { .. });
+    let kind = if is_check {
+        "generated_check_input_accepted"
+    } else {
+        "generated_input_accepted"
+    };
+    let details = serde_json::to_string(&Acceptance {
+        source_position,
+        consumed: consumed || route == InputRoute::Turn,
+    })?;
+    let accepted_position: i64 = connection.query_row(
+        "INSERT INTO session_event (session_id, exchange_id, turn_id, item_id, kind, occurred_at_ms, details, stream_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING event_id",
+        params![session, exchange_id, turn_id, delivery.identity.delivery_id, kind, now, details, delivery.stream_id],
+        |row| row.get(0),
+    )?;
+    if is_check {
+        ensure!(
+            delivery.original_exchange_id.as_deref() == Some(exchange_id),
+            "delivered check result crossed its exchange"
+        );
+        let message = read_message(connection, delivery)?;
+        let typed = message
+            .turn()
+            .context("check delivery has no typed result")?;
+        let owner = exchange::ExchangeOwner {
+            session_id: session,
+            exchange_id,
+        };
+        let position = DeliveryPosition {
+            source_event_id: source_position,
+            acknowledgement_event_id: accepted_position,
+        };
+        for run in typed.check_results().filter(|run| run.complete) {
+            ensure!(
+                run.exchange_id == exchange_id,
+                "delivered check result crossed its exchange"
+            );
+            result::record(connection, owner, &run.run_id, &position, now)?;
         }
     }
-
-    fn of(message: &InputMessage) -> Result<Self> {
-        Ok(Self {
-            delivery: message.delivery(),
-            route: message.route(),
-            receipt: message
-                .submission_id()
-                .map(SubmissionId::try_from)
-                .transpose()?,
-            error: message.error().map(str::to_owned),
-        })
-    }
-}
-
-fn latest_phase(
-    connection: &Connection,
-    session: &str,
-    delivery: &Delivery,
-) -> Result<Option<Phase>> {
-    let phase: Option<String> = connection
-        .query_row(
-            "SELECT details FROM session_event WHERE session_id = ?1 AND item_id = ?2
-         AND kind = 'queued_input_phase' ORDER BY event_id DESC LIMIT 1",
-            params![session, delivery.identity.delivery_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    phase
-        .map(|phase| serde_json::from_str(&phase).map_err(Into::into))
-        .transpose()
-}
-
-fn save_phase(
-    connection: &Connection,
-    session: &str,
-    delivery: &Delivery,
-    phase: &Phase,
-) -> Result<()> {
-    save_phase_with_scope(connection, session, delivery, phase, None)
-}
-
-fn save_phase_with_scope(
-    connection: &Connection,
-    session: &str,
-    delivery: &Delivery,
-    phase: &Phase,
-    scope: Option<&InvocationScope>,
-) -> Result<()> {
-    if latest_phase(connection, session, delivery)?
-        .as_ref()
-        .unwrap_or(&Phase::queued())
-        == phase
-    {
-        return Ok(());
-    }
-    connection.execute(
-        "INSERT INTO session_event (session_id, item_id, kind, occurred_at_ms, details, exchange_id, turn_id)
-         VALUES (?1, ?2, 'queued_input_phase', ?3, ?4, ?5, ?6)",
-        params![session, delivery.identity.delivery_id, SystemClock.now_ms(), serde_json::to_string(phase)?,
-            scope.map(|scope| scope.exchange_id.as_str()), scope.map(|scope| scope.turn_id.as_str())],
-    )?;
     Ok(())
 }

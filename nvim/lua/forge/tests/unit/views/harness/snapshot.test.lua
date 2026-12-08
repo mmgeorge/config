@@ -196,6 +196,23 @@ T["vanished_child_returns_presentation_to_main"] = function()
   eq(shown, nil)
 end
 
+T["saved_child_target_survives_catalog_refresh_in_its_session"] = function()
+  local snapshot = require("forge.views.harness.snapshot")
+  package.loaded["forge.lsp.startup"] = { start = function() end }
+  local shown = "child"
+  local state = { session = { id = "parent" }, selected_agent_run_id = "child", selected_agent_exchange_id = "42",
+    presentation = { select_agent = function(run_id) shown = run_id end } }
+  snapshot.apply(state, { session = { id = "parent" }, agent = { run = {}, definition = {}, exchange = {} } })
+  eq(state.selected_agent_run_id, "child")
+  eq(state.selected_agent_exchange_id, "42")
+  eq(shown, "child")
+  snapshot.apply(state, { session = { id = "different-parent" },
+    agent = { run = { { id = "child" } }, definition = {}, exchange = {} } })
+  eq(state.selected_agent_run_id, nil)
+  eq(state.selected_agent_exchange_id, nil)
+  eq(shown, nil)
+end
+
 -- A review the user closed must still hear of a newer revision, because the review module owns
 -- the one "Plan revision N is ready" notice; the snapshot reported plans only to an open review.
 T["closed_plan_review_still_observes_a_new_plan_revision"] = function()

@@ -4,10 +4,11 @@ local notifications = require("forge.infra.notifications")
 
 --- Open a provider-free inspection view of a durable Background conversation.
 ---@param session_id? string
-function M.open(session_id)
+---@param workspace? string
+function M.open(session_id, workspace)
+  workspace = workspace or vim.fn.getcwd()
   client.generation_config(function(generation, failure)
     if not generation then notifications.error(failure or "Background configuration unavailable", "Background timeline") return end
-    local workspace = vim.fn.getcwd()
     local function request(extra, callback)
       client.request({ method = "background.session.document", params = vim.tbl_extend("force", {
         workspace = workspace, data_root = generation.data_root, session_id = session_id,
@@ -16,7 +17,7 @@ function M.open(session_id)
     request({}, function(snapshot, request_failure)
       if request_failure then notifications.error(request_failure, "Background timeline") return end
       if not snapshot.session or snapshot.session == vim.NIL then
-        vim.notify("No Background session for this branch yet", vim.log.levels.INFO)
+        vim.notify("No Background session for this workspace yet", vim.log.levels.INFO)
         return
       end
       session_id = snapshot.session.id
@@ -65,9 +66,13 @@ function M.open(session_id)
       vim.keymap.set("n", "R", function() if owner then owner.sync() end end, { buffer = buffer })
       vim.keymap.set("n", "H", function()
         vim.ui.select(snapshot.sessions, { prompt = "Background history", format_item = function(item)
-          return (item.background.branch or "detached") .. " · " .. item.model .. " · " .. item.id
+          return item.model .. " · " .. item.id
         end }, function(selected)
-          if selected then close() if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end M.open(selected.id) end
+          if selected then
+            close()
+            if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end
+            M.open(selected.id, workspace)
+          end
         end)
       end, { buffer = buffer })
       vim.keymap.set("n", "c", function()

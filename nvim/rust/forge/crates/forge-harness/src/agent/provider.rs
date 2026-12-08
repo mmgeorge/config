@@ -351,6 +351,7 @@ impl AgentProviderFactory {
                 .transpose()?,
             submission: None,
             acknowledged_child_reports: Vec::new(),
+            child_report_delivery_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
             child_agent: Some(forge_provider_api::forge::ChildAgent {

@@ -95,9 +95,11 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-Forge now uses `state/v107/` for session history. New hosts load that history and
-retain persistent settings. Sessions and plans saved in `state/v106/` remain
-available to hosts built for v106.
+When upgrading to v108, close editors still running the old Forge host and run
+`:ForgeHistoryClear` before starting new work. The v108 host opens a fresh
+`state/v108/` directory. Clearing history deletes saved sessions, transcripts,
+and plans in every unlocked version. Persistent preferences and permissions
+survive the clear.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
@@ -417,10 +419,11 @@ consumer cancels unfinished commit generation.
 The **Background model** settings and service remain available for future persistent
 workflows. Commit messages and PR descriptions do not use them.
 
-`:ForgeDebugBackgroundTimeline [session_id]` opens the recorded Background conversation
-without changing the active chat or sending model input. Use **Tab** to expand rows, **H**
-to select an earlier conversation, **c** for its compaction configuration, and **q** to close.
-Opening the command before any generation does not create a session.
+`:ForgeDebugBackgroundTimeline [session_id]` opens a saved Background conversation in the
+current workspace without changing the active chat or sending model input. It opens the
+most recently active Background conversation by default. Supply a session ID or use **H**
+to select an earlier conversation. Use **Tab** to expand rows, **c** for its compaction
+configuration, and **q** to close.
 
 `background_provider` sets the Background provider until `/config` saves another choice.
 
@@ -911,13 +914,10 @@ you moved elsewhere. Messages sent to a preparing child wait until it is ready.
 If native fork preparation fails, the child keeps its tab. Sending or retrying
 a message there attempts preparation again.
 
-`/fork-at` opens the exchange picker used by `/undo`. It starts on the newest
-available exchange and shows each exchange's time, edit counts, and prompt or task
-notice. Moving the selection scrolls and highlights that exchange in the transcript.
+`/fork-at` lists settled turns by exchange and starts on the newest usable
+checkpoint. Moving the selection scrolls to and highlights the owning exchange.
 Press Enter to open a child whose provider conversation continues from the end
-of the selected exchange. The source conversation and workspace files stay intact.
-The picker lists this session's own exchanges. Exchanges
-without a usable provider checkpoint show why they are unavailable. Codex, GitHub
+of the selected turn. A turn without a usable checkpoint shows why it is unavailable. Codex, GitHub
 Copilot, and Claude Code support this command. Claude cannot fork through a
 checkpoint made unreachable by compaction. Antigravity does not support native forks.
 
@@ -1539,29 +1539,20 @@ notice; submit it to send it as a new message. Recovery never sends it automatic
 Paste an absolute file path into the Harness composer to attach the file. Terminal
 drag-and-drop works when the terminal pastes the dropped paths. Quoted paths,
 paths containing spaces, file URIs, and multiple dropped files are supported.
-Normal-mode `p` and `P` also import pasted file paths. Ordinary text pastes keep
-their existing behavior. Clipboard image pixels are not read.
+Normal-mode `p` and `P` also select pasted file paths. Ordinary text pastes keep
+their existing behavior. Clipboard image pixels stay outside this workflow.
 
-An import keeps the path visible while copying the file asynchronously, then
-replaces it with `[Image #1]`, `[PDF #2]`, or `[File #3]`. The marker retains a
-separate typed file object. Copy or cut its complete label with your usual text
-selection and editing commands, then paste it elsewhere in the draft. Full-line and visual
-copies that include the complete label also retain its attachment state. Typing
-the visible label creates ordinary text. Undo, prompt history, and queued-message
-editing preserve complete references. Moving or deleting the original file after
-import does not change the captured attachment.
+The composer checks each pasted path asynchronously, then shows the filename
+below the editable draft. Use `/detach` to remove a selection. Prompt history and
+queued-message editing keep the selected paths in order. Each send reads the
+source as it exists at that time. A missing or unreadable source fails the send
+with its path and leaves a draft you can correct and retry.
 
 Codex and image-capable ACP agents receive image inputs directly. Copilot receives
-native file attachments. PDFs and other files sent to Codex or ACP are retained
-file references for the agent to inspect with tools, rather than native document
-inputs. Import errors keep the original path and report the failure. Finish pending
-imports before submitting. Attempts during import retain the draft and show a notice.
-Submit, queue, steer, and queue-editing keys first let any paste that preceded them in
-the terminal input land, so a path pasted and submitted in one burst waits for its
-import. If the draft changes in any other way before the key takes effect, such as by
-keys typed right after it in the same burst, Harness sends nothing, keeps the draft,
-and shows a notice. Switching to another Harness composer before the action runs
-also leaves the drafts in place.
+native file attachments. PDFs and other files sent to Codex or ACP are source
+references the agent can inspect with tools. Finish pending source checks before
+submitting. If the composer changes while a submit key waits for a preceding
+paste, Forge keeps the newer draft and shows a notice.
 
 `/config` includes an **LSP** toggle under **Tools**. It enables the
 [LSP tools](lsp-tools.md) for code exploration and permission-checked symbol,

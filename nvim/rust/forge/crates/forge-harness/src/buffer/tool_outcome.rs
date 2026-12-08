@@ -4,8 +4,27 @@ use crate::provider::{
     PermissionDecision,
 };
 
+/// Name a timed-out approval in the transcript beside the tool that asked for it.
+pub(crate) const APPROVAL_TIMEOUT_HEADING: &str = "◇ An approval timed out";
+
+/// Describe the request and the action that Harness refused on timeout.
+pub(crate) fn approval_timeout_body(
+    exchange: &Exchange,
+    call: &ThoughtCall<'_>,
+) -> anyhow::Result<String> {
+    let action = execution(exchange, call)
+        .map(crate::provider::approval_timeout::execution_display)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(format!(
+        "Request\n  {}\n\nAction{action}\n\n{}",
+        call.tool.title,
+        crate::provider::approval_timeout::TIMEOUT_OUTCOME
+    ))
+}
+
 /// Report whether this call's item is the one whose tool deadline stopped the exchange.
-pub(super) fn timed_out<'exchange>(
+pub(crate) fn timed_out<'exchange>(
     exchange: &'exchange Exchange,
     call: &ThoughtCall<'_>,
 ) -> Option<&'exchange crate::provider::tool_timeout::ToolTimeoutRecord> {
@@ -85,7 +104,7 @@ pub(crate) fn timeout_notice_for(
 /// decision, or an approval it cancelled. Only when the host decided nothing does the line fall
 /// back to the provider's terminal diagnostic, so a provider's generic denial never hides the
 /// host's reason.
-pub(super) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Option<String> {
+pub(crate) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Option<String> {
     if let Some(record) = timed_out(exchange, call) {
         return Some(timeout_line(record));
     }
@@ -105,21 +124,28 @@ pub(super) fn outcome_line(exchange: &Exchange, call: &ThoughtCall<'_>) -> Optio
         return Some(line);
     }
     match execution(exchange, call).and_then(|execution| execution.outcome.as_ref()) {
-        Some(crate::provider::ToolOutcome::Denied { reason }) => {
-            Some(format!("Denied: {}", reason.as_str()))
-        }
-        Some(crate::provider::ToolOutcome::Failed { diagnostic }) => {
-            Some(format!("Failed: {}", diagnostic.message.as_str()))
-        }
-        Some(
-            crate::provider::ToolOutcome::Cancelled | crate::provider::ToolOutcome::Interrupted,
-        ) => Some("Interrupted before it finished.".into()),
-        Some(crate::provider::ToolOutcome::Succeeded) => None,
+        Some(outcome) => native_outcome_line(outcome),
         None => matches!(
             call.tool.state(),
             crate::turn::ToolState::Cancelled | crate::turn::ToolState::Interrupted
         )
         .then(|| "Interrupted before it finished.".into()),
+    }
+}
+
+/// Render the provider's terminal diagnostic for a tool without a host decision.
+pub(crate) fn native_outcome_line(outcome: &crate::provider::ToolOutcome) -> Option<String> {
+    use crate::provider::ToolOutcome;
+
+    match outcome {
+        ToolOutcome::Denied { reason } => Some(format!("Denied: {}", reason.as_str())),
+        ToolOutcome::Failed { diagnostic } => {
+            Some(format!("Failed: {}", diagnostic.message.as_str()))
+        }
+        ToolOutcome::Cancelled | ToolOutcome::Interrupted => {
+            Some("Interrupted before it finished.".into())
+        }
+        ToolOutcome::Succeeded => None,
     }
 }
 

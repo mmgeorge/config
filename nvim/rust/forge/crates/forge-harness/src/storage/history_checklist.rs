@@ -95,8 +95,8 @@ mod tests {
         let mut store = super::super::SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("checklist");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         save_running_checklist_exchange(&mut store, &mut exchange, &address)?;
         let prior_elapsed = exchange.metrics.observed_elapsed_ms;
         exchange.metrics.observe_elapsed(25);
@@ -135,7 +135,7 @@ mod tests {
             .save_checklist_update(&exchange, &address, &snapshot)
             .unwrap_err();
         assert!(format!("{error:#}").contains("checklist predecessor"));
-        let other = crate::turn::test_support::address(&exchange, "other");
+        let other = crate::storage::test::indexed_turn_address(&exchange, "99");
         assert!(
             store
                 .save_checklist_update(&exchange, &other, &snapshot)
@@ -163,8 +163,8 @@ mod tests {
         let mut store = super::super::SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "."))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("tool-checklist");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         save_running_checklist_exchange(&mut store, &mut exchange, &address)?;
         let mut tracker = ChecklistTracker::default();
         tracker.replace(&ProviderChecklistUpdate {

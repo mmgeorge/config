@@ -607,14 +607,14 @@ impl ShellSession {
                         LaunchDisposition::NotDispatched | LaunchDisposition::Acknowledged => break,
                         LaunchDisposition::Uncertain => {
                             failures.push(ProviderError::Observation(
-                                forge_provider_api::ObservationFailure::DeliveryUncertain,
+                                forge_provider_api::ObservationFailure::Disconnected,
                             ));
                             break;
                         }
                         LaunchDisposition::InFlight => {
                             if call.launch.changed().await.is_err() {
                                 failures.push(ProviderError::Observation(
-                                    forge_provider_api::ObservationFailure::DeliveryUncertain,
+                                    forge_provider_api::ObservationFailure::Disconnected,
                                 ));
                                 break;
                             }

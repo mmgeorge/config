@@ -11,7 +11,7 @@ pub(super) struct LogFilter {
     from_ms: Option<i64>,
     to_ms: Option<i64>,
     events: Option<HashSet<String>>,
-    execution_exchange_id: Option<String>,
+    exchange_id: Option<String>,
 }
 
 /// Captures every retained segment's extent before reading a growing session log.
@@ -58,7 +58,7 @@ impl LogFilter {
             }),
             "events must contain at least one event name and no empty names"
         );
-        let (from_ms, to_ms, execution_exchange_id) = if let Some(exchange) = exchange {
+        let (from_ms, to_ms, exchange_id) = if let Some(exchange) = exchange {
             let from_ms = Some(from_ms.map_or(exchange.created_at_ms, |from| {
                 from.max(exchange.created_at_ms)
             }));
@@ -66,11 +66,7 @@ impl LogFilter {
                 .completed_at_ms()
                 .map(|completed| to_ms.map_or(completed, |to| to.min(completed)))
                 .or(to_ms);
-            (
-                from_ms,
-                to_ms,
-                Some(exchange.execution_exchange_id().to_owned()),
-            )
+            (from_ms, to_ms, Some(exchange.id.clone()))
         } else {
             (from_ms, to_ms, None)
         };
@@ -78,7 +74,7 @@ impl LogFilter {
             from_ms,
             to_ms,
             events: events.map(|names| names.into_iter().collect()),
-            execution_exchange_id,
+            exchange_id,
         })
     }
 
@@ -95,7 +91,7 @@ impl LogFilter {
                     .as_str()
                     .is_some_and(|name| events.contains(name))
             })
-            && self.execution_exchange_id.as_ref().is_none_or(|id| {
+            && self.exchange_id.as_ref().is_none_or(|id| {
                 [
                     "/payload/exchange_id",
                     "/payload/data/exchange_id",

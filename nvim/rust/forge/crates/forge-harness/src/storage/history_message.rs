@@ -17,9 +17,9 @@ mod tests {
     fn message_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let exchange = super::super::test::running_exchange(id);
+        let mut exchange = super::super::test::running_exchange(id);
         {
-            store.save_event_exchange_opening(&exchange)?;
+            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         Ok(exchange)
     }
@@ -53,7 +53,7 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
 
         let mut exchange = message_exchange(&mut store, "active")?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_message_turn(&mut store, &mut exchange, &address)?;
         let scope = address.scope.clone().into();
         let item = ItemId::new("item")?;
@@ -177,7 +177,7 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
 
         let mut exchange = message_exchange(&mut store, "active")?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_message_turn(&mut store, &mut exchange, &address)?;
         let scope = address.scope.clone().into();
         let item = ItemId::new("item")?;

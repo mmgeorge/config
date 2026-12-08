@@ -30,9 +30,7 @@ use crate::{
     },
     command::ExecutionPermit,
     input::{InputDelivery, InputDeliveryGuard, InputMessage, InputUpdate},
-    provider::submission::{
-        Submission, SubmissionOrigin, SubmissionReconciliation, SubmissionState,
-    },
+    provider::submission::{SendAttemptState, Submission, SubmissionOrigin},
 };
 
 /// Retain owner-acquired root capabilities until a queue claim installs its delivery stages.
@@ -136,9 +134,9 @@ impl InputDestination {
     /// Query exact activity only when a prepared receipt could safely reenter the queue.
     fn receipt_activity(
         &self,
-        delivery: &SubmissionState,
+        delivery: &SendAttemptState,
     ) -> Result<InputDispatchActivity, OperationFailure> {
-        if !matches!(delivery, SubmissionState::Prepared) {
+        if !matches!(delivery, SendAttemptState::Prepared) {
             return Ok(InputDispatchActivity::Active);
         }
         Ok(match self {
@@ -263,7 +261,7 @@ impl InputDeliveryRun {
             id: InputId::new(message.id.clone()).expect("accepted input identities are nonempty"),
             revision: message.revision,
         };
-        let kind = if message.text.trim().is_empty() {
+        let kind = if message.text.trim().is_empty() && message.attachments.is_empty() {
             DeliveryKind::ConfigurationOnly
         } else if message.text == "/compact" {
             DeliveryKind::Compact
@@ -323,7 +321,7 @@ impl InputDeliveryRun {
         !matches!(
             self.stage,
             DeliveryStage::Foreground { .. }
-                | DeliveryStage::Reconcile { .. }
+                | DeliveryStage::Settling { .. }
                 | DeliveryStage::Steering { .. }
                 | DeliveryStage::Replacement { .. }
                 | DeliveryStage::Consumed
@@ -392,9 +390,7 @@ impl InputDeliveryRun {
                     None => std::future::pending().await,
                 }} => InputDeliveryEvent::SteeringQueued(handoff),
             },
-            DeliveryStage::Reconcile { task, .. } => {
-                InputDeliveryEvent::Reconciled(Box::new(task.await))
-            }
+            DeliveryStage::Settling { .. } => InputDeliveryEvent::SendSettled,
             DeliveryStage::Replacement {
                 response,
                 confirmed,
@@ -675,6 +671,7 @@ impl InputDeliveryRun {
                     crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::User
                     | crate::input::InputPurpose::CheckResult { .. }
+                    | crate::input::InputPurpose::ChildResults { .. }
                     | crate::input::InputPurpose::QuestionContinuation { .. }
                     | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                     | crate::input::InputPurpose::TaskEntry { .. }
@@ -702,6 +699,7 @@ impl InputDeliveryRun {
                     crate::input::InputPurpose::Clarification { .. }
                     | crate::input::InputPurpose::User
                     | crate::input::InputPurpose::CheckResult { .. }
+                    | crate::input::InputPurpose::ChildResults { .. }
                     | crate::input::InputPurpose::Question { .. }
                     | crate::input::InputPurpose::QuestionContinuation { .. }
                     | crate::input::InputPurpose::ExplicitQuestionContinuation { .. } => {
@@ -751,11 +749,11 @@ impl InputDeliveryRun {
                             .record()
                             .map_err(OperationFailure::Domain)?
                             .delivery,
-                        SubmissionState::Prepared | SubmissionState::Cancelled
+                        SendAttemptState::Prepared | SendAttemptState::Cancelled
                     )
                     && submission
                         .retire_prepared_for_queue()
-                        .map_err(OperationFailure::InputReconciliation)?
+                        .map_err(OperationFailure::InputObservation)?
                         == crate::provider::submission::SubmissionRetirement::Cancelled
                 {
                     // Capture no new queue binding before retiring an attempt the adapter never saw.
@@ -793,14 +791,13 @@ impl InputDeliveryRun {
                         .record()
                         .map_err(OperationFailure::Domain)?
                         .delivery,
-                    SubmissionState::Accepted { .. }
+                    SendAttemptState::Accepted { .. }
                 ) {
-                    self.begin_reconcile(
+                    self.begin_settlement(
                         submission,
                         InputExecutionResult::Completed,
                         Vec::new(),
                         None,
-                        services,
                     );
                     self.release_preparation();
                     self.execution.take();
@@ -844,12 +841,17 @@ impl InputDeliveryRun {
                             .expect("steering preparation owns a provider generation")
                             .clone(),
                         _receipt: submission.begin_steering().map_err(|error| {
-                            OperationFailure::InputReconciliation(
+                            OperationFailure::InputObservation(
                                 crate::provider::submission::journal_failure(error),
                             )
                         })?,
                     });
                     let steering = match &message.purpose {
+                        crate::input::InputPurpose::ChildResults { .. } => {
+                            return Err(OperationFailure::Domain(anyhow::anyhow!(
+                                "child results require a new turn in their assigning exchange"
+                            )));
+                        }
                         crate::input::InputPurpose::TaskEntry {
                             start: Some(start), ..
                         } => crate::provider::SteeringInput::TaskEntry {
@@ -991,16 +993,16 @@ impl InputDeliveryRun {
                             Some(error) if error.code == "prompt_refused" => {
                                 InputExecutionResult::Refused(error.message.clone())
                             }
-                            Some(_) => InputExecutionResult::Failed,
+                            Some(error) => InputExecutionResult::Failed(error.message.clone()),
                         },
                         result.event,
                     ),
                     Err(error) if error.is::<crate::broker::TurnCancelled>() => {
                         (InputExecutionResult::Cancelled, Vec::new())
                     }
-                    Err(_) => (InputExecutionResult::Failed, Vec::new()),
+                    Err(error) => (InputExecutionResult::Failed(error.to_string()), Vec::new()),
                 };
-                self.begin_reconcile(submission, execution, events, None, services);
+                self.begin_settlement(submission, execution, events, None);
                 Ok(InputDeliveryProgress::waiting())
             }
             InputDeliveryEvent::SteeringQueued(result) => {
@@ -1010,9 +1012,9 @@ impl InputDeliveryRun {
                 // Observe handoff once; the native acknowledgment and actual worker remain owned.
                 queued.take();
                 result.map_err(|_| {
-                    OperationFailure::InputReconciliation(
-                        crate::provider::ProviderError::DeliveryUncertain,
-                    )
+                    OperationFailure::InputObservation(crate::provider::ProviderError::Observation(
+                        forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                    ))
                 })?;
                 self.release_steering_order(services);
                 Ok(InputDeliveryProgress::waiting())
@@ -1035,6 +1037,14 @@ impl InputDeliveryRun {
                     .delivery;
                 let retired_parent = !flight.target.parent.is_open();
                 let user_cancelled = *services.cancellation.subscribe().borrow();
+                let returned_follow_up =
+                    matches!(
+                        (&outcome, &delivery),
+                        (
+                            Err(crate::provider::ProviderError::NotConsumed),
+                            SendAttemptState::Prepared
+                        )
+                    ) && matches!(self.message.purpose, crate::input::InputPurpose::User);
                 // Collection can retire a staged steer before the native stop closes its lane.
                 // The suspended queue preserves the text while that stop finishes.
                 let collecting = !user_cancelled
@@ -1045,18 +1055,22 @@ impl InputDeliveryRun {
                             .map_err(OperationFailure::Domain)?
                             .suspended);
                 let undispatched = match delivery {
-                    SubmissionState::Prepared => collecting || retired_parent || user_cancelled,
-                    SubmissionState::Cancelled => collecting || retired_parent && !user_cancelled,
-                    SubmissionState::Sending { .. }
-                    | SubmissionState::Accepted { .. }
-                    | SubmissionState::Discarded => false,
+                    SendAttemptState::Prepared => {
+                        returned_follow_up || collecting || retired_parent || user_cancelled
+                    }
+                    SendAttemptState::Cancelled => collecting || retired_parent && !user_cancelled,
+                    SendAttemptState::Sending { .. }
+                    | SendAttemptState::Accepted { .. }
+                    | SendAttemptState::Discarded => false,
                 };
                 if outcome.is_err() && undispatched {
                     let input = receipts
                         .apply(
                             InputReceiptFact::Abandoned {
                                 submission: submission.receipt_id().clone(),
-                                reason: if admission.owner_closed {
+                                reason: if returned_follow_up {
+                                    InputAbandonment::FollowUp
+                                } else if admission.owner_closed {
                                     InputAbandonment::Shutdown
                                 } else {
                                     InputAbandonment::Paused
@@ -1076,13 +1090,13 @@ impl InputDeliveryRun {
                     Err(error) if error.is_clean_cancellation() => {
                         (InputExecutionResult::Cancelled, None)
                     }
-                    Err(error) => (InputExecutionResult::Failed, Some(error)),
+                    Err(error) => (InputExecutionResult::Failed(error.to_string()), Some(error)),
                 };
-                self.begin_reconcile(submission, execution, Vec::new(), failure, services);
+                self.begin_settlement(submission, execution, Vec::new(), failure);
                 Ok(InputDeliveryProgress::waiting())
             }
-            InputDeliveryEvent::Reconciled(result) => {
-                let DeliveryStage::Reconcile {
+            InputDeliveryEvent::SendSettled => {
+                let DeliveryStage::Settling {
                     submission,
                     result: execution,
                     mut events,
@@ -1090,29 +1104,18 @@ impl InputDeliveryRun {
                     ..
                 } = std::mem::replace(&mut self.stage, DeliveryStage::Consumed)
                 else {
-                    unreachable!("receipt reconciliation belongs to settled input work")
+                    unreachable!("settlement belongs to completed input work")
                 };
-                let ReconciledInput { observation } = (*result)
-                    .map_err(OperationFailure::JobObservationLost)?
-                    .map_err(OperationFailure::InputReconciliation)?;
                 if !can_commit {
                     return Err(OperationFailure::StorageUncommitted);
                 }
-                // Receipt observation can follow acceptance, cancellation, or a task revision change.
-                // Reconcile the original attempt and let the receipt guard authorize the queue commit.
-                let record = submission
-                    .apply_reconciliation(observation)
-                    .map_err(|error| {
-                        OperationFailure::InputReconciliation(
-                            crate::provider::submission::journal_failure(error),
-                        )
-                    })?;
+                let record = submission.record().map_err(OperationFailure::Domain)?;
                 let activity = self.destination.receipt_activity(&record.delivery)?;
                 // A Stop retires the steers it meets and returns or resends them, so the failure
                 // of a steer that the Stop's own termination ended is not news to the user.
                 if let Some(error) = steering_failure
                     && !record.retired_for_stop()
-                    && !(matches!(record.delivery, SubmissionState::Prepared)
+                    && !(matches!(record.delivery, SendAttemptState::Prepared)
                         && matches!(activity, InputDispatchActivity::Idle))
                 {
                     events.push(SessionEvent { session_id: services.observer.session_id().into(), event: "provider_event".into(),
@@ -1128,7 +1131,7 @@ impl InputDeliveryRun {
                         services,
                     )
                     .map_err(|error| OperationFailure::Domain(error.into()))?;
-                if matches!(record.delivery, SubmissionState::Accepted { .. })
+                if matches!(record.delivery, SendAttemptState::Accepted { .. })
                     && matches!(
                         self.message.purpose,
                         crate::input::InputPurpose::TaskEntry { .. }
@@ -1194,7 +1197,7 @@ impl InputDeliveryRun {
                                 | DeliveryStage::Receipt { .. }
                                 | DeliveryStage::Foreground { .. }
                                 | DeliveryStage::Steering { .. }
-                                | DeliveryStage::Reconcile { .. }
+                                | DeliveryStage::Settling { .. }
                                 | DeliveryStage::Closing
                                 | DeliveryStage::Rejected(_)
                                 | DeliveryStage::Consumed => unreachable!(
@@ -1225,7 +1228,7 @@ impl InputDeliveryRun {
                     | DeliveryStage::Receipt { .. }
                     | DeliveryStage::Foreground { .. }
                     | DeliveryStage::Steering { .. }
-                    | DeliveryStage::Reconcile { .. }
+                    | DeliveryStage::Settling { .. }
                     | DeliveryStage::Replacement { .. }
                     | DeliveryStage::Consumed => {
                         unreachable!("only synchronous input stages produce ready facts")
@@ -1271,31 +1274,21 @@ impl InputDeliveryRun {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }))
             }
             DeliveryStage::Attachments { task, .. } => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map(drop)
-                        .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
                 }))
             }
             DeliveryStage::Receipt { task, .. } => retained.retain_job(tokio::spawn(async move {
                 task.await
                     .map(drop)
-                    .map_err(|_| crate::provider::ProviderError::DeliveryUncertain)
+                    .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
             })),
-            DeliveryStage::Reconcile { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    match task.await {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(_)) | Err(_) => {
-                            Err(crate::provider::ProviderError::DeliveryUncertain)
-                        }
-                    }
-                }))
-            }
             DeliveryStage::Steering { task, flight, .. } => {
                 // Fence the captured engine before joining an overdue native send that may need cancellation.
                 retained.retain_job(tokio::spawn(async move {
@@ -1304,13 +1297,16 @@ impl InputDeliveryRun {
                     match (collected, joined) {
                         (Ok(()), Ok(_)) => Ok(()),
                         (Err(error), _) => Err(error),
-                        (Ok(()), Err(_)) => Err(crate::provider::ProviderError::DeliveryUncertain),
+                        (Ok(()), Err(_)) => {
+                            Err(crate::provider::ProviderError::MutationUnconfirmed)
+                        }
                     }
                 }));
             }
             DeliveryStage::Work
             | DeliveryStage::Collecting
             | DeliveryStage::Foreground { .. }
+            | DeliveryStage::Settling { .. }
             | DeliveryStage::Local
             | DeliveryStage::Closing
             | DeliveryStage::Rejected(_)
@@ -1366,7 +1362,8 @@ impl InputDeliveryRun {
         services: &OwnerServices,
     ) -> Result<InputDeliveryProgress, OperationFailure> {
         let delivery = match reason {
-            InputAbandonment::Paused
+            InputAbandonment::FollowUp
+            | InputAbandonment::Paused
             | InputAbandonment::Retracted
             | InputAbandonment::Reconfigured
             | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
@@ -1423,6 +1420,9 @@ impl InputDeliveryRun {
             match reason {
                 InputAbandonment::Cancelled | InputAbandonment::Retracted => {
                     store.retract(self.input.id.as_str(), guard)
+                }
+                InputAbandonment::FollowUp => {
+                    store.follow_up_if_current(self.input.id.as_str(), guard)
                 }
                 InputAbandonment::Paused
                 | InputAbandonment::Reconfigured
@@ -1526,6 +1526,7 @@ impl InputDeliveryRun {
                     return;
                 }
                 let history = services.history.clone();
+                let session_id = services.observer.session_id().to_owned();
                 let attachments = self.message.attachments.clone();
                 self.stage = DeliveryStage::Attachments {
                     task: tokio::spawn(async move {
@@ -1533,37 +1534,27 @@ impl InputDeliveryRun {
                             .into_iter()
                             .map(serde_json::from_value)
                             .collect::<serde_json::Result<_>>()?;
-                        crate::attachment::resolve_history_selections(&history, selections).await
+                        crate::attachment::resolve_history_selections(
+                            &history,
+                            &session_id,
+                            selections,
+                        )
+                        .await
                     }),
                 };
             }
         }
     }
 
-    /// Reconcile native evidence with no control/execution capability held by the input observer.
-    fn begin_reconcile(
+    /// Hold terminal send evidence until the owner can publish its settlement.
+    fn begin_settlement(
         &mut self,
         submission: Arc<Submission>,
         result: InputExecutionResult,
         events: Vec<SessionEvent>,
         steering_failure: Option<crate::provider::ProviderError>,
-        services: &OwnerServices,
     ) {
-        let reconciliation = submission.clone();
-        let observation = services.clone();
-        let retained_generation = self.generation.clone();
-        self.stage = DeliveryStage::Reconcile {
-            task: tokio::spawn(async move {
-                let generation = match retained_generation {
-                    Some(generation) => generation,
-                    None => observation.observe_provider_generation().await,
-                };
-                let observation = reconciliation
-                    .observe_reconciliation(generation.provider())
-                    .await
-                    .map_err(crate::provider::submission::journal_failure)?;
-                Ok(ReconciledInput { observation })
-            }),
+        self.stage = DeliveryStage::Settling {
             submission,
             result,
             events,
@@ -1694,11 +1685,7 @@ pub(super) enum InputDeliveryEvent {
     Steered(Result<Result<(), crate::provider::ProviderError>, tokio::task::JoinError>),
     /// Release serial admission once the captured queue owns this steering input.
     SteeringQueued(Result<(), tokio::sync::watch::error::RecvError>),
-    Reconciled(
-        Box<
-            Result<Result<ReconciledInput, crate::provider::ProviderError>, tokio::task::JoinError>,
-        >,
-    ),
+    SendSettled,
     Ready,
 }
 
@@ -1715,7 +1702,7 @@ impl InputDeliveryEvent {
             Self::Foreground(_) => "input_foreground_settled",
             Self::Steered(_) => "input_steering_settled",
             Self::SteeringQueued(_) => "input_steering_queued",
-            Self::Reconciled(_) => "input_receipt_reconciled",
+            Self::SendSettled => "input_send_settled",
             Self::Ready => "input_preparation_ready",
         }
     }
@@ -1744,11 +1731,6 @@ struct SteeringFlight {
     _receipt: crate::provider::submission::SubmissionFlight,
 }
 
-/// Reconcile native evidence separately from the activity that permits safe steering requeue.
-pub(super) struct ReconciledInput {
-    observation: SubmissionReconciliation,
-}
-
 enum DeliveryStage {
     Observation {
         task: JoinHandle<ProviderGenerationPermit>,
@@ -1774,8 +1756,7 @@ enum DeliveryStage {
         queued: Option<tokio::sync::watch::Receiver<bool>>,
         flight: Arc<SteeringFlight>,
     },
-    Reconcile {
-        task: JoinHandle<Result<ReconciledInput, crate::provider::ProviderError>>,
+    Settling {
         submission: Arc<Submission>,
         result: InputExecutionResult,
         events: Vec<SessionEvent>,

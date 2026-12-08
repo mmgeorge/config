@@ -23,7 +23,6 @@ pub enum ProviderOperation {
     /// Deliver input into an exact active invocation.
     TurnSteer,
     /// Observe stored native delivery evidence.
-    InputReconcile,
     /// Retract an explicitly authorized exact cancelled input.
     InputRetract,
     /// Read provider catalogs, versions, or baseline support without mutation.
@@ -465,7 +464,7 @@ pub enum ProviderError {
     /// Positive final evidence proves this attempt was not consumed; only the host may retry.
     NotConsumed,
     /// Dispatch may have occurred, but acceptance was not established.
-    DeliveryUncertain,
+    MutationUnconfirmed,
     /// Host cancellation was observed; independent cleanup failure must remain separate.
     Cancelled,
     /// Native execution ended interrupted without establishing a host cancellation request.
@@ -514,7 +513,7 @@ impl ProviderError {
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::NotConsumed
-            | Self::DeliveryUncertain
+            | Self::MutationUnconfirmed
             | Self::Cancelled
             | Self::Interrupted
             | Self::Retryable(_)
@@ -541,7 +540,7 @@ impl ProviderError {
             | Self::RuntimeLaunch { .. }
             | Self::PreparationCleanup { .. }
             | Self::NotConsumed
-            | Self::DeliveryUncertain
+            | Self::MutationUnconfirmed
             | Self::Interrupted
             | Self::Retryable(_)
             | Self::Delivery(_) => false,
@@ -582,7 +581,9 @@ impl std::fmt::Display for ProviderError {
                 "provider preparation failed: {cause}; cleanup failed: {cleanup}"
             ),
             Self::NotConsumed => formatter.write_str("provider proved input was not consumed"),
-            Self::DeliveryUncertain => formatter.write_str("provider input delivery is uncertain"),
+            Self::MutationUnconfirmed => {
+                formatter.write_str("provider mutation could not be confirmed")
+            }
             Self::Cancelled => formatter.write_str("provider execution cancelled"),
             Self::Interrupted => formatter.write_str("provider execution interrupted"),
             Self::Retryable(error) => std::fmt::Display::fmt(error, formatter),
@@ -618,7 +619,7 @@ impl std::error::Error for ProviderError {
             }
             Self::Retryable(error) => Some(error.as_ref()),
             Self::Delivery(error) => Some(error),
-            Self::NotConsumed | Self::DeliveryUncertain | Self::Cancelled | Self::Interrupted => {
+            Self::NotConsumed | Self::MutationUnconfirmed | Self::Cancelled | Self::Interrupted => {
                 None
             }
         }

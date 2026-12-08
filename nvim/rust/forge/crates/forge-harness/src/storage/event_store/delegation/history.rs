@@ -7,6 +7,7 @@ use crate::{
 };
 
 use super::{ExchangeOwner, Opening, content};
+use crate::storage::event_store::admission::{read_id, read_optional_id};
 
 pub(in crate::storage::event_store) struct ParentReference {
     pub(in crate::storage::event_store) position: i64,
@@ -53,11 +54,9 @@ pub(in crate::storage::event_store) fn parent_references_between(
                     )
                   ORDER BY requested.event_id DESC LIMIT 1
                 )
-         FROM delegation AS assignment
-         JOIN exchange AS child ON child.id = assignment.child_exchange_id
-         CROSS JOIN session_event AS event ON event.stream_id = 'exchange-prompt:' || assignment.child_exchange_id
-           AND event.item_id = assignment.child_exchange_id AND event.exchange_id = assignment.parent_exchange_id
-         WHERE assignment.parent_exchange_id = ?1 AND event.session_id = ?2
+         FROM session_event AS event
+         JOIN exchange AS child ON child.id = event.item_id AND child.assigning_exchange_id = event.exchange_id
+         WHERE event.exchange_id = ?1 AND event.session_id = ?2
            AND event.kind = 'delegation' AND event.event_id BETWEEN ?3 AND ?4
          ORDER BY event.event_id",
     )?;
@@ -71,7 +70,7 @@ pub(in crate::storage::event_store) fn parent_references_between(
     while let Some(row) = rows.next()? {
         let details: String = row.get(2)?;
         let opening: Opening<'_> = serde_json::from_str(&details)?;
-        let child_exchange_id: String = row.get(4)?;
+        let child_exchange_id = read_id(row, 4)?;
         let child_session_id: String = row.get(5)?;
         ensure!(
             opening.child_exchange_id == child_exchange_id
@@ -85,7 +84,7 @@ pub(in crate::storage::event_store) fn parent_references_between(
             child_session_id,
             child_exchange_id,
             instruction_stream: read_instruction.then(|| row.get(3)).transpose()?,
-            local_turn_id: row.get(6)?,
+            local_turn_id: read_optional_id(row, 6)?,
         });
     }
     Ok(references)

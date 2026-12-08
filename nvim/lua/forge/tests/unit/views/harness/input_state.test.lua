@@ -456,47 +456,17 @@ T["claimed_prompt_stays_unstaged_through_an_early_stop"] = function()
   eq(texts(state.queue), { "Stop me early" })
 end
 
--- A Stop that meets a send in flight queues a resend copy and keeps the provider, which can still
--- acknowledge the send. The host marks the copy unsettled until the Stop's interrupt settles and
--- then withdraws it or publishes it as final. Drawn from the Stop on, the copy showed as a
--- `delivery unknown` row under a paused queue heading and vanished a moment later. Every input
--- render is sampled, because the row lived for a fraction of a second.
-T["unsettled_resend_copy_stays_undrawn_until_the_host_settles_it"] = function()
-  local fixture = placement_fixture("unsettled-resend", "idle")
+T["stopping_a_handed_off_send_clears_its_live_queue_row"] = function()
+  local fixture = placement_fixture("stop-after-handoff", "idle")
   local state, input = fixture.state, fixture.input
-  local function stop_in_flight(text)
-    input.submit(state, text, {}, "auto")
-    local message = fixture.commit()
-    fixture.deliver(message, "delivering", "turn")
-    fixture.renders = {}
-    local copy = { id = "resend:" .. message.id, revision = message.revision + 1, text = text, attachments = {},
-      purpose = { kind = "user" }, intent = "queue", delivery = "queued", resend_of = "submission-" .. message.id,
-      resend_unsettled = true }
-    local revision = state.input.revision + 1
-    input.receive(state, { revision = revision,
-      snapshot = { revision = revision, control_revision = state.input.control_revision + 1, suspended = true,
-        messages = { vim.deepcopy(copy) } } })
-    return copy
-  end
-
-  -- The provider acknowledges the stopped send, and the host withdraws the copy.
-  local acknowledged = stop_in_flight("Acknowledged after the Stop")
-  -- The copy is no pending submission either, which would change what a second interrupt stops.
+  input.submit(state, "Send once", {}, "auto")
+  local message = fixture.commit()
+  fixture.deliver(message, "delivering", "turn")
+  local revision = state.input.revision + 1
+  input.receive(state, { revision = revision,
+    snapshot = { revision = revision, control_revision = state.input.control_revision + 1, suspended = true,
+      messages = {} } })
   eq({ #state.queue, #state.pending_submit }, { 0, 0 })
-  input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = {},
-    removed = { acknowledged.id } })
-  eq({ #state.queue, #state.pending_submit }, { 0, 0 })
-  for _, render in ipairs(fixture.renders) do
-    eq(render, { queue = 0, handoff = 0, steering = 0 })
-  end
-
-  -- The interrupt settles without an acknowledgment, and the host publishes the copy as final.
-  local unknown = stop_in_flight("Never acknowledged")
-  eq({ #state.queue, #state.pending_submit }, { 0, 0 })
-  unknown.resend_unsettled, unknown.revision = nil, unknown.revision + 1
-  input.receive(state, { revision = state.input.revision + 1, suspended = true, upsert = { unknown }, removed = {} })
-  eq({ #state.queue, #state.pending_submit }, { 1, 0 })
-  eq(state.queue[1].text, "Never acknowledged")
 end
 
 -- A rejected prompt stays as a draft only the editor holds. Retrying it submits it again as a

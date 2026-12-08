@@ -283,7 +283,7 @@ impl SettingsRun {
                 let _preparation = preparation;
                 match task.await {
                     Ok(Ok(_)) => Ok(()),
-                    Ok(Err(_)) | Err(_) => Err(crate::provider::ProviderError::DeliveryUncertain),
+                    Ok(Err(_)) | Err(_) => Err(crate::provider::ProviderError::MutationUnconfirmed),
                 }
             })),
             SettingsStage::Resources { task, .. } => Some(tokio::spawn(async move {
@@ -301,7 +301,7 @@ impl SettingsRun {
                     {
                         Ok(())
                     }
-                    Ok(Err(_)) | Err(_) => Err(crate::provider::ProviderError::DeliveryUncertain),
+                    Ok(Err(_)) | Err(_) => Err(crate::provider::ProviderError::MutationUnconfirmed),
                 }
             })),
             SettingsStage::Preparing(_)

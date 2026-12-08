@@ -28,7 +28,6 @@ The exchange owner (`ExchangeDriver`) uses the following terms, each with one me
 | Idle | No turn or stop is running. | `TurnStatus::Idle` |
 | Restart | Replacing the provider session and initializing it again. | `ObservationRecovery` |
 | Execution state | Whether the owner may start provider execution: ready, stopping for a transition, retiring after Stop, restarting, or failed. | `ExecutionState` |
-| Delivery uncertain | The journal records `Sending`, so the provider may hold the input and it is never sent again. | `SubmissionState::Sending` |
 
 `exchange/owner.rs` holds only the handle that callers use: `ExchangeOwner`, `QuestionEvents`, and the `OwnerEvent` messages they send. `exchange/driver.rs` holds `ExchangeDriver`, whose `run` loop is a fixed sequence of named phases in `exchange/driver/`: intake (`intake.rs`), publication, storage, and delivery bookkeeping (`step.rs`), the effect phase that starts admitted work (`step.rs`, `check_admission.rs`), and wake selection and application (`wake.rs`, with one handler file per wake family under `handlers/`). Every phase reads its decisions from `Admission::evaluate` and changes the execution state only through `ExecutionState`'s transition methods (`execution_state.rs`), so no phase keeps its own copy of a rule or pairs the execution fence by hand. `RunningTasks::is_idle` is the only definition of "no background job is running", which restarts, shutdown, and approval timeouts all wait on, and `ExchangeDriver::turn_status` is the only computation of the turn status that stops and steering read. One update step applies a bounded run of already ready wakes before its effect phase, so a burst of turn or child events does not interleave with half-applied commands. The run ends as soon as the owner inbox holds intent, and a step that received intent at its entry runs its effect phase before taking further ready events, so a command or status request waits for the event being applied rather than for the run; the inbox was once read only after the run, which held the agents picker's `Ctrl-X` for 742 ms of child events until the child had completed.
 
@@ -59,7 +58,7 @@ Manual and automatic approval use the same Plan-to-Execute path. A ready approva
 
 A foreground that fails for any reason releases its host settlement fence once native cleanup and every publication job have joined. Nothing replays a failed foreground's host effects, and durable stores already hold whatever an interrupted effect committed, so a host effect left ambiguous or unpublished is reported as a secondary failure rather than retained. Retaining the fence would refuse every later prompt with "prior host settlement is still pending" until the editor restarted. When the broker reports a foreground failure, the task controller checks the turn's observation permit in the task transaction before failing a planning draft or pausing running work. If the task has since accepted a new amendment, the submitting turn's failure remains in the exchange and the pending entry can still run.
 
-Uncommitted receipts recovered after an owner restart cannot stand in for collected native evidence. Recovery rejects their advancement and pauses only their original still-active task for explicit recovery. A committed receipt remains committed. Provider input whose delivery was uncertain is never resent to repair task state. Disposable state uses compatibility directory `v47`; older live owners keep their own directory. Opening a database checks its version and all required tables before session startup; an incomplete matching-version schema is rejected without repair. Owner startup failures retain their cause in unavailable activity and reject new prompts, and the UI displays that cause while preserving the draft. Leased cleanup skips and reports live owners and leaves persistent settings outside the cleanup scope.
+Uncommitted receipts recovered after an owner restart cannot stand in for collected native evidence. Recovery rejects their advancement and pauses only their original still-active task for explicit recovery. A committed receipt remains committed. Task recovery uses the admitted turn and its saved workflow evidence. A missing provider acknowledgement does not authorize another send. Opening a database checks its version and all required tables before session startup; an incomplete matching-version schema is rejected without repair. Owner startup failures retain their cause in unavailable activity and reject new prompts, and the UI displays that cause while preserving the draft. Leased cleanup skips and reports live owners and leaves persistent settings outside the cleanup scope.
 
 ## Process and session ownership
 
@@ -114,22 +113,23 @@ The controller publishes its initial snapshot and opens native history independe
 
 `/new` and `:ForgeHarnessNew` open their tab before provider work finishes. `session_navigation.begin_new` binds the composer command set to that tab's composer at once, because creation can take seconds and keys typed there meanwhile would otherwise fall through to the user's own mappings; a submit before the session exists keeps the draft through `admit_composer_input`. The reply does not change the mode or focus of a composer the user is already in: `focus_state` leaves Insert mode only through the composer's entry guard when focus moves, and `/clear`, which keeps the focused composer, leaves Insert mode in `new_session` when it is submitted. A request the host refuses created no session, so `session_navigation.fail_pending` closes that tab with its buffers, mappings, and autocommands and reports the refusal in the view that issued the request. `/fork` and `/btw` open no tab until the host answers, because a refusal, such as a source with running children, would otherwise briefly draw a tab. `controller.fork_session` takes the command out of the composer with `composer_draft.take` and returns it on refusal; `session_navigation.open_fork` opens the accepted fork's tab under the child's id and focuses it only while the issuing view is still selected. `layout.rename_buffer` binds a placeholder-named view to its session without leaving the former name behind: Neovim keeps a renamed buffer's former name on a new unlisted buffer, which otherwise remained in `:ls!` for every `/new` and startup view. A tab whose session a switch is moving into another tab keeps the session's label until it closes, because `tabline` also resolves a tab by the transcript buffer a visible window in it shows. `:ForgeHarness` focuses its existing panes or opens them in a new tab. `/clear` replaces the session in the current Harness panes after creation succeeds. A fork first persists the child with its source session and selected native turn or checkpoint. The child shows its own timeline while it waits for native readiness. Provider preparation then runs outside the parent's lock, so a slow fork cannot stall the parent. A prompt sent early waits only on that child's fork gate. While the child reads `preparing`, `SessionPhase::preparing_fork` replaces its idle phase with `PreparingFork`, so the status split names the copy that the waiting prompt's `[submitting]` entry depends on; a retry that reopens a failed fork and the outcome of every attempt redraw that status through `HarnessBroker::provider_fork_status_events`, because they change only the session record and no exchange publication follows them. The host registers the gate before it opens the child and starts the fork task before it sends the response or `session_created`, so a failed delivery cannot leave the gate pending; the task holds its outcome event until that announcement finishes, which keeps the outcome after it. A `preparing` child with no gate belongs to a fork that a previous host quit or that failed before its task started, so resolving it records the fork as failed. The child starts with its own task, question, and agent state.
 
-`/fork-at` selects a completed exchange for the provider cutoff. Under the history
-writer, the broker resolves that local exchange to its execution record and validates
-its native checkpoint. If one provider turn contains several visible follow-ups,
-only its final row can name the checkpoint. The first native attempt and later retries
-use the saved checkpoint. The command leaves the source conversation and workspace intact.
+`/fork-at` selects a settled turn within an exchange for the provider cutoff.
+The request carries the exchange and turn identities. The history writer verifies
+that the exact turn is visible within the exchange and verifies both its sealed
+timeline manifest and its usable native checkpoint. A later continuation leaves
+the selected boundary intact. The first native attempt and later retries use the
+saved checkpoint.
 
-The indexed event store pins the newest visible turn for `/fork`. If the turn is
-still running, the child waits for that turn's finish and provider checkpoint.
-Forge commits the source cutoff before native preparation. The cutoff governs
-provider lineage and explicit ancestor inspection. The child transcript and picker
-preview begin with a “Forked from …” marker that reads the parent's current name,
-falling back to the saved parent ID, and continue with child-local exchanges.
-Pinning the cutoff and completing native preparation keep the document and its
-view registrations active.
+The history store pins the newest visible turn for `/fork`. If that turn is
+running, the child waits for the finish, sealed timeline manifest, and usable
+provider checkpoint. Forge commits the source turn before native preparation.
+The child transcript and picker preview begin with a “Forked from …” marker
+that reads the parent's current name, followed by inherited rows from the
+manifest and the child's own saved history. When a pending boundary becomes
+available, Forge adds the inherited rows to the open document and keeps its
+registered views active.
 
-An open provider connection can have no turns to inherit. If the source neither ran nor inherited a turn, the child starts `ready` and opens a fresh binding without requesting a native fork. Otherwise the child opens its binding only after the native fork succeeds and its history ID is saved. The indexed path reads inherited turns through source lineage. A checkpoint that cannot be used for the native fork produces a boundary failure.
+An open provider connection can have no turns to inherit. If the source neither ran nor inherited a turn, the child starts `ready` and opens a fresh binding without requesting a native fork. Otherwise the child opens its binding only after the native fork succeeds and its history ID is saved. A checkpoint that cannot be used for the native fork produces a boundary failure.
 
 The native fork runs after preparation returns the writer, so a source can still start a turn between a `Current` decision and the provider's copy. The fork task then retries once against the checkpoint recorded in the child's fork point, which names the same history the child inherited. A fork that still fails leaves the child `failed`, and that state is not terminal: `SessionControllerRegistry::await_provider_fork` starts a new native attempt, under a new operation identity, for the next provider-bound request that finds the child `failed`, and concurrent requests share that attempt through the fork gate. A request that waited on an attempt reports that attempt's failure and leaves the retry to the next request.
 
@@ -139,7 +139,7 @@ Reconnect responses carry admitted events and a state snapshot with independent 
 
 ### Aside sessions
 
-`/btw <question>` answers a question about a session without interrupting it. It sends `session.fork` with `aside: true`, which creates an ordinary fork whose `HarnessSession::aside` names the origin session; a fork of an aside keeps the same origin. The marker changes three things for the aside's primary agent, and nothing else about the session. `ProviderRequest::standing_sections` adds an `<aside>` section that names the origin and states the aside's role, delivered once per binding and again after compaction like every standing section, so the provider's cached system prompt is unchanged. `session_tools_enabled` keeps the `harness_session_*` tools on regardless of `/config`, because inspecting the origin is the aside's purpose, and `harness_session_exchange` reports an unfinished exchange's commentary so the aside can read a turn that is still running. The registry offers `origin_message`, the aside's only write to its origin.
+`/btw <question>` answers a question about a session without interrupting it. It sends `session.fork` with `aside: true`. Admission records an Aside whose immediate history source is its origin. An ordinary fork of an Aside projects the same origin, and an Aside opened from another Aside uses its immediate source. On reopen the host resolves the origin's current name. `ProviderRequest::standing_sections` adds an `<aside>` section that names the origin and states the aside's role. The provider gets it once per binding and again after compaction. `session_tools_enabled` keeps the `harness_session_*` tools on regardless of `/config`, because inspecting the origin is the aside's purpose. `harness_session_exchange` reports an unfinished exchange's commentary so the aside can read a turn that is still running. The registry offers `origin_message`, the aside's only write to its origin.
 
 `origin_message` delivers through `SessionMessageRouter`, which `BrokerRuntime` owns and `SessionControllerRegistry` binds, because a broker owns one session and cannot reach another session's controller. `SessionControllerRegistry::deliver_session_message` resolves the origin, waits for its own fork, attaches its publishers to the editor connection retained from the latest request, and submits the message as a `TurnKind::SessionMessage` that names the sending aside. The queue shows the turn's label, and the origin's model receives a `<session_message>` data element whose fixed instructions let it act on the message only where it agrees with the origin user's requests, so an aside's words never arrive with the origin user's authority. `CommandRequest::from_host_input` attaches the typed turn after the editor's own decoding, because `CommandRequest::from_input` never accepts one from an editor request. `queue` delivery, the default, waits behind the origin's running turn and queued input and never resumes a queue the user suspended; `steer` delivery carries the queue's control revision and enters the running turn as the user's own steering would. The registry releases the retained connection once shutdown has quiesced every request, so the outbound channel still closes with the editor.
 
@@ -179,7 +179,7 @@ A mutation that times out leaves the client unsure whether it ran, so retrying i
 
 `session.command.apply` persists an operation ID before dispatch, and a compare-and-set claim lets each intent run once. `session.command.operation.get` can report an uncertain outcome but never replays it, and a restarted host never authorizes replay. A request rejected locally carries `not_admitted`, so the UI never reports an unknown outcome for a request that never left Neovim.
 
-The live owner retains immutable request identities, FIFO order, and command progress. It uses that state to attach a duplicate waiter or return a completed result. The history writer commits command evidence before the owner exposes a new revision. Task and input transactions stage their command revision alongside domain changes and publish it after the commit succeeds. A replacement owner starts with an empty command queue. Its committed tasks, input receipts, settings, and child operations supply the state the editor can recover.
+The live owner retains immutable request identities, FIFO order, and command progress. It uses that state to attach a duplicate waiter or return a completed result. The history writer commits command evidence before the owner exposes a new revision. Task and input transactions stage their command revision alongside domain changes and publish it after the commit succeeds. A replacement owner starts with an empty command queue. Its committed tasks, authored prompts, admitted turns, settings, and child operations supply the state the editor can recover.
 
 The exchange driver and standalone provider operations hand prepared
 lifecycle evidence to the history writer by value. The writer borrows the
@@ -188,13 +188,39 @@ for the commit result.
 
 For commands handled by the transport coordinator, the first response from the matching attempt shares its immutable outcome with the receipt. A repeated request gets a response with its own request ID and the same outcome. Status reads serialize the receipt with the original response ID.
 
-Settings, permission, model, resource, compaction, and cancellation commands enter the exchange owner's FIFO in admission order. It stops conflicting execution, collects the provider attempt, finishes checkpoint finalization, applies the latest intent, and resumes the same exchange if its task is still active. The turn that runs again receives the stopped turn's own input: `HarnessBroker::restarted_turn_input` reads it back from the submission journal by the exchange's `input_message_id` and adds a `Notice::TurnRestarted` that says why the turn runs again, such as which permissions changed, so a plan revision keeps its review request, comments, and edits, a check turn keeps its check results, and every input keeps its notices and attachments. Only an exchange whose input the journal does not hold continues from its first prompt; a generic continuation built from that prompt alone once sent a revision stopped by `/compact` back to the model without the review. A later pause prevents an earlier change from restarting work. Permission toggles resolve against the preceding pending selection, so rapid commands compose. An approval-mode change alone stops nothing: `ConfigurationCandidate::effect` classifies it as local, and its commit calls `PermissionCoordinator::apply_approval_mode`, which updates the mode the root owner's bound callbacks read and decides that owner's pending mode-governed requests as new ones would be (Allow approves once, Deny rejects with the reject-all reason, Ask leaves them waiting). Proposal reviews are not mode-governed and keep waiting. An interrupted configuration attempt contributes no task progress. The resumed attempt can contribute progress when it completes normally, and the exchange spends its allowance once at close.
+Settings, permission, model, resource, compaction, and cancellation commands
+enter the exchange owner's FIFO in admission order. A transition collects
+conflicting execution, applies the latest intent, and resumes the same exchange
+when its task remains active. The resumed turn receives the exact typed input
+from the live request captured before collection. A history-selected continuation
+reads the retained input of its selected turn. The request preserves plan
+revision context, check results, notices, and selected attachments. A later pause
+prevents an earlier change from restarting work.
 
-`Admission::evaluate` (`exchange/driver/admission.rs`) holds every rule for what the driver may start: commands, turns, turn effects, question and check tools, automatic and task checks, task delivery, deferred configuration retries, restarts, and shutdown. It is a pure function of an `AdmissionFacts` snapshot that each phase gathers fresh, so no phase applies its own copy of a rule, and a table test pins the dispatch race cases. Its `start_command` rule decides when the owner starts its next queued command, and the effect phase and the step-restart gate both read it. Execution commands wait while a provider restart or internal stop runs, while the session's observation stream is closed, or while the current turn's send was lost (`DispatchStage::Lost`), except in a failed owner, whose commands start only to be rejected. A failed observation stream reports its failure to every later reader until a restart replaces it, so a command started then would fail on evidence that belongs to the failed turn. Commands other than cancellation also wait while the turn's send is unsettled, from host admission until the provider reports the native start of the turn the adapter dispatched (`TurnTransaction::dispatch_stage`). Stopping a turn whose send is in flight leaves its delivery unknown. Stopping it before the journal records `Sending` prevents the send, after which both the restarted exchange and the input queue would deliver the prompt again. The adapter's dispatch confirmation alone does not settle the send: Copilot confirms when it hands the input to its runtime, which begins the turn a moment later, and a thinking-level change in that moment aborted the runtime before the turn it then ran anyway. The adapter had already settled the input as stopped, so its observer rejected the late turn as unexpected execution, the binding closed under the pending abort, the stop failed, and the change was lost with the exchange failed or left `Stopping`. A model or thinking change made at the start of a turn therefore waits, marked `*` in the winbar, until the provider has started the turn, then restarts the turn on the new setting. Explicit Stop and input admission can bypass that wait. It retires unsent input before dispatch, preserves accepted input, and queues a new attempt when delivery is unknown. A queue-only command is exempt as well. `NextCommand::classify` gives that class to every input command except a retry: `Submit`, `ResumeDelivery`, `BeginEdit`, `CommitEdit`, `CancelEdit`, `ReleaseInput`, and `Remove` commit only to the input queue, which neither stops nor replaces the send. Holding a submission left the editor's request unanswered until the provider confirmed the send, so a prompt meant to steer a turn whose start the provider was slow to accept read as an unconfirmed submission for that whole time. The queued prompt still steers only once the send is confirmed, because steering needs the provider's running turn. A queue-only command needs no provider either, so it also starts while execution is `Stopping`, `Retiring`, or `Restarting`, unless another command is active or owner storage failed. The editor removes the unsent copy of a prompt that Stop returned before it restores the composer, and when that `Remove` waited for the replacement provider the prompt was nowhere on screen for the length of the restart, 1.6 s on Codex; text typed in that window kept the composer, and the prompt stayed in the queue as a rejected draft instead. `Retry` remains an execution command, because `prepare_retry` asks the provider whether an uncertain send arrived before it re-enables the input, and that provider is the one being collected or replaced. Cancellation that arrives after a failing turn has closed its engine pins no invocation.
+Permission toggles compose with the preceding pending selection. Approval-mode
+changes apply directly to bound callbacks and their pending mode-governed
+requests. Proposal reviews and their own decisions keep their workflow authority.
+An interrupted configuration attempt contributes no task progress. The resumed
+attempt can contribute progress on normal completion, and the exchange spends
+its allowance once at close.
+
+`Admission::evaluate` reads an `AdmissionFacts` snapshot to decide which
+commands, turns, tools, deliveries, and transitions can start. Execution
+commands wait while collection or provider restart owns the binding, or while
+native observation is unavailable. Model and effort changes wait until the
+provider starts the dispatched turn. The editor marks the waiting change with
+`*` and the owner applies it when it can collect and replace the turn under
+the new settings.
+
+Explicit Stop and queue-only commands can pass that wait. A submit can enter
+the queue immediately and steer when native execution is ready. Queue edits,
+removals, and resumes update only the live owner. Retry authorizes a new send
+attempt from the selected draft and waits for execution admission. An owner
+whose provider observation failed reports that failure to dependent commands.
 
 `forge.replica` keeps confirmed state, optimistic intents, and editor drafts apart. A reply removes only its matching intent and rebuilds the view over the newest confirmed state. Snapshots are scoped to their conversation, host generation, runtime epoch, and revision, so an older snapshot cannot replace newer state. A revision gap keeps the previous view until replacement state arrives. Failed state reads stay visible and retry after one, two, and four seconds (`controller.state_sync_retry_delays_ms`); a later successful read clears the failure and resets the sequence. A view keeps one `session.state.get` in flight per session and host generation, so an in-place session switch issues its own read, and a reply for a session the view no longer shows triggers a read of the current one. A `document_changed` patch does not discard an in-flight read, because the read's `timeline_revision` already orders it against the patch; a patch stamped with another runtime epoch or host generation is ignored.
 
-A validated write-only change keeps the native binding. The owner commits an idle change directly. During generation it waits for admitted tool work before collecting the root turn, and a parent that still depends on running children can finish naturally. The owner publishes the committed policy before resuming the retained exchange with its journaled input. The write-scope transition and Ctrl-I both wait for the old provider turn to settle. Independent check workers keep running through the replacement. Explicit Stop can supersede replay. If the replacement fails before accepting input, the command reports that the write scope changed and the interrupted turn failed to resume.
+A validated write-only change keeps the native binding. The owner commits an idle change directly. During generation it waits for admitted tool work before collecting the root turn, and a parent that still depends on running children can finish naturally. The owner publishes the committed policy before resuming the retained exchange with its captured input. The write-scope transition and Ctrl-I both wait for the old provider turn to settle. Independent check workers keep running through the replacement. Explicit Stop can supersede replay. If the replacement fails before accepting input, the command reports that the write scope changed and the interrupted turn failed to resume.
 
 An indexed restart pause retains the interrupted turn and its settled items while leaving the exchange open. The same transaction pauses elapsed timing and ends the collected invocation's waits. Already committed approval decisions remain available when the exchange reopens.
 
@@ -373,9 +399,9 @@ input, and acknowledges the command in the exchange owner. The provider and
 check owners collect resources after the exchange outcome has committed.
 Execution admission stays fenced while the retired provider binding still
 owns native work. The owner retires check result inputs and tool receipts while
-keeping the check histories. Each uncertain input keeps a durable link to its
-previous receipt. Recovery can restore that new draft if the receipt retirement
-committed before the queue update.
+keeping the check histories. The same commit records any eligible provisional
+opening retraction. The live queue receives a returned draft only after the
+writer commits that retraction.
 
 Stop can also revoke task creation or resume before it commits, including when
 the task is still waiting for compatibility control. A task that already
@@ -404,38 +430,32 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
-Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, submission journals, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. A bump requires explicit user approval because the new host starts with fresh state and cannot open older sessions or plans. During pre-alpha, prefer a bump over a migration for a fundamental change to storage or recovery. A retired preference or display marker does not require a new store: ignore that value and retain the surrounding work.
+Version 108 stores history in `state/v108/state.sqlite3`. The writer commits each exchange and turn under its durable ID, and writes the saved display facts in the same transaction as the corresponding lifecycle or activity observation. At exchange close it commits the collapsed summary. For a forkable turn it seals the timeline manifest with the turn's final display writes. Retention follows each surviving manifest through its display versions, stream ranges, and artifacts. [Saved timeline hydration](timeline.md#saved-timeline-hydration-in-v108)
+
+The `session_event` ledger supplies operational evidence for recovery, delivery, and native checkpoint workflows. The saved display reader resolves local and inherited rows and their targets directly from persisted display facts and referenced content. A historical action that subsequently changes execution or history validates its authority through the owning workflow.
+
+Each session records its creation type. Conversation and Background start independently. Fork, Aside, and Plan-view threads use their immediate parent as the history source, with a separate `fork` row that retains the selected source turn through native preparation and Ready. Aside origin resolution follows ordinary fork links to the first Aside, then reads its parent's current name. A Plan-view thread clears aside context. Background context follows inherited history across those links.
+
+A Subagent uses its immediate parent as its spawning session and opens its own timeline. Following only Subagent parent links finds the coordinating root, which can itself be a Fork or Aside. Retention keeps structural ancestors needed by surviving descendants.
+
+Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. A bump requires explicit user approval because the new host starts with fresh state and cannot open older sessions or plans. During pre-alpha, prefer a bump over a migration for a fundamental change to storage or recovery. Ignore retired preferences and display markers while retaining the surrounding work.
 
 The session encoder borrows the active session inside its versioned envelope.
 Reads validate the format before decoding the owned session and checking its
 task artifacts.
 
-State version 107 activates the indexed history schema in `state/v107/`. It
-stores ordered events, content streams, and settled exchange summaries. Older
-hosts can keep using their versioned directories and share persistent settings
-with the new host.
+Recovery selects locally owned unfinished exchanges. An explicit historical
+continuation reads the admitted input from its selected turn. The session
+compaction status uses the latest root compaction opening and that operation's
+newest revision. An update to an earlier compaction leaves the latest operation
+as the status owner.
 
-The indexed reader derives saved session preview rows from collapsed local summaries,
-the fork origin marker when present, and eligible standalone notices. Live recovery
-selects the locally owned unfinished exchange. A command that selects a historical
-continuation reads the relevant exchange when needed. The session compaction status
-seeks the latest root compaction opening and reads that item's newest revision. An
-update to an earlier compaction leaves the latest operation as the status owner.
-
-When an indexed exchange is loaded for input admission, the reader restores
-accepted check deliveries from the generated inbox events. A retained steering
-source slot lets the native echo consume the check result in its original
-invocation. The reader can then apply the saved marker at that position.
-
-Disposable state version 63 separates grouped check results and partial-failure identities into a host-owned inbox. Its admission receipt commits with the pending delivery; no check result enters the user input journal or its editor publication. The exchange loop schedules those deliveries independently of user-queue controls, while reusing the provider submission journal to preserve acceptance and uncertain-send evidence across restart. Steering admission compares a result's originating exchange with the exchange that installed the captured provider receiver. A result for another exchange stays queued. The captured receiver keeps the delivery bound to the same turn through asynchronous preparation. Persistent settings remain outside this version boundary. See [Project checks](project-checks.md) for collection, routing, and diagnostic events.
-
-Disposable state version 99 stores the cancellation request and collection
-state with the exchange clock in the addressed timing record. Normalized
-history reads and recovery restore these fields from that record. The intent
-to resume the clock after a user wait belongs to the live owner.
-Root collection, Child Stop with a live exchange, and the pause before
-finalization update that record directly. Messages, tool output, and exchange
-structure stay in their existing records.
+The session owner holds the live user queue. Restart restores workflow work
+from its owners and leaves user resend explicit. The check owner saves collected
+results with their run IDs and dispatches them in the owning exchange. Restart
+replays collected results for an unfinished, eligible exchange, including
+previously acknowledged results. Closing the exchange or retiring its delivery
+on Stop ends replay eligibility. [Check collection and delivery](project-checks.md#exchange-completion)
 
 Usage reports have their own rows keyed by exchange and accounting position.
 Streaming updates validate the exact provider turn and the prior report before
@@ -492,7 +512,7 @@ interval together. A rejected write restores the exchange's live wait state
 before any timeline publication.
 
 An ordinary resume updates the open exchange clock, admission fields, and
-named steering receipts in one transaction. The writer checks their durable
+the selected steering attachments in one transaction. The writer checks their durable
 predecessors and leaves turn and source order records in place.
 
 `settings.db` owns global and workspace choices, provider tuning and selection, model pins, resource selections, logging preferences, and receipts that prevent replay of persistent mutations. Session overrides and settings-application snapshots live in the versioned history database. The settings store validates its exact schema. An unsupported record or corrupt canonical schema reports its cause.
@@ -503,13 +523,18 @@ The reset leaves `reset-notice.txt` at the root because the editor that ran the 
 
 `storage::state` owns ordinary version cleanup. State users retain `locks/vN.lock` through their final dependent operation; cleanup also checks retired `state-locks/vN.lock` files. `:ForgeHistoryClear` collects its editor's host and attempts every version, preserving an entire version whenever ownership or repository process collection remains unresolved. It preserves canonical settings and shared repository lock files, reports individual failures, and can remove stale versions while another version remains live. Filesystem deletion failures can leave a partial version and remain visible.
 
-History and the independent provider-submission journal retain SQLite WAL mode with FULL synchronization. A configuration transaction captures its preference update with the session's recovery intent; completion applies that preference in the persistent store before acknowledging the intent. A persistent receipt makes replay idempotent if the process exits between those commits. Mutating transactions take write admission before reading baselines, while history readers can retain snapshots without blocking commits. If the five-second busy timeout expires, the operation fails visibly without replaying provider work.
+History uses SQLite WAL mode with FULL synchronization. A configuration
+transaction captures its preference update with the session's recovery intent.
+Completion applies that preference in the persistent store and acknowledges the
+intent. A persistent receipt makes that preference update idempotent if the
+process exits between the commits. Mutating transactions take write admission
+before reading baselines, while history readers retain snapshots without
+blocking commits.
 
-The input queue stages changes to the affected rows under its lock. Its journal
-commits the ordered active snapshot, any new operation receipt, its command
-outcome, and any new admission tombstone in one transaction. A failure
-restores the edited rows, ordering, and control revision before releasing the
-lock. Other receipts and tombstones stay in their original storage.
+The input queue belongs to the live session owner. Authored prompts, admitted
+turn inputs, and workflow delivery evidence commit through their own history
+writers. Changes to unsent edits, ordering, and configured overrides stay with
+the live queue.
 
 The editor applies contiguous input revisions as addressed upserts and
 removals. Claims publish the new delivery state in that same revision. A
@@ -518,23 +543,12 @@ revision gap triggers a fresh snapshot read. Operation replay returns the
 retained outcome with the current snapshot. Admission lookups keep the original
 outcome and revision.
 
-Restart steering fences unsent submission receipts before moving their input.
-The owner holds the live queue lock through the transfer. Legacy history checks
-the persisted queue revision, its control operation, and each selected row at
-its original position. Indexed history checks each selected prompt's durable
-delivery state and draft. The transaction removes the selected rows and appends
-new steering to the parked exchange's verified source tail together. A failed
-append restores the queue transaction, while the retired receipt continues to
-fence the old dispatch attempt.
-The broker uses the retained parked exchange when its durable predecessor
-matches. Its timeline patch names the adopted inputs so staging can retire
-only their queue rows. A stale predecessor reloads the durable owner before
-attempting the same transaction.
-
-Indexed history removes each selected unsent prompt from dispatch and records
-its adoption in the same transaction. The adopted row retains the original
-prompt and attachments under the parked exchange. The row remains unconfirmed
-until the replacement invocation proves consumption under its own receipt.
+A replacement turn carries only the selected outstanding steer inputs.
+The owner captures their typed content and attachments before collection
+releases the request. The new admission names the selected input IDs and
+their owner, so the writer can preserve their source order and the live queue
+can remove the matching rows. The provider's consumption evidence places
+each observed steer once.
 
 Task-start acceptance releases the original exchange's child wait in the same
 transaction that records the task-start event. Review-only acceptance releases
@@ -649,7 +663,7 @@ These records belong to disposable state version 95.
 
 `HistoryWriter` (`storage/writer.rs`) owns one named thread per state root and commits on behalf of its callers, because a `FULL` commit waits on the disk and a caller that commits inline paces every task behind it by that disk. The thread drains its queue, runs each queued command in its own savepoint inside one transaction, and commits once, so a burst of writes shares one sync. An awaited command returns after its batch commits and receives its own error. A write-behind command returns a ticket at once. Streamed message, reasoning, and tool-output text is write-behind: the broker queues an addressed append for publication. A message append names its original provider item and local turn, byte offset, and append sequence. The writer rejects a gap or a conflicting replay and accepts an identical committed chunk. A crash or a shutdown that outruns its deadline therefore loses the queued tail of streamed text; the saved text stays a prefix of what was shown. A write-behind command that fails fences its session scope: the writer skips that scope's later commands, the next exchange save on the broker's handle returns `WriteBehindFailure`, and the driver's per-step check (`history_failure_apply`) marks owner storage unavailable. A lock timeout at `BEGIN` fails the awaited commands of that batch and leaves the write-behind commands queued for the next attempt; at 256 queued write-behind commands `enqueue` waits for the writer, so nothing is dropped. The broker's own connection (`OrderedConnection`) waits for the work it queued before its next direct statement, which keeps its reads and writes ordered after the queued saves. The broker keeps that connection by design. A WAL reader on its own connection never waits for another session's commit, and the broker's wait covers only the saves its own session queued. A broker that borrowed the writer's store for each read would queue every session's reads behind every other session's disk sync, and would move the per-session lock and exchange cache that its store holds onto a store shared by the whole root.
 
-Every other history owner borrows the writer's store instead of opening a handle. `HistoryWriter::lease` hands the store to the calling thread in queue order and the writer thread waits until the lease returns, so the holder's statements are ordered after everything queued before it; the command journal, the input journal, the question controller, and the publication outbox each take a lease per operation, and `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`, and a thread holds at most one, so code that runs another owner inside its own transaction (session deletion) keeps a connection of its own. `CommandJournal::append_core` uses `HistoryWriter::commit`, which joins the next batch and returns after that batch commits. `HistoryReader::current` (`storage/reader.rs`) waits for the write-behind queue and then lends a standing read-only handle from the root's pool, which closes with the last writer handle. Four direct opens remain, each marked with the reason at its `#[expect(clippy::disallowed_methods)]`: the broker's session-long store, Background preparation, session deletion, and history clearing.
+Every other history owner borrows the writer's store instead of opening a handle. `HistoryWriter::lease` hands the store to the calling thread in queue order and the writer thread waits until the lease returns, so the holder's statements are ordered after everything queued before it; the command journal, the question controller, and the publication outbox each take a lease per operation, and `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`, and a thread holds at most one, so code that runs another owner inside its own transaction (session deletion) keeps a connection of its own. `CommandJournal::append_core` uses `HistoryWriter::commit`, which joins the next batch and returns after that batch commits. `HistoryReader::current` (`storage/reader.rs`) waits for the write-behind queue and then lends a standing read-only handle from the root's pool, which closes with the last writer handle. Four direct opens remain, each marked with the reason at its `#[expect(clippy::disallowed_methods)]`: the broker's session-long store, Background preparation, session deletion, and history clearing.
 
 The reducer step runs off the runtime workers. `ForegroundRuntime::apply_update`, `finish_foreground`, and the reconnect capture take the broker with `lock_owned` and run inside `spawn_blocking`, so the step's remaining synchronous commits and its projection work never hold a worker that the transport and other sessions queue behind. `off_worker` gives the same protection to a lease or an awaited commit taken on a multi-thread runtime worker.
 
@@ -664,7 +678,7 @@ the current task revision. It admits at most one successor after the current
 exchange closes and revalidates that revision before dispatch. Pending direct
 input and question work keep their priority, and a ready task step runs before
 queued follow-ups. A paused or otherwise waiting task lets follow-ups advance.
-The submission journal still tracks the provider receipt for each task step.
+The admitted turn records the typed task input under its owning revision.
 
 Each turn can contribute progress to its owning task exchange. When that
 exchange closes, the task evaluates the accumulated progress, charges its
@@ -675,8 +689,8 @@ decision. Replaying that close leaves the task's recorded decision in place.
 Once the required answers for an interrupted chat have reached the provider, the
 question state can authorize one automatic continuation. The exchange owner
 selects it at the exchange boundary and rebuilds its instruction from the
-original question's exchange. The provider receipt guards dispatch and leaves
-the user follow-up queue available for composer drafts.
+original question's exchange. The question owner retains the delivery
+authority, so the continuation can run alongside queued composer drafts.
 
 Editor prompts capture an absolute source path and the selected text or cursor
 line before collecting the request. They pin an existing active session at
@@ -688,8 +702,7 @@ steering, queuing, and transcript publication.
 
 The global `A` launcher captures the editor excerpt before navigating to the
 active session. It shares the timeline's draft append path, which adds a quote
-after the existing composer text without submitting or replacing attachment
-marks. Buffer-local view mappings take precedence.
+after the existing composer text without submitting or changing attached paths. Buffer-local view mappings take precedence.
 
 Harness `@` completion walks the directory Neovim started in once per Blink
 completion context. The editor captures that directory before plugin setup,
@@ -708,19 +721,25 @@ children, so `@../` does not walk an entire parent tree. The source reuses the
 snapshot while edits stay in the same directory and preserves the typed path
 prefix in each completion.
 
-Accepted input must survive a closed window or a crash without ever being sent twice. `SessionCoordinator` owns accepted messages through `SessionInputQueue`, and the `session.input.*` methods work without the provider execution lock. Ctrl-S sends input that steers an active turn as soon as the provider allows, and Ctrl-Q queues an explicit follow-up. Each group stays in FIFO order. Steering never bypasses uncertain delivery, pending configuration, or a pause.
+The session owner holds the user queue in `SessionInputQueue`, and
+`session.input.*` works without the provider execution lock. Ctrl-S submits
+an automatic prompt, which steers a running turn when the provider admits
+steering. Ctrl-Q queues a follow-up. Each group keeps FIFO order. A live
+owner publishes queue state on reconnect. A new owner starts with an empty
+queue and the composer can recall saved authored prompts.
 
-An interrupt pauses the queue, and only a submission that follows the pause resumes it. Each `session.input.apply` carries the queue `control_revision` the editor had seen and, as `after_control`, the newest interrupt it had requested; `SessionInputQueue::apply_action` resumes a paused queue for an automatic submission only when one of them names the pause, so a submission the host orders after a stop but the user made before it lands in the paused queue. The editor captures both values when the key is pressed. `composer_draft.after_pending_paste` runs a composer send one main-loop turn after its key, so a paste still arriving joins the draft, while `Ctrl-C` cancels at once; stamped at send time, `Ctrl-S Ctrl-C` produced a submission that claimed to follow the interrupt, and the host ran it by itself once the stop settled. `input_state.control_fence` records the control at the key, and `input_state.under_fence` applies it to the submissions the deferred action makes. One interrupt does not cancel at its key. While Neovim is busy, as it is during a streaming turn, it delivers `Ctrl-C` as an interrupt that bypasses the composer mapping, and `composer_interrupt` cancels one scheduled step later, after the built-in `i_CTRL-C` ran. A submit typed directly behind that interrupt was handled before the step, captured the control from before the stop, and stayed in the paused queue until a resume. `composer_interrupt` therefore calls `controller.reserve_stop` at the key, which names the stop's operation id in the input projection at once, and the scheduled `controller.cancel_turn` sends the stop under that id. `controller.withdraw_reserved_stop` restores the earlier control when the reserved stop never runs. A submission that resumes a paused queue runs first: `apply_action` turns every held automatic prompt, including a steer that a stop returned to the queue, into an ordinary follow-up before it places the new prompt ahead of them, so none of them runs first or joins the new prompt's turn as steering. A new automatic prompt also enters ahead of a failed message, which keeps waiting for its explicit retry, so a prompt sent after a failed exchange runs as the next exchange instead of waiting unsent behind the failure. Running first does not make a prompt older than the queue it passed. When a Stop returns such a prompt, as a resend copy or as an unsent follow-up, or finds it still unclaimed, `SessionInputQueue::order_behind_resends` moves it directly behind the resend copies earlier Stops queued, keeping the order of the prompts it moves. The paused queue therefore lists the prompts successive Stops returned in the order they were submitted, ahead of explicitly queued follow-ups, and a resume runs them in that order; converted in place, each stopped prompt stayed ahead of the older copies and a resume ran them newest first. An entry that was no automatic prompt when the Stop found it, such as a resend copy stopped again while it ran in queue order, keeps its position, and recovery applies the same placement to the queue it restores paused, which also completes a Stop whose receipt retirement committed before its queue update. Only a resend copy carries a durable mark (`resend_of`), so a held prompt that a later submission turned into a follow-up is not recognized as older, and a prompt stopped after it is placed ahead of it. `controller.paused_queue_hint` gives the queue heading `· paused` in every frame in which nothing sends the queue's messages: from the stop until the queue resumes, also while the stop settles, a submission sent as it landed still reads `[submitting]`, or a compaction or rollback runs, and while a failed message holds follow-ups behind it. The hint names the retry key with `retry` when the queue holds a message that key sends again, and with `resume` otherwise.
+Stop pauses the queue. An automatic submission resumes it only if its
+`control_revision` or `after_control` names the pause that the user acted
+after. The editor captures those values at the key press, before waiting for
+pending paste or submitting the draft. When Neovim defers its interrupt
+handler, `reserve_stop` records the operation ID at the key press so the
+next submission can still address it. Resuming converts held automatic
+prompts to ordinary follow-ups and lets the resuming prompt run first.
 
-An active `SteeringLane` accepts consecutive steering messages in FIFO order
-without waiting for earlier provider acknowledgments. The input worker holds an
-ordering permit through attachment preparation and queue handoff, then releases
-it while retaining each message's independent delivery receipt. The number of
-workers is bounded by the steering lane capacity. Adapters without a queue
-handoff signal retain the permit until their steering call completes.
-`SteeringFlight` distinguishes these live workers from abandoned `Sending`
-records: overlapping live sends are permitted, but an unacknowledged send whose
-worker has ended continues to block further dispatch and cannot be replayed.
+The active `SteeringLane` preserves handoff order while independent
+acknowledgements can overlap. A worker holds its ordering permit through
+attachment preparation and transport handoff. An adapter without a handoff
+signal releases the permit when its steering call completes.
 
 Ctrl-Q retains `/model` arguments as configuration on the queued entry, including
 configuration-only entries with empty prompt text. Lua reconstructs the command
@@ -738,9 +757,19 @@ the queue releases editor ownership and preserves nonempty composer text as a
 normal draft without resending it. Transport events update queue state immediately;
 their presentation work is coalesced into one scheduled render per event-loop burst.
 
-The queue commits accepted state and idempotency receipts to its SQLite journal before acknowledging a mutation. Recovery releases abandoned edit reservations and restores retained input suspended. It reconciles linked submission evidence: accepted input leaves the queue, uncertain sends stay blocked, and proven unsent work requires explicit resumption or retry. An empty recovered queue preserves readiness instead of creating a pause. Lua reserves a queued message for editing at the revision its last committed edit published: a reservation requested while that commit awaits its host result waits for the result, because the displayed revision is stale until then and the host rejects it as `RevisionChanged`. Saving an edit ends it in the editor before the host answers the commit, so `queue_editor.finish` records each saved draft through `input_state.hold_saved_edit`, and `render` draws that text in place of the host's copy until the host publishes a revision past the one the commit edited; a rejected commit drops it through `input_state.release_saved_edit`, and the row shows the message the host holds.
+The owner applies queue mutations at their expected revisions. Lua reserves
+a queued message for editing after its last published edit revision.
+`queue_editor.finish` keeps the saved text visible until the host publishes
+a newer queue revision. A rejected commit restores the current host copy.
 
-Provider acceptance and queue acknowledgement are separate facts. `SubmissionStore` persists a `Prepared â†’ Sending â†’ Accepted` journal, and restart recovery never treats `Sending` as permission to replay. A turn that ends before dispatch keeps the message for the next eligible interaction: settlement retires undispatched steering to `Cancelled`, and unless the user cancelled the turn the input worker returns that message to the queue rather than retracting it. A failed message stays visible and blocks the follow-ups behind it until the user retries or removes it, while a newer automatic prompt enters ahead of it, including across a host restart, and a retry resumes a queue that recovery or an interrupt paused, because it is an explicit request to send the message. The editor keeps the same promise for a draft only it holds, such as a prompt a Stop returned while the composer was busy: `input_state.retry` submits the draft again with its own intent and, once the host has queued it, sends `resume` if the queue is still paused, since a follow-up submission does not resume a paused queue and the retried draft otherwise waited there for a second key press. A failed entry survives a restart because recovery reads a `Failed` queue entry whose record settlement retired as a failure rather than a retraction. A retracted user prompt takes the same durable form. `SessionInputQueue::retract` retires the retracted identity and, in the same journal commit, appends the prompt's content as a `Failed` follow-up without a submission, under a new identity of the form `retracted:<uuid>`. The queue entry is the prompt's only copy. The editor once claimed it for the composer with a second `remove` request, which left the text in editor memory between the two steps; the commit keeps it in the queue, where recovery retains it and suspends delivery like any other failed entry. The new identity is required, not cosmetic: `SubmissionStore` answers a later preparation of an identity it has seen with that identity's record, and a retracted prompt's record can already be `Accepted`, so a retry under the old identity would never be sent. The copy is a follow-up whatever the prompt's intent was, so a retry waits its turn instead of steering active work. Its position follows `InputMessage::keeps_queue_place`: the copy of a message that ran in queue order, a follow-up or the resend copy of a stopped prompt, replaces the message where it stood, because the entries behind it were submitted after it. Appended instead, the copy of a resend at the head of the queue moved behind the follow-ups queued after it, and the next retry ran them first. Such a copy holds the entries behind it until the user retries, edits, or removes it, as any failed entry at the head does, and a newer automatic prompt still enters ahead of it. The copy of an automatic prompt, which ran ahead of the queue, goes to the back, so neither queued follow-ups nor a newer prompt wait behind it. Recovery applies the same rule when it completes a retraction whose receipt retirement committed first. `SessionInputQueue::retract_unclaimed_submission`, which a Stop with no foreground work uses to take back a prompt submitted a moment earlier, acts only on a running queue: a paused queue starts nothing, so an automatic prompt waiting there is one an earlier Stop held, such as a steer that Stop found unclaimed, and a Stop with nothing running leaves it where it is. Harness-produced input, such as a task entry or a question continuation, leaves no copy, because its task or question keeps the authority to produce it again. Uncertain (`Unknown`) delivery blocks the queue until reconciliation proves an outcome or the user removes the message; `session.input` removal then retires its record to the terminal `Discarded` state, which is never replayed and no longer blocks later dispatch. `SessionAdmission` keeps a compact task, operation, question, and exchange projection in memory, republished after every committed mutation, so submission never reopens SQLite.
+Provider acceptance and queue acknowledgement have separate signals. A
+positive no-send result can return an ordinary user steer to the live queue
+as a follow-up. Its next admission opens a separate exchange. A send timeout,
+disconnect, or native rejection leaves the draft available for explicit
+Retry, edit, or removal while the owner is live. Retry creates a new send
+attempt using the existing authored prompt ID. The durable authored prompt
+and attachment paths remain available through recall if the session owner
+exits. [Provider input delivery](../provider-submissions.md)
 
 When the provider accepts a steering input that starts a task, indexed history
 records the entry under the original exchange and local turn request. The
@@ -765,22 +794,26 @@ Steering selection and claim validation use the same ordering from the input
 snapshot. They take eligible user steers in submission order, then question
 feedback for the active invocation. A queued follow-up can be reserved for an
 edit or waiting on a retry while those messages go out. The adapter's ordered
-handoff still controls when the next native send can begin. An unresolved
-steering send can hold its own class while Forge reconciles the receipt.
+handoff still controls when the next native send can begin.
 
-Pasted file paths import through `session.attachment.import` into the object store. The composer keeps attachments separate from the text, so text never carries a hidden attachment URL.
+A pasted file path is an ordered composer selection separate from prompt text. Lua checks pasted sources asynchronously and shows their filenames outside the editable text. The host resolves relative selections against the session workspace, saves authored paths with the prompt, and captures the current selection with admitted input. Recall restores saved paths even when the source has moved or disappeared. The provider handoff validates and reads the current file.
 
 The submit binding waits for preceding paste events before reading the draft. It leaves Insert mode when an ordinary prompt passes the composer checks, and only if the submitting composer is still focused. A blocked or stale submission does not change the editor mode.
 
 ### Steering consumption
 
-A provider acknowledges steering when it owns the message, which can precede the model call that reads it by the remainder of the current call. A row drawn at acknowledgement therefore claimed the model was steered before output it produced without the message. `ExchangeInput::consumption` records what Harness actually holds: `Consumed` (the provider reported the input inside its turn, or the input never needed a report, such as plan feedback and question answers), `AwaitingConsumption { invocation }` (the provider acknowledged receipt under that invocation), or `Unconfirmed` (the exchange settled, or recovery closed the invocation, without a report). Consumption means positive provider evidence that the input joined processing; neither acceptance nor a turn's covered inputs establishes it, because adapters build coverage from accepted attempts and a terminal result can describe interruption or failure.
+A provider can acknowledge a steer before the next model request reads it.
+`ExchangeInput::consumption` keeps acknowledged input awaiting the
+provider's consumption report. The report carries the submission identity
+and belongs to the original invocation. It can arrive before
+acknowledgement, in which case the owner reuses its saved source position.
+Repeating either observation leaves one row.
 
-`Exchange` owns every transition, so the broker cannot draw a row the record disagrees with. `append_acknowledged_input` creates journaled steering as `AwaitingConsumption` and leaves the provider's current message open. The consumption report is a native user item that carries the input's submission ID. `Exchange::consume_input` accepts it only from a turn of the acknowledging invocation, marks the input `Consumed`, moves it to the current tail, and closes the turn's current message so later output follows the row. A report that precedes acknowledgement leaves its user item as a hidden `TurnContent` anchor at the tail, and acknowledgement replaces that anchor with a consumed row at the anchor's position, even after the turn has finished. Repeated reports and repeated acknowledgements change nothing. `Exchange::observe_provider_evidence` returns the input a report first made visible, and the broker publishes `TimelineUpdate::Node { prompt: Some(..) }` exactly once, on the report or on the acknowledgement that adopts an earlier report; acknowledgement of a waiting input publishes `prompt: None`. The `agent_wait` blocker still ends at acknowledgement, because that wait ends when the input reaches the provider. When a deferred steer starts a new invocation, the submission journal records the successor scope and `AcceptedInputDelivery::TurnPrompt`. `SteerCommand` publishes acceptance under the scope recorded in the journal. The model reads a turn's prompt when the turn starts, and no adapter echoes one, so `append_dispatched_input` records that input `Consumed` on acceptance. The receipt names the new invocation, so Forge places its prompt before that turn's first recorded content even if output arrives first. The continuation's open response keeps streaming under its original message identity.
-
-A native user item confirms steering only when its submission identity belongs to the reporting invocation. Unattributed input can still appear in the transcript. Harness-authored input has a distinct presentation rule. Its messages open with a `<forge>` block that user text escapes, or echo the prompt of a task exchange Harness already opened, so they do not add a second row. Codex often puts the text in a delta after the item starts. `Exchange::admit_read_native_input` waits for that text before deciding whether to draw an unattributed item. This rendering decision does not settle a submission or permit replay.
-
-`Exchange::finish` settles every remaining `AwaitingConsumption` input as `Unconfirmed`. Recovery cannot rely on `finish`, because `storage/recovery.rs` retains `Finalizing` for an exchange that was finalizing and skips finalizing or parked exchanges without a running turn. It therefore calls `Exchange::close_input_consumption` for every open exchange, which settles waiting input and records each invocation in `closed_input_consumption`; a late durable acknowledgement under a closed invocation creates an `Unconfirmed` row at once rather than a status entry nothing would clear. `pause_for_restart` closes consumption the same way. The submission journal keeps such input `Accepted`, so settlement never authorizes replay, and the row keeps the user's text instead of restoring it to a composer that may hold another draft. Closing a window does not settle consumption: the provider remains live, and the reopened presentation lists the waiting input again.
+A consumed steer always belongs to its admitted turn and exchange. The
+history writer saves its source position and updates its display record
+with the observation. An accepted steer with no consumption report becomes
+Unconfirmed when the invocation settles. A live editor reconnect retains
+its owner's awaiting-consumption state. [Adapter consumption evidence](../provider-submissions.md#acceptance-and-consumption)
 
 ## Exchanges and cancellation
 
@@ -858,14 +891,12 @@ observation. A queued Stop revalidates its captured invocation before retiring
 anything. An exact retry observes its original receipt. Stop can pass a command
 waiting for native dispatch and can retire a task handoff waiting to send input.
 
-A receipt that still says `Prepared` can be retired with durable draft-restoration
-intent. The prompt then stays in the queue as an unsent entry the user retries,
-edits, or removes, and the editor never moves it into the composer. An accepted prompt
-stays in the cancelled exchange. A receipt that says `Sending` produces a new
-queued draft linked to the old receipt. An explicit new prompt runs ahead of
-the paused queue. Resume releases that queue in order: the prompts successive
-Stops returned in the order they were submitted, then the explicitly queued
-follow-ups. "Input delivery" describes the placement.
+Stop and native handoff serialize at the live dispatch boundary. Stop
+retracts a provisional opening and restores the draft when it can prove that
+handoff never occurred. Once native handoff occurred, the stopped exchange
+retains its opening and any observed activity. The next send requires an
+explicit user action. A late acceptance can settle its original invocation
+without authorizing a resend.
 
 The stop commit does not wait for the stopped provider's terminal events.
 `HarnessBroker::owner_commit_stop` finishes the exchange as `Cancelled`, and
@@ -873,11 +904,7 @@ The stop commit does not wait for the stopped provider's terminal events.
 its streaming messages as `Interrupted` and gives prose that still has no role
 the role its adapter would have assigned at the turn's end. The interrupted
 response therefore leaves the transcript in the stop's own publication on every
-provider, as [Exchange content](timeline.md#exchange-content) describes. Whether
-a receipt says `Accepted` or `Sending` at that moment is each adapter's evidence.
-An ACP agent answers a prompt request only when its turn ends, so its adapter
-accepts a root prompt at the agent's first activity for it
-([Provider submissions](../provider-submissions.md#acp)).
+provider. [Exchange content](timeline.md#exchange-content)
 
 Stop freezes active child presentation, retires child launches and check inputs,
 and collects the stopped provider work after the acknowledgement, while the
@@ -969,60 +996,12 @@ log as a `tracing` event beside it.
 | `provider.cancel.finished` | `kind`, `success` | The cancellation's result. |
 | `provider.abandon.released` | `exchange_id` | The abandoned exchange's native work ended. |
 | `provider.abandon.unproven` | `kind`, `state` | The actor could not prove the provider idle, with the failure and the terminal state it saw. |
-| `submission.acceptance.after_discard` | `state` | The provider acknowledged a send after the Stop discarded it. |
-| `exchange.stop.resend_withdrawn` | `update_step` | The acknowledged send's resend copy left the queue. |
 
-A provider can acknowledge a send after the Stop discarded it, as an ACP agent
-does when it answers the prompt request with the turn's cancelled result. The
-Stop had recorded that send as `Discarded` and queued a resend copy, because
-it could not know whether the provider took the prompt.
-`Submission::commit_acceptance` then records the acknowledgment on the retired
-receipt, keeps its `ResendAfterStop` retirement so the input receipt tracker
-still settles it as stopped, and sends no acceptance wake.
-`failed_foreground_wake` reads `TurnTransaction::acknowledged_send` and
-removes the copy through `SessionInputQueue::settle_stop_resend`, so the
-prompt lives once, in the cancelled exchange. A discarded send that is never
-acknowledged keeps its copy, marked as delivery unknown.
-
-The copy of the stopped turn's own send is undecided until the Stop is
-collected, and the editor must not draw it before then. An Antigravity turn
-stopped before its first activity is acknowledged about 50 to 100 ms after the
-Stop and its copy left the queue 140 to 260 ms after it, so a copy published
-as final showed a `delivery unknown` row under a paused queue heading for that
-long on every such Stop. `commit_explicit_stop` therefore passes
-`TurnTransaction::interrupted_send` to `suspend_for_stop` when the Stop keeps
-the provider, and the queue marks the copy of that receipt
-`resend_unsettled`. The copy is queued, ordered, and journaled exactly as a
-final one, so a crash keeps the at-least-once rule. Only its presentation
-waits: `input_state` places a marked copy in no list. `settle_stop_resend`
-runs for every collected Stop, on the interrupted, failed, timed-out, and
-terminated paths and when the collection task is lost. It withdraws the
-acknowledged copy, clears the mark on any other, and publishes the result, so
-the row appears with the interrupt's outcome or not at all. Claiming, retrying,
-or editing a copy clears the mark, and so does restoring the queue, because a
-restored session has no interrupt left to wait for. A steer keeps its unmarked
-copy from the Stop on: its acknowledgment does not place it in the cancelled
-exchange, so the copy is its only visible form.
-
-A terminating Stop, which only child agents select, never trusts an acceptance
-the provider has not acted on. An adapter records `Accepted` when it hands the
-input over, which can precede the provider beginning the turn, and ending the
-process in that moment loses the input.
-`TurnTransaction::stop_unproven_prompt` names the opening user input of a
-turn that is accepted, in flight, and output-free, and
-`SessionInputQueue::suspend_for_stop` retires its receipt through
-`Submission::retire_unproven_for_stop` and queues one resend copy.
-`StopDisposition::of` decides every claimed input from its receipt's delivery
-state alone: only `Accepted` keeps the input in the cancelled exchange,
-`Sending` and `Discarded` queue a resend, and `Prepared` and `Cancelled` return
-the input to the queue unsent, whatever intent an earlier retirement recorded.
-The rule is at-least-once: an input sent twice costs less than one that never ran.
-
-Task inputs follow a different rule, because the Stop pauses the task and its
-resume schedules a new input. `suspend_for_stop` retires the receipt of a task
-entry or continuation whose send the provider had not accepted and removes the
-input from the queue. Left in place it settled as delivery unknown, which no
-user action resolves, and it blocked the resume's own input.
+Stop retires applicable workflow deliveries in the same commit as the
+exchange outcome. Recovery honors that decision. When a task was active,
+the task owner pauses it and constructs its next typed input on explicit
+resume. A lost acknowledgement therefore cannot create a user queue copy
+or change the task's authority.
 
 A provider can also accept a task's first instruction and lose it to a Stop
 before acting on it. `Task::unobserved_entry` returns that instruction until a
@@ -1087,7 +1066,11 @@ Control mutations require the exact `TaskPermit` revision. Turn progress uses a 
 
 Workflow changes never enable writing or widen filesystem scope. When an access change restarts and resumes work, Harness tells the model the previous and current approval modes and asks it to inspect interrupted operations before retrying.
 
-Restart recovery keeps committed phases and completion evidence, suspends pending entries and continuations, and never starts a provider automatically. Explicit resume reactivates the retained task; a proven pending entry keeps its provider-input identity. Uncertain provider delivery remains governed by the submission journal rather than by the task's phase. Failure, disconnect, and unknown outcomes stop automatic queue draining.
+Restart recovery keeps committed phases and completion evidence. Explicit
+resume reactivates the retained task and uses its saved typed entry or
+continuation. Recovery revalidates the task revision against the admitted
+turn's input identity. A live delivery failure reports its original provider
+cause and leaves continuation authority with the task owner.
 
 New conversations start in Ask; current conversations retain their explicit approval mode, including across Plan â†’ Execute. The plan-review answer to "How should execution handle tool approval?" is such an explicit choice. Entry admission commits it to the session through the same permission authority as `/allow` and publishes the configuration, so Implement continuations, Verify, and resumed phases run under it, the winbar shows it, and a later `/ask` replaces it. Only the executor model stays a per-invocation `TaskInvocationConfiguration` override. When approval was also an override of the entry turn alone, continuations reverted to the pre-acceptance mode and raised review popups the user had already declined. Database replacement discards obsolete task state rather than reconstructing it. The current task decoder validates phase payloads instead of guessing transitions from an older representation.
 
@@ -1160,14 +1143,12 @@ Harness adds providers only through the typed `Backend` contract and never scrap
 
 ## Question ownership
 
-`QuestionController` stores current question identities and their creation
-order in `session_question_record`. Each changed question gets one immutable
-payload in `session_question_revision`. An operation receipt records the exact
-request and session revision, so replay reconstructs the response in creation
-order as it appeared immediately after the commit, even after later questions
-or corrections. The question revisions, receipt, and delivery intent in
-`session_question_state` commit together before publication, without the broker's
-execution lock. Independent SQLite connections serialize mutations with
+`QuestionController` records each question operation, its exact response
+revision, and its authored delivery intent in one transaction. The writer also
+updates the current display rows in `question`, `question_option`, and
+`question_message`. Saved timeline readers open those rows and their pinned
+stream ranges. A fork keeps the question versions reached from its turn
+manifest. Independent SQLite connections serialize live question mutations with
 immediate transactions.
 
 Each foreground input captures the current open questions before provider
@@ -1193,13 +1174,12 @@ before starting owners; opening a question controller never repairs missing sche
 Waiting tools observe the committed set through their existing
 answer destination and do not also receive message delivery.
 
-The exchange owner considers the question outbox after eligible user steers. It sends
-each reply under its original operation ID and removes the entry after the submission
-journal confirms provider acceptance. A deferred or paused follow-up can stay in the
-user queue while a reply steers the active turn. On recovery the owner checks the
-same receipt before sending, so unknown provider delivery never authorizes blind
-replay. Ctrl-C ends the waiting tool and preserves replies the user already
-committed for the next eligible turn.
+The exchange owner considers the question outbox after eligible user steers. It
+records admitted replies against their turn and applies acceptance to the exact
+addressed reply. A deferred or paused follow-up can stay in the user queue
+while a reply steers the active turn. Restart resolves question work through the
+owning workflow. Ctrl-C ends the waiting tool and preserves replies the user
+already committed for the next eligible turn.
 
 The question picker sends Ask through the question command with the question's
 identity and revision. An Ask tied to a planning or interaction question set keeps

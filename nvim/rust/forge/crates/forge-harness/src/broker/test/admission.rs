@@ -20,9 +20,6 @@ async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result
     let (opening, _, _) = broker
         .test_stage_interaction_for_turn("Fresh opening", true, 1)
         .await?;
-    {
-        broker.store.save_event_exchange_opening(&opening)?;
-    }
     let live = broker.observer.publish_opening_state(&broker, &opening)?;
     let full = broker.snapshot()?;
     assert!(live.timeline.is_empty());
@@ -35,6 +32,53 @@ async fn opening_state_publication_matches_the_full_snapshot_payload() -> Result
     expected["snapshot_revision"] = json!(live.snapshot_revision);
     expected["agent"]["revision"] = json!(live.agent.revision);
     assert_eq!(serde_json::to_value(live)?, expected);
+    Ok(())
+}
+
+/// Let an optional question stay visible when its provider turn settles.
+#[tokio::test]
+async fn optional_question_survives_completed_exchange() -> Result<()> {
+    use crate::question::{QuestionDraft, QuestionOrigin, QuestionRequirement};
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let (mut exchange, _, _) = broker
+        .test_stage_interaction_for_turn("Describe both formats", true, 1)
+        .await?;
+    broker.begin_exchange_runtime(&mut exchange, 1)?;
+    let question = broker
+        .questions
+        .ask(
+            "optional-format",
+            &exchange.id,
+            QuestionOrigin::Tool(None),
+            vec![QuestionDraft {
+                header: "Format".into(),
+                question: "Which format should a future example use?".into(),
+                requirement: QuestionRequirement::Optional,
+                options: Vec::new(),
+            }],
+        )?
+        .remove(0);
+    broker
+        .run_interaction("Describe both formats".into(), PromptMode::Chat, None)
+        .await?;
+    let retained = broker
+        .store
+        .latest_exchange(&broker.session.id)?
+        .context("original exchange")?;
+    assert_eq!(retained.id, exchange.id);
+    assert_eq!(retained.state(), ExchangeState::Complete);
+    assert_eq!(retained.turn.len(), 1);
+    assert!(
+        broker
+            .questions
+            .snapshot()?
+            .questions
+            .iter()
+            .any(|record| { record.id == question && record.pending() })
+    );
     Ok(())
 }
 
@@ -54,9 +98,6 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .test_stage_interaction_for_turn("Choose a format then produce a sample", true, 1)
             .await?;
 
-        {
-            broker.store.save_event_exchange_opening(&original)?;
-        }
         broker.begin_exchange_runtime(&mut original, 1)?;
 
         let question_id = broker
@@ -95,21 +136,14 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .await?;
         let waiting = broker.store.latest_exchange(&broker.session.id)?.unwrap();
         assert_eq!(waiting.id, original.id);
-        assert_eq!(waiting.awaiting_input(), !answer_before_completion);
         if !answer_before_completion {
-            assert!(
-                waiting.execution_started_at_ms().is_none(),
-                "question wait kept the execution clock active"
-            );
+            assert!(waiting.awaiting_input());
         }
-        assert_eq!(
-            waiting.state(),
-            if answer_before_completion {
-                ExchangeState::Complete
-            } else {
-                ExchangeState::Running
-            }
+        assert!(
+            waiting.execution_started_at_ms().is_none(),
+            "question wait kept the execution clock active"
         );
+        assert_eq!(waiting.state(), ExchangeState::Running);
         if !answer_before_completion {
             broker.questions.apply(answer)?;
         }
@@ -157,22 +191,10 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                     row.get(0)
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            if answer_before_completion {
-                assert_eq!(
-                    phase,
-                    [
-                        "turn_requested",
-                        "exchange_closed",
-                        "turn_requested",
-                        "exchange_closed"
-                    ]
-                );
-            } else {
-                assert_eq!(
-                    phase,
-                    ["turn_requested", "turn_requested", "exchange_closed"]
-                );
-            }
+            assert_eq!(
+                phase,
+                ["turn_requested", "turn_requested", "exchange_closed"]
+            );
         }
         assert!(
             !broker.question_discussion,
@@ -341,16 +363,8 @@ async fn usage_exchange(
     let (mut exchange, _, _) = broker
         .test_stage_interaction_for_turn(prompt, true, now_ms)
         .await?;
-    let scope = crate::provider::InvocationScope::new(
-        crate::provider::ThreadOwner::root(&broker.session.id),
-        exchange.id.clone(),
-    );
-    let address = crate::provider::test_support::address(&scope);
-
-    {
-        broker.store.save_event_exchange_opening(&exchange)?;
-        crate::storage::test::seed_event_turn_request(&broker.store, &scope, now_ms)?;
-    }
+    let address = crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, now_ms)?;
+    let scope = address.scope.clone();
     let started = TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms));
     let usage = report_list.iter().cloned().map(TurnEvent::Usage);
     let event_scope = address.scope.clone().into();

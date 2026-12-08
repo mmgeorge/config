@@ -2,12 +2,17 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::exchange::ExchangeOwner;
+use super::{artifact::record::ArtifactId, exchange::ExchangeOwner, state_code::StateCode};
 use crate::{checks::CheckState, exchange::ExchangeState};
 
+pub(super) mod record;
+pub(super) use record::{SavedCheck as CheckRecord, outstanding, runs_in_order};
 mod runtime;
 pub(super) use runtime::{retained_run, visit_record_artifacts};
 pub(super) mod result;
+
+const INVOCATION: &str = "invocation";
+const PROGRESS: &str = "progress";
 
 /// Address one execution of a saved check under its owning exchange.
 ///
@@ -20,7 +25,7 @@ pub(super) struct CheckOwner<'check> {
 }
 
 /// Track command state and the separate collection phase after process exit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum CheckRunState {
     Command(CheckState),
     Collecting,
@@ -32,14 +37,27 @@ pub(super) struct CheckFinish {
     pub(super) outcome: CheckState,
     pub(super) exit_code: Option<i32>,
     pub(super) diagnostic: Option<String>,
+    /// Compact evidence used while committing the exchange's Checks heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) facts: Option<crate::buffer::projection::CheckRunFacts>,
+    /// Whether the worker collected the result or recovery synthesized interruption.
+    #[serde(default, skip_serializing_if = "CheckFinishOrigin::is_collected")]
+    pub(super) origin: CheckFinishOrigin,
 }
 
-/// Describe a check's current state without loading result or log artifacts.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct CheckRecord {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) state: CheckRunState,
+/// Distinguish a collected result from a diagnostic created during recovery.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckFinishOrigin {
+    #[default]
+    Collected,
+    OwnerLost,
+}
+
+impl CheckFinishOrigin {
+    fn is_collected(&self) -> bool {
+        *self == Self::Collected
+    }
 }
 
 /// Describe one durable step in a check run.
@@ -124,16 +142,13 @@ impl CheckOwner<'_> {
             "exchange {} cannot admit a new check",
             self.exchange.exchange_id
         );
-        connection.execute(
-            "INSERT INTO \"check\" (id, exchange_id, name, state) VALUES (?1, ?2, ?3, 'pending')",
-            params![self.check_id, self.exchange.exchange_id, name],
-        )?;
+        record::admit(connection, self, occurred_at_ms, name)?;
         self.append(connection, occurred_at_ms, "check_admitted", Some(&details))
     }
 
     /// Mark a pending check running and record its start.
     pub(super) fn start(self, connection: &Connection, occurred_at_ms: i64) -> Result<i64> {
-        self.transition(connection, occurred_at_ms, CheckEvent::Started)
+        self.transition(connection, occurred_at_ms, CheckEvent::Started, None)
     }
 
     /// Record the observed process exit while the result still needs collection.
@@ -147,6 +162,7 @@ impl CheckOwner<'_> {
             connection,
             occurred_at_ms,
             CheckEvent::Collecting { exit_code },
+            None,
         )
     }
 
@@ -158,25 +174,22 @@ impl CheckOwner<'_> {
         connection: &Connection,
         occurred_at_ms: i64,
         finish: CheckFinish,
+        artifact_id: ArtifactId,
     ) -> Result<i64> {
-        self.transition(connection, occurred_at_ms, CheckEvent::Finished(finish))
+        self.transition(
+            connection,
+            occurred_at_ms,
+            CheckEvent::Finished(finish),
+            Some(record::FinishedCheck {
+                finished_at_ms: occurred_at_ms,
+                artifact_id,
+            }),
+        )
     }
 
     /// Read the execution owned by this exact session and exchange.
     pub(super) fn current(self, connection: &Connection) -> Result<Option<CheckRecord>> {
-        Ok(connection
-            .query_row(
-                "SELECT run.id, run.name, run.state FROM \"check\" AS run
-                 JOIN exchange ON exchange.id = run.exchange_id
-                 WHERE run.id = ?1 AND run.exchange_id = ?2 AND exchange.session_id = ?3",
-                params![
-                    self.check_id,
-                    self.exchange.exchange_id,
-                    self.exchange.session_id
-                ],
-                read_record,
-            )
-            .optional()?)
+        record::current(connection, self)
     }
 
     /// Read the run's lifecycle steps in event order from the supplied snapshot.
@@ -219,6 +232,7 @@ impl CheckOwner<'_> {
         connection: &Connection,
         occurred_at_ms: i64,
         event: CheckEvent,
+        result: Option<record::FinishedCheck>,
     ) -> Result<i64> {
         use CheckRunState::{Collecting, Command};
         self.require_transaction(connection)?;
@@ -240,6 +254,15 @@ impl CheckOwner<'_> {
             CheckEvent::Retired => bail!("check retirement leaves execution state unchanged"),
         };
         if let Some(event_id) = self.replay(connection, kind, details.as_deref())? {
+            if let Some(result) = result {
+                ensure!(
+                    self.current(connection)?
+                        .and_then(|record| record.result)
+                        .is_some_and(|saved| saved.artifact_id == result.artifact_id),
+                    "check {} retry changed its result artifact",
+                    self.check_id
+                );
+            }
             return Ok(event_id);
         }
         let current = self
@@ -293,10 +316,7 @@ impl CheckOwner<'_> {
                 current.state
             ),
         }
-        connection.execute(
-            "UPDATE \"check\" SET state = ?3 WHERE id = ?1 AND exchange_id = ?2",
-            params![self.check_id, self.exchange.exchange_id, state_key(next)],
-        )?;
+        record::transition(connection, self, current.state, next, result.as_ref())?;
         self.append(connection, occurred_at_ms, kind, details.as_deref())
     }
 
@@ -312,7 +332,7 @@ impl CheckOwner<'_> {
                  WHERE item_id = ?1 AND kind = ?2
                    AND kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished')",
                 params![self.check_id, kind],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, super::admission::read_id(row, 2)?, row.get(3)?)),
             )
             .optional()?;
         let Some((event_id, session_id, exchange_id, previous_details)) = previous else {
@@ -383,6 +403,7 @@ pub(super) fn retire_outstanding(
     let mut retired: std::collections::BTreeSet<_> = pending_result_ids(connection, exchange)?
         .into_iter()
         .collect();
+    retired.extend(record::replayable_results(connection, exchange)?);
     retired.extend(
         outstanding(connection, exchange)?
             .into_iter()
@@ -407,102 +428,35 @@ pub(super) fn pending_result_ids(
         "SELECT run.id FROM \"check\" AS run
          JOIN exchange ON exchange.id = run.exchange_id
          WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
+           AND run.state BETWEEN ?3 AND ?4
            AND EXISTS (SELECT 1 FROM artifact_reference AS receipt
              WHERE receipt.owner_kind = 'check' AND receipt.owner_id = run.id AND receipt.role = 'tool_receipt')
            AND NOT EXISTS (SELECT 1 FROM session_event AS retired WHERE retired.item_id = run.id
              AND retired.session_id = ?2 AND retired.exchange_id = ?1 AND retired.kind = 'check_retired'
              AND retired.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished'))
+           AND NOT EXISTS (SELECT 1 FROM session_event AS finished WHERE finished.item_id = run.id
+             AND finished.session_id = ?2 AND finished.exchange_id = ?1 AND finished.kind = 'check_finished'
+             AND json_extract(finished.details, '$.origin') = 'owner_lost')
            AND NOT EXISTS (SELECT 1 FROM session_event AS delivered WHERE delivered.item_id = run.id
-             AND delivered.session_id = ?2 AND delivered.exchange_id = ?1 AND delivered.kind = 'check_result_delivered')
-         ORDER BY run.id",
-    )?;
-    Ok(statement
-        .query_map(params![exchange.exchange_id, exchange.session_id], |row| {
-            row.get(0)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Find executions still blocking settlement for the exact owning exchange.
-pub(super) fn outstanding(
-    connection: &Connection,
-    exchange: ExchangeOwner<'_>,
-) -> Result<Vec<CheckRecord>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT run.id, run.name, run.state FROM \"check\" AS run
-         JOIN exchange ON exchange.id = run.exchange_id
-         WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
-           AND run.state IN ('pending', 'running', 'collecting')
-           AND NOT EXISTS (SELECT 1 FROM session_event AS retired WHERE retired.item_id = run.id
-             AND retired.session_id = ?2 AND retired.exchange_id = ?1 AND retired.kind = 'check_retired'
-             AND retired.kind IN ('check_admitted', 'check_started', 'check_collecting', 'check_retired', 'check_finished'))",
+             AND delivered.session_id = ?2 AND delivered.exchange_id = ?1 AND delivered.kind = 'check_result_delivered'
+             AND delivered.event_id > COALESCE((
+                 SELECT max(replay.event_id) FROM session_event AS replay
+                 WHERE replay.session_id = ?2 AND replay.exchange_id = ?1
+                   AND replay.item_id = run.id AND replay.kind = 'check_replay_requested'
+             ), 0))
+         ORDER BY run.admitted_at_ms, run.id",
     )?;
     Ok(statement
         .query_map(
-            params![exchange.exchange_id, exchange.session_id],
-            read_record,
+            params![
+                exchange.exchange_id,
+                exchange.session_id,
+                StateCode(CheckRunState::Command(CheckState::Pending)),
+                StateCode(CheckRunState::Collecting),
+            ],
+            |row| row.get(0),
         )?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-/// List retained executions in admission order with their current state.
-pub(super) fn runs_in_order(
-    connection: &Connection,
-    exchange: ExchangeOwner<'_>,
-) -> Result<Vec<CheckRecord>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT run.id, run.name, run.state FROM session_event AS admitted
-         JOIN \"check\" AS run ON run.id = admitted.item_id AND run.exchange_id = admitted.exchange_id
-         WHERE admitted.exchange_id = ?1 AND admitted.session_id = ?2 AND admitted.kind = 'check_admitted'
-         ORDER BY admitted.event_id",
-    )?;
-    Ok(statement
-        .query_map(
-            params![exchange.exchange_id, exchange.session_id],
-            read_record,
-        )?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRecord> {
-    let state: String = row.get(2)?;
-    let state = if state == "collecting" {
-        CheckRunState::Collecting
-    } else {
-        CheckRunState::Command(
-            serde_json::from_value(serde_json::Value::String(state)).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
-        )
-    };
-    Ok(CheckRecord {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        state,
-    })
-}
-
-fn state_key(state: CheckRunState) -> &'static str {
-    match state {
-        CheckRunState::Collecting => "collecting",
-        CheckRunState::Command(state) => match state {
-            CheckState::Pending => "pending",
-            CheckState::Running => "running",
-            CheckState::Passed => "passed",
-            CheckState::Failed => "failed",
-            CheckState::Blocked => "blocked",
-            CheckState::Interrupted => "interrupted",
-            CheckState::Skipped => "skipped",
-            CheckState::ConfigurationError => "configuration_error",
-            CheckState::ExecutionError => "execution_error",
-            CheckState::Stale => "stale",
-            CheckState::Stopped => "stopped",
-        },
-    }
 }
 
 fn read_event(kind: &str, details: Option<&str>) -> Result<CheckEvent> {

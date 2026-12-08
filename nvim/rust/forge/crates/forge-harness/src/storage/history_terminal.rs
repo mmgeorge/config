@@ -34,6 +34,14 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::event_store::commit_terminal(&transaction, &exchange.session_id, terminal)?;
+        super::event_store::capture_terminal_timeline(
+            &transaction,
+            &self.objects,
+            &exchange.session_id,
+            &exchange.id,
+            terminal.turn.address.scope.turn_id.as_str(),
+            terminal.turn.completed.result().completed_at_ms(),
+        )?;
         transaction.commit()?;
         writer.publish_commit();
         return Ok(());
@@ -207,8 +215,8 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("terminal-records");
-        let address = crate::turn::test_support::address(&exchange, "turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 
         start_fixture_turn(&mut store, &mut exchange, &address)?;
         admit_fixture_message(&mut store, &mut exchange, &address)?;
@@ -237,10 +245,10 @@ mod tests {
                     .is_some()
             );
             store.save_session(&super::super::test::session("other", "D:/work"))?;
-            let mut other = super::super::test::running_exchange("unrelated-compaction");
+            let mut other = super::super::test::running_exchange("2");
             other.session_id = "other".into();
             other.agent_id = crate::session::HarnessSession::primary_agent_id(&other.session_id);
-            let other_address = crate::turn::test_support::address(&other, "turn");
+            let other_address = crate::storage::test::indexed_turn_address(&other, "2");
             start_fixture_turn(&mut store, &mut other, &other_address)?;
             other_thread.thread_id = other_address.thread_id.as_str().into();
             store.retain_active_exchange_compaction(
@@ -318,9 +326,7 @@ mod tests {
             .map(|row| (row.state, row.completed_at_ms))
             .collect::<Vec<_>>();
         {
-            let unrelated = store
-                .load_exchange("unrelated-compaction")?
-                .context("unrelated exchange")?;
+            let unrelated = store.load_exchange("2")?.context("unrelated exchange")?;
             compactions.extend(
                 unrelated
                     .compactions()
@@ -355,8 +361,8 @@ mod tests {
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("late-terminal-records");
-        let address = crate::turn::test_support::address(&exchange, "late-turn");
+        let mut exchange = super::super::test::running_exchange("1");
+        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 
         start_fixture_turn(&mut store, &mut exchange, &address)?;
         {

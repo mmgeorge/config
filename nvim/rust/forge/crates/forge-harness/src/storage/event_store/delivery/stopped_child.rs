@@ -32,7 +32,9 @@ pub(in crate::storage::event_store) fn retain_report(
         session_id,
         child_exchange_id,
         now_ms,
-        Source::ChildReport,
+        Source::ChildReport {
+            child_exchange_id: child_exchange_id.into(),
+        },
     )
 }
 

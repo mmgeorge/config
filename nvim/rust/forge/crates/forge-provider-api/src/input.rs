@@ -111,13 +111,13 @@ pub struct MessageInput {
 /// Identify one admitted file independently of a provider's attachment wire format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileAttachment {
-    /// Canonical admitted file retained for the provider invocation.
+    /// Absolute source path selected for the provider invocation.
     pub path: std::path::PathBuf,
     /// Stable host-visible label shared by prompt context and provider output.
     pub label: String,
     /// Detected media type, normalized before crossing the provider boundary.
     pub media_type: String,
-    /// Verified content prepared for this adapter's native delivery.
+    /// Content prepared at handoff for this adapter's native delivery.
     pub contents: AttachmentContents,
     /// Prepared neutral context wrapper for providers that retain files by path.
     pub context: String,
@@ -127,7 +127,7 @@ impl FileAttachment {
     /// Borrow the verified bytes when the input carries an inline image.
     pub fn image_bytes(&self) -> Option<&[u8]> {
         match &self.contents {
-            AttachmentContents::RetainedPath => None,
+            AttachmentContents::SourcePath => None,
             AttachmentContents::InlineImage(contents) => Some(contents.as_slice()),
         }
     }
@@ -136,17 +136,17 @@ impl FileAttachment {
 /// Select the preparation required by an adapter's native image input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageAttachmentDelivery {
-    /// Pass a verified retained path with the input.
-    RetainedPath,
+    /// Pass the selected source path with the input.
+    SourcePath,
     /// Give the adapter verified bytes to encode into its native frame.
     Inline,
 }
 
-/// Carry an attachment by retained path or by a shared, verified image buffer.
+/// Carry an attachment by source path or by the image bytes read at handoff.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AttachmentContents {
-    /// The file is available at the retained path.
-    RetainedPath,
+    /// The adapter can access the file by its source path.
+    SourcePath,
     /// Native frame encoders can borrow the admitted image bytes.
     InlineImage(std::sync::Arc<Vec<u8>>),
 }

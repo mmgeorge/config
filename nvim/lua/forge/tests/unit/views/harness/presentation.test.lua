@@ -1230,6 +1230,36 @@ T["select_agent_reports_failure"] = function()
   eq(settled[3], { label = "unchanged" })
 end
 
+T["select_agent_reveals_the_addressed_exchange_after_sync"] = function()
+  local fixture = pending_presentation()
+  local owner = fixture.owner
+  owner.sync()
+  local refresh = fixture.take("sync")
+  owner.select_agent("child", nil, "follow", "941")
+  refresh.callback({ patch = {} })
+  local selection = fixture.take("select_agent")
+  eq(selection.params.run_id, "child")
+  eq(selection.params.exchange_id, "941")
+  selection.callback({})
+
+  local update = fixture.snapshot(fixture.document, 1)
+  local function entry(id, exchange_id, text)
+    return { id = id, text = { text },
+      metadata = { transcript_exchange = exchange_id, target = {}, decoration = {}, editable_region = {} } }
+  end
+  update.block = {
+    entry("935:prompt", "935", "Previous assignment"),
+    entry("941:separator", "941", ""),
+    entry("941:start", "941", "Addressed assignment"),
+    entry("941:response", "941", "Addressed response"),
+    entry("993:prompt", "993", "Latest assignment"),
+  }
+  fixture.take("sync").callback({ snapshot = update })
+  wait_until(function() return not owner.syncing end, "child timeline must finish applying")
+  eq(vim.api.nvim_win_get_cursor(fixture.window), { 3, 0 })
+  eq(fixture.notices, {})
+end
+
 T["transcript_follow"] = function()
   local client = require("forge.client")
   local request_list = {}

@@ -300,11 +300,7 @@ impl CoreOutcome {
                 Self::TimedOut
             }
             Err(CommandFailure::Interrupted | CommandFailure::OwnerStopping) => Self::Interrupted,
-            Err(
-                CommandFailure::DeliveryUncertain
-                | CommandFailure::DispatchLost
-                | CommandFailure::StopFailed,
-            ) => Self::ObservationLost,
+            Err(CommandFailure::DispatchLost | CommandFailure::StopFailed) => Self::ObservationLost,
             Err(CommandFailure::ProviderFailed) => Self::Interrupted,
             Err(CommandFailure::ConfigurationReconcileFailed { kind }) => {
                 Self::ProviderReason { kind: *kind }

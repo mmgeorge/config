@@ -252,8 +252,7 @@ impl<'exchange> QuestionHistory<'exchange> {
                 history.nested.insert(node.id());
             }
         }
-        if section.is_last()
-            && let Some(elicitation) = section.exchange.elicitation()
+        if let Some(elicitation) = section.exchange.elicitation()
             && let Some((_, group)) = occurrence
                 .iter_mut()
                 .rev()
@@ -445,8 +444,8 @@ mod tests {
             if identity == "color" {
                 exchange.node_list.push(ExchangeNode::ExchangeInput {
                     prompt: ExchangeInput {
+                        steering_observation_event_id: None,
                         adopted_attachments: None,
-                        follow_up_at_ms: None,
                         id: "intervening-input".into(),
                         question: None,
                         intent: InputIntent::user_text("Keep researching".into()),

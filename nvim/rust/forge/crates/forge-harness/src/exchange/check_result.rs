@@ -188,13 +188,18 @@ fn reconcile(services: &OwnerServices, runs: &crate::checks::owner::CheckOwnerRu
         group.sort_by(|left, right| {
             (left.started_at_ms, &left.id).cmp(&(right.started_at_ms, &right.id))
         });
-        if !crate::storage::HistoryReader::current(&services.root)?
-            .accepts_check_result(services.observer.session_id(), &exchange_id)?
-        {
+        let history = crate::storage::HistoryReader::current(&services.root)?;
+        let session_id = services.observer.session_id();
+        if !history.accepts_check_result(session_id, &exchange_id)? {
             continue;
         }
-        let mut results =
-            ready_results(&group, &exchange_id, &delivered, |id| runs.is_collected(id));
+        let collected: std::collections::HashSet<_> = history
+            .collected_check_results(session_id, &exchange_id)?
+            .into_iter()
+            .collect();
+        let mut results = ready_results(&group, &exchange_id, &delivered, |id| {
+            runs.is_collected(id) && collected.contains(id)
+        });
         for run in &group {
             if let Some(result) = partial_failure(run, &exchange_id, &reported_failures) {
                 results.push(result);
