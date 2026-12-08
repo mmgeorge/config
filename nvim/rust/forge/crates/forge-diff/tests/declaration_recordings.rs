@@ -101,9 +101,19 @@ export class Layer {
     assert!(DeclarationOverview::extract(path, &overview).is_err());
     let index = DeclarationIndex::extract(path, &overview).unwrap();
     assert!(!index.incomplete);
-    let label = index.symbol.iter().find(|symbol| symbol.name == "label").unwrap();
-    let line = overview.lines().nth(label.position.line as usize - 1).unwrap();
-    assert_eq!(usize::try_from(label.position.column).unwrap(), line.find("label").unwrap());
+    let label = index
+        .symbol
+        .iter()
+        .find(|symbol| symbol.name == "label")
+        .unwrap();
+    let line = overview
+        .lines()
+        .nth(label.position.line as usize - 1)
+        .unwrap();
+    assert_eq!(
+        usize::try_from(label.position.column).unwrap(),
+        line.find("label").unwrap()
+    );
     let formatted = DeclarationOverview::format_with_width(path, &overview, 55)
         .unwrap_or_else(|error| panic!("{error:?}\n{overview}"));
     assert!(!formatted.contains("{}"), "{formatted}");

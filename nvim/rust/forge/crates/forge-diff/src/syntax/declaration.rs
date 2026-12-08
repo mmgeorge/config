@@ -5,7 +5,9 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 use super::extract::{DeclarationFacts, attached_row};
 use super::imports::{ImportSet, ImportStatement};
 pub(super) use super::plan_surrogate::declaration_surrogate;
-use super::plan_surrogate::{PlanSurrogate, declaration_tree, for_language, source_declaration_tree};
+use super::plan_surrogate::{
+    PlanSurrogate, declaration_tree, for_language, source_declaration_tree,
+};
 
 use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
 use super::{LanguageCapability, LanguageSpec};
@@ -393,7 +395,12 @@ impl DeclarationOverview {
 
     fn format(path: &str, overview: &str) -> Result<String, SyntaxError> {
         let language = Self::language(path).unwrap();
-        let text = Self::project(path, &declaration_surrogate(language, overview)?, true, declaration_tree)?;
+        let text = Self::project(
+            path,
+            &declaration_surrogate(language, overview)?,
+            true,
+            declaration_tree,
+        )?;
         format_indentation(language, &text)
     }
 }

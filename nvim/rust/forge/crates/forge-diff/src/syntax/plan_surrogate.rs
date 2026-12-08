@@ -10,7 +10,9 @@ pub(super) fn declaration_tree(
     source: &str,
 ) -> Result<tree_sitter::Tree, SyntaxError> {
     let tree = source_declaration_tree(language, source)?;
-    if tree.root_node().has_error() && matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx) {
+    if tree.root_node().has_error()
+        && matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx)
+    {
         return TypeScript::repair_method_tree(language, source, tree);
     }
     Ok(tree)
@@ -199,7 +201,9 @@ impl TypeScript {
     /// Find the terminator of a recovered method signature, not an arbitrary syntax error.
     fn method_terminator(node: Node<'_>) -> Option<Node<'_>> {
         let mut cursor = node.walk();
-        let parameters = node.children(&mut cursor).find(|child| child.kind() == "formal_parameters")?;
+        let parameters = node
+            .children(&mut cursor)
+            .find(|child| child.kind() == "formal_parameters")?;
         if parameters.has_error() {
             return None;
         }

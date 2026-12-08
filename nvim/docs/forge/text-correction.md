@@ -90,7 +90,7 @@ require('forge').setup({
 })
 ```
 
-Place the cursor on the flagged word and open **Code actions** (`<Space>r` on the APT3 layout). Choose a correction or **Add "word" to the global dictionary** if the spelling is intentional. Forge checks every edit against the current buffer and its editable regions. Typing or submitting invalidates an older suggestion. The server runs from Forge's cache directory to avoid holding a working-directory lock inside a project or build directory.
+Harper suggestions apply only after choosing a code action. Every edit is checked again against the current buffer and its editable regions; typing or submitting invalidates an older suggestion. The server runs from Forge's cache directory to avoid holding a working-directory lock inside a project or build directory.
 
 Forge replaces Harper's user, workspace, and file dictionary actions with one global action per word. Forge appends to the configured source wordlist, invalidates automatic correction's cached vocabulary, and refreshes running Harper clients. Harper reads a plain-word copy in Forge's cache, including configured terminology, rather than rewriting the commented source file. Forge owns `harper.settings.userDictPath` for this integration.
 
