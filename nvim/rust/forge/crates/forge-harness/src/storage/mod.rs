@@ -34,6 +34,7 @@ mod history_turn_metadata;
 mod history_turn_start;
 pub(crate) use history_turn_metadata::SettledTurnMetadata;
 mod history_usage;
+pub(crate) use history_usage::{ReportedTokenAmount, TokenAmount};
 pub(crate) use history_usage::SettledUsage;
 pub(crate) mod inspection;
 pub(crate) mod layout;

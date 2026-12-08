@@ -116,8 +116,8 @@ local function observation_age(timestamp, now)
   return age < 60 and "Observed just now" or ("Observed " .. duration(age) .. " ago")
 end
 
----@param used string
----@param confirmed_ai_credits boolean
+---@param amount string
+---@param places integer
 ---@return string
 local function rounded_decimal(amount, places)
   local whole, fraction = amount:match("^(%d+)%.?(%d*)$")
@@ -132,6 +132,8 @@ local function rounded_decimal(amount, places)
   return digits:sub(1, -places - 1) .. "." .. digits:sub(-places)
 end
 
+---@param used string
+---@param confirmed_ai_credits boolean
 local function copilot_used_equivalent(used, confirmed_ai_credits)
   if not confirmed_ai_credits then return "" end
   local whole, fraction = used:match("^(%d+)%.?(%d*)$")
@@ -298,8 +300,115 @@ end
 ---@param amount ForgeTokenAmount
 local function token_text(amount)
   if not amount.count then return "Unavailable" end
-  local count = amount.count:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
-  return count .. (amount.partial and " (partial)" or "")
+  local whole = amount.count:sub(1, -4)
+  local fraction = ("000" .. amount.count):sub(-3)
+  local thousands = rounded_decimal((whole == "" and "0" or whole) .. "." .. fraction, 0)
+  return (thousands:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
+end
+
+---@class ForgeCreditSubtotal
+---@field amount number?
+---@field complete boolean
+
+---@class ForgeUsageBreakdownRow
+---@field name string
+---@field tokens ForgeTokenAmount[]
+---@field credits ForgeCreditSubtotal
+---@field cache_writes ForgeTokenAmount
+
+---@class ForgeUsageBreakdown
+---@field total ForgeUsageBreakdownRow
+---@field main ForgeUsageBreakdownRow
+---@field subagents ForgeUsageBreakdownRow
+---@field rows ForgeUsageBreakdownRow[]
+---@field notices string[]
+---@field token_credits number[]?
+
+---@param credit ForgeCreditSubtotal?
+local function credit_text(credit)
+  if not credit or type(credit.amount) ~= "number" then return "Unavailable" end
+  local dollars = credit.amount > 0 and credit.amount < 1 and " (<$0.01)"
+    or (" (~$%.2f)"):format(credit.amount / 100)
+  return ("%.2f"):format(credit.amount) .. dollars
+end
+
+local function has_visible_credit(amount)
+  return type(amount) == "number" and amount > 0 and ("%.2f"):format(amount) ~= "0.00"
+end
+
+local function columns(...)
+  local values = { ... }
+  return { label = values[1], columns = values }
+end
+
+---@param view "model"|"profile"|"token_type"
+---@param report ForgeUsageBreakdown?
+---@param failure string?
+local function breakdown_rows(view, report, failure)
+  if not report then return { notice(failure or "Loading usage breakdown…") } end
+  local rows = {}
+  local credit_total = report.total.credits
+  local function share(credits)
+    if credit_total.complete and type(credit_total.amount) == "number" and credit_total.amount > 0
+      and credits.complete and type(credits.amount) == "number" then
+      return ("%.1f%%"):format(100 * credits.amount / credit_total.amount)
+    end
+    return "—"
+  end
+  if view == "token_type" then
+    local input, cached = report.total.tokens[5], report.total.tokens[6]
+    local denominator, hits = tonumber(input.count), tonumber(cached.count)
+    if denominator and hits and denominator > 0 and hits <= denominator then
+      local filled = math.floor(20 * hits / denominator + 0.5)
+      rows[1] = notice(("%.2f%%  %s%s  Cache hit rate (%s / %s)"):format(
+        100 * hits / denominator, string.rep("█", filled), string.rep("░", 20 - filled),
+        token_text(cached), token_text(input)))
+    else
+      rows[1] = notice("Cache hit rate unavailable")
+    end
+    local split = report.token_credits
+    local function category_credit(index)
+      if type(split) ~= "table" or not index then return "—", "—" end
+      local credit = { amount = split[index], complete = credit_total.complete }
+      return credit_text(credit), share(credit)
+    end
+    rows[#rows + 1] = columns("Token type", "Total", "Main", "Subs", "AI credits", "Share")
+    rows[#rows].section = ""
+    for _, category in ipairs({
+      { "Input", 1, 1 }, { "  Cache reads", 3 }, { "  Cache writes", false },
+      { "Output", 2, 2 }, { "  Reasoning", 4 },
+    }) do
+      local function amount(group)
+        return token_text(category[2] and group.tokens[category[2]] or group.cache_writes)
+      end
+      local cost, percentage = category_credit(category[3])
+      rows[#rows + 1] = columns(category[1], amount(report.total), amount(report.main), amount(report.subagents), cost, percentage)
+    end
+    if type(split) == "table" and has_visible_credit(split[3]) then
+      local cost, percentage = category_credit(3)
+      rows[#rows + 1] = columns("Unattributed", "—", "—", "—", cost, percentage)
+    end
+    rows[#rows + 1] = columns("Total credits", "", "", "", credit_text(credit_total), share(credit_total))
+    if type(split) ~= "table" then rows[#rows + 1] = notice("Credit split by token type unavailable.") end
+  else
+    rows[1] = columns(view == "profile" and "Profile" or "Model", "Input", "Output", "AI credits", "Share")
+    local function append(entry)
+      rows[#rows + 1] = columns(entry.name, token_text(entry.tokens[1]), token_text(entry.tokens[2]),
+        credit_text(entry.credits), share(entry.credits))
+    end
+    if view == "profile" then append(report.main) end
+    for _, entry in ipairs(report.rows) do
+      if view ~= "model" or entry.name ~= "Unattributed"
+        or (entry.tokens[1].count or ""):find("[1-9]")
+        or (entry.tokens[2].count or ""):find("[1-9]")
+        or has_visible_credit(entry.credits.amount) then
+        append(entry)
+      end
+    end
+    append(report.total)
+  end
+  for _, text in ipairs(report.notices) do rows[#rows + 1] = notice(text) end
+  return rows
 end
 
 ---@param spend ForgeSessionTokenReport?
@@ -308,14 +417,21 @@ end
 ---@param provider_status string?
 ---@param provider string
 ---@param now integer
+---@param breakdown ForgeUsageBreakdown?
 ---@return table[]
-local function format_rows(spend, token_status, reading, provider_status, provider, now)
+local function format_rows(spend, token_status, reading, provider_status, provider, now, breakdown)
   local rows = {}
   if spend then
     rows[1] = row("Session tokens", "Input", "Output")
     rows[2] = row("Total", token_text(spend.total[1]), token_text(spend.total[2]))
     rows[3] = row("  Main agent", token_text(spend.main[1]), token_text(spend.main[2]))
     rows[4] = row("  Subagents", token_text(spend.subagents[1]), token_text(spend.subagents[2]))
+    if breakdown then
+      rows[1].columns[4] = "AI credits"
+      rows[2].columns[4] = credit_text(breakdown.total.credits)
+      rows[3].columns[4] = credit_text(breakdown.main.credits)
+      rows[4].columns[4] = credit_text(breakdown.subagents.credits)
+    end
   elseif token_status then
     rows[1] = notice(token_status, "Session tokens")
   end
@@ -328,16 +444,20 @@ local function format_rows(spend, token_status, reading, provider_status, provid
   end
   local copilot = provider == "copilot"
   local first = #rows + 1
-  for index, amount in ipairs(reading.session_usage) do
-    local text = amount_text(amount.amount, session_unit[amount.unit]) .. " used"
-      .. copilot_used_equivalent(amount.amount, copilot and amount.unit == "ai_credits")
-    if amount.estimated then text = text .. " · Provider estimate" end
-    if reading.source == "observed" and amount.observed_at then
-      text = text .. " · " .. observation_age(amount.observed_at, now)
+  for _, amount in ipairs(reading.session_usage) do
+    if not (breakdown and amount.unit == "ai_credits" and type(breakdown.main.credits.amount) == "number") then
+      local text = amount_text(amount.amount, session_unit[amount.unit]) .. " used"
+        .. copilot_used_equivalent(amount.amount, copilot and amount.unit == "ai_credits")
+      if amount.estimated then text = text .. " · Provider estimate" end
+      if reading.source == "observed" and amount.observed_at then
+        text = text .. " · " .. observation_age(amount.observed_at, now)
+      end
+      rows[#rows + 1] = row(#rows < first and "Provider session" or "", text, nil, #rows < first and first > 1 and "" or nil)
     end
-    rows[#rows + 1] = row(index == 1 and "Provider session" or "", text, nil, index == 1 and first > 1 and "" or nil)
   end
-  if #rows < first then rows[first] = row("Provider session", "Usage unavailable", nil, first > 1 and "" or nil) end
+  if #reading.session_usage == 0 and not breakdown then
+    rows[first] = row("Provider session", "Usage unavailable", nil, first > 1 and "" or nil)
+  end
   local section = "Account limits"
   if reading.source ~= "queried" then
     local age = observation_age(reading.observed_at, now)
@@ -454,20 +574,60 @@ function M.open(state, host, refresh_winbar)
   local status = matches() and loading or nil
   local spend
   local token_status = matches() and "Reading session tokens…" or nil
+  local breakdowns, failures, requested = {}, {}, {}
+  local function current()
+    return matches() and session.selected_harness() == state and picker.is_open(owner)
+  end
+  local redraw
+  local function request_breakdown(view)
+    if requested[view] or not current() then return end
+    requested[view] = true
+    client.request({ session_id = id, method = "session.usage.breakdown.get", params = { view = view } },
+      function(result, failure)
+        if not current() then return end
+        if failure then
+          failures[view] = "Usage breakdown unavailable · " .. failure:gsub("%s+", " ")
+        elseif type(result) == "table" then
+          breakdowns[view] = result
+        else
+          failures[view] = "Usage breakdown unavailable"
+        end
+        redraw()
+      end)
+  end
   local function contents()
     local report = reading and reading.value
     local subtitle = provider_name .. (report and report.plan and (" · " .. report.plan) or "")
-    local rows = format_rows(spend, token_status, report, status, provider, os.time())
-    return subtitle, rows
+    return subtitle, {
+      format_rows(spend, token_status, report, status, provider, os.time(), breakdowns.overview),
+      breakdown_rows("model", breakdowns.model, failures.model),
+      breakdown_rows("profile", breakdowns.profile, failures.profile),
+      breakdown_rows("token_type", breakdowns.token_type, failures.token_type),
+    }
   end
   local function picker_spec(subtitle, rows)
     return {
       owner = owner,
       host = host,
-      page_list = { {
-        id = "usage", title = "Usage", subtitle = subtitle, option_list = rows,
-        read_only = true, wrap_column = 2, flexible_column = 2,
-      } },
+      size_ratio = 0.3,
+      width_ratio = 1,
+      placement = "bottom",
+      page_navigation = "tabs",
+      page_list = {
+        { id = "overview", title = "Overview", header_title = "Usage", subtitle = subtitle, option_list = rows[1],
+          read_only = true, wrap_column = 2, flexible_column = 2, right_aligned_columns = { [4] = true } },
+        { id = "model", title = "By model", header_title = "Usage", subtitle = subtitle, option_list = rows[2],
+          read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
+        { id = "profile", title = "By profile", header_title = "Usage", subtitle = subtitle, option_list = rows[3],
+          read_only = true, flexible_column = 1, right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true } },
+        { id = "token_type", title = "By token type", header_title = "Usage", subtitle = subtitle, option_list = rows[4],
+          read_only = true, flexible_column = 1,
+          right_aligned_columns = { [2] = true, [3] = true, [4] = true, [5] = true, [6] = true } },
+      },
+      on_change = function(context)
+        local view = context.page.id
+        if view ~= "overview" then vim.schedule(function() request_breakdown(view) end) end
+      end,
       on_dispose = dispose,
     }
   end
@@ -475,14 +635,11 @@ function M.open(state, host, refresh_winbar)
   picker.open(picker_spec(subtitle, rendered))
   state.provider_usage_panel = panel
   if not matches() then return end
-  local function redraw()
+  redraw = function()
     local title, rows = contents()
     if title == subtitle and vim.deep_equal(rows, rendered) then return end
     subtitle, rendered = title, rows
     picker.update(picker_spec(subtitle, rendered))
-  end
-  local function current()
-    return matches() and session.selected_harness() == state and picker.is_open(owner)
   end
   timer = assert(vim.uv.new_timer())
   timer:start(1000, 1000, vim.schedule_wrap(function()
@@ -517,6 +674,7 @@ function M.open(state, host, refresh_winbar)
     end
     redraw()
   end)
+  if provider == "copilot" then request_breakdown("overview") end
 end
 
 return M

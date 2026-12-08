@@ -15,7 +15,7 @@ use forge_provider_api::session::{
     SessionBinding, SessionRequest, SteeringAcceptance, SteeringRequest,
 };
 use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
-use forge_provider_api::usage::ProviderUsage;
+use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
 use forge_provider_api::{
     CancelRequest, CompactionResult, ConfiguredSession, ForkSource, InputReconcileRequest,
     InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
@@ -91,6 +91,14 @@ struct Operations {
         Vec<forge_provider_api::catalog::McpDefinition>,
     >,
     usage: forge_provider_api::retained_operation::Store<BindingId, Option<ProviderUsage>>,
+    usage_breakdown: forge_provider_api::retained_operation::Store<
+        (
+            BindingId,
+            Option<forge_provider_api::ProviderSessionId>,
+            bool,
+        ),
+        Option<NativeUsageBreakdown>,
+    >,
     terminals: forge_provider_api::retained_operation::Store<
         BindingId,
         forge_provider_api::terminal::TerminalInventory,
@@ -126,6 +134,9 @@ impl Operations {
             skills: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             mcp: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             usage: forge_provider_api::retained_operation::Store::registered(identities.clone()),
+            usage_breakdown: forge_provider_api::retained_operation::Store::registered(
+                identities.clone(),
+            ),
             terminals: forge_provider_api::retained_operation::Store::registered(
                 identities.clone(),
             ),
@@ -2146,6 +2157,56 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             binding.clone(),
             InterruptedResource::Observe,
             async move { provider.read_copilot_usage(&binding).await },
+        )
+        .await
+    }
+
+    async fn usage_breakdown(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        target: Option<&forge_provider_api::ProviderSessionId>,
+        include_token_credits: bool,
+    ) -> Result<Option<NativeUsageBreakdown>, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        let target = target.cloned();
+        self.observe(
+            &self.operations.usage_breakdown,
+            context,
+            ProviderOperation::UsageRead,
+            (binding.clone(), target.clone(), include_token_credits),
+            InterruptedResource::Observe,
+            async move {
+                let operation = ProviderOperation::UsageRead;
+                let state = provider.binding(&binding, operation).await?;
+                let session = state.session.read().await.clone();
+                let client = session.client();
+                client.ensure_healthy()?;
+                let id = target
+                    .as_ref()
+                    .map_or_else(|| session.inner.id().as_ref(), |id| id.as_str());
+                let reply = super::operation::wait(super::request::call(
+                    &client.inner,
+                    "session.usage.getMetrics",
+                    Some(json!({ "sessionId": id })),
+                ))
+                .await?;
+                let metrics = serde_json::from_value(
+                    reply.map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?,
+                )
+                .map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?;
+                let mut breakdown = super::usage::breakdown(metrics);
+                if include_token_credits {
+                    match super::usage::token_credits(&client.inner, id).await {
+                        Ok(split) => breakdown.token_credits = split,
+                        Err(error) => {
+                            tracing::debug!(%error, "Copilot itemized billing unavailable")
+                        }
+                    }
+                }
+                Ok(Some(breakdown))
+            },
         )
         .await
     }

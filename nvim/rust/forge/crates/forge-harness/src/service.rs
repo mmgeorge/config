@@ -40,6 +40,7 @@ mod compaction;
 
 /// Own the read-only context inspection for an open Harness session.
 mod context;
+mod usage_breakdown;
 mod fork_boundary;
 mod generation;
 mod inherited_model_settings;
@@ -3090,6 +3091,10 @@ async fn route_request(
             .send_response(Response::success(request.id, result?)?)
             .await?;
         return Ok(());
+    }
+    if method == RuntimeMethod::SessionUsageBreakdownGet {
+        drop(admission.take());
+        return usage_breakdown::respond(&controller, session_id, request, message_sink).await;
     }
     if method == RuntimeMethod::SessionUsageTokensGet {
         drop(admission.take());

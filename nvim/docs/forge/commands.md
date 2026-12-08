@@ -1110,9 +1110,20 @@ uses the saved choice when opening a session.
 Enter `/usage` to inspect token usage and the active provider's account limits,
 even during a turn. The picker shows total input and output tokens, followed by
 **Main agent** and **Subagents**. The subagent row includes all Forge-managed
-descendants and their follow-up runs. A number marked **partial** excludes
-unreported usage. **Unavailable** means no count was reported for that column.
+descendants and their follow-up runs. Counts include only reported usage and
+display rounded to the nearest thousand.
+**Unavailable** means no count was reported for that column.
 Tokens from history inherited by a fork are not charged to the new session.
+
+**Overview** keeps account limits below session usage. Use the picker’s page
+keys to open **By model**, **By profile**, or **By token type**. Each detail
+tab loads on first visit. **By profile** combines managed agents that used
+the same saved profile and shows the root session separately as `main`.
+**By token type** starts with the share of input tokens served from cache.
+If some calls omit cache measurements, the rate covers only calls that
+reported both input and cache reads. Credit shares use provider billing
+amounts, not token ratios, and are hidden when the credit total is incomplete.
+Unattributed rows appear only when they have usage to show.
 
 The **Provider session** row is a separate native meter. It is not a combined
 bill for the session and its subagents. The **Account limits** section shows

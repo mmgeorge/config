@@ -307,6 +307,10 @@ function PickerLayout.build(page, selected_index, width, options)
         retained = #value
         value = value .. "…"
       end
+      local padding = string.rep(" ", math.max(0, size - vim.fn.strdisplaywidth(value)))
+      local right = page.right_aligned_columns and page.right_aligned_columns[column]
+      local cell_start = offset
+      if right then offset = offset + #padding end
       local source_offset = source_offsets and source_offsets[column] or 0
       local segment_offset = 0
       for _, segment in ipairs(column_segments and column_segments[column] or {}) do
@@ -327,8 +331,8 @@ function PickerLayout.build(page, selected_index, width, options)
           spans[#spans + 1] = { first = offset + start - source_offset, last = offset + final - source_offset, group = span.group, priority = span.priority }
         end
       end
-      cells[column] = value .. string.rep(" ", math.max(0, size - vim.fn.strdisplaywidth(value)))
-      offset = offset + #cells[column] + 2
+      cells[column] = right and (padding .. value) or (value .. padding)
+      offset = cell_start + #cells[column] + 2
     end
     local text = prefix .. table.concat(cells, "  "):gsub("%s+$", "")
     local visible_spans = {}

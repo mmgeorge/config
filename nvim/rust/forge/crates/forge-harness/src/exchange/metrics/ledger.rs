@@ -323,6 +323,7 @@ impl SnapshotChange {
 #[derive(Clone, Debug, Default)]
 struct TurnTotal {
     token: TokenTotal,
+    cache_pair: [MeasurementTotal; 2],
     usage_order: BTreeSet<ReportPosition>,
     call_time: MeasurementTotal,
     completed: Option<Option<u64>>,
@@ -332,6 +333,9 @@ impl TurnTotal {
     fn update(&mut self, call: &Call, add: bool) {
         if let Some(usage) = &call.contribution.usage {
             self.token.replace(usage, add);
+            let pair = usage.input.zip(usage.cached_input);
+            self.cache_pair[0].replace(pair.map(|(input, _)| input), add);
+            self.cache_pair[1].replace(pair.map(|(_, cached)| cached), add);
             if add {
                 self.usage_order.insert(call.position);
             } else {
@@ -587,6 +591,15 @@ impl AccountingIndex {
             return Default::default();
         };
         [turn.token.0[0], turn.token.0[3]]
+    }
+
+    /// Get retained token categories and the input/cache pair on calls that report both.
+    pub(super) fn turn_breakdown(&self, address: &TurnAddress) -> [MeasurementTotal; 6] {
+        let Some(turn) = self.turns.get(address) else {
+            return Default::default();
+        };
+        let [input, cache, reasoning, output] = turn.token.0;
+        [input, output, cache, reasoning, turn.cache_pair[0], turn.cache_pair[1]]
     }
 
     pub fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {

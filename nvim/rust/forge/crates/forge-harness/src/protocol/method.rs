@@ -65,6 +65,9 @@ pub enum RuntimeMethod {
     /// Read retained token expenditure for the session and its managed children.
     #[serde(rename = "session.usage.tokens.get")]
     SessionUsageTokensGet,
+    /// Read one session usage breakdown.
+    #[serde(rename = "session.usage.breakdown.get")]
+    SessionUsageBreakdownGet,
     #[serde(rename = "session.provider.mock_response")]
     SessionProviderMockResponse,
     #[serde(rename = "session.provider.capabilities.get")]

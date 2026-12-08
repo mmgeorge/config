@@ -29,6 +29,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field header_title_suffix? string Preserve this suffix when fitting a page title beside its counter.
 ---@field option_list? table[] Page option rows.
 ---@field read_only? boolean Present rows as scrollable content without selection or confirmation.
+---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
 ---@field field_descriptions? boolean Show focused-field help beneath the list. Defaults to true.
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.

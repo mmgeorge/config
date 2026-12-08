@@ -15,20 +15,20 @@ use super::SqliteStore;
 
 /// A known token subtotal and whether it omits any measurements.
 #[derive(Clone, Copy, Default)]
-struct TokenAmount {
+pub(crate) struct TokenAmount {
     sum: u128,
     known: bool,
     partial: bool,
 }
 
 impl TokenAmount {
-    fn add(&mut self, (sum, partial): (Option<u128>, bool)) {
+    pub(crate) fn add(&mut self, (sum, partial): (Option<u128>, bool)) {
         self.sum += sum.unwrap_or_default();
         self.known |= sum.is_some();
         self.partial |= partial;
     }
 
-    fn reported(self) -> ReportedTokenAmount {
+    pub(crate) fn reported(self) -> ReportedTokenAmount {
         ReportedTokenAmount {
             count: (self.known || !self.partial).then(|| self.sum.to_string()),
             partial: self.partial,
@@ -53,7 +53,7 @@ pub(crate) struct SessionTokenReport {
 }
 
 #[derive(Serialize)]
-struct ReportedTokenAmount {
+pub(crate) struct ReportedTokenAmount {
     #[serde(skip_serializing_if = "Option::is_none")]
     count: Option<String>,
     partial: bool,

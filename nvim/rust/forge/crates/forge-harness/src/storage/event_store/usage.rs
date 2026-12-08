@@ -20,18 +20,59 @@ struct Observation {
     elapsed_ms: u64,
 }
 
+/// One usage-bearing turn and the identity of its owning session.
+pub(crate) struct UsageTurn<'turn> {
+    pub session_id: &'turn str,
+    pub profile: Option<String>,
+    pub id: TurnId,
+    pub provider: String,
+    pub native_id: Option<String>,
+    pub forked: bool,
+    pub model: Option<String>,
+    pub metrics: &'turn ExchangeMetrics,
+}
+
 impl SqliteStore {
     /// Sum committed token expenditure for the root and its managed descendants.
     pub(crate) fn session_token_spend(&self, root: &str) -> Result<SessionTokenSpend> {
+        let mut spend = SessionTokenSpend::default();
+        self.usage_turns(root, false, |turn| {
+            spend.add(turn.profile.is_some(), turn.metrics.turn_spend(&turn.id));
+            Ok(())
+        })?;
+        Ok(spend)
+    }
+
+    /// Read usage-bearing turns and their original session identities from one snapshot.
+    pub(crate) fn usage_turns(
+        &self,
+        root: &str,
+        include_model: bool,
+        mut add: impl FnMut(UsageTurn<'_>) -> Result<()>,
+    ) -> Result<()> {
         self.read_snapshot(|| {
             let mut statement = self.connection.prepare_cached(
-                "WITH owners(id, child) AS (
-                     SELECT id, 0 FROM session WHERE id = ?1 AND deleted = 0
+                "WITH owners(id, profile, provider, native_id, forked) AS (
+                     SELECT id, NULL, provider, provider_thread_id, fork_event_id IS NOT NULL
+                     FROM session WHERE id = ?1 AND deleted = 0
                      UNION ALL
-                     SELECT id, 1 FROM session
+                     SELECT id, json_extract(purpose, '$.profile'), provider, provider_thread_id,
+                            EXISTS (
+                                SELECT 1 FROM session_event AS selection
+                                WHERE selection.session_id = session.id
+                                  AND selection.kind = 'managed_profile_selected'
+                                  AND json_extract(selection.details, '$.selection.forked') = 1
+                            )
+                     FROM session
                      WHERE deleted = 0 AND json_extract(purpose, '$.root_session_id') = ?1
                  )
-                 SELECT owner.id, owner.child, exchange.id, request.turn_id
+                 SELECT owner.id, owner.profile, exchange.id, request.turn_id, owner.provider,
+                        owner.native_id, owner.forked, CASE WHEN ?2 THEN (
+                            SELECT json_extract(model.details, '$.model_id')
+                            FROM session_event AS model
+                            WHERE model.turn_id = request.turn_id AND model.kind = 'turn_model_resolved'
+                            ORDER BY model.event_id DESC LIMIT 1
+                        ) END
                  FROM owners AS owner
                  JOIN exchange ON exchange.session_id = owner.id
                  JOIN session_event AS request ON request.exchange_id = exchange.id
@@ -46,8 +87,7 @@ impl SqliteStore {
                  )
                  ORDER BY exchange.id, request.event_id",
             )?;
-            let mut rows = statement.query([root])?;
-            let mut spend = SessionTokenSpend::default();
+            let mut rows = statement.query(params![root, include_model])?;
             let mut exchange = String::new();
             let mut metrics = ExchangeMetrics::default();
             while let Some(row) = rows.next()? {
@@ -62,12 +102,18 @@ impl SqliteStore {
                     exchange.clear();
                     exchange.push_str(exchange_id);
                 }
-                spend.add(
-                    row.get(1)?,
-                    metrics.turn_spend(&TurnId::new(row.get::<_, String>(3)?)?),
-                );
+                add(UsageTurn {
+                    session_id: row.get_ref(0)?.as_str()?,
+                    profile: row.get(1)?,
+                    id: TurnId::new(row.get::<_, String>(3)?)?,
+                    provider: row.get(4)?,
+                    native_id: row.get(5)?,
+                    forked: row.get(6)?,
+                    model: row.get(7)?,
+                    metrics: &metrics,
+                })?;
             }
-            Ok(spend)
+            Ok(())
         })
     }
 

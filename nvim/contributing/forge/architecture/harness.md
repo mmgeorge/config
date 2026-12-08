@@ -163,6 +163,12 @@ same root ID at every depth, so the query counts their follow-ups and nested
 work without replaying or traversing delegation reports. Input and output
 subtotals carry independent missing-measurement flags.
 
+`session.usage.breakdown.get` reads the same ledger for one usage tab.
+It groups by confirmed turn model or the managed session's saved profile.
+The cache hit rate pairs input and cache reads on the same calls. Billing
+reads run after releasing the history snapshot and never open child
+conversations. An unavailable provider read leaves retained tokens visible.
+
 With indexed history, the session owner retains command order and progress in memory. The owner publishes progress for input or task mutations after their domain transaction commits. Provider and command diagnostics go to tracing. Recovery uses the prompt, task, and execution records committed by the relevant handler.
 
 The exchange opening retains the session-local ordinal used by task and turn addresses. History readers use the opening event ID for ordering and fork cutoffs. Hydration restores the ordinal assigned at admission so task authorities still address the same turn after reopening.

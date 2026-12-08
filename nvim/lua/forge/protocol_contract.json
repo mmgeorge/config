@@ -1,5 +1,5 @@
 {
-  "version": 68,
+  "version": 69,
   "node": {
     "kind": [
       "exchange",
@@ -1248,6 +1248,12 @@
       "recovery": "none"
     },
     "session.usage.tokens.get": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "session.usage.breakdown.get": {
       "session_context": "required",
       "readiness": "runtime",
       "admission": "ordinary",

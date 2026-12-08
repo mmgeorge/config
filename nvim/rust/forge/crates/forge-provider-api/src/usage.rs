@@ -83,6 +83,28 @@ pub struct ProviderUsage {
     pub earned_resets: Option<EarnedResets>,
 }
 
+/// Billing readings from one provider conversation, not from the account quota.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NativeUsageBreakdown {
+    /// Session-wide reported AI credits.
+    pub credits: CreditSubtotal,
+    /// Per-model reported AI credits, keyed by provider model ID.
+    pub models: std::collections::BTreeMap<String, CreditSubtotal>,
+    /// Prompt cache writes reported by the provider.
+    pub cache_writes: Option<u64>,
+    /// Credits attributed to input and output by itemized billing receipts.
+    pub token_credits: Option<[f64; 2]>,
+}
+
+/// Reported AI credits and their coverage.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CreditSubtotal {
+    /// Reported numeric subtotal in AI credits.
+    pub amount: Option<f64>,
+    /// Whether the amount covers the entire group.
+    pub complete: bool,
+}
+
 /// Identify the provider denomination of a session usage amount.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -1912,6 +1912,46 @@ impl ProviderBridge {
         reading
     }
 
+    /// Read billing for the main binding or a history-owned Copilot session.
+    pub(crate) async fn usage_breakdown(
+        &self,
+        request: &super::ProviderCatalogRequest,
+        target: Option<&forge_provider_api::ProviderSessionId>,
+        include_token_credits: bool,
+    ) -> Result<Option<forge_provider_api::usage::NativeUsageBreakdown>, ProviderError> {
+        let operation = ProviderOperation::UsageRead;
+        self.ensure_admission(operation)?;
+        let forge_provider_api::QueryContext::Binding(expected) =
+            self.query_context(request).await?
+        else {
+            return Ok(None);
+        };
+        let owner = request
+            .owner()
+            .map_err(|_| failure(operation, ProviderFailureKind::Rejected))?;
+        let (binding, observation) = self.observe_binding(operation, &owner).await?;
+        if binding != expected {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        let context = OperationControl::fresh(operation)?.context();
+        self.register_binding_operation(&context, &binding).await?;
+        let native = self.native.clone();
+        let target = target.cloned();
+        let reading = tokio::spawn(async move {
+            let _observation = observation;
+            native
+                .usage_breakdown(context, &binding, target.as_ref(), include_token_credits)
+                .await
+        })
+        .await
+        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
+        {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        reading
+    }
+
     /// Read skill choices without changing enablement.
     pub async fn skill_list(
         &self,

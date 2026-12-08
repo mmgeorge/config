@@ -333,6 +333,18 @@ pub trait Provider: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Read billing details through an open binding without opening a target conversation.
+    async fn usage_breakdown(
+        &self,
+        context: OperationContext,
+        _binding: &BindingId,
+        _session: Option<&crate::ProviderSessionId>,
+        _include_token_credits: bool,
+    ) -> Result<Option<crate::usage::NativeUsageBreakdown>, ProviderError> {
+        context.check_admission(ProviderOperation::UsageRead)?;
+        Ok(None)
+    }
+
     /// Read normalized native skill definitions and availability for the explicit query target.
     /// Keep enablement writes exclusively in thread_configure; reading cannot mutate an active
     /// binding. Unsupported discovery rejects rather than claiming an empty successful catalog.

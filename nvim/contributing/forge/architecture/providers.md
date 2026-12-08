@@ -26,6 +26,12 @@ uses its structured local quota command when the executable and profile
 match the active binding. The one-shot command uses the binding's process
 owner for collection.
 
+Copilot usage breakdowns read the main and known child native session IDs
+through the open binding's client. A native session shared by multiple
+history owners is queried once. The token-type tab separately reads filtered
+billing events and uses itemized costs only when the categories reconcile to
+the native receipt. Amounts without category attribution remain unattributed.
+
 ## Instruction reads
 
 Adapters disable provider-managed memory on native session creation and resumption: Claude receives `autoMemoryEnabled: false`, Copilot receives `MemoryConfiguration::disabled()`, and Codex receives both `memories.use_memories = false` and `memories.generate_memories = false` through its shared thread policy. Existing stored memories remain on disk or in the provider service, and ordinary file tools can still read a memory file when explicitly requested.

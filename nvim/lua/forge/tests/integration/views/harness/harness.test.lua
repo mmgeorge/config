@@ -6552,7 +6552,7 @@ local function usage_fixture(provider)
   local state = session.new_harness_state()
   require("forge.infra.config").setup({ picker = { max_height = 40 } })
   vim.o.columns = 150
-  vim.o.lines = 50
+  vim.o.lines = 110
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win =
     require("forge.views.harness.layout").open("usage")
   state.session = { id = "usage-session", provider = provider, model = "default" }
@@ -6600,9 +6600,9 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   eq(buffer.find_row(panel_buf, "Codex · ChatGPT Pro") ~= nil, true)
   local lines = buffer.lines(panel_buf)
   local token_row = assert(buffer.find_row(panel_buf, "Session tokens"))
-  eq(vim.split(vim.trim(lines[token_row + 1]), "%s%s+"), { "Total", "84,000", "12,400 (partial)" })
-  eq(vim.split(vim.trim(lines[token_row + 2]), "%s%s+"), { "Main agent", "52,000", "8,100" })
-  eq(vim.split(vim.trim(lines[token_row + 3]), "%s%s+"), { "Subagents", "32,000", "4,300 (partial)" })
+  eq(vim.split(vim.trim(lines[token_row + 1]), "%s%s+"), { "Total", "84", "12" })
+  eq(vim.split(vim.trim(lines[token_row + 2]), "%s%s+"), { "Main agent", "52", "8" })
+  eq(vim.split(vim.trim(lines[token_row + 3]), "%s%s+"), { "Subagents", "32", "4" })
   local session_row = assert(buffer.find_row(panel_buf, "12.40 credits used"))
   local account_row = assert(buffer.find_row(panel_buf, "Account limits"))
   eq(session_row < account_row, true)
@@ -6631,8 +6631,10 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   eq(winbar:find("84%%", 1, true), nil)
   eq(winbar:find("Credits", 1, true), nil)
   local namespace = vim.api.nvim_get_namespaces().ForgePicker
+  local tabs = assert(buffer.find_row(panel_buf, "[Overview]"))
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(panel_buf, namespace, 0, -1, { details = true })) do
-    eq(mark[4].hl_group == "ForgePickerSelected" or mark[4].line_hl_group == "ForgePickerSelectedLine", false)
+    if mark[4].hl_group == "ForgePickerSelected" then eq(mark[2] + 1, tabs) end
+    eq(mark[4].line_hl_group == "ForgePickerSelectedLine", false)
   end
   local cursor = vim.api.nvim_win_get_cursor(panel_win)
   vim.cmd.normal("j")
@@ -6645,6 +6647,7 @@ end
 
 T["usage_formats_copilot_credit_equivalents"] = function()
   mock_client.respond({
+    ["session.usage.breakdown.get"] = function() end,
     ["session.usage.tokens.get"] = function() end,
     ["session.provider.usage.get"] = {
       source = "queried",
@@ -6683,6 +6686,7 @@ end
 
 T["usage_compacts_unlimited_copilot_windows_without_hiding_overage"] = function()
   mock_client.respond({
+    ["session.usage.breakdown.get"] = function() end,
     ["session.usage.tokens.get"] = function() end,
     ["session.provider.usage.get"] = {
       source = "queried",
@@ -6712,6 +6716,52 @@ T["usage_compacts_unlimited_copilot_windows_without_hiding_overage"] = function(
   eq(buffer.find_row(panel_buf, "Resets in"), nil)
   eq(buffer.find_row(panel_buf, "Allowed"), nil)
   eq(buffer.find_row(panel_buf, "~$0.00"), nil)
+end
+
+T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
+  local report = vim.json.decode(table.concat(vim.fn.readfile(
+    "nvim/lua/forge/tests/fixtures/protocol/session-usage-breakdown.json"), "\n"))
+  local unattributed = vim.deepcopy(report.model.rows[1])
+  unattributed.name = "Unattributed"
+  unattributed.tokens = { { partial = true }, { partial = true } }
+  unattributed.credits = { amount = 0, complete = true }
+  table.insert(report.model.rows, 1, unattributed)
+  local requests = mock_client.respond({
+    ["session.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
+    ["session.usage.tokens.get"] = function() end,
+    ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
+  })
+  report.token_type.total.tokens[5].partial = true
+  local state, win, buf = usage_fixture("codex")
+  local bindings = { window = win, buffer = buf }
+  local host = require("forge.views.picker.layout").host_bounds({ state.transcript_win, state.composer_win })
+  local height = vim.api.nvim_win_get_height(win)
+  eq(height, math.floor(host.height * 0.3) - 2)
+  eq(#requests, 2)
+  eq(buffer.find_row(buf, "[Overview]") ~= nil, true)
+  keymap.invoke("<Right>", bindings)
+  wait_until(function() return buffer.find_row(buf, "model-a") ~= nil end, "Model usage was not shown")
+  eq(buffer.find_row(buf, "Unattributed"), nil)
+  eq(vim.api.nvim_win_get_height(win), height)
+  keymap.invoke("<Right>", bindings)
+  wait_until(function() return buffer.find_row(buf, "explore") ~= nil end, "Profile usage was not shown")
+  local profile = assert(buffer.find_row(buf, "explore"))
+  eq(vim.split(vim.trim(buffer.line(buf, profile)), "%s%s+"),
+    { "explore", "0", "0", "12.24 (~$0.12)", "33.7%" })
+  eq(buffer.find_row(buf, "main") ~= nil, true)
+  eq(buffer.find_row(buf, "Account limits"), nil)
+  keymap.invoke("<Right>", bindings)
+  wait_until(function() return buffer.find_row(buf, "Cache hit rate") ~= nil end, "Token detail was not shown")
+  eq(buffer.find_row(buf, "50.00%") ~= nil, true)
+  local cache_row = assert(buffer.find_row(buf, "Cache hit rate (0 / 1)"))
+  eq(buffer.line(buf, cache_row + 1), "")
+  eq(buffer.find_row(buf, "Partial"), nil)
+  eq(vim.api.nvim_win_get_height(win), height)
+  eq(buffer.find_row(buf, "9.08 (~$0.09)") ~= nil, true)
+  eq(buffer.find_row(buf, "25.0%") ~= nil, true)
+  keymap.invoke("<Left>", bindings)
+  eq(buffer.find_row(buf, "explore") ~= nil, true)
+  eq(#requests, 5)
 end
 
 T["usage_ignores_late_reply_after_session_switch"] = function()

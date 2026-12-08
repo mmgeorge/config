@@ -1,0 +1,475 @@
+{
+  "model": {
+    "total": {
+      "name": "Total",
+      "tokens": [
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 36.34,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "30",
+        "partial": false
+      }
+    },
+    "main": {
+      "name": "main",
+      "tokens": [
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 24.1,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "10",
+        "partial": false
+      }
+    },
+    "subagents": {
+      "name": "Subagents",
+      "tokens": [
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "50",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 12.24,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "20",
+        "partial": false
+      }
+    },
+    "rows": [
+      {
+        "name": "model-a",
+        "tokens": [
+          {
+            "count": "380",
+            "partial": false
+          },
+          {
+            "count": "240",
+            "partial": false
+          },
+          {
+            "count": "190",
+            "partial": false
+          },
+          {
+            "count": "120",
+            "partial": false
+          },
+          {
+            "count": "380",
+            "partial": false
+          },
+          {
+            "count": "190",
+            "partial": false
+          }
+        ],
+        "credits": {
+          "amount": 30.1,
+          "complete": true
+        },
+        "cache_writes": {
+          "count": "0",
+          "partial": false
+        }
+      },
+      {
+        "name": "model-b",
+        "tokens": [
+          {
+            "count": "120",
+            "partial": false
+          },
+          {
+            "count": "60",
+            "partial": false
+          },
+          {
+            "count": "60",
+            "partial": false
+          },
+          {
+            "count": "30",
+            "partial": false
+          },
+          {
+            "count": "120",
+            "partial": false
+          },
+          {
+            "count": "60",
+            "partial": false
+          }
+        ],
+        "credits": {
+          "amount": 6.24,
+          "complete": true
+        },
+        "cache_writes": {
+          "count": "0",
+          "partial": false
+        }
+      }
+    ],
+    "notices": [],
+    "token_credits": [
+      9.08,
+      25.44,
+      1.8200000000000038
+    ]
+  },
+  "profile": {
+    "total": {
+      "name": "Total",
+      "tokens": [
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 36.34,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "30",
+        "partial": false
+      }
+    },
+    "main": {
+      "name": "main",
+      "tokens": [
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 24.1,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "10",
+        "partial": false
+      }
+    },
+    "subagents": {
+      "name": "Subagents",
+      "tokens": [
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "50",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 12.24,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "20",
+        "partial": false
+      }
+    },
+    "rows": [
+      {
+        "name": "explore",
+        "tokens": [
+          {
+            "count": "200",
+            "partial": false
+          },
+          {
+            "count": "100",
+            "partial": false
+          },
+          {
+            "count": "100",
+            "partial": false
+          },
+          {
+            "count": "50",
+            "partial": false
+          },
+          {
+            "count": "200",
+            "partial": false
+          },
+          {
+            "count": "100",
+            "partial": false
+          }
+        ],
+        "credits": {
+          "amount": 12.24,
+          "complete": true
+        },
+        "cache_writes": {
+          "count": "20",
+          "partial": false
+        }
+      }
+    ],
+    "notices": [],
+    "token_credits": [
+      9.08,
+      25.44,
+      1.8200000000000038
+    ]
+  },
+  "token_type": {
+    "total": {
+      "name": "Total",
+      "tokens": [
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "500",
+          "partial": false
+        },
+        {
+          "count": "250",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 36.34,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "30",
+        "partial": false
+      }
+    },
+    "main": {
+      "name": "main",
+      "tokens": [
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "300",
+          "partial": false
+        },
+        {
+          "count": "150",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 24.1,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "10",
+        "partial": false
+      }
+    },
+    "subagents": {
+      "name": "Subagents",
+      "tokens": [
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        },
+        {
+          "count": "50",
+          "partial": false
+        },
+        {
+          "count": "200",
+          "partial": false
+        },
+        {
+          "count": "100",
+          "partial": false
+        }
+      ],
+      "credits": {
+        "amount": 12.24,
+        "complete": true
+      },
+      "cache_writes": {
+        "count": "20",
+        "partial": false
+      }
+    },
+    "rows": [],
+    "notices": [],
+    "token_credits": [
+      9.08,
+      25.44,
+      1.8200000000000038
+    ]
+  }
+}
