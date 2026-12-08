@@ -152,6 +152,8 @@ through the read and checks its identity before returning the observation.
 The service also checks the provider generation when the reply arrives.
 Quota data stays in memory. The editor scopes replies to the requesting view
 and can redraw reset countdowns without issuing another usage request.
+The Usage picker requests this reading when it opens Overview and uses the
+same reading for the native meter on By session.
 
 `session.usage.tokens.get` reads retained token expenditure separately from
 provider quota, so either reading can succeed while the other is unavailable.
@@ -164,6 +166,8 @@ work without replaying or traversing delegation reports. Input and output
 subtotals carry independent missing-measurement flags.
 
 `session.usage.breakdown.get` reads the same ledger for one usage tab.
+The picker requests token totals and Copilot's `overview` breakdown on the
+first visit to By session. Other breakdowns load when their tabs first open.
 It groups by confirmed turn model or the managed session's saved profile.
 The cache hit rate pairs input and cache reads on the same calls. Billing
 reads run after releasing the history snapshot and never open child

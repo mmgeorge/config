@@ -1108,29 +1108,30 @@ defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
 Enter `/usage` to inspect token usage and the active provider's account limits,
-even during a turn. The picker shows total input and output tokens, followed by
+even during a turn. **Overview** opens on account quotas, balances, and reset
+dates. **By session** shows total input and output tokens, followed by
 **Main agent** and **Subagents**. The subagent row includes all Forge-managed
-descendants and their follow-up runs. Counts include only reported usage and
+descendants and their follow-up runs. Token counts include reported usage and
 display rounded to the nearest thousand.
-**Unavailable** means no count was reported for that column.
+Missing measurements appear as blank cells.
 Tokens from history inherited by a fork are not charged to the new session.
 
-**Overview** keeps account limits below session usage. Use the picker’s page
-keys to open **By model**, **By profile**, or **By token type**. Each detail
-tab loads on first visit. **By profile** combines managed agents that used
+Use the picker’s page keys to open **By session**, **By model**, **By profile**,
+or **By token type**. Each detail tab loads on first visit.
+**By profile** combines managed agents that used
 the same saved profile and shows the root session separately as `main`.
 **By token type** starts with the share of input tokens served from cache.
 If some calls omit cache measurements, the rate covers only calls that
-reported both input and cache reads. Credit shares use provider billing
-amounts, not token ratios, and are hidden when the credit total is incomplete.
+reported both input and cache reads. Copilot credit shares use provider billing
+amounts and are hidden when the credit total is incomplete.
 Unattributed rows appear only when they have usage to show.
 
-The **Provider session** row is a separate native meter. It is not a combined
-bill for the session and its subagents. The **Account limits** section shows
-balances and reset dates for metered quotas. Unlimited quotas omit reset dates
-and overage settings but retain reported nonzero spend. Credits display two
-decimal places. Copilot AI credits used also show an approximate dollar
-equivalent. Earned resets are grouped by local expiry date.
+The **Provider session** row in **By session** shows the native meter for the
+main session. Copilot condenses unlimited quotas to the status and any reported
+nonzero spend. Copilot shows **Credits** in thousands with two decimal places.
+Positive amounts that round to zero display as `<0.01` in that unit.
+Earned resets are grouped by local expiry date. Use the picker’s scroll keys
+(Page Up and Page Down by default) when the content exceeds the window height.
 The transcript winbar summarizes quota windows and available earned resets after a reading. Open
 `/usage` again to refresh it. Press Escape to close the picker. The bottom border
 shows the configured help shortcut, which defaults to `?`.

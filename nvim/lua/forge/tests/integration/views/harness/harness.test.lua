@@ -6539,12 +6539,12 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
   eq(buffer.line(state.composer_buf, 1), "Third rollback prompt")
 end
 
-local function usage_fixture(provider)
+local function usage_fixture(provider, lines)
   local session = require("forge.session")
   local state = session.new_harness_state()
-  require("forge.infra.config").setup({ picker = { max_height = 40 } })
+  require("forge.infra.config").setup({})
   vim.o.columns = 150
-  vim.o.lines = 110
+  vim.o.lines = lines or 110
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win =
     require("forge.views.harness.layout").open("usage")
   state.session = { id = "usage-session", provider = provider, model = "default" }
@@ -6571,39 +6571,35 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
       source = "queried",
       session_usage = { { amount = "12.4", unit = "credits", estimated = true } },
       groups = { { active = true, windows = {
-        { id = "credits", label = "Credits", status = "exhausted", balance = { remaining = "0", unit = "credits" } },
+        { id = "credits", label = "Credits", balance = { remaining = "42.125", unit = "credits" } },
         { label = "5-hour", duration_minutes = 300, remaining_fraction = 0.73, resets_at = now + 7200 },
-        { label = "Weekly", duration_minutes = 10080, resets_at = now + 172800 },
-        { label = "Monthly", remaining_fraction = 0.42 },
+        { label = "Weekly", duration_minutes = 10080, remaining_fraction = 0.61, resets_at = now + 172800 },
+        { label = "Monthly" },
         { label = "Elapsed", remaining_fraction = 0.84, resets_at = now - 60 },
       } } },
       earned_resets = { available_count = 3, expiries = { expiry, vim.NIL, expiry + 3600 } },
     },
   })
-  local state, panel_win, panel_buf = usage_fixture("codex")
+  local state, panel_win, panel_buf = usage_fixture("codex", 40)
+  eq(buffer.find_row(panel_buf, "Weekly") ~= nil, true,
+    { fail_reason = "Weekly quota should be visible when /usage opens in a 40-line editor" })
   eq(require("forge.views.picker").is_open(), true)
   eq(requests[1].spec.session_id, "usage-session")
-  eq(#requests, 2)
-  eq(requests[2].spec.session_id, "usage-session")
-  eq(requests[2].spec.method, "session.usage.tokens.get")
+  eq(#requests, 1)
   eq(buffer.text(state.composer_buf), "")
   eq(#state.pending_submit, 0)
   eq(state.activity.foreground_id, "existing-turn")
   eq(buffer.find_row(panel_buf, "Codex · ChatGPT Pro") ~= nil, true)
   local lines = buffer.lines(panel_buf)
-  local token_row = assert(buffer.find_row(panel_buf, "Session tokens"))
-  eq(vim.split(vim.trim(lines[token_row + 1]), "%s%s+"), { "Total", "84", "12" })
-  eq(vim.split(vim.trim(lines[token_row + 2]), "%s%s+"), { "Main agent", "52", "8" })
-  eq(vim.split(vim.trim(lines[token_row + 3]), "%s%s+"), { "Subagents", "32", "4" })
-  local session_row = assert(buffer.find_row(panel_buf, "12.40 credits used"))
-  local account_row = assert(buffer.find_row(panel_buf, "Account limits"))
-  eq(session_row < account_row, true)
-  eq(lines[session_row]:match("^%s+Provider session%s+(.+)$"), "12.40 credits used · Provider estimate")
-  eq(lines[account_row - 1], "")
+  eq(buffer.find_row(panel_buf, "Account limits") ~= nil, true)
+  eq(buffer.find_row(panel_buf, "Session tokens"), nil)
+  eq(buffer.find_row(panel_buf, "Provider session"), nil)
   local weekly_row = assert(buffer.find_row(panel_buf, "Weekly"))
+  eq(lines[weekly_row]:find("61% left", 1, true) ~= nil, true)
+  eq(lines[weekly_row]:find("Resets in", 1, true) ~= nil, true)
   local credits_row = assert(buffer.find_row(panel_buf, "Credits"))
   eq(weekly_row < credits_row, true)
-  eq(lines[credits_row]:match("^%s+Credits%s+(.+)$"), "0.00 left")
+  eq(lines[credits_row]:match("^%s+Credits%s+(.+)$"), "42.125 left")
   local reset_row = assert(buffer.find_row(panel_buf, "Resets in"))
   local reset_column = assert(lines[reset_row]:find("Resets in", 1, true))
   eq(vim.fn.strdisplaywidth(lines[reset_row]:sub(1, reset_column - 1)), #(lines[reset_row + 1]:match("^%s*") or ""))
@@ -6611,14 +6607,17 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   eq(lines[earned_row - 1], "")
   eq(lines[earned_row]:match("^%s+Earned resets%s+(.+)$"), "3 available")
   eq(lines[earned_row + 1]:find("2 expire", 1, true), lines[earned_row]:find("3 available", 1, true))
+  local monthly = assert(buffer.find_row(panel_buf, "Monthly"))
+  eq(vim.trim(lines[monthly]), "Monthly")
   for _, text in ipairs({
-    "███████░░░  73% left", "Percentage unavailable", "Reset time unavailable", "Awaiting refresh",
-    "1 with expiry unavailable",
+    "███████░░░  73% left", "Awaiting refresh", "1 without a reported expiry",
   }) do
     eq(buffer.find_row(panel_buf, text) ~= nil, true)
   end
+  eq(buffer.text(panel_buf):lower():find("unavailable", 1, true), nil)
   local winbar = vim.wo[state.transcript_win].winbar
   eq(winbar:find("5h 73%%", 1, true) ~= nil, true)
+  eq(winbar:find("7d 61%%", 1, true) ~= nil, true)
   eq(winbar:find("3 resets available", 1, true) ~= nil, true)
   eq(winbar:find("84%%", 1, true), nil)
   eq(winbar:find("Credits", 1, true), nil)
@@ -6632,12 +6631,85 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   vim.cmd.normal("j")
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = panel_buf })
   eq(vim.api.nvim_win_get_cursor(panel_win), cursor)
-  keymap.invoke("<Esc>", { window = panel_win, buffer = panel_buf })
+  local bindings = { window = panel_win, buffer = panel_buf }
+  keymap.invoke("<Right>", bindings)
+  wait_until(function() return buffer.find_row(panel_buf, "Subagents") end, "Session totals were not shown")
+  eq(buffer.find_row(panel_buf, "[By session]") ~= nil, true)
+  eq(buffer.find_row(panel_buf, "Account limits"), nil)
+  eq(#requests, 2)
+  eq(requests[2].spec.session_id, "usage-session")
+  eq(requests[2].spec.method, "session.usage.tokens.get")
+  lines = buffer.lines(panel_buf)
+  local token_row = assert(buffer.find_row(panel_buf, "Session tokens"))
+  eq(vim.split(vim.trim(lines[token_row + 1]), "%s%s+"), { "Total", "84", "12" })
+  eq(vim.split(vim.trim(lines[token_row + 2]), "%s%s+"), { "Main agent", "52", "8" })
+  eq(vim.split(vim.trim(lines[token_row + 3]), "%s%s+"), { "Subagents", "32", "4" })
+  local session_row = assert(buffer.find_row(panel_buf, "12.4 credits used"))
+  eq(lines[session_row]:match("^%s+Provider session%s+(.+)$"), "12.4 credits used · Provider estimate")
+  keymap.invoke("<Left>", bindings)
+  eq(buffer.find_row(panel_buf, "Weekly") ~= nil, true)
+  keymap.invoke("<Esc>", bindings)
   eq(vim.api.nvim_win_is_valid(panel_win), false)
   eq(vim.api.nvim_get_current_win(), state.composer_win)
 end
 
-T["usage_formats_copilot_credit_equivalents"] = function()
+T["usage_keeps_claude_limits_and_additional_usage_visible"] = function()
+  mock_client.respond({
+    ["session.usage.tokens.get"] = function() end,
+    ["session.provider.usage.get"] = {
+      source = "observed",
+      session_usage = { { amount = "1.2345", unit = "usd", estimated = true } },
+      groups = { { windows = {
+        { label = "5-hour", remaining_fraction = 0.60 },
+        { label = "Weekly", remaining_fraction = 0.80, resets_at = 1893456000 },
+        { label = "Weekly (Sonnet)", remaining_fraction = 0.90 },
+        {
+          label = "Extra usage", status = "unlimited", resets_at = 1893456000,
+          additional_usage = { allowed = true },
+        },
+      } } },
+    },
+  })
+  local _, panel_win, panel_buf = usage_fixture("claude", 40)
+  for _, text in ipairs({
+    "Latest provider observation", "Weekly (Sonnet)", "80% left", "Unlimited", "Allowed",
+  }) do
+    eq(buffer.find_row(panel_buf, text) ~= nil, true, { fail_reason = text })
+  end
+  local extra = assert(buffer.find_row(panel_buf, "Extra usage"))
+  eq(buffer.line(panel_buf, extra):find("Resets in", 1, true) ~= nil, true)
+  keymap.invoke("<Right>", { window = panel_win, buffer = panel_buf })
+  eq(buffer.find_row(panel_buf, "$1.2345 USD used · Provider estimate") ~= nil, true)
+end
+
+T["usage_shows_antigravity_model_group_quotas"] = function()
+  mock_client.respond({
+    ["session.provider.usage.get"] = {
+      plan = "Pro",
+      source = "queried",
+      session_usage = {},
+      groups = {
+        { label = "Gemini Models", active = true, windows = {
+          { label = "Weekly Limit Remaining", remaining_fraction = 0.75 },
+          { label = "Five Hour Limit Remaining", remaining_fraction = 0.50, resets_at = 1893456000 },
+        } },
+        { label = "Other Models", windows = {
+          { label = "Five Hour Limit Remaining", remaining_fraction = 0.94 },
+        } },
+      },
+    },
+  })
+  local _, _, panel_buf = usage_fixture("antigravity", 40)
+  eq(buffer.find_row(panel_buf, "Antigravity · Pro") ~= nil, true)
+  eq(buffer.find_row(panel_buf, "Gemini Models · Active model") ~= nil, true)
+  local weekly = assert(buffer.find_row(panel_buf, "Weekly Limit Remaining"))
+  eq(vim.split(vim.trim(buffer.line(panel_buf, weekly)), "%s%s+"), { "Weekly Limit Remaining", "████████░░", "75% left" })
+  eq(buffer.find_row(panel_buf, "Resets in") ~= nil, true)
+  eq(buffer.find_row(panel_buf, "Other Models") ~= nil, true)
+  eq(buffer.text(panel_buf):lower():find("unavailable", 1, true), nil)
+end
+
+T["usage_formats_copilot_credits_in_thousands"] = function()
   mock_client.respond({
     ["session.usage.breakdown.get"] = function() end,
     ["session.usage.tokens.get"] = function() end,
@@ -6651,6 +6723,7 @@ T["usage_formats_copilot_credit_equivalents"] = function()
         {
           label = "Monthly",
           remaining_fraction = 0.72,
+          resets_at = 1893456000,
           balance = { used = "420", allowance = "1500", remaining = "1080", unit = "AI credits" },
           additional_usage = { balance = { used = "0.75", unit = "AI credits" } },
         },
@@ -6658,14 +6731,11 @@ T["usage_formats_copilot_credit_equivalents"] = function()
       } } },
     },
   })
-  local _, _, panel_buf = usage_fixture("copilot")
+  local _, panel_win, panel_buf = usage_fixture("copilot")
   local lines = buffer.lines(panel_buf)
-  local session_row = assert(buffer.find_row(panel_buf, "36.34 AI credits used (~$0.36)"))
-  eq(lines[session_row]:match("^%s+Provider session%s+(.+)$"), "36.34 AI credits used (~$0.36)")
-  eq(vim.trim(lines[session_row + 1]), "2 premium requests used")
   for _, text in ipairs({
-    "420.00 of 1500.00 AI credits used (~$4.20)",
-    "1080.00 left",
+    "0.42k of 1.50k credits used",
+    "1.08k left",
     "5 premium requests used",
   }) do
     local row = buffer.find_row(panel_buf, text)
@@ -6673,7 +6743,15 @@ T["usage_formats_copilot_credit_equivalents"] = function()
     eq(vim.trim(buffer.lines(panel_buf)[row]), text)
   end
   local additional_row = assert(buffer.find_row(panel_buf, "Additional usage"))
-  eq(lines[additional_row]:match("^%s+Additional usage%s+(.+)$"), "0.75 AI credits used (<$0.01)")
+  eq(lines[additional_row]:match("^%s+Additional usage%s+(.+)$"), "<0.01k credits used")
+  local monthly = assert(buffer.find_row(panel_buf, "Monthly"))
+  eq(lines[monthly]:find("Resets in", 1, true) ~= nil, true)
+  eq(buffer.find_row(panel_buf, "Provider session"), nil)
+  keymap.invoke("<Right>", { window = panel_win, buffer = panel_buf })
+  local session_row = assert(buffer.find_row(panel_buf, "0.04k credits used"))
+  lines = buffer.lines(panel_buf)
+  eq(lines[session_row]:match("^%s+Provider session%s+(.+)$"), "0.04k credits used")
+  eq(vim.trim(lines[session_row + 1]), "2 premium requests used")
 end
 
 T["usage_compacts_unlimited_copilot_windows_without_hiding_overage"] = function()
@@ -6703,11 +6781,10 @@ T["usage_compacts_unlimited_copilot_windows_without_hiding_overage"] = function(
   local account_row = assert(buffer.find_row(panel_buf, "Account limits"))
   eq(vim.tbl_map(function(line) return vim.trim(line):gsub("%s%s+", " ") end, {
     lines[account_row + 1], lines[account_row + 2], lines[account_row + 3], lines[account_row + 4],
-  }), { "Chat Unlimited", "Completions Unlimited", "Monthly Unlimited · 10.00 AI credits used (~$0.10)",
-    "Additional usage 0.00 AI credits used (<$0.01)" })
+  }), { "Chat Unlimited", "Completions Unlimited", "Monthly Unlimited · 0.01k credits used",
+    "Additional usage <0.01k credits used" })
   eq(buffer.find_row(panel_buf, "Resets in"), nil)
   eq(buffer.find_row(panel_buf, "Allowed"), nil)
-  eq(buffer.find_row(panel_buf, "~$0.00"), nil)
 end
 
 T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
@@ -6718,19 +6795,29 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   unattributed.tokens = { { partial = true }, { partial = true } }
   unattributed.credits = { amount = 0, complete = true }
   table.insert(report.model.rows, 1, unattributed)
+  report.overview = report.model
   local requests = mock_client.respond({
     ["session.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
-    ["session.usage.tokens.get"] = function() end,
+    ["session.usage.tokens.get"] = vim.json.decode(table.concat(
+      vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/session-token-spend.json"), "\n")),
     ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
   })
   report.token_type.total.tokens[5].partial = true
-  local state, win, buf = usage_fixture("codex")
+  local state, win, buf = usage_fixture("copilot")
   local bindings = { window = win, buffer = buf }
   local host = require("forge.views.picker.layout").host_bounds({ state.transcript_win, state.composer_win })
   local height = vim.api.nvim_win_get_height(win)
   eq(height, math.floor(host.height * 0.3) - 2)
-  eq(#requests, 2)
+  eq(#requests, 1)
   eq(buffer.find_row(buf, "[Overview]") ~= nil, true)
+  keymap.invoke("<Right>", bindings)
+  wait_until(function() return buffer.find_row(buf, "0.04") end, "Session credits were not shown")
+  local session_tokens = assert(buffer.find_row(buf, "Session tokens"))
+  eq(vim.split(vim.trim(buffer.line(buf, session_tokens)), "%s%s+"), { "Session tokens", "Input", "Output", "Credits" })
+  eq(buffer.find_row(buf, "Tokens and credits in thousands") ~= nil, true)
+  eq(buffer.find_row(buf, "Account limits"), nil)
+  eq(#requests, 3)
+  eq(requests[3].spec.params.view, "overview")
   keymap.invoke("<Right>", bindings)
   wait_until(function() return buffer.find_row(buf, "model-a") ~= nil end, "Model usage was not shown")
   eq(buffer.find_row(buf, "Unattributed"), nil)
@@ -6739,7 +6826,7 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   wait_until(function() return buffer.find_row(buf, "explore") ~= nil end, "Profile usage was not shown")
   local profile = assert(buffer.find_row(buf, "explore"))
   eq(vim.split(vim.trim(buffer.line(buf, profile)), "%s%s+"),
-    { "explore", "0", "0", "12.24 (~$0.12)", "33.7%" })
+    { "explore", "0", "0", "0.01", "33.7%" })
   eq(buffer.find_row(buf, "main") ~= nil, true)
   eq(buffer.find_row(buf, "Account limits"), nil)
   keymap.invoke("<Right>", bindings)
@@ -6749,16 +6836,48 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   eq(buffer.line(buf, cache_row + 1), "")
   eq(buffer.find_row(buf, "Partial"), nil)
   eq(vim.api.nvim_win_get_height(win), height)
-  eq(buffer.find_row(buf, "9.08 (~$0.09)") ~= nil, true)
-  eq(buffer.find_row(buf, "25.0%") ~= nil, true)
+  local input = assert(buffer.find_row(buf, "25.0%"))
+  eq(vim.split(vim.trim(buffer.line(buf, input)), "%s%s+"), { "Input", "1", "0", "0", "0.01", "25.0%" })
   keymap.invoke("<Left>", bindings)
   eq(buffer.find_row(buf, "explore") ~= nil, true)
-  eq(#requests, 5)
+  eq(#requests, 6)
+end
+
+T["usage_leaves_missing_codex_measurements_blank"] = function()
+  local report = vim.json.decode(table.concat(vim.fn.readfile(
+    "nvim/lua/forge/tests/fixtures/protocol/session-usage-breakdown.json"), "\n"))
+  report.model.rows[1].tokens[2] = { partial = true }
+  for _, scope in ipairs({ "total", "main", "subagents" }) do
+    report.token_type[scope].cache_writes = { partial = true }
+  end
+  mock_client.respond({
+    ["session.provider.usage.get"] = { source = "queried", session_usage = {}, groups = {} },
+    ["session.usage.tokens.get"] = function() end,
+    ["session.usage.breakdown.get"] = function(spec, callback) callback(report[spec.params.view]) end,
+  })
+  local _, win, buf = usage_fixture("codex", 40)
+  local bindings = { window = win, buffer = buf }
+  for _, content in ipairs({ "[By session]", "model-a", "explore", "Cache hit rate" }) do
+    keymap.invoke("<Right>", bindings)
+    wait_until(function() return buffer.find_row(buf, content) ~= nil end, content .. " was not shown")
+    eq(buffer.find_row(buf, "Credits"), nil)
+    eq(buffer.find_row(buf, "Share"), nil)
+    eq(buffer.text(buf):lower():find("unavailable", 1, true), nil)
+    if content == "model-a" then
+      local model = assert(buffer.find_row(buf, "model-a"))
+      eq(vim.split(vim.trim(buffer.line(buf, model)), "%s%s+"), { "model-a", "0" })
+    end
+  end
+  local cache_writes = assert(buffer.find_row(buf, "Cache writes"))
+  eq(vim.trim(buffer.line(buf, cache_writes)), "Cache writes")
+  eq(buffer.find_row(buf, "Reasoning") ~= nil, true)
 end
 
 T["usage_ignores_late_reply_after_session_switch"] = function()
   local requests = mock_client.record()
-  local state, panel_win = usage_fixture("codex")
+  local state, panel_win, panel_buf = usage_fixture("codex")
+  keymap.invoke("<Right>", { window = panel_win, buffer = panel_buf })
+  wait_until(function() return requests[2] end, "The session usage request was not sent")
   local session = require("forge.session")
   local other = session.new_harness_state()
   other.session = { id = "other-session", provider = "copilot" }
