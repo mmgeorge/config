@@ -63,16 +63,6 @@
       "type": "http",
       "url": "https://developers.openai.com/mcp",
       "default_tools_approval_mode": "approve"
-    },
-    "play-mcp": {
-      "targets": ["copilotcli"],
-      "command": "npx",
-      "args": [
-        "-y",
-        "--@webgis:registry=https://olympus.esri.com/artifactory/api/npm/npm-repo/",
-        "@webgis/play-mcp@latest"
-      ],
-      "default_tools_approval_mode": "approve"
     }
   }
 }

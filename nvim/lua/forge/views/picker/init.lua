@@ -302,7 +302,7 @@ function Picker._border_footer(instance, page, width)
   else
     local specs = command_specs.view_spec_by_id.picker
     if instance.spec.show_close_hint then add(picker_keys(instance, "close")[1], specs.close.label) end
-    local actions = page.read_only and {} or action_list(instance, false)
+    local actions = action_list(instance, false)
     local function add_actions(after_help)
       for _, action in ipairs(actions) do
         if action.show_hint and (action.show_hint == "after_help") == after_help then
@@ -471,6 +471,10 @@ local function show_help(instance)
   end
   local page = picker_state.page(instance.state, instance.spec)
   local bindings, by_description = {}, {}
+  local hidden_description = {}
+  for _, action in ipairs(action_list(instance, false)) do
+    if action.show_help == false then hidden_description[action.desc or action.label or action.id] = true end
+  end
   local confirm_keys = picker_keys(instance, "select")
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
     local description = mapping.desc
@@ -480,7 +484,7 @@ local function show_help(instance)
     if page.confirm_description and vim.tbl_contains(confirm_keys, mapping.lhs) then
       description = page.confirm_description
     end
-    if description and description ~= "" then
+    if description and description ~= "" and not hidden_description[description] then
       local binding = by_description[description]
       if not binding then
         binding = { keys = {}, spec = { desc = description } }
@@ -942,6 +946,7 @@ end
 ---@field input? boolean Apply this action inside the freeform editor, overriding matching input bindings.
 ---@field label? string Short label used in picker footers.
 ---@field show_hint? boolean|"after_help" Include the effective binding and label before help by default, or after help.
+---@field show_help? boolean Include this action in expanded picker help. Defaults to true.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
 ---@field callback? fun(context: ForgePickerSelectionContext, picker: table) Omit to show a hint for an existing command.
 
@@ -1041,8 +1046,8 @@ install_keymaps = function(instance)
   end
   if not page.read_only then
     install_option_keymaps(instance, instance.buf, true)
-    install_action_keymaps(instance, instance.buf, true)
   end
+  install_action_keymaps(instance, instance.buf, true)
 end
 
 ---@param instance table

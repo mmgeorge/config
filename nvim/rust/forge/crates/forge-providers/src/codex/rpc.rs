@@ -764,9 +764,15 @@ fn decode_result(
             Some(-32700 | -32601 | -32603) => ProviderFailureKind::Protocol,
             _ => ProviderFailureKind::Unknown,
         };
-        if operation == ProviderOperation::McpList
-            && let Some(explanation) = crate::error::mcp_error_detail(error)
-        {
+        let explanation = match operation {
+            ProviderOperation::McpList => crate::error::mcp_error_detail(error),
+            ProviderOperation::ThreadOpen => error
+                .get("message")
+                .and_then(Value::as_str)
+                .and_then(crate::error::native_error_detail),
+            _ => None,
+        };
+        if let Some(explanation) = explanation {
             return Err(ProviderError::Explained {
                 cause: Box::new(failure(operation, kind)),
                 explanation,
@@ -800,6 +806,22 @@ mod tests {
     use serde_json::json;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    /// Keep a displayable RPC rejection separate from its typed classification.
+    #[test]
+    fn startup_diagnostic_codex_rpc_rejection() {
+        let error = decode_result(
+            &json!({"error":{"code":-32602,"message":"Working directory does not exist","data":"secret-marker"}}),
+            ProviderOperation::ThreadOpen,
+            "thread/start",
+        )
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Working directory does not exist"), "{text}");
+        assert!(!text.contains("secret-marker"), "{text}");
+        assert!(matches!(error, ProviderError::Explained { cause, .. }
+            if matches!(*cause, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected)));
+    }
 
     #[test]
     fn mcp_discovery_rejection_preserves_the_native_message() {

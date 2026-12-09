@@ -2411,6 +2411,48 @@ function M.open_session_picker()
   require("forge.views.harness.session_picker").open(picker_host(harness_state()), { manage_sessions = true })
 end
 
+function M.open_info_picker()
+  local state = harness_state()
+  local session_id = state.session and state.session.id
+  if type(session_id) ~= "string" or session_id == "" then
+    M.report_uninitialized(state, "Harness session info")
+    return
+  end
+  local copied = false
+  local function spec()
+    return {
+      owner = "harness-info",
+      host = picker_host(state),
+      page_list = { {
+        id = "session-info",
+        title = "Session Info",
+        column_headers = { "Property", "Value", "" },
+        option_list = { {
+          id = "session-id",
+          label = "Session ID",
+          detail = session_id,
+          columns = { "Session ID", session_id, copied and "copied!" or "l copy" },
+        } },
+        read_only = true,
+      } },
+      action_list = { {
+        key = "l",
+        label = copied and "copied!" or "copy",
+        desc = "Copy session ID",
+        show_help = false,
+        callback = function(_, active_picker)
+          vim.fn.setreg('"', session_id, "v")
+          vim.fn.setreg("+", session_id, "v")
+          copied = true
+          active_picker.update(spec())
+        end,
+      } },
+      on_confirm = function() return false end,
+    }
+  end
+  picker.open(spec())
+end
+
 function M.open_config(editor)
   local state = harness_state()
   local window = vim.api.nvim_get_current_win()
@@ -2645,6 +2687,11 @@ function M.submit()
   if text == "/capabilities" then
     set_composer_text(state.composer_buf, "")
     require("forge.views.harness.capability_picker").open(picker_host(state), state.session.id)
+    return
+  end
+  if text == "/info" then
+    set_composer_text(state.composer_buf, "")
+    M.open_info_picker()
     return
   end
   local accepted, admission_failure = require("forge.views.harness.completion.command_source").accepts_prompt(text)
@@ -3826,6 +3873,7 @@ function M.command_set()
   command_set.register(set, "abort_plan", M.abort_plan)
   command_set.register(set, "agent", M.open_agent_picker)
   command_set.register(set, "sessions", M.open_session_picker)
+  command_set.register(set, "info", M.open_info_picker)
   command_set.register(set, "background", M.open_background_picker)
   command_set.register(set, "open_timeline", M.open_timeline_entry)
   command_set.register(set, "timeline_back", function()

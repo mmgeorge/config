@@ -183,6 +183,8 @@ M.view_specs = {
       prompt_slash = "/agents", prompt_picker = "open_agent_picker" },
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n", pinned = false,
       prompt_slash = "/sessions", prompt_picker = "open_session_picker" },
+    { id = "info", label = "info", desc = "Show information about the current Harness session", modes = "n", pinned = false,
+      prompt_slash = "/info", prompt_picker = "open_info_picker" },
     { id = "background", label = "terminals", desc = "Open running background terminals", modes = "n", pinned = false },
     { id = "open_timeline", label = "open", desc = "Open the linked item or load its diagnostics into quickfix", modes = "n", pinned = false },
     { id = "timeline_back", label = "jump back", desc = "Return from a linked child timeline or jump back in Neovim", modes = "n", pinned = false },

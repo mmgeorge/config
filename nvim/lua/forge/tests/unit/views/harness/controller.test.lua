@@ -426,6 +426,43 @@ T["session_picker_command_alias"] = function()
   eq(opened, 2)
 end
 
+T["info_command_opens_session_id_picker"] = function()
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  local commands = require("forge.views.harness.completion.command_source")
+  local picker = require("forge.views.picker")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  state.session = { id = "session-123", model = "test" }
+  state.ready = true
+  state.composer_buf = buffer.scratch()
+  state.composer_win = vim.api.nvim_get_current_win()
+  dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
+  local opened
+  stub(picker, "open", function(spec) opened = spec end)
+  eq(commands.accepts_prompt("/info"), true)
+  eq(commands.queues_execution("/info"), false)
+  buffer.set(state.composer_buf, { "/info" })
+  controller.submit()
+  eq(buffer.text(state.composer_buf), "")
+  eq(opened.owner, "harness-info")
+  eq(opened.page_list[1].read_only, true)
+  eq(opened.page_list[1].option_list[1].columns, { "Session ID", "session-123", "l copy" })
+  eq(opened.action_list[1].key, "l")
+  local clipboard, unnamed, updated
+  vim.g.clipboard = {
+    name = "Harness info fixture",
+    copy = { ["+"] = function(lines) clipboard = lines end, ["*"] = function() end },
+    paste = { ["+"] = function() return { {}, "v" } end, ["*"] = function() return { {}, "v" } end },
+  }
+  opened.action_list[1].callback(nil, { update = function(spec)
+    updated = spec
+  end })
+  eq(clipboard, { "session-123" })
+  unnamed = vim.fn.getreg('"')
+  eq(unnamed, "session-123")
+  eq(updated.page_list[1].option_list[1].columns[3], "copied!")
+end
+
 T["config_opens_without_harness_windows"] = function()
   local session = require("forge.session")
   local state = session.harness

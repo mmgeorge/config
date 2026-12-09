@@ -76,6 +76,19 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         AcpConnectionError::StartupExit { reason } => {
             Some(SanitizedMessage::new(reason.to_string()))
         }
+        AcpConnectionError::Remote { source, .. } if operation == ProviderOperation::ThreadOpen => {
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+            while let Some(error) = current {
+                if error.is::<agent_client_protocol::Error>() {
+                    break;
+                }
+                current = error.source();
+            }
+            current
+                .and_then(|error| error.downcast_ref::<agent_client_protocol::Error>())
+                .and_then(|error| native_error_detail(&error.message))
+                .map(Ok)
+        }
         _ => None,
     }
     .map(|explanation| explanation.expect("normalized ACP explanation is nonempty"));
@@ -158,6 +171,28 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         None => cause,
     }
 }
+/// Admit known startup wording without forwarding arbitrary native error contents.
+pub(crate) fn native_error_detail(message: &str) -> Option<SanitizedMessage> {
+    if message
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\r' | '\n' | '\t'))
+    {
+        return None;
+    }
+    let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let safe = match text.as_str() {
+        "Working directory does not exist"
+        | "Working directory does not exist."
+        | "No conversation found"
+        | "No conversation found."
+        | "No conversation found to resume." => text.as_str(),
+        text if text.starts_with("no rollout found for thread id ") => "no rollout found",
+        text if text.starts_with("thread not found: ") => "thread not found",
+        _ => return None,
+    };
+    SanitizedMessage::new(safe).ok()
+}
+
 /// Extract MCP display text without including structured error data.
 pub(crate) fn mcp_error_detail(
     error: &serde_json::Value,
@@ -166,4 +201,48 @@ pub(crate) fn mcp_error_detail(
         .as_str()
         .or_else(|| error.get("message")?.as_str())
         .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
+}
+
+#[cfg(test)]
+mod startup_diagnostic_tests {
+    use super::*;
+
+    /// Preserve the ACP classification without publishing RPC data.
+    #[test]
+    fn startup_diagnostic_acp_remote_rejection() {
+        let mut remote =
+            agent_client_protocol::Error::new(-32602, "Working directory does not exist");
+        remote.data = Some(serde_json::json!({"credential":"secret-marker"}));
+        let error = acp(
+            AcpConnectionError::Remote {
+                method: "session/new".into(),
+                failure: Some(AcpRemoteFailure::Rejected),
+                source: Box::new(remote),
+            },
+            ProviderOperation::ThreadOpen,
+        );
+        let text = error.to_string();
+        assert!(text.contains("Working directory does not exist"), "{text}");
+        assert!(!text.contains("secret-marker"), "{text}");
+        assert!(matches!(error, ProviderError::Explained { cause, .. }
+            if matches!(*cause, ProviderError::Failure(failure) if failure.kind() == ProviderFailureKind::Rejected)));
+    }
+
+    /// Exclude arbitrary provider messages and do not copy private suffixes.
+    #[test]
+    fn startup_diagnostic_omits_unrecognized_native_text() {
+        for text in [
+            "unexpected native failure",
+            "Working directory does not exist: secret-marker",
+            "\x1b[31mWorking directory does not exist",
+        ] {
+            assert!(native_error_detail(text).is_none(), "{text:?}");
+        }
+        assert_eq!(
+            native_error_detail("no rollout found for thread id secret-marker")
+                .unwrap()
+                .as_str(),
+            "no rollout found"
+        );
+    }
 }

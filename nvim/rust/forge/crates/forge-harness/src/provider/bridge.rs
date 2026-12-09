@@ -597,8 +597,10 @@ impl ProviderBridge {
                     None if request.mode == super::PromptMode::Background => Arc::default(),
                     None => self
                         .desired_resources(request.into())
-                        .map_err(|_| {
-                            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected)
+                        .map_err(|error| {
+                            error.downcast::<ProviderError>().unwrap_or_else(|_| {
+                                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected)
+                            })
                         })?
                         .unwrap_or_default(),
                 };

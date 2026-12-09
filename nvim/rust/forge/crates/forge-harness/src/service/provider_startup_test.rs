@@ -305,6 +305,91 @@ async fn provider_startup_reports_missing_saved_history_without_replacing_it() -
     provider_startup_retains_saved_history_case(None, true).await
 }
 
+/// Report both selected MCP sources before starting a provider for an empty session.
+#[tokio::test]
+async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let data = root.join("data");
+    let workspace = root.join("workspace");
+    let global = root.join("rulesync-global/.rulesync/mcp.json");
+    let local = workspace.join(".rulesync/mcp.json");
+    for (path, command) in [(&global, "global-command"), (&local, "local-command")] {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "mcpServers": {"play-mcp": {"command": command}}
+            }))?,
+        )?;
+    }
+    let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
+    let syntax = forge_diff::syntax::SyntaxEngine::new(diff.analysis_pool());
+    let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
+    let response = service
+        .open_session(
+            1,
+            serde_json::from_value(json!({
+                "workspace":workspace, "data_root":data, "config_dir":root,
+                "client_id":"duplicate-mcp-fixture", "provider":{"kind":"mock","command":[]},
+            }))?,
+        )
+        .await?;
+    let id = response
+        .result()
+        .and_then(|value| value.pointer("/session/id"))
+        .and_then(serde_json::Value::as_str)
+        .expect("fixture opened a session");
+    let controller = service.registry().await?.resolve(id).await?;
+    let native = Arc::new(StartupProvider::new(false, 1));
+    let mut descriptor = native.descriptor();
+    descriptor.capability.integration.resource_target = Some("copilotcli".into());
+    let permission_store = Arc::new(std::sync::RwLock::new(
+        crate::permissions::store::PermissionStore::load(root.join("permissions.json"), root)?,
+    ));
+    let provider = Arc::new(crate::provider::Provider::new(
+        forge_providers::registry::RegisteredProvider::new(descriptor, native.clone(), None),
+        Arc::new(crate::provider::approval::PermissionCoordinator::new(
+            permission_store,
+        )),
+        Arc::new(crate::trace::TraceStore::open(&data)?),
+        data,
+    ));
+    *controller.provider.write().unwrap() = provider.clone();
+    controller
+        .broker
+        .lock()
+        .await
+        .set_provider_for_test(provider);
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    controller.start_provider(&sink).await;
+    let text = loop {
+        let frame = output.recv().await?.expect("startup notification");
+        let bytes = frame.bytes();
+        let body = bytes
+            .splitn(2, |byte| *byte == b'{')
+            .nth(1)
+            .expect("JSON frame");
+        let value: serde_json::Value = serde_json::from_slice(&[b"{", body].concat())?;
+        if value["event"] == "provider_event" && value["payload"]["kind"] == "error" {
+            break value["payload"]["text"]
+                .as_str()
+                .expect("error text")
+                .to_owned();
+        }
+    };
+    assert_eq!(native.calls.load(Ordering::Acquire), 0);
+    for expected in [
+        "play-mcp",
+        global.to_str().unwrap(),
+        local.to_str().unwrap(),
+        "Disable one",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Result<()> {
     let fixture = tempfile::tempdir()?;

@@ -902,10 +902,16 @@ async fn launch(
             // The reader delivers every frame before it reports the closed output, so a reason
             // the CLI printed before it exited is already recorded. The host log keeps an event's
             // `error` text, and the explanation carries it to the user.
-            let cause = initialization_failure(error);
             let refusal = frames
                 .startup_refusal()
-                .and_then(|reason| forge_provider_api::SanitizedMessage::new(reason).ok());
+                .and_then(|reason| forge_provider_api::SanitizedMessage::new(reason).ok())
+                .or_else(|| match &error {
+                    TransportFailure::Rejected { message, .. } => {
+                        crate::error::native_error_detail(message)
+                    }
+                    _ => None,
+                });
+            let cause = initialization_failure(error);
             return Err(match refusal {
                 Some(explanation) => {
                     tracing::error!(target: "forge::provider", event_name = "provider.startup.refused",
@@ -1421,6 +1427,64 @@ fn initialization_failure(error: TransportFailure) -> ProviderError {
         ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
             .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged),
     )
+}
+
+#[cfg(test)]
+mod startup_diagnostic_tests {
+    use super::*;
+
+    /// Carry the initialize rejection through launch when no result frame arrives.
+    #[tokio::test]
+    async fn startup_diagnostic_claude_control_rejection() {
+        for (message, expected) in [
+            ("Working directory does not exist", true),
+            ("unexpected secret-marker", false),
+        ] {
+            let launcher = super::super::test_peer::PeerLauncher::new(move || {
+                Box::new(move |frame| {
+                    (frame["request"]["subtype"] == "initialize").then(|| vec![json!({
+                        "type":"control_response",
+                        "response":{"subtype":"error","request_id":frame["request_id"],"error":message},
+                    })])
+                })
+            });
+            let root = tempfile::tempdir().unwrap();
+            let options = ConversationOptions {
+                process_owner: None,
+                workspace: root.path().to_string_lossy().into_owned(),
+                system_instructions: String::new(),
+                mcp_servers: Map::new(),
+                plugin_dir: None,
+                model: None,
+                effort: None,
+                planning: false,
+            };
+            let state = Arc::new(ClaudeSessionState::new(Arc::new(AtomicBool::new(true))));
+            let cleanup = crate::resource_cleanup::ResourceCleanup::default();
+            let error = launch(
+                &*launcher,
+                &state,
+                &options,
+                SessionStart::Fresh {
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                },
+                &cleanup,
+            )
+            .await
+            .err()
+            .expect("initialize was refused");
+            assert_eq!(error.to_string().contains(message), expected, "{error}");
+            let cause = match &error {
+                ProviderError::Explained { cause, .. } => cause.as_ref(),
+                cause => cause,
+            };
+            assert!(
+                matches!(cause, ProviderError::Failure(failure)
+                if failure.kind() == ProviderFailureKind::Initialization),
+                "{error}"
+            );
+        }
+    }
 }
 
 pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {

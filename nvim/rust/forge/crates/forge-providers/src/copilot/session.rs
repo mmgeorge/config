@@ -286,15 +286,34 @@ pub async fn open(
             Err(error) => {
                 tracing::error!(target: "forge::provider", event_name = "provider.session.failed",
                     provider = "copilot", error = %format_args!("{error:#}"));
-                let cause = error.downcast::<ProviderError>().unwrap_or_else(|_| {
+                let cause = error.downcast::<ProviderError>().unwrap_or_else(|error| {
                     generation
                         .failure()
                         .map(ProviderError::Observation)
                         .unwrap_or_else(|| {
-                            native_failure(
+                            let cause = native_failure(
                                 ProviderOperation::ThreadOpen,
                                 ProviderFailureKind::Initialization,
-                            )
+                            );
+                            let explanation = error
+                                .downcast_ref::<github_copilot_sdk::Error>()
+                                .filter(|error| {
+                                    matches!(
+                                        error.kind(),
+                                        github_copilot_sdk::ErrorKind::Rpc { .. }
+                                    )
+                                })
+                                .and_then(super::mcp::rpc_error_detail)
+                                .and_then(|explanation| {
+                                    crate::error::native_error_detail(explanation.as_str())
+                                });
+                            match explanation {
+                                Some(explanation) => ProviderError::Explained {
+                                    cause: Box::new(cause),
+                                    explanation,
+                                },
+                                None => cause,
+                            }
                         })
                 });
                 if let Err(_cleanup) = events.close().await {
@@ -374,6 +393,132 @@ pub(super) fn workspace_config_failure(error: anyhow::Error) -> ProviderError {
             explanation,
         },
         Err(_) => cause,
+    }
+}
+
+#[cfg(test)]
+mod startup_diagnostic_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    struct Host;
+
+    #[async_trait::async_trait]
+    impl ProviderPermissions for Host {
+        async fn authorize(
+            &self,
+            _: &forge_provider_api::InvocationScope,
+            _: forge_provider_api::permissions::PermissionRequest,
+        ) -> forge_provider_api::permissions::PermissionResponse {
+            forge_provider_api::permissions::PermissionResponse::Cancelled
+        }
+
+        async fn before_tool(
+            &self,
+            _: &forge_provider_api::InvocationScope,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderTools for Host {
+        async fn call(
+            &self,
+            _: &forge_provider_api::InvocationScope,
+            _: forge_provider_api::control::ToolCall,
+        ) -> Result<String, ProviderError> {
+            panic!("startup must not call a tool")
+        }
+    }
+
+    impl ProviderTrace for Host {
+        fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
+    }
+
+    /// Refuse a prepared session on the SDK wire and verify the notification-facing error.
+    #[tokio::test]
+    async fn startup_diagnostic_copilot_sdk_rejection() {
+        for (message, expected) in [
+            ("Working directory does not exist", true),
+            ("unexpected secret-marker", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().to_owned();
+            let (client_write, peer_read) = tokio::io::duplex(1 << 16);
+            let (mut peer_write, client_read) = tokio::io::duplex(1 << 16);
+            let client = super::super::handle::CopilotClient::new(
+                github_copilot_sdk::Client::from_streams(
+                    client_read,
+                    client_write,
+                    workspace.clone(),
+                )
+                .unwrap(),
+                None,
+            );
+            let peer = tokio::spawn(async move {
+                let mut input = BufReader::new(peer_read);
+                for method in ["mcp.discover", "session.create"] {
+                    let mut header = String::new();
+                    input.read_line(&mut header).await.unwrap();
+                    let length = header.trim().split_once(": ").unwrap().1.parse().unwrap();
+                    header.clear();
+                    input.read_line(&mut header).await.unwrap();
+                    assert!(header.trim().is_empty());
+                    let mut body = vec![0; length];
+                    input.read_exact(&mut body).await.unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["method"], method);
+                    let response = if method == "mcp.discover" {
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"servers":[]}})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}})
+                    };
+                    let body = serde_json::to_vec(&response).unwrap();
+                    peer_write
+                        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                        .await
+                        .unwrap();
+                    peer_write.write_all(&body).await.unwrap();
+                    peer_write.flush().await.unwrap();
+                }
+                peer_write
+            });
+            let error = open(
+                &client,
+                SessionOptions {
+                    isolated_text: false,
+                    session_id: None,
+                    model: None,
+                    reasoning_effort: None,
+                    context_tier: None,
+                    workspace,
+                    system_message: String::new(),
+                    resources: SessionResources::default(),
+                    tools: Vec::new(),
+                    native_callbacks: None,
+                },
+                Arc::new(Host),
+                Arc::new(Host),
+                Arc::new(Host),
+                "startup-fixture",
+            )
+            .await
+            .err()
+            .expect("session creation was refused");
+            let _transport = peer.await.unwrap();
+            assert_eq!(error.to_string().contains(message), expected, "{error}");
+            let cause = match &error {
+                ProviderError::Explained { cause, .. } => cause.as_ref(),
+                cause => cause,
+            };
+            assert!(
+                matches!(cause, ProviderError::Failure(failure)
+                    if failure.kind() == ProviderFailureKind::Initialization),
+                "{error}"
+            );
+        }
     }
 }
 

@@ -52,6 +52,9 @@ Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.
 The bottom bar leaves the indicator blank until a session is active.
 
+Run `/info` to open the shared picker with information about the current Harness
+session. It currently shows the session ID. Press `l` to copy the ID.
+
 Opening, creating, or resuming an interactive conversation starts its provider
 in the background for Claude, Copilot, Codex, and Antigravity. Highlighting a
 row in `/sessions` only previews its saved transcript. Pressing Enter resumes

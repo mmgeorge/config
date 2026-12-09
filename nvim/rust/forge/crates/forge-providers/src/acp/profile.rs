@@ -219,13 +219,13 @@ fn write_skill_entrypoints(
         let (name, source) = selection?;
         let source = dunce::canonicalize(source)?;
         if !std::fs::metadata(&source)?.is_file() {
-            return Err(ProfileError::MissingSkillSource);
+            return Err(ProfileError::MissingSkillSource(name.to_owned()));
         }
         let directory = source
             .parent()
-            .ok_or(ProfileError::MissingSkillDirectory)?
+            .ok_or_else(|| ProfileError::MissingSkillDirectory(name.to_owned()))?
             .to_str()
-            .ok_or(ProfileError::MissingSkillSource)?;
+            .ok_or_else(|| ProfileError::MissingSkillSource(name.to_owned()))?;
         let destination = skill_root.join(name);
         std::fs::create_dir(&destination)?;
         // ACP 1.5.13 skips junctions during skill discovery. Only the entrypoint needs a

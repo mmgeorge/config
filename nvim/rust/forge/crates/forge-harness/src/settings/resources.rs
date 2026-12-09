@@ -1,8 +1,11 @@
 use super::{ResourceCatalog, SettingsStore, SkillResource};
 use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
-use std::collections::HashSet;
+use forge_provider_api::{
+    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SanitizedMessage,
+};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Resolves one provider's shared catalog while retaining credentials only in launch payloads.
@@ -61,18 +64,24 @@ impl SessionResources {
         let settings = selection.unwrap_or(&catalog.settings.desired);
         let mut selected_skill = Vec::new();
         let mut skill = Vec::new();
-        let mut selected_name = HashSet::new();
+        let mut selected_name = HashMap::new();
         for definition in catalog.skill {
             if !ResourceCatalog::supports_target(&definition.targets, target) {
                 continue;
             }
             let enabled = settings.skill.get(&definition.id) != Some(&false);
             if enabled {
-                ensure!(
-                    selected_name.insert(definition.name.clone()),
-                    "Skill {} has multiple selected definitions",
-                    definition.name
-                );
+                if let Some(first) =
+                    selected_name.insert(definition.name.clone(), definition.source.clone())
+                {
+                    return Err(resource_collision(
+                        "Skill",
+                        &definition.name,
+                        &first,
+                        &definition.source,
+                    )
+                    .into());
+                }
                 selected_skill.push(definition.clone());
             }
             let source = if definition.id.starts_with("import:") {
@@ -95,7 +104,7 @@ impl SessionResources {
         let mut mcp = Vec::new();
         let mut launch = Vec::new();
         let mut launch_notice = std::collections::HashMap::new();
-        let mut selected_name = HashSet::new();
+        let mut selected_name = HashMap::new();
         for definition in catalog.server {
             if !ResourceCatalog::supports_target(&definition.targets, target) {
                 continue;
@@ -104,11 +113,17 @@ impl SessionResources {
             let (status, status_detail) = if enabled {
                 match definition.launch() {
                     Ok(payload) => {
-                        ensure!(
-                            selected_name.insert(definition.name.clone()),
-                            "MCP server {} collides with another selected definition or Harness control",
-                            definition.name
-                        );
+                        if let Some(first) =
+                            selected_name.insert(definition.name.clone(), definition.source.clone())
+                        {
+                            return Err(resource_collision(
+                                "MCP server",
+                                &definition.name,
+                                &first,
+                                &definition.source,
+                            )
+                            .into());
+                        }
                         let skipped = forge_providers::registry::mcp_launch_incompatibility(provider, &payload)
                             .map(|reason| format!("MCP server {} was not started. {reason}.", definition.name))
                             .or_else(|| {
@@ -175,6 +190,16 @@ impl SessionResources {
             launch_notice,
             copilot_instruction_exclusions,
         })
+    }
+}
+
+/// Explain a conflicting selection without exposing either definition's contents.
+fn resource_collision(kind: &str, name: &str, first: &str, second: &str) -> ProviderError {
+    ProviderError::Explained {
+        cause: Box::new(ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected).into()),
+        explanation: SanitizedMessage::new(format!(
+            "{kind} {name:?} is enabled in both {first:?} and {second:?}. Disable one definition and reopen the session."
+        )).expect("collision explanation has fixed text"),
     }
 }
 

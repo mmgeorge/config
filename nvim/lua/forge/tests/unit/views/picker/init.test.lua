@@ -6,6 +6,37 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["read-only picker installs explicit actions"] = function()
+  require("forge.infra.config").setup({})
+  local picker = require("forge.views.picker")
+  local keymaps = require("forge.shared.keymaps")
+  local origin = vim.api.nvim_get_current_win()
+  local copied = 0
+  local help_bindings
+  stub(keymaps, "show_bindings_help", function(bindings) help_bindings = bindings end)
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  picker.open({
+    host = { window_list = { origin }, control_win = origin },
+    page_list = { { id = "info", title = "Info", read_only = true, option_list = {
+      { id = "session", label = "Session ID", columns = { "Session ID", "session-123" } },
+    } } },
+    action_list = { { key = "l", desc = "Copy session ID", label = "copy", show_hint = true,
+      show_help = false, callback = function() copied = copied + 1 end } },
+    on_confirm = function() return false end,
+  })
+  vim.api.nvim_feedkeys("l", "xt", false)
+  eq(copied, 1)
+  eq(picker.is_open(), true)
+  local instance = picker._state_for_test()
+  local described = false
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
+    if mapping.desc == "Copy session ID" then described = true end
+  end
+  eq(described, true)
+  vim.api.nvim_feedkeys("?", "xt", false)
+  eq(vim.iter(help_bindings or {}):any(function(binding) return binding.spec.desc == "Copy session ID" end), false)
+end
+
 T["a picker opened from another picker returns to where the chain began"] = function()
   require("forge.infra.config").setup({})
   local popup_window = require("forge.infra.popup_window")

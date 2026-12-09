@@ -6,14 +6,18 @@ use std::path::{Path, PathBuf};
 pub(crate) enum ProfileError {
     #[error("resource filesystem operation failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("skill name is not a portable resource directory")]
-    InvalidSkillName,
-    #[error("duplicate skill resource name")]
-    DuplicateSkillName,
-    #[error("skill source is unavailable")]
-    MissingSkillSource,
-    #[error("skill source has no directory")]
-    MissingSkillDirectory,
+    /// Reject a selected skill with a nonportable directory name.
+    #[error("skill {0:?} is not a portable resource directory name")]
+    InvalidSkillName(String),
+    /// Reject multiple selected skills with the same name.
+    #[error("duplicate skill resource name {0:?}")]
+    DuplicateSkillName(String),
+    /// Reject a selected skill without a usable entrypoint.
+    #[error("source for skill {0:?} is unavailable")]
+    MissingSkillSource(String),
+    /// Reject a selected skill without a usable parent directory.
+    #[error("source for skill {0:?} has no directory")]
+    MissingSkillDirectory(String),
     #[error("invalid resource destination")]
     InvalidDestination,
     #[error("resource links could not be collected: {0}")]
@@ -27,30 +31,43 @@ impl ProfileError {
         operation: forge_provider_api::ProviderOperation,
     ) -> forge_provider_api::ProviderError {
         use forge_provider_api::ProviderFailureKind;
-        let kind = match self {
+        let (kind, remedy) = match &self {
             Self::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                ProviderFailureKind::Authorization
+                (ProviderFailureKind::Authorization, None)
             }
-            Self::Io(_) | Self::IncompleteCleanup(_) => ProviderFailureKind::Runtime,
-            Self::InvalidSkillName
-            | Self::DuplicateSkillName
-            | Self::MissingSkillSource
-            | Self::MissingSkillDirectory
-            | Self::InvalidDestination => ProviderFailureKind::Rejected,
+            Self::Io(_) | Self::IncompleteCleanup(_) => (ProviderFailureKind::Runtime, None),
+            Self::InvalidSkillName(_) => (ProviderFailureKind::Rejected, Some("Rename the skill.")),
+            Self::DuplicateSkillName(_) => (
+                ProviderFailureKind::Rejected,
+                Some("Disable one definition."),
+            ),
+            Self::MissingSkillSource(_) | Self::MissingSkillDirectory(_) => (
+                ProviderFailureKind::Rejected,
+                Some("Restore the source or disable the skill."),
+            ),
+            Self::InvalidDestination => (ProviderFailureKind::Rejected, None),
         };
-        forge_provider_api::ProviderError::Failure(forge_provider_api::ProviderFailure::new(
-            operation, kind,
-        ))
+        let cause = forge_provider_api::ProviderError::Failure(
+            forge_provider_api::ProviderFailure::new(operation, kind),
+        );
+        match remedy {
+            Some(remedy) => forge_provider_api::ProviderError::Explained {
+                cause: Box::new(cause),
+                explanation: forge_provider_api::SanitizedMessage::new(format!("{self}. {remedy}"))
+                    .expect("skill diagnostic has a fixed remedy"),
+            },
+            None => cause,
+        }
     }
 
     /// Get the OS condition behind a filesystem failure, which the typed provider error drops.
     pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
         match self {
             Self::Io(error) | Self::IncompleteCleanup(error) => Some(error.kind()),
-            Self::InvalidSkillName
-            | Self::DuplicateSkillName
-            | Self::MissingSkillSource
-            | Self::MissingSkillDirectory
+            Self::InvalidSkillName(_)
+            | Self::DuplicateSkillName(_)
+            | Self::MissingSkillSource(_)
+            | Self::MissingSkillDirectory(_)
             | Self::InvalidDestination => None,
         }
     }
@@ -86,7 +103,9 @@ impl ResourceProfile {
         std::fs::create_dir_all(self.path().join(directory))?;
         for selection in selected_skill_paths(skills) {
             let (name, path) = selection?;
-            let source = path.parent().ok_or(ProfileError::MissingSkillDirectory)?;
+            let source = path
+                .parent()
+                .ok_or_else(|| ProfileError::MissingSkillDirectory(name.to_owned()))?;
             self.bind(source, &format!("{directory}/{name}"))?;
         }
         Ok(())
@@ -179,15 +198,15 @@ pub(crate) fn selected_skill_paths(
                     .chars()
                     .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
             {
-                return Err(ProfileError::InvalidSkillName);
+                return Err(ProfileError::InvalidSkillName(name.to_owned()));
             }
             if !names.insert(name) {
-                return Err(ProfileError::DuplicateSkillName);
+                return Err(ProfileError::DuplicateSkillName(name.to_owned()));
             }
             let path = skill
                 .path
                 .as_deref()
-                .ok_or(ProfileError::MissingSkillSource)?;
+                .ok_or_else(|| ProfileError::MissingSkillSource(name.to_owned()))?;
             Ok((name, Path::new(path)))
         })
 }
@@ -195,6 +214,47 @@ pub(crate) fn selected_skill_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preserve the named selection problem without exposing filesystem error details.
+    #[test]
+    fn startup_diagnostic_skill_profile_rejection() {
+        use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+
+        let operation = ProviderOperation::ThreadOpen;
+        let invalid = skill("invalid\x1b", Path::new("skills/example/SKILL.md"), true);
+        let root = tempfile::tempdir().unwrap();
+        let selected = skill("example", &root.path().join("SKILL.md"), true);
+        let mut missing = selected.clone();
+        missing.path = None;
+        let no_parent = skill("example", Path::new("/"), true);
+        for (skills, expected) in [
+            (vec![invalid], "Rename the skill"),
+            (vec![selected.clone(), selected], "Disable one definition"),
+            (vec![missing], "is unavailable"),
+            (vec![no_parent], "has no directory"),
+        ] {
+            let mut profile = ResourceProfile::create(root.path(), "fixture").unwrap();
+            let error = profile
+                .bind_skills(&skills, "skills")
+                .unwrap_err()
+                .into_provider_error(operation);
+            let text = error.to_string();
+            assert!(text.contains(&format!("{:?}", skills[0].name)), "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains('\x1b'), "{text:?}");
+            assert!(matches!(error, ProviderError::Explained { cause, .. }
+                if matches!(*cause, ProviderError::Failure(failure)
+                    if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation)));
+        }
+        let error = ProfileError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/private/fixture-path",
+        ))
+        .into_provider_error(operation);
+        assert!(!error.to_string().contains("/private/fixture-path"));
+        assert!(matches!(error, ProviderError::Failure(failure)
+            if failure.kind() == ProviderFailureKind::Authorization));
+    }
 
     fn skill(name: &str, path: &Path, enabled: bool) -> SkillDefinition {
         SkillDefinition {
