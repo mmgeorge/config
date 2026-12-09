@@ -12,6 +12,12 @@ A fork reads inherited history from the immutable timeline manifest sealed for i
 
 Writers commit the display facts a historical row, fold, or target requires with the observation or workflow transition that changes them. The hydration regression runs the transcript, preview, and historical detail readers with event-table reads denied.
 
+Live activity and the saved message writers share the rule for which provider
+messages can supply assistant prose. Streaming updates retain each message's
+source position and current placement. Settlement assigns the final response
+and retains eligible earlier prose in Thought. Reasoning summaries supply the
+live status preview.
+
 Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions by their source positions. A tool keeps its original place as its heading and output change. The finish observation pins the output stream and byte end at completion. The ordinary saved row points to the latest output while a fork retains the range recorded in its manifest. Both the inline fold and the output viewer resolve the range selected by their timeline. A provider file change keeps its own operation stream and heading measurements alongside the tool.
 
 Saved question headings resolve their set through the exchange shown in the transcript. An answered opening addresses its original set through the saved opening relationship. Activation presents the saved wording, choices, and discussion in a read-only picker. Live question actions continue through the session's question workflow.

@@ -3354,10 +3354,8 @@ impl TimelineStream {
         let existing = turn.provider_message(item_id);
         let had_final_assistant = target.has_final_assistant();
         let visible = |message: &crate::turn::Message| {
-            matches!(
-                message.kind(),
-                crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown
-            ) && message.has_visible_text
+            message.kind().is_assistant_prose()
+                && message.has_visible_text
                 && !(message.role() == Some(forge_provider_api::AgentMessageRole::Response)
                     && message.state() == crate::turn::MessageState::Interrupted)
         };

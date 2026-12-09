@@ -16,6 +16,18 @@ pub enum MessageKind {
     ReasoningSummary,
 }
 
+impl MessageKind {
+    /// Check whether this message can supply assistant prose to the transcript.
+    ///
+    /// Unclassified assistant prose can stream before the provider reports its role.
+    pub(crate) fn is_assistant_prose(self) -> bool {
+        match self {
+            Self::Assistant | Self::Unknown => true,
+            Self::User | Self::Reasoning | Self::ReasoningSummary => false,
+        }
+    }
+}
+
 /// Preserve positive prose classification separately from content completion.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

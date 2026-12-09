@@ -3268,19 +3268,6 @@ impl SessionPresentation {
     }
 }
 
-/// Whether each delta of `message` updates a transcript block.
-///
-/// A provider that cannot tell commentary from the response until the turn ends streams its prose
-/// unclassified. That prose is as visible as classified prose, so both kinds update their block;
-/// excluding it froze the transcript at the first delta until the turn completed. Reasoning never
-/// has a block of its own.
-fn streams_into_transcript(kind: crate::turn::MessageKind) -> bool {
-    matches!(
-        kind,
-        crate::turn::MessageKind::Assistant | crate::turn::MessageKind::Unknown
-    )
-}
-
 /// Identify unanalysed sources without inspecting their potentially large bodies.
 fn syntax_pending(open: &OpenPresentation) -> bool {
     open.action.iter().any(|(target, action)| {
@@ -4529,7 +4516,7 @@ fn apply_projection<'operation>(
                 layout_changed,
                 ..
             } if *message_kind == crate::turn::MessageKind::User
-                || (streams_into_transcript(*message_kind)
+                || (message_kind.is_assistant_prose()
                     && (*layout_changed
                         || open
                             .transcript
@@ -4607,7 +4594,7 @@ fn apply_projection<'operation>(
                 append,
                 ..
             } => {
-                if !streams_into_transcript(*message_kind) {
+                if !message_kind.is_assistant_prose() {
                     continue;
                 }
                 let block_id = forge_buffer::identity::BlockId(block_id.clone());

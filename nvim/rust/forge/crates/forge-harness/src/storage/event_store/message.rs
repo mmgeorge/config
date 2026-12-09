@@ -172,7 +172,10 @@ impl MessageOwner<'_> {
             opening,
             text,
         )?;
-        if matches!(placement, Placement::Commentary) && !text.trim().is_empty() {
+        if opening.kind.is_assistant_prose()
+            && matches!(placement, Placement::Commentary)
+            && !text.trim().is_empty()
+        {
             let body = self.body(connection, i64::MAX)?;
             self.refresh_display_range(connection, &body.stream_id, body.byte_end)?;
         }
@@ -342,7 +345,7 @@ impl MessageOwner<'_> {
             .context("message has no admitted opening")?;
         let opening: Opening = serde_json::from_str(&details)?;
         ensure!(
-            matches!(opening.kind, MessageKind::Unknown | MessageKind::Assistant),
+            opening.kind.is_assistant_prose(),
             "message is not agent prose"
         );
         ensure!(
@@ -502,6 +505,9 @@ impl MessageOwner<'_> {
             return Ok(());
         }
         let opening: Opening = serde_json::from_str(&details)?;
+        if !opening.kind.is_assistant_prose() {
+            return Ok(());
+        }
         let turn_id = row_id(self.turn.turn_id)?;
         let existing = connection.execute(
             "UPDATE exchange_text SET stream_id = ?4, text_end_byte = ?5
@@ -527,19 +533,17 @@ impl MessageOwner<'_> {
                 [source_event_id],
                 |row| row.get(0),
             )?;
-            display_write::text(
+            retain_thought_text(
                 connection,
                 display_write::TurnOwner {
                     exchange_id,
                     turn_id,
                 },
-                display_write::Introduction {
-                    position: SourcePosition::at(source_event_id),
+                &opening.native_item_id,
+                TextKind::Commentary,
+                SavedResponse {
+                    source_event_id,
                     display_at_ms,
-                },
-                &ExchangeText {
-                    item_id: opening.native_item_id.as_str().to_owned(),
-                    kind: TextKind::Commentary,
                     body: StreamRange {
                         stream_id: stream_id.to_owned(),
                         end_byte,
@@ -571,7 +575,7 @@ pub(super) fn retain_display(
         let Some(message) = exchange.message_for_node(node) else {
             continue;
         };
-        if message.kind() == MessageKind::User {
+        if !message.kind().is_assistant_prose() {
             continue;
         }
         let turn = exchange
@@ -600,22 +604,33 @@ pub(super) fn retain_display(
             response = Some(source);
         } else {
             let kind = display_text_kind(exchange, node, message);
-            display_write::text(
-                connection,
-                owner,
-                display_write::Introduction {
-                    position: SourcePosition::at(source.source_event_id),
-                    display_at_ms: source.display_at_ms,
-                },
-                &ExchangeText {
-                    item_id: message.provider_id().as_str().to_owned(),
-                    kind,
-                    body: source.body,
-                },
-            )?;
+            retain_thought_text(connection, owner, message.provider_id(), kind, source)?;
         }
     }
     Ok(response)
+}
+
+fn retain_thought_text(
+    connection: &Connection,
+    owner: display_write::TurnOwner,
+    item_id: &ItemId,
+    kind: TextKind,
+    source: SavedResponse,
+) -> Result<()> {
+    display_write::text(
+        connection,
+        owner,
+        display_write::Introduction {
+            position: SourcePosition::at(source.source_event_id),
+            display_at_ms: source.display_at_ms,
+        },
+        &ExchangeText {
+            item_id: item_id.as_str().to_owned(),
+            kind,
+            body: source.body,
+        },
+    )?;
+    Ok(())
 }
 
 fn display_text_kind(exchange: &Exchange, node: &ExchangeNode, message: &Message) -> TextKind {
